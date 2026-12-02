@@ -57,6 +57,7 @@ import Hach.Types
   , ToolCall(..)
   , ToolResult(..)
   , contextSaturationPercent
+  , goalKickoff
   , initialGoalState
   , initialSessionTokenUsage
   , mkTokenUsage
@@ -369,14 +370,14 @@ spec = do
         tsHistory s8 `shouldBe` [DiUser "First prompt", DiUser "retry"]
         actions `shouldBe` [ActionRunAgent "retry"]
 
-      it "resets tsCancelRequested when /goal is submitted following a cancellation" $ do
+      it "resets cancellation when an approved goal starts" $ do
         let busyState = baseState { tsStatus = StatusThinking }
-            (s1, _) = updateTui (EvUserKey KeyEsc) busyState
-        tsCancelRequested s1 `shouldBe` True
-        let s2 = s1 { tsInputBuffer = "/goal check tests" }
-            (s3, actions) = updateTui (EvUserKey KeyEnter) s2
-        tsCancelRequested s3 `shouldBe` False
-        actions `shouldBe` [ActionRunGoal "check tests"]
+            (cancelled, _) = updateTui (EvUserKey KeyEsc) busyState
+            (submitted, actions) = updateTui (EvSubmit "/goal check tests") cancelled
+            (started, _) = activateGoal 0 "check tests" submitted
+        tsCancelRequested cancelled `shouldBe` True
+        actions `shouldBe` [ActionSetGoal "check tests"]
+        tsCancelRequested started `shouldBe` False
 
     describe "Help Overlay" $ do
       it "toggles help on '?' when not typing in input" $ do
@@ -767,8 +768,11 @@ spec = do
       it "resumes normal following after submitting a new prompt or clearing the transcript" $ do
         let (scrolled, _) = updateTui (EvUserKey KeyScrollUp) baseState
         forM_ ["next task", "/goal finish the task", "/clear"] $ \prompt -> do
-          let (submitted, _) = updateTui (EvSubmit prompt) scrolled
-          shouldAutoScroll (submitted { tsFocus = FocusInput }) (EvDone "answer") `shouldBe` True
+          let (submitted, actions) = updateTui (EvSubmit prompt) scrolled
+              started = case actions of
+                [ActionSetGoal condition] -> fst (activateGoal 0 condition submitted)
+                _ -> submitted
+          shouldAutoScroll (started { tsFocus = FocusInput }) (EvDone "answer") `shouldBe` True
 
       it "reveals the selected tool again when keyboard navigation resumes" $ do
         let card = ToolCard "c1" "read_file" "{}" Pending False
@@ -1473,7 +1477,7 @@ spec = do
           , UserMsg "fetch information"
           , AssistantMsg (Just "fetching") [ToolCall "call_g1" "read_file" "{}"]
           , ToolMsg "call_g1" "read_file" "sample goal data"
-          , UserMsg "All conditions satisfied"
+          , UserMsg (goalKickoff "All conditions satisfied")
           ]
 
       it "returns the final canonical history from a normal run" $ do
@@ -1532,7 +1536,7 @@ spec = do
       it "saves a completed goal run's response and evaluator cost once (Issues #253, #275)" $
         Fixture.withInferenceFixture
           [ Fixture.completionWith "done" (Just (Fixture.usage 10 5 (Just 0.25)))
-          , Fixture.completionWith "{\"verdict\":\"met\",\"reason\":\"ok\"}" (Just (Fixture.usage 10 5 (Just 0.5)))
+          , Fixture.completionWith "{\"ok\":true,\"reason\":\"ok\"}" (Just (Fixture.usage 10 5 (Just 0.5)))
           ] $ \fx -> do
             final <- runThroughTui fx $ \algebra config emit ->
               runGoalWorkerWithHistory StandardTools algebra config "goal" [] emit
@@ -1595,10 +1599,7 @@ spec = do
                 , EvHookTriggered "PreToolUse" "ok"
                 , EvSessionSaved "sess.jsonl"
                 , EvNotificationSent "done"
-                , EvGoalEvaluated GoalMet "condition met"
-                , EvGoalAchieved "all tests pass"
-                , EvGoalFailed "condition" "failure"
-                , EvGoalBlocked "blocked"
+                , EvGoalMessage "Goal achieved"
                 ]
           forM_ appendingEvents $ \ev -> do
             isTranscriptAppendingEvent ev `shouldBe` True
@@ -1616,10 +1617,7 @@ spec = do
                 , EvHookTriggered "PreToolUse" "ok"
                 , EvSessionSaved "sess.jsonl"
                 , EvNotificationSent "done"
-                , EvGoalEvaluated GoalMet "condition met"
-                , EvGoalAchieved "all tests pass"
-                , EvGoalFailed "condition" "failure"
-                , EvGoalBlocked "blocked"
+                , EvGoalMessage "Goal paused"
                 ]
           forM_ appendingEvents $ \ev -> do
             isTranscriptAppendingEvent ev `shouldBe` True
@@ -1683,21 +1681,14 @@ spec = do
           any ("Thinking..." `T.isInfixOf`) rows `shouldBe` True
 
     describe "/goal command" $ do
-      it "sets a goal and emits ActionRunGoal with the condition" $ do
-        let s0 = baseState { tsInputBuffer = "/goal all tests pass" }
-            (s1, actions) = updateTui (EvUserKey KeyEnter) s0
-        tsInputBuffer s1 `shouldBe` ""
-        tsStatus s1 `shouldBe` StatusThinking
-        actions `shouldBe` [ActionRunGoal "all tests pass"]
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs -> gsCondition gs == "all tests pass" && gsStatus gs == GoalActive
-          Nothing -> False
-
-      it "adds a goal-set notice to history" $ do
-        let s0 = baseState { tsInputBuffer = "/goal all tests pass" }
-            (s1, _) = updateTui (EvUserKey KeyEnter) s0
-        tsHistory s1 `shouldSatisfy` \h ->
-          any (\case DiNotice msg -> "Goal set: all tests pass" `T.isInfixOf` msg; _ -> False) h
+      it "runs the kickoff and shows the goal-set notice after approval" $ do
+        let (submitted, actions) = updateTui (EvSubmit "/goal all tests pass") baseState
+            (started, kickoff) = activateGoal 30 "all tests pass" submitted
+        actions `shouldBe` [ActionSetGoal "all tests pass"]
+        tsInputBuffer submitted `shouldBe` ""
+        tsGoalState submitted `shouldBe` Nothing
+        kickoff `shouldBe` [ActionKickoffGoal (goalKickoff "all tests pass")]
+        tsHistory started `shouldContain` [DiNotice "Goal set: all tests pass"]
 
       it "shows goal status when /goal is typed with no args" $ do
         let gs = initialGoalState "all tests pass"
@@ -1706,6 +1697,25 @@ spec = do
         actions `shouldBe` []
         tsHistory s1 `shouldSatisfy` \h ->
           any (\case DiNotice msg -> "Goal active: all tests pass" `T.isInfixOf` msg; _ -> False) h
+
+      it "reports the last achievement after a later goal fails or is cleared (#334)" $ do
+        let step event = fst . updateTui event
+            status state = last (tsHistory (step (EvSubmit "/goal") state))
+            (first, _) = activateGoal 0 "balance ledger" baseState
+            achieved = (initialGoalState "balance ledger")
+              { gsStatus = GoalAchieved, gsElapsedSeconds = 12, gsTurnCount = 2, gsTokens = 42 }
+            resolved = step (EvWorker 1 (WorkerGoalResolved achieved [] [])) first
+            idle = step (EvWorker 1 (WorkerGoalFinished [] Nothing (EvDone "Balanced"))) resolved
+            (second, _) = activateGoal 20 "recover receipt" idle
+            impossible = (initialGoalState "recover receipt") { gsStatus = GoalFailed }
+            failed = step (EvWorker 2 (WorkerGoalResolved impossible [] [])) second
+            summary = DiNotice "Goal achieved: balance ledger (12s · 2 turns · 42 tokens)\n/goal <condition> to set another"
+        status second `shouldSatisfy` \case
+          DiNotice msg -> "Goal active: recover receipt" `T.isPrefixOf` msg
+          _ -> False
+        status failed `shouldBe` summary
+        status (step (EvSubmit "/goal clear") second) `shouldBe` summary
+        status (step (EvSubmit "/clear") idle) `shouldBe` DiNotice "No goal set. Usage: /goal <condition>"
 
       it "shows no goal set when /goal is typed with no active goal" $ do
         let s0 = baseState { tsInputBuffer = "/goal" }
@@ -1719,62 +1729,16 @@ spec = do
             s0 = baseState { tsInputBuffer = "/goal clear", tsGoalState = Just gs }
             (s1, actions) = updateTui (EvUserKey KeyEnter) s0
         actions `shouldBe` []
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs' -> gsStatus gs' == GoalCleared
-          Nothing -> False
-        tsHistory s1 `shouldSatisfy` \h ->
-          any (\case DiNotice msg -> "Goal cleared: all tests pass" `T.isInfixOf` msg; _ -> False) h
+        tsGoalState s1 `shouldBe` Nothing
+        tsHistory s1 `shouldContain` [DiNotice "Goal cleared: all tests pass"]
 
-      it "clears the goal when multiple spaces precede clear (e.g. /goal  clear)" $ do
-        let gs = initialGoalState "all tests pass"
-            s0 = baseState { tsInputBuffer = "/goal  clear", tsGoalState = Just gs }
-            (s1, actions) = updateTui (EvUserKey KeyEnter) s0
-        actions `shouldBe` []
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs' -> gsStatus gs' == GoalCleared
-          Nothing -> False
-        tsHistory s1 `shouldSatisfy` \h ->
-          any (\case DiNotice msg -> "Goal cleared: all tests pass" `T.isInfixOf` msg; _ -> False) h
-
-      it "supports stop as an alias for clear" $ do
-        let gs = initialGoalState "my goal"
-            s0 = baseState { tsInputBuffer = "/goal stop", tsGoalState = Just gs }
-            (s1, _) = updateTui (EvUserKey KeyEnter) s0
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs' -> gsStatus gs' == GoalCleared
-          Nothing -> False
-
-      it "supports off as an alias for clear" $ do
-        let gs = initialGoalState "my goal"
-            s0 = baseState { tsInputBuffer = "/goal off", tsGoalState = Just gs }
-            (s1, _) = updateTui (EvUserKey KeyEnter) s0
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs' -> gsStatus gs' == GoalCleared
-          Nothing -> False
-
-      it "supports reset as an alias for clear" $ do
-        let gs = initialGoalState "my goal"
-            s0 = baseState { tsInputBuffer = "/goal reset", tsGoalState = Just gs }
-            (s1, _) = updateTui (EvUserKey KeyEnter) s0
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs' -> gsStatus gs' == GoalCleared
-          Nothing -> False
-
-      it "supports none as an alias for clear" $ do
-        let gs = initialGoalState "my goal"
-            s0 = baseState { tsInputBuffer = "/goal none", tsGoalState = Just gs }
-            (s1, _) = updateTui (EvUserKey KeyEnter) s0
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs' -> gsStatus gs' == GoalCleared
-          Nothing -> False
-
-      it "supports cancel as an alias for clear" $ do
-        let gs = initialGoalState "my goal"
-            s0 = baseState { tsInputBuffer = "/goal cancel", tsGoalState = Just gs }
-            (s1, _) = updateTui (EvUserKey KeyEnter) s0
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs' -> gsStatus gs' == GoalCleared
-          Nothing -> False
+      it "accepts mixed-case clear aliases with extra whitespace" $ do
+        let s0 = baseState { tsGoalState = Just (initialGoalState "my goal") }
+        forM_ ["clear", "STOP", "Off", "reset", "none", "cancel"] $ \alias -> do
+          let (cleared, actions) = updateTui (EvSubmit ("/goal  \t  " <> alias)) s0
+          actions `shouldBe` []
+          tsGoalState cleared `shouldBe` Nothing
+          tsHistory cleared `shouldContain` [DiNotice "Goal cleared: my goal"]
 
       it "prints no goal set when clearing with no active goal" $ do
         let s0 = baseState { tsInputBuffer = "/goal clear" }
@@ -1788,78 +1752,70 @@ spec = do
             (s1, _) = updateTui (EvUserKey KeyEnter) s0
         tsGoalState s1 `shouldBe` Nothing
 
-      it "rejects a condition longer than 4000 characters" $ do
-        let longCondition = T.replicate 4001 "x"
-            s0 = baseState { tsInputBuffer = "/goal " <> longCondition }
-            (s1, actions) = updateTui (EvUserKey KeyEnter) s0
+      it "counts UTF-16 characters and rejects an invalid replacement" $ do
+        let limit = T.replicate 2000 "😀"
+            original = baseState { tsGoalState = Just (initialGoalState "original") }
+            (rejected, actions) = updateTui (EvSubmit ("/goal " <> limit <> "x")) original
+        snd (updateTui (EvSubmit ("/goal " <> limit)) original) `shouldBe` [ActionSetGoal limit]
         actions `shouldBe` []
-        tsGoalState s1 `shouldBe` Nothing
-        tsHistory s1 `shouldSatisfy` \h ->
-          any (\case DiNotice msg -> "too long" `T.isInfixOf` msg; _ -> False) h
+        tsGoalState rejected `shouldBe` tsGoalState original
+        tsHistory rejected `shouldContain` [DiNotice "Goal condition is limited to 4000 characters (got 4001)"]
 
-      it "replaces the existing goal when a new one is set" $ do
-        let gs = initialGoalState "old goal"
-            s0 = baseState { tsInputBuffer = "/goal new goal", tsGoalState = Just gs }
-            (s1, _) = updateTui (EvUserKey KeyEnter) s0
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs' -> gsCondition gs' == "new goal"
-          Nothing -> False
+      it "treats a clear alias followed by more text as the new condition" $ do
+        forM_ ["stop the server", "clear the cache"] $ \condition ->
+          snd (updateTui (EvSubmit ("/goal " <> condition)) baseState) `shouldBe` [ActionSetGoal condition]
 
-      it "does not treat /goal stop the server as a clear command" $ do
-        let s0 = baseState { tsInputBuffer = "/goal stop the server" }
-            (s1, actions) = updateTui (EvUserKey KeyEnter) s0
-        actions `shouldBe` [ActionRunGoal "stop the server"]
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs -> gsCondition gs == "stop the server"
-          Nothing -> False
-
-      it "does not treat /goal clear the cache as a clear command" $ do
-        let s0 = baseState { tsInputBuffer = "/goal clear the cache" }
-            (s1, actions) = updateTui (EvUserKey KeyEnter) s0
-        actions `shouldBe` [ActionRunGoal "clear the cache"]
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs -> gsCondition gs == "clear the cache"
-          Nothing -> False
+      it "shows elapsed time only while the goal is active" $ do
+        let goal = (initialGoalState "tests pass") { gsElapsedSeconds = 65 }
+            rows status = renderTestRows (baseState { tsGoalState = Just goal { gsStatus = status } }) (120, 40)
+        rows GoalActive `shouldSatisfy` any (T.isInfixOf "◎ goal 1m 5s")
+        rows GoalAchieved `shouldNotSatisfy` any (T.isInfixOf "◎ goal")
+        rows GoalFailed `shouldNotSatisfy` any (T.isInfixOf "◎ goal")
 
     describe "Goal Event Processing" $ do
-      it "sets goal state on EvGoalSet" $ do
-        let s1 = fst $ updateTui (EvHarness (EvGoalSet "tests pass")) baseState
-        tsGoalState s1 `shouldSatisfy` \case
-          Just gs -> gsCondition gs == "tests pass" && gsStatus gs == GoalActive
-          Nothing -> False
+      it "keeps the goal and completed turn on Esc during evaluation" $ do
+        let (running, _) = activateGoal 0 "tests pass" baseState
+            work = [UserMsg (goalKickoff "tests pass"), AssistantMsg (Just "Work done") []]
+            responded = fst $ updateTui (EvWorker 1 (WorkerAgent (EvLLMResponse (Just "Work done") [] Nothing))) running
+            checking = fst $ updateTui (EvWorker 1 (WorkerCheckpoint work)) responded
+            (cancelled, actions) = updateTui (EvUserKey KeyEsc) checking
+            (resumed, nextActions) = updateTui (EvSubmit "check again") cancelled
+            oldResult = (initialGoalState "tests pass") { gsStatus = GoalAchieved }
+        actions `shouldBe` [ActionCancelAgent]
+        tsConversation resumed `shouldBe` work
+        nextActions `shouldBe` [ActionRunAgent "check again"]
+        (gsCondition <$> activeTuiGoal resumed) `shouldBe` Just "tests pass"
+        fst (updateTui (EvWorker 1 (WorkerAgent (EvGoalUpdated oldResult))) resumed) `shouldBe` resumed
+        fst (updateTui (EvWorker 1 (WorkerFinished (Just []) (EvDone "obsolete"))) resumed) `shouldBe` resumed
 
-      it "updates goal state on EvGoalEvaluated" $ do
-        let gs = initialGoalState "tests pass"
-            s0 = baseState { tsGoalState = Just gs }
-            s1 = fst $ updateTui (EvHarness (EvGoalEvaluated GoalNotYetMet "Keep going.")) s0
-        case tsGoalState s1 of
-          Just gs' -> do
-            gsLastVerdict gs' `shouldBe` Just GoalNotYetMet
-            gsLastReason gs' `shouldBe` Just "Keep going."
-            gsTurnCount gs' `shouldBe` 1
-          Nothing -> expectationFailure "Expected goal state"
+      it "answers status and clears a busy goal without accepting its pending verdict" $ do
+        let (running, _) = activateGoal 0 "tests pass" baseState
+            editor = fst (updateTui (EvUserKey KeyTab) running)
+            (reported, statusActions) = updateTui (EvUserKey KeyEnter) editor { tsInputBuffer = "/goal" }
+            (cleared, clearActions) = updateTui (EvUserKey KeyEnter) reported { tsInputBuffer = "/goal clear" }
+            stale = EvWorker 1 (WorkerAgent (EvGoalMessage "Goal achieved (obsolete)"))
+            answer = EvWorker 1 (WorkerFinished (Just []) (EvDone "Work already in progress"))
+        statusActions `shouldBe` []
+        tsHistory reported `shouldSatisfy` any (\case DiNotice msg -> "Goal active: tests pass" `T.isPrefixOf` msg; _ -> False)
+        clearActions `shouldBe` [ActionDetachGoal]
+        tsGoalState cleared `shouldBe` Nothing
+        fst (updateTui stale cleared) `shouldBe` cleared
+        tsHistory (fst (updateTui answer cleared)) `shouldContain` [DiAssistant "Work already in progress"]
 
-      it "marks goal achieved on EvGoalAchieved" $ do
-        let gs = initialGoalState "tests pass"
-            s0 = baseState { tsGoalState = Just gs }
-            s1 = fst $ updateTui (EvHarness (EvGoalAchieved "tests pass")) s0
-        case tsGoalState s1 of
-          Just gs' -> gsStatus gs' `shouldBe` GoalAchieved
-          Nothing -> expectationFailure "Expected goal state"
-
-      it "marks goal failed on EvGoalFailed" $ do
-        let gs = initialGoalState "tests pass"
-            s0 = baseState { tsGoalState = Just gs }
-            s1 = fst $ updateTui (EvHarness (EvGoalFailed "tests pass" "missing framework")) s0
-        case tsGoalState s1 of
-          Just gs' -> gsStatus gs' `shouldBe` GoalFailed
-          Nothing -> expectationFailure "Expected goal state"
-
-      it "clears goal state on EvGoalCleared" $ do
-        let gs = initialGoalState "tests pass"
-            s0 = baseState { tsGoalState = Just gs }
-            s1 = fst $ updateTui (EvHarness (EvGoalCleared "tests pass")) s0
-        tsGoalState s1 `shouldBe` Nothing
+      it "queues replacement until the current turn finishes and ignores its old verdict even for identical text" $ do
+        let (firstRun, _) = activateGoal 0 "tests pass" baseState
+            (replacement, actions) = activateGoal 10 "tests pass" firstRun
+            oldResult = (initialGoalState "tests pass") { gsStatus = GoalAchieved }
+            stale = EvWorker 1 (WorkerAgent (EvGoalUpdated oldResult))
+            work = [UserMsg (goalKickoff "tests pass"), AssistantMsg (Just "First result") []]
+            finished = EvWorker 1 (WorkerGoalFinished [EvGoalUpdated oldResult, EvGoalMessage "obsolete"] (Just work) (EvDone "First result"))
+            (next, kickoff) = updateTui finished replacement
+        actions `shouldBe` [ActionDetachGoal]
+        fst (updateTui stale replacement) `shouldBe` replacement
+        kickoff `shouldBe` [ActionKickoffGoal (goalKickoff "tests pass")]
+        tsConversation next `shouldBe` work
+        tsHistory next `shouldNotContain` [DiNotice "obsolete"]
+        (gsCondition <$> activeTuiGoal next) `shouldBe` Just "tests pass"
 
     describe "Skill Invocation Autocomplete (Tab accepts ghost text)" $ do
       let goal = mkSkill "goal" "Goal skill" "body" "/p" SkillGlobal
@@ -1940,24 +1896,7 @@ spec = do
         events `shouldContain` [EvDone "All tests pass."]
 
     describe "runGoalWorker terminal event handling (Issues #49, #232)" $ do
-      it "ends a blocked goal (GoalActive) in failure with the evaluator's reason, not the answer" $ do
-        mockIOEnv <- newIOEnv "test" "test-model" "/tmp" False
-        eventsRef <- newIORef []
-        let promptAction _ _ = pure $ Right (AssistantResponse (Just "Completed progress.") [] Nothing)
-            evalAction _ _ = pure (GoalEvaluation GoalNotYetMet "Need more work" Nothing)
-            mockAlgebra = (ioAlgebra mockIOEnv)
-              { interpPrompt   = promptAction
-              , interpTool     = \_ -> pure (ToolSuccess "ok")
-              , interpLog      = \ev -> modifyIORef' eventsRef (ev :)
-              , interpEvaluate = evalAction
-              }
-            config = goalAgentConfig mockIOEnv "sys" (Just 5) Nothing
-        runGoalWorker mockAlgebra config "reach condition" [] (\ev -> modifyIORef' eventsRef (ev :))
-        events <- readIORef eventsRef
-        events `shouldNotContain` [EvError "Completed progress."]
-        take 1 events `shouldBe` [EvError "Goal not met: Need more work"]
-
-      it "ends an impossible goal (GoalFailed) in failure with the evaluator's reason" $ do
+      it "reports an impossible goal separately from the assistant's completed turn" $ do
         mockIOEnv <- newIOEnv "test" "test-model" "/tmp" False
         eventsRef <- newIORef []
         let promptAction _ _ = pure $ Right (AssistantResponse (Just "Goal cannot be met.") [] Nothing)
@@ -1971,8 +1910,9 @@ spec = do
             config = goalAgentConfig mockIOEnv "sys" (Just 5) Nothing
         runGoalWorker mockAlgebra config "impossible condition" [] (\ev -> modifyIORef' eventsRef (ev :))
         events <- readIORef eventsRef
-        events `shouldNotContain` [EvError "Goal cannot be met."]
         take 1 events `shouldBe` [EvError "Goal not met: Reason impossible"]
+        [msg | EvGoalMessage msg <- events]
+          `shouldSatisfy` any (\msg -> "Goal could not be achieved" `T.isPrefixOf` msg && "Evaluator: Reason impossible" `T.isInfixOf` msg)
 
       it "ends an achieved goal successfully with the assistant's answer" $ do
         mockIOEnv <- newIOEnv "test" "test-model" "/tmp" False
@@ -2194,12 +2134,10 @@ spec = do
           `shouldContain` [DiNotice "Copy failed: no clipboard tool found"]
 
     describe "CLI Initial Prompt Launch (initialTuiLaunch)" $ do
-      it "dispatches ActionRunGoal when CLI initial prompt is /goal" $ do
+      it "checks availability before activating an initial /goal" $ do
         let (s, actions) = initialTuiLaunch (Just "/goal all tests green") baseState
-        actions `shouldBe` [ActionRunGoal "all tests green"]
-        case tsGoalState s of
-          Just gs -> gsCondition gs `shouldBe` "all tests green"
-          Nothing -> expectationFailure "Expected tsGoalState to be initialized"
+        actions `shouldBe` [ActionSetGoal "all tests green"]
+        tsGoalState s `shouldBe` Nothing
 
       it "dispatches no actions and updates UI when CLI initial prompt is /help" $ do
         let (s, actions) = initialTuiLaunch (Just "/help") baseState

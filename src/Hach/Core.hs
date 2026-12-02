@@ -43,6 +43,8 @@ module Hach.Core
 
     -- * Goal-Directed Loop
   , goalLoop
+  , goalLoopFrom
+  , goalBlockCap
   , defaultBlockCap
 
     -- * Run Outcome
@@ -57,15 +59,18 @@ module Hach.Core
 
 import Hach.Types
 import Hach.Tools (resolveTool, resolveToolIdentity, resolvedToolCanonicalName, resolvedToolAuthority)
-import Control.Monad (forM)
+import Control.Monad (forM, when)
 import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (Pair)
 import qualified Data.ByteString.Lazy as BSL
+import Data.Foldable (traverse_)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import System.Environment (lookupEnv)
+import Text.Read (readMaybe)
 
 -- | The core signature of interaction steps for an autonomous agent.
 --
@@ -78,6 +83,7 @@ data AgentF next
   | ExecuteTool !ToolCall (ToolResult -> next)
   | LogEvent !AgentEvent next
   | EvaluateGoal !Text ![Message] (GoalEvaluation -> next)
+  | MonotonicTime (Double -> next)
   | CheckPermission !Text !Text (Maybe PermissionDenial -> next)
   | RunHook !HookEvent !Text (HookResult -> next)
   | SaveSession !SessionInfo (Text -> next)
@@ -259,6 +265,7 @@ data AgentAlgebra m = AgentAlgebra
   , interpTool             :: ToolCall -> m ToolResult
   , interpLog              :: AgentEvent -> m ()
   , interpEvaluate         :: Text -> [Message] -> m GoalEvaluation
+  , interpMonotonicTime    :: m Double
   , interpCheckPermission  :: Text -> Text -> m (Maybe PermissionDenial)
   , interpRunHook          :: HookEvent -> Text -> m HookResult
   , interpSaveSession      :: SessionInfo -> m Text
@@ -297,6 +304,7 @@ foldAgentProgram alg = \case
     EvaluateGoal cond msgs k -> do
       eval <- interpEvaluate alg cond msgs
       foldAgentProgram alg (k eval)
+    MonotonicTime k -> interpMonotonicTime alg >>= foldAgentProgram alg . k
     CheckPermission tool args k -> do
       decision <- interpCheckPermission alg tool args
       foldAgentProgram alg (k decision)
@@ -381,26 +389,33 @@ data ToolCallOutcome
 
 type StepResult = Either (AgentResult, [Message], Double) ([Message], Double)
 
+data StepObservation
+  = NoPrompt
+  | PromptFailed
+  | PromptSucceeded !(Maybe TokenUsage) ![ToolCallOutcome]
+
+stepOutcomes :: StepObservation -> [ToolCallOutcome]
+stepOutcomes (PromptSucceeded _ outcomes) = outcomes
+stepOutcomes _ = []
+
 agentStepWithOutcomes
   :: AgentConfig -> [ToolDef] -> Int -> Double -> [ToolCallOutcome] -> [Message]
-  -> AgentProgram (StepResult, [ToolCallOutcome])
+  -> AgentProgram (StepResult, StepObservation)
 agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
-  | maybe False (turn >) (cfgMaxTurns cfg) = do
-      logEvent (EvError "Maximum turns exceeded")
-      pure (Left (AgentMaxTurnsReached (turn - 1), currentHistory, spent), outcomes)
-  | Just budget <- cfgMaxBudgetUsd cfg, spent >= budget = do
-      logEvent (EvError "Budget exceeded")
-      pure (Left (AgentBudgetExceeded spent budget, currentHistory, spent), outcomes)
+  | Just limit <- nextTurnLimit cfg turn spent = do
+      result <- stopForLimit limit
+      pure (Left (result, currentHistory, spent), NoPrompt)
   | otherwise = do
       logEvent (EvTurnStart turn)
       logEvent (EvPromptingLLM (length currentHistory))
       promptLLM currentHistory tools >>= \case
         Left err -> do
           logEvent (EvError err)
-          pure (Left (AgentFailed err, currentHistory, spent), outcomes)
+          pure (Left (AgentFailed err, currentHistory, spent), PromptFailed)
         Right resp -> do
-          logEvent (EvLLMResponse (respContent resp) (respToolCalls resp) (respUsage resp))
-          let spent' = spent + responseCostUsd resp
+          let usage = respUsage resp
+          logEvent (EvLLMResponse (respContent resp) (respToolCalls resp) usage)
+          let spent' = spent + usageCostUsd usage
 
           case respToolCalls resp of
             [] -> do
@@ -415,7 +430,7 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
                 AgentCompleted answer -> logEvent (EvDone answer)
                 AgentFailed err -> logEvent (EvError err)
                 _ -> pure ()
-              pure (Left (result, finalHistory, spent'), outcomes)
+              pure (Left (result, finalHistory, spent'), PromptSucceeded usage [])
 
             calls -> do
               -- The assistant invoked one or more tools.
@@ -480,22 +495,37 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
                     pure (ToolMsg (callId call) (functionName call) (toolResultToText res), ToolInvalid)
 
               let (toolMsgs, newOutcomes) = unzip toolResults
-                  outcomes' = outcomes ++ newOutcomes
+                  observation = PromptSucceeded usage newOutcomes
                   updatedHistory = currentHistory ++ [asstMsg] ++ toolMsgs
               logEvent (EvTurnComplete turn)
               case unproductiveRepeatedToolCall updatedHistory of
                 Just err -> do
                   logEvent (EvError err)
-                  pure (Left (AgentFailed err, updatedHistory, spent'), outcomes')
+                  pure (Left (AgentFailed err, updatedHistory, spent'), observation)
                 Nothing ->
-                  pure (Right (updatedHistory, spent'), outcomes')
+                  pure (Right (updatedHistory, spent'), observation)
 
-responseCostUsd :: AssistantResponse -> Double
-responseCostUsd resp = fromMaybe 0 (respUsage resp >>= tuCost)
+usageCostUsd :: Maybe TokenUsage -> Double
+usageCostUsd usage = fromMaybe 0 (usage >>= tuCost)
 
--- | Reported cost of a goal-evaluator request, or 0 when not reported.
-evaluationCostUsd :: GoalEvaluation -> Double
-evaluationCostUsd eval = fromMaybe 0 (geUsage eval >>= tuCost)
+nextTurnLimit :: AgentConfig -> Int -> Double -> Maybe StopReason
+nextTurnLimit cfg turn spent
+  | maybe False (turn >) (cfgMaxTurns cfg) = Just (StopMaxTurns (turn - 1))
+  | otherwise = budgetLimit cfg spent
+
+budgetLimit :: AgentConfig -> Double -> Maybe StopReason
+budgetLimit cfg spent = do
+  budget <- cfgMaxBudgetUsd cfg
+  if spent >= budget then Just (StopBudget spent budget) else Nothing
+
+stopForLimit :: StopReason -> AgentProgram AgentResult
+stopForLimit = \case
+  StopMaxTurns n -> do
+    logEvent (EvError "Maximum turns exceeded")
+    pure (AgentMaxTurnsReached n)
+  StopBudget spent budget -> do
+    logEvent (EvError "Budget exceeded")
+    pure (AgentBudgetExceeded spent budget)
 
 -- | The pure, recursive agent harness loop.
 -- Unfolds turns until completion or the maximum turn limit is reached, and
@@ -510,123 +540,146 @@ agentLoop cfg tools initialHistory =
     initialHistory (loop 1 0 [])
   where
     loop turn spent outcomes hist = do
-      (step, outcomes') <- agentStepWithOutcomes cfg tools turn spent outcomes hist
+      (step, observation) <- agentStepWithOutcomes cfg tools turn spent outcomes hist
       case step of
         Left done -> pure done
-        Right (nextHist, spent') -> loop (turn + 1) spent' outcomes' nextHist
+        Right (nextHist, spent') -> loop (turn + 1) spent' (outcomes ++ stepOutcomes observation) nextHist
 
 -- | Consecutive identical read-only tool calls with no intervening edit
 -- after which the harness fails fast instead of burning the context window.
 unproductiveRepeatLimit :: Int
 unproductiveRepeatLimit = 5
 
--- | Default block cap: number of consecutive no-progress turns before the
--- goal loop stops and returns control to the user.
 defaultBlockCap :: Int
-defaultBlockCap = 3
+defaultBlockCap = 8
 
--- | Goal-directed agent loop.
---
--- Wraps 'agentStep' with a post-turn evaluation step.  After each turn that
--- completes without tool calls (i.e. the agent would otherwise stop), the
--- harness sends the condition and transcript to the evaluator LLM.  The
--- verdict determines whether the loop continues, the goal is achieved, or the
--- goal is impossible.
---
--- Turn that make tool calls count as progress and reset the no-progress
--- counter.  Consecutive completed turns without tool use increment it; when it
--- reaches the block cap the loop stops with a warning and the goal stays
--- active so the user can resume.
---
--- The reported spend covers every turn and every evaluator request.
+-- | Zero disables the cap. Ignore invalid or negative overrides.
+goalBlockCap :: IO Int
+goalBlockCap = do
+  raw <- lookupEnv "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP"
+  pure $ fromMaybe defaultBlockCap $ do
+    input <- T.strip . T.filter (/= '_') . T.pack <$> raw
+    let number = fromMaybe input (T.stripPrefix "+" input)
+    value <- readMaybe (T.unpack number) :: Maybe Double
+    if isNaN value || isInfinite value then Nothing else do
+      let whole = truncate value :: Integer
+      if value == fromInteger whole && whole >= 0 && whole <= toInteger (maxBound :: Int)
+        then Just (fromInteger whole)
+        else Nothing
+
 goalLoop
-  :: AgentConfig
-  -> [ToolDef]
-  -> Text          -- ^ goal condition
-  -> Int           -- ^ block cap (max consecutive no-progress turns)
-  -> [Message]
+  :: AgentConfig -> [ToolDef] -> Text -> Int -> [Message]
   -> AgentProgram (AgentResult, [Message], GoalState, Double)
-goalLoop cfg tools condition blockCap initialHistory = do
+goalLoop cfg tools condition blockCap history = do
   logEvent (EvGoalSet condition)
-  withPromptHooks rejected (\(result, _, _, _) -> result) initialHistory
-    (loop 1 0 [] (initialGoalState condition))
+  goalLoopFrom cfg tools (initialGoalState condition) blockCap history
+
+-- | Run one user submission with an existing goal. Only the no-progress streak
+-- and the per-run Hach turn and spend limits start over.
+goalLoopFrom
+  :: AgentConfig -> [ToolDef] -> GoalState -> Int -> [Message]
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+goalLoopFrom cfg tools initialState blockCap initialHistory
+  | gsStatus initialState /= GoalActive = do
+      (result, hist, spent) <- agentLoop cfg tools initialHistory
+      pure (result, hist, initialState, spent)
+  | otherwise = do
+      gs <- refresh (initialState { gsNoProgressCount = 0 })
+      logEvent (EvGoalUpdated gs)
+      withPromptHooks (\err -> (AgentFailed err, initialHistory, gs, 0))
+        (\(result, _, _, _) -> result) initialHistory (loop 1 0 [] False gs)
   where
-    rejected err =
-      (AgentFailed err, initialHistory, (initialGoalState condition) { gsStatus = GoalFailed }, 0)
-    -- Clamp to a minimum of 1: a block cap of 0 or less is degenerate because
-    -- the block decision is only reached *after* a no-progress turn runs, so
-    -- the counter would otherwise exceed the cap.  1 is the smallest value
-    -- that lets the invariant 'gsNoProgressCount <= blockCap' hold.
-    effectiveCap = max 1 blockCap
-    loop turn spent outcomes gs hist = do
-      (step, outcomes') <- agentStepWithOutcomes cfg tools turn spent outcomes hist
+    condition = gsCondition initialState
+    cap = if blockCap < 0 then defaultBlockCap else blockCap
+    refresh gs = Free (MonotonicTime (\now -> Pure (goalStateAt now gs)))
+    addTokens usage gs = gs { gsTokens = if tokens > maxBound - added then maxBound else tokens + added }
+      where
+        tokens = gsTokens gs
+        added = maybe 0 (max 0 . tuTotalTokens) usage
+    executed ToolExecuted{} = True
+    executed _ = False
+
+    done result hist gs spent = do
+      when (gsStatus gs /= GoalActive) (logEvent (EvGoalSettled gs hist spent))
+      logEvent (EvGoalUpdated gs)
+      pure (result, hist, gs, spent)
+
+    loop turn spent outcomes usedTools gs hist = do
+      (step, observation) <- agentStepWithOutcomes cfg tools turn spent outcomes hist
+      let newOutcomes = stepOutcomes observation
+          outcomes' = outcomes ++ newOutcomes
+          usedTools' = usedTools || any executed newOutcomes
+          progressed = if usedTools' then gs { gsNoProgressCount = 0 } else gs
+      gs' <- refresh $ case observation of
+        PromptSucceeded usage _ -> addTokens usage progressed
+        _ -> progressed
       case step of
-        Right (nextHist, spent') ->
-          -- Tool calls were made: progress.  Reset no-progress counter.
-          loop (turn + 1) spent' outcomes' gs { gsNoProgressCount = 0 } nextHist
+        Right (nextHist, spent') -> do
+          logEvent (EvGoalUpdated gs')
+          loop (turn + 1) spent' outcomes' usedTools' gs' nextHist
+        Left (result@AgentCompleted{}, finalHist, spent') ->
+          case budgetLimit cfg spent' of
+            Just limit -> stopForLimit limit >>= \stopped -> done stopped finalHist gs' spent'
+            Nothing -> judge turn result finalHist spent' outcomes' usedTools' gs'
+        Left (result@(AgentFailed err), finalHist, spent')
+          | PromptFailed <- observation, Just kind <- goalUnrecoverableReason err -> do
+              logEvent (EvGoalCleared condition)
+              logEvent (EvGoalMessage ("Goal cleared after an unrecoverable error (" <> kind
+                <> "): \"" <> err <> "\". Run /goal again to continue."))
+              done result finalHist (gs' { gsStatus = GoalCleared }) spent'
+        Left (result, finalHist, spent') -> done result finalHist gs' spent'
 
-        Left (result, finalHist, spent') -> case result of
-          AgentCompleted content ->
-            case classifyCompletion content of
-              GoalErrUnrecoverable -> do
-                let g' = gs { gsStatus = GoalFailed }
-                logEvent (EvGoalFailed condition content)
-                pure (result, finalHist, g', spent')
+    judge turn result hist spent outcomes usedTools gs = do
+      evaluation <- evaluateGoal condition hist
+      let usage = case evaluation of
+            GoalEvaluation _ _ u -> u
+            GoalEvaluatorError _ u -> u
+          spent' = spent + usageCostUsd usage
+      traverse_ (logEvent . EvGoalEvaluationUsage) usage
+      gs' <- refresh (addTokens usage gs)
+      case evaluation of
+        GoalEvaluatorError err _ -> do
+          logEvent (EvGoalMessage ("Goal evaluator error: " <> err
+            <> ". The goal stays set; the next turn is evaluated again."))
+          paused <- maybe (pure result) stopForLimit (budgetLimit cfg spent')
+          done paused hist gs' spent'
+        GoalEvaluation verdict reason _ -> do
+          let checked = gs'
+                { gsTurnCount = gsTurnCount gs' + 1
+                , gsLastVerdict = Just verdict
+                , gsLastReason = Just reason
+                }
+          logEvent (EvGoalEvaluated verdict reason)
+          case verdict of
+            GoalMet -> finish GoalAchieved (EvGoalAchieved condition) "Goal achieved" checked reason spent'
+            GoalImpossible -> finish GoalFailed (EvGoalFailed condition reason) "Goal could not be achieved" checked reason spent'
+            GoalNotYetMet -> do
+              let streak = if usedTools then 0 else gsNoProgressCount checked + 1
+                  active = checked { gsNoProgressCount = streak }
+              case nextTurnLimit cfg (turn + 1) spent' of
+                Just limit -> stopForLimit limit >>= \stopped -> done stopped hist active spent'
+                Nothing | cap > 0 && streak >= cap -> do
+                  logEvent (EvGoalBlocked condition)
+                  logEvent (EvGoalMessage ("Goal paused after " <> tshow cap
+                    <> " turns in a row without tool use; it stays set and evaluation resumes after your next prompt."))
+                  done result hist (active { gsNoProgressCount = 0 }) spent'
+                Nothing -> do
+                  let guidance = "Goal not yet met (turn " <> tshow (gsTurnCount active)
+                        <> " · " <> goalDurationText (gsElapsedSeconds active)
+                        <> " · " <> goalTokensText (gsTokens active) <> " tokens): " <> reason
+                        <> "\nGoal: " <> condition
+                  logEvent (EvGoalUpdated active)
+                  logEvent (EvGoalMessage guidance)
+                  loop (turn + 1) spent' outcomes False active (hist ++ [UserMsg guidance])
+      where
+        finish status event title gs' reason total = do
+          logEvent event
+          let notice = title <> " (" <> goalSummaryText gs' <> "): " <> condition
+                <> if T.null reason then "" else "\nEvaluator: " <> reason
+          logEvent (EvGoalMessage notice)
+          done result (hist ++ [GoalNoticeMsg notice]) (gs' { gsStatus = status }) total
 
-              GoalErrTransient ->
-                -- Stop the loop but keep the goal active for retry.
-                pure (result, finalHist, gs, spent')
-
-              GoalNoError -> do
-                eval <- evaluateGoal condition finalHist
-                -- The evaluator request is billable too.
-                let spentWithEval = spent' + evaluationCostUsd eval
-                    verdict = geVerdict eval
-                    reason  = geReason eval
-                    g1 = gs
-                      { gsTurnCount       = gsTurnCount gs + 1
-                      , gsLastVerdict     = Just verdict
-                      , gsLastReason      = Just reason
-                      , gsNoProgressCount = gsNoProgressCount gs + 1
-                      }
-                logEvent (EvGoalEvaluated verdict reason)
-                case verdict of
-                  GoalMet -> do
-                    let g2 = g1 { gsStatus = GoalAchieved }
-                    logEvent (EvGoalAchieved condition)
-                    pure (result, finalHist, g2, spentWithEval)
-
-                  GoalImpossible -> do
-                    let g2 = g1 { gsStatus = GoalFailed }
-                    logEvent (EvGoalFailed condition reason)
-                    pure (result, finalHist, g2, spentWithEval)
-
-                  GoalNotYetMet ->
-                    if gsNoProgressCount g1 >= effectiveCap
-                      then do
-                        logEvent (EvGoalBlocked condition)
-                        pure (result, finalHist, g1, spentWithEval)
-                      else do
-                        let guidance = UserMsg
-                              ( "Goal not yet met. " <> reason
-                              <> " Continue working toward: " <> condition )
-                            newHist = finalHist ++ [guidance]
-                        loop (turn + 1) spentWithEval outcomes' g1 newHist
-
-          AgentMaxTurnsReached _n ->
-            pure (result, finalHist, gs, spent')
-
-          AgentBudgetExceeded _ _ ->
-            pure (result, finalHist, gs, spent')
-
-          AgentFailed err ->
-            case classifyError err of
-              GoalErrUnrecoverable -> do
-                let g' = gs { gsStatus = GoalFailed }
-                logEvent (EvGoalFailed condition err)
-                pure (result, finalHist, g', spent')
-              _ ->
-                pure (result, finalHist, gs, spent')
+    tshow = T.pack . show
 
 -- | Why a run stopped before finishing: a configured limit was reached.
 data StopReason

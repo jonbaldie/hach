@@ -42,6 +42,8 @@ module Hach.TUI.Types
 
     -- * State
   , TuiState(..)
+  , RunState(..)
+  , activeTuiGoal
   , initialTuiState
   , tsHistory
   , tsTools
@@ -52,6 +54,7 @@ module Hach.TUI.Types
     -- * Events and Actions
   , UserKey(..)
   , TuiEvent(..)
+  , WorkerEvent(..)
   , SlashCommandResult(..)
   , TuiAction(..)
   , pattern ActionScrollHistory
@@ -62,7 +65,7 @@ module Hach.TUI.Types
 
 import Hach.Inference (CostPolicy(..))
 import Hach.Skills (SkillCatalog)
-import Hach.Types (AgentEvent, GoalState, Message, PermissionMode (..), SessionTokenUsage, TokenUsage, ToolResult, initialSessionTokenUsage, modelContextLimit)
+import Hach.Types (AgentEvent, GoalState(..), GoalStatus(..), Message, PermissionMode (..), SessionTokenUsage, TokenUsage, ToolResult, initialSessionTokenUsage, modelContextLimit)
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -380,6 +383,9 @@ transcriptCancelUnresolved tr@Transcript{..}
            , trVersion      = trVersion + 1
            }
 
+data RunState = RunIdle !Int | RunActive !Int
+  deriving (Show, Eq)
+
 -- | Full screen state for the TUI.
 data TuiState = TuiState
   { tsModelName          :: !Text
@@ -411,6 +417,10 @@ data TuiState = TuiState
   , tsUsageStatus        :: !UsageStatus
   , tsSkills             :: !SkillCatalog
   , tsGoalState          :: !(Maybe GoalState)
+  , tsLastAchievedGoal   :: !(Maybe GoalState)
+  , tsRunState           :: !RunState
+  , tsRunUsesGoal        :: !Bool
+  , tsQueuedGoal         :: !Bool
   , tsPermissionMode     :: !PermissionMode
   , tsPendingAsk         :: !(Maybe PermissionPrompt)
   , tsTheme              :: !(Maybe Text)
@@ -423,6 +433,11 @@ data TuiState = TuiState
   , tsModelLimits        :: !(Map Text Int)
     -- ^ Model metadata context limits.
   } deriving (Show, Eq)
+
+activeTuiGoal :: TuiState -> Maybe GoalState
+activeTuiGoal state = case tsGoalState state of
+  Just goal | gsStatus goal == GoalActive -> Just goal
+  _ -> Nothing
 
 -- | Resolve the active model's context limit in the TUI, if known.
 tuiModelContextLimit :: TuiState -> Maybe Int
@@ -468,6 +483,10 @@ initialTuiState model maxTurns = TuiState
   , tsUsageStatus        = UsageVerified
   , tsSkills             = Map.empty
   , tsGoalState          = Nothing
+  , tsLastAchievedGoal   = Nothing
+  , tsRunState           = RunIdle 0
+  , tsRunUsesGoal        = False
+  , tsQueuedGoal         = False
   , tsPermissionMode     = ModeDefault
   , tsPendingAsk         = Nothing
   , tsTheme              = Nothing
@@ -500,7 +519,17 @@ data TuiEvent
   = EvUserKey !UserKey
   | EvHarness !AgentEvent
   | EvConversation ![Message]
+  | EvWorker !Int !WorkerEvent
+  | EvGoalTick
   | EvSubmit !Text
+  deriving (Show, Eq)
+
+data WorkerEvent
+  = WorkerAgent !AgentEvent
+  | WorkerCheckpoint ![Message]
+  | WorkerGoalResolved !GoalState ![Message] ![AgentEvent]
+  | WorkerFinished !(Maybe [Message]) !AgentEvent
+  | WorkerGoalFinished ![AgentEvent] !(Maybe [Message]) !AgentEvent
   deriving (Show, Eq)
 
 -- | Outcome of an IO-backed slash command, reported back into the transcript.
@@ -523,7 +552,9 @@ data TuiAction
   | ActionCopyToClipboard !Text
   | ActionReloadSkills
   | ActionRunAgent !Text
-  | ActionRunGoal !Text
+  | ActionSetGoal !Text
+  | ActionKickoffGoal !Text
+  | ActionDetachGoal
   | ActionCancelAgent
   | ActionQuit
   | ActionScrollTranscript !Int
@@ -565,5 +596,5 @@ builtinCommands =
 pattern ActionScrollHistory :: Int -> TuiAction
 pattern ActionScrollHistory delta = ActionScrollTranscript delta
 
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionRunGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionSetPermissionMode, ActionRespondPermission #-}
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionRunGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionSetPermissionMode, ActionRespondPermission #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionSetPermissionMode, ActionRespondPermission #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionSetPermissionMode, ActionRespondPermission #-}

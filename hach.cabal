@@ -29,6 +29,7 @@ library
     exposed-modules:
         Hach.Types
         Hach.Core
+        Hach.GoalCommand
         Hach.Tools
         Hach.Inference
         Hach.Interpreter.IO

@@ -21,6 +21,7 @@ messagesToTranscriptItems = go
   where
     go [] = []
     go (SystemMsg systemPrompt : rest) = TiSystem systemPrompt : go rest
+    go (GoalNoticeMsg notice : rest) = TiNotice notice : go rest
     go (UserMsg userText : rest) = TiUser userText : go rest
     go (AssistantMsg response calls : rest) =
       let (toolResults, following) = span isToolMessage rest

@@ -19,7 +19,7 @@ module Hach.TUI.UI
 import Hach.Skills (inputSlashCompletion)
 import Hach.TUI.Types
 import Hach.Tools (toolTarget)
-import Hach.Types (SessionTokenUsage(..), ToolCall(..), ToolResult(..), contextSaturationPercent)
+import Hach.Types (GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolResult(..), contextSaturationPercent, goalDurationText)
 import Brick
 import Brick.Widgets.Border
 import Brick.Widgets.Border.Style
@@ -177,7 +177,7 @@ baseLayout state =
     [ renderHeader state
     , renderTranscriptPanel state
     , renderInputPanel state
-    , renderFooter
+    , renderFooter (activeTuiGoal state)
     ]
 
 --------------------------------------------------------------------------------
@@ -620,11 +620,12 @@ wrappedPromptBody focused buffer mSuffix =
 --------------------------------------------------------------------------------
 
 -- | Quiet, minimalist shortcut bar.
-renderFooter :: Widget Name
-renderFooter =
+renderFooter :: Maybe GoalState -> Widget Name
+renderFooter goal =
   hCenter $
   hBox
-    [ withAttr shortcutKeyAttr (txt "⇥ tab")
+    [ maybe emptyWidget badge goal
+    , withAttr shortcutKeyAttr (txt "⇥ tab")
     , withAttr dimAttr (txt " complete/focus  •  ")
     , withAttr shortcutKeyAttr (txt "↵ enter")
     , withAttr dimAttr (txt " send  •  ")
@@ -637,6 +638,8 @@ renderFooter =
     , withAttr shortcutKeyAttr (txt "^q")
     , withAttr dimAttr (txt " quit")
     ]
+  where
+    badge gs = withAttr brandAttr (txt ("◎ goal " <> goalDurationText (gsElapsedSeconds gs) <> "  •  "))
 
 permissionOverlay :: PermissionPrompt -> Widget Name
 permissionOverlay PermissionPrompt{..} = Widget Greedy Greedy $ do

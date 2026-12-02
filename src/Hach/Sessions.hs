@@ -14,6 +14,8 @@ module Hach.Sessions
   , legacySessionsDir
   , saveWorkspaceSession
   , loadWorkspaceSession
+  , loadSessionGoal
+  , saveSessionGoal
   , getLatestWorkspaceSessionId
   , currentTimestampIso8601
   , SessionTarget(..)
@@ -24,7 +26,7 @@ module Hach.Sessions
   ) where
 
 import Hach.Types
-import Control.Exception (Exception, SomeException, catch, throwIO, try)
+import Control.Exception (Exception, SomeException, bracketOnError, catch, throwIO, try)
 import Control.Monad (when)
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
@@ -43,9 +45,12 @@ import System.Directory
   , doesDirectoryExist
   , doesFileExist
   , listDirectory
+  , removeFile
+  , renameFile
   )
-import System.FilePath ((</>), (<.>))
-import System.IO (hPutStrLn, stderr)
+import System.FilePath ((</>), (<.>), takeFileName)
+import System.IO (hClose, hPutStrLn, openBinaryTempFile, stderr)
+import System.IO.Error (catchIOError, isDoesNotExistError)
 
 -- | Save session metadata and message transcript to JSONL under the given sessions directory.
 saveSession :: FilePath -> SessionInfo -> [Message] -> IO ()
@@ -139,6 +144,7 @@ formatHistoryForCompaction = T.unlines . map msgText
     msgText = \case
       SystemMsg c        -> "[System Instructions]: " <> c
       UserMsg c          -> "[User]: " <> c
+      GoalNoticeMsg c    -> "[Goal evaluator]: " <> c
       AssistantMsg mc tc ->
         let mainTxt = case mc of
               Just c  -> "[Assistant]: " <> c
@@ -191,6 +197,41 @@ loadWorkspaceSession ws sid = do
   case mRes of
     Just _  -> pure mRes
     Nothing -> loadSession (legacySessionsDir ws) sid
+
+-- Store only the active condition. Runtime counters and achieved summaries
+-- belong to the current process, not a resumed session.
+goalPath :: FilePath -> Text -> IO FilePath
+goalPath ws sid
+  | T.null sid || takeFileName name /= name = ioError (userError "Invalid goal session ID")
+  | otherwise = pure (defaultSessionsDir ws </> (name <.> "goal.json"))
+  where name = T.unpack sid
+
+loadSessionGoal :: FilePath -> Text -> IO (Maybe Text)
+loadSessionGoal ws sid = do
+  path <- goalPath ws sid
+  exists <- doesFileExist path
+  if not exists then pure Nothing else do
+    bytes <- BS.readFile path
+    case Aeson.decodeStrict bytes of
+      Just condition | not (T.null (T.strip condition)) && goalLength condition <= maxGoalConditionLength -> pure (Just condition)
+      _ -> do
+        hPutStrLn stderr "Ignoring invalid saved goal condition."
+        pure Nothing
+
+saveSessionGoal :: FilePath -> Text -> Maybe Text -> IO ()
+saveSessionGoal ws sid active = do
+  path <- goalPath ws sid
+  case active of
+    Nothing -> removeFile path `catchIOError` \e ->
+      if isDoesNotExistError e then pure () else ioError e
+    Just condition -> do
+      let dir = defaultSessionsDir ws
+      createDirectoryIfMissing True dir
+      bracketOnError (openBinaryTempFile dir "goal.tmp")
+        (\(tmp, h) -> hClose h >> removeFile tmp) $ \(tmp, h) -> do
+          BSL.hPut h (Aeson.encode condition)
+          hClose h
+          renameFile tmp path
 
 -- | Get ID of the most recently created session in the workspace.
 getLatestWorkspaceSessionId :: FilePath -> IO (Maybe Text)
@@ -308,7 +349,9 @@ saveRunSession workspace activeSid model mPrevInfo runSpendUsd finalHistory = do
   let cleanHistory = cleanHistoryForSession finalHistory
       totalTurns = length [() | AssistantMsg _ _ <- cleanHistory]
       totalCost = maybe 0.0 siCostUsd mPrevInfo + runSpendUsd
-  when (totalTurns > 0 || totalCost /= 0) $ do
+  path <- goalPath workspace activeSid
+  active <- doesFileExist path
+  when (totalTurns > 0 || totalCost /= 0 || active) $ do
     timestamp <- currentTimestampIso8601
     let sessionInfo = SessionInfo
           { siId        = activeSid

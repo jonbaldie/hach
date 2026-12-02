@@ -39,7 +39,8 @@ import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels)
 import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
-import Hach.Sessions (buildSessionHistory, saveRunSession)
+import Hach.Sessions (buildSessionHistory, loadSessionGoal, saveRunSession, saveSessionGoal)
+import Hach.Settings (goalUnavailable)
 import Hach.TUI.Conversation
   ( cancelledToolCallPlaceholder
   , messagesToTranscriptItems
@@ -52,11 +53,13 @@ import Hach.TUI.UI
 import Hach.Types
 import Brick
 import Brick.BChan (BChan, newBChan, writeBChan)
-import Control.Concurrent.Async (Async, async, cancel)
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (Async, async, cancel, race, withAsync)
 import Control.Concurrent.STM
   ( TMVar
   , TVar
   , atomically
+  , check
   , newEmptyTMVarIO
   , newTVarIO
   , putTMVar
@@ -66,13 +69,15 @@ import Control.Concurrent.STM
   , tryTakeTMVar
   , writeTVar
   )
-import Control.Exception (SomeAsyncException(..), SomeException, fromException, tryJust)
-import Control.Monad (forM_, void)
+import Control.Exception (SomeAsyncException(..), SomeException, finally, fromException, tryJust)
+import Control.Monad (forM_, forever, void, when)
 import System.Timeout (timeout)
 import Control.Monad.IO.Class (liftIO)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
+import GHC.Clock (getMonotonicTime)
 import qualified Graphics.Vty as Vty
 import qualified Graphics.Vty.CrossPlatform as VtyCross
 
@@ -184,12 +189,13 @@ awaitPermissionAsk gate usec = do
 -- | Pipe live events to Brick. The worker sends terminal events after the
 -- final canonical conversation has reached the reducer.
 tuiAlgebra :: BChan TuiEvent -> IOEnv -> AgentAlgebra IO
-tuiAlgebra chan env = ioAlgebraWithLog emit env
-  where
-    emit event = case event of
-      EvDone{}  -> pure ()
-      EvError{} -> pure ()
-      _         -> writeBChan chan (EvHarness event)
+tuiAlgebra chan = liveAlgebra (writeBChan chan . EvHarness)
+
+liveAlgebra :: (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
+liveAlgebra emit = ioAlgebraWithLog $ \case
+  EvDone{}  -> pure ()
+  EvError{} -> pure ()
+  event     -> emit event
 
 -- | Compute starting state and initial actions from an optional CLI prompt.
 initialTuiLaunch :: Maybe Text -> TuiState -> (TuiState, [TuiAction])
@@ -203,17 +209,44 @@ initialTuiLaunch (Just p) st
 reloadSkills :: IOEnv -> IO SlashCommandResult
 reloadSkills ioEnv = SkillsReloaded <$> (currentIOWorkspace ioEnv >>= discoverSkills)
 
+data TuiWorker = TuiWorker
+  { workerThread :: !(Async ())
+  , workerPermission :: !PermissionGate
+  , workerGoalDetached :: !(TVar Bool)
+  }
+
+data TuiRuntime = TuiRuntime
+  { rtEvents :: !(BChan TuiEvent)
+  , rtWorker :: !(TVar (Maybe TuiWorker))
+  , rtEnv :: !IOEnv
+  , rtSystemPrompt :: !Text
+  , rtBudget :: !(Maybe Double)
+  , rtSaveGoal :: !(Maybe Text -> IO ())
+  , rtSaveSession :: !(TuiState -> IO ())
+  }
+
+takeWorker :: TuiRuntime -> IO (Maybe TuiWorker)
+takeWorker runtime = atomically $ do
+  worker <- readTVar (rtWorker runtime)
+  writeTVar (rtWorker runtime) Nothing
+  pure worker
+
+detachWorkerGoal :: TuiRuntime -> IO ()
+detachWorkerGoal runtime = atomically $ do
+  worker <- readTVar (rtWorker runtime)
+  forM_ worker $ \w -> writeTVar (workerGoalDetached w) True
+
+checkGoalAvailability :: IOEnv -> IO (Maybe Text)
+checkGoalAvailability env = do
+  workspace <- currentIOWorkspace env
+  blocked <- goalUnavailable workspace
+  case blocked of
+    Nothing | ioWorkspace env /= workspace -> goalUnavailable (ioWorkspace env)
+    _ -> pure blocked
+
 -- | Execute one side-effecting action requested by the pure reducer.
-runTuiAction
-  :: BChan TuiEvent
-  -> TVar (Maybe (Async ()))
-  -> PermissionGate
-  -> IOEnv
-  -> Text
-  -> Maybe Double
-  -> TuiAction
-  -> EventM Name TuiState ()
-runTuiAction eventChan workerVar gate ioEnv sysPrompt mMaxBudgetUsd = \case
+runTuiAction :: TuiRuntime -> TuiAction -> EventM Name TuiState ()
+runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} = \case
   ActionInitializeProject -> do
     result <- liftIO (initializeProjectWorkspace ioEnv)
     modify (applyProjectInitializationResult result)
@@ -229,38 +262,38 @@ runTuiAction eventChan workerVar gate ioEnv sysPrompt mMaxBudgetUsd = \case
   ActionReloadSkills -> do
     reloaded <- liftIO (reloadSkills ioEnv)
     modify (applySlashCommandResult reloaded)
-  ActionQuit -> do
-    liftIO $ do
-      cancelPermissionAsk gate
-      mWorker <- atomically $ do
-        w <- readTVar workerVar
-        writeTVar workerVar Nothing
-        pure w
-      mapM_ cancel mWorker
-    halt
+  ActionQuit -> halt
   ActionSetPermissionMode mode ->
     liftIO (setIOPermissionMode ioEnv mode)
-  ActionRespondPermission askId approved ->
-    liftIO (void (respondPermission gate askId approved))
-  ActionCancelAgent -> liftIO $ do
-    cancelPermissionAsk gate
-    mWorker <- atomically $ do
-      w <- readTVar workerVar
-      writeTVar workerVar Nothing
-      pure w
-    interruptWorker mWorker
-  ActionRunAgent prompt -> do
-    currentState <- get
-    triggerAgentRun eventChan workerVar gate ioEnv (tsModelName currentState) sysPrompt (tsMaxTurns currentState) mMaxBudgetUsd prompt (tsConversation currentState)
-    vScrollToEnd (viewportScroll VpTranscript)
-  ActionRunGoal condition -> do
-    currentState <- get
-    triggerGoalRun eventChan workerVar gate ioEnv (tsModelName currentState) sysPrompt (tsMaxTurns currentState) mMaxBudgetUsd condition (tsConversation currentState)
-    vScrollToEnd (viewportScroll VpTranscript)
+  ActionRespondPermission askId approved -> liftIO $ do
+    worker <- atomically (readTVar (rtWorker runtime))
+    forM_ worker $ \w -> void (respondPermission (workerPermission w) askId approved)
+  ActionDetachGoal -> liftIO (detachWorkerGoal runtime)
+  ActionCancelAgent -> liftIO (takeWorker runtime >>= interruptWorker . fmap workerThread)
+  ActionRunAgent prompt -> startWorker True prompt
+  ActionKickoffGoal prompt -> startWorker False prompt
+  ActionSetGoal condition -> do
+    blocked <- liftIO (checkGoalAvailability ioEnv)
+    case blocked of
+      Just reason -> modify (appendNotice reason)
+      Nothing -> do
+        now <- liftIO getMonotonicTime
+        (newState, actions) <- activateGoal now condition <$> get
+        liftIO $ do
+          when (ActionDetachGoal `elem` actions) (detachWorkerGoal runtime)
+          rtSaveGoal runtime (Just condition)
+          rtSaveSession runtime newState
+        put newState
+        forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime)
   ActionScrollTranscript delta ->
     vScrollBy (viewportScroll VpTranscript) delta
   ActionScrollPermission askId delta ->
     vScrollBy (viewportScroll (VpApproval askId)) delta
+  where
+    startWorker expand prompt = do
+      currentState <- get
+      liftIO (triggerAgentRun runtime currentState expand prompt)
+      vScrollToEnd (viewportScroll VpTranscript)
 
 -- | Build the active system prompt for the TUI given workspace and optional custom appended prompt.
 buildTuiSystemPrompt :: FilePath -> Maybe Text -> IO Text
@@ -268,13 +301,13 @@ buildTuiSystemPrompt workspace extra = fst <$> loadProfilePrompt StandardTools w
 
 -- | Run the full modern TUI application.
 runTui :: IOEnv -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> IO ()
-runTui ioEnv0 initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeSid mLoadedSession = do
+runTui ioEnv initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeSid mLoadedSession = do
   eventChan <- newBChan 100
-  workerVar <- newTVarIO (Nothing :: Maybe (Async ()))
-  gate <- newPermissionGate
-  let ioEnv = ioEnv0 { ioResolveAsk = resolveAskWithGate gate (writeBChan eventChan . EvHarness) }
-
+  workerVar <- newTVarIO Nothing
   activeWorkspace <- currentIOWorkspace ioEnv
+  mRestoredCondition <- case mLoadedSession of
+    Just _ -> loadSessionGoal activeWorkspace activeSid
+    Nothing -> pure Nothing
   skills <- discoverSkills activeWorkspace
   (sysPrompt, instructions) <- loadProfilePrompt (ioToolProfile ioEnv) activeWorkspace mAppendPrompt
   initialMode <- currentIOPermissionMode ioEnv
@@ -285,6 +318,7 @@ runTui ioEnv0 initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeS
         Just (info, _) -> siTurns info
         Nothing        -> 0
   mModelLimits <- fetchOpenRouterModels (ioManager ioEnv) (ioConnection ioEnv)
+  now <- getMonotonicTime
   let modelLimits = fromMaybe Map.empty mModelLimits
       baseState = (initialTuiState (ioModel ioEnv) mMaxTurns)
         { tsSkills = skills
@@ -297,15 +331,22 @@ runTui ioEnv0 initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeS
         , tsCostPolicy = connectionCostPolicy (ioConnection ioEnv)
         , tsModelLimits = modelLimits
         }
-      (startingState, initialActions) = initialTuiLaunch initialPrompt baseState
+      restoredState = case mRestoredCondition of
+        Nothing -> baseState
+        Just condition -> (appendNotice ("Goal restored: " <> condition) baseState)
+          { tsGoalState = Just (goalStateAt now (initialGoalState condition)) }
+      (startingState, initialActions) = initialTuiLaunch initialPrompt restoredState
+      save state = saveRunSession activeWorkspace activeSid (ioModel ioEnv) (fmap fst mLoadedSession)
+        (tsIncurredSpendUsd state) (tsConversation state)
+      runtime = TuiRuntime eventChan workerVar ioEnv sysPrompt mMaxBudgetUsd
+        (saveSessionGoal activeWorkspace activeSid) save
 
-  let app :: App TuiState TuiEvent Name
+      app :: App TuiState TuiEvent Name
       app = App
         { appDraw         = drawUI
         , appChooseCursor = showFirstCursor
-        , appHandleEvent  = handleBrickEvent eventChan workerVar gate ioEnv sysPrompt mMaxBudgetUsd
-        , appStartEvent   = do
-            forM_ initialActions (runTuiAction eventChan workerVar gate ioEnv sysPrompt mMaxBudgetUsd)
+        , appHandleEvent  = handleBrickEvent runtime
+        , appStartEvent   = applyTransition runtime restoredState startingState initialActions
         , appAttrMap      = const tuiAttrMap
         }
 
@@ -319,14 +360,10 @@ runTui ioEnv0 initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeS
         Vty.setMode output Vty.Mouse True
         pure vty
   initialVty <- buildVty
-  finalState <- customMain initialVty buildVty (Just eventChan) app startingState
-
-  cancelPermissionAsk gate
-  mWorker <- atomically $ readTVar workerVar
-  mapM_ cancel mWorker
-
-  saveRunSession activeWorkspace activeSid (ioModel ioEnv) (fmap fst mLoadedSession)
-    (tsIncurredSpendUsd finalState) (tsConversation finalState)
+  finalState <- withAsync (forever (threadDelay 1000000 >> writeBChan eventChan EvGoalTick)) $ \_ ->
+    customMain initialVty buildVty (Just eventChan) app startingState
+      `finally` (takeWorker runtime >>= mapM_ (cancel . workerThread))
+  save finalState
 
 -- | Collapse a run of same-role text items with one intercalate so the
 -- copy is linear in the total text rather than quadratic in the run length.
@@ -381,38 +418,75 @@ transcriptToMessages = dialogueToMessages
 runEnvForModel :: Text -> IOEnv -> IOEnv
 runEnvForModel model ioEnv = ioEnv { ioModel = model }
 
--- | Trigger background agent task execution.
-triggerAgentRun
-  :: BChan TuiEvent
-  -> TVar (Maybe (Async ()))
-  -> PermissionGate
-  -> IOEnv
-  -> Text         -- ^ model currently selected in the TUI
-  -> Text
-  -> Maybe Int
-  -> Maybe Double
-  -> Text
-  -> [Message]
-  -> EventM Name TuiState ()
-triggerAgentRun eventChan workerVar gate ioEnv selectedModel sysPrompt mMaxTurns mMaxBudgetUsd currentPrompt priorHistory =
-  liftIO $ do
-    cancelPermissionAsk gate
-    mOldWorker <- atomically $ do
-      w <- readTVar workerVar
-      writeTVar workerVar Nothing
-      pure w
-    interruptWorker mOldWorker
+triggerAgentRun :: TuiRuntime -> TuiState -> Bool -> Text -> IO ()
+triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState state of
+  RunIdle _ -> pure ()
+  RunActive runId -> do
+    takeWorker runtime >>= interruptWorker . fmap workerThread
+    gate <- newPermissionGate
+    detached <- newTVarIO False
+    let post = writeBChan rtEvents . EvWorker runId
+        emit = post . WorkerAgent
+        runEnv = (runEnvForModel (tsModelName state) rtEnv)
+          { ioResolveAsk = resolveAskWithGate gate emit }
+        algebra = liveAlgebra emit runEnv
+        config = goalAgentConfig runEnv rtSystemPrompt (tsMaxTurns state) rtBudget
+        priorHistory = tsConversation state
+        finish history event = post (WorkerFinished history event)
+    worker <- async $ do
+      let goal = activeTuiGoal state
+      blocked <- maybe (pure Nothing) (const (checkGoalAvailability runEnv)) goal
+      case blocked of
+        Just reason -> finish Nothing (EvError reason)
+        Nothing -> do
+          prepared <- trySync $ if expand
+            then currentIOWorkspace runEnv >>= flip expandSlashInvokedPrompt prompt
+            else pure prompt
+          case prepared of
+            Left err -> finish Nothing (EvError (T.pack (show err)))
+            Right finalPrompt -> case goal of
+              Nothing -> runAgentWorker (ioToolProfile runEnv) algebra config finalPrompt priorHistory (finish . Just)
+              Just gs -> runLiveGoal (ioToolProfile runEnv) post detached algebra config gs finalPrompt priorHistory
+    atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached))
 
-    activeWorkspace <- currentIOWorkspace ioEnv
-    finalPrompt <- expandSlashInvokedPrompt activeWorkspace currentPrompt
-
-    newWorker <- async $ do
-      let runEnv = runEnvForModel selectedModel ioEnv
-          agentConfig = goalAgentConfig runEnv sysPrompt mMaxTurns mMaxBudgetUsd
-      runAgentWorker (ioToolProfile runEnv) (tuiAlgebra eventChan runEnv) agentConfig finalPrompt priorHistory
-        (emitRunEnd eventChan)
-
-    atomically $ writeTVar workerVar (Just newWorker)
+runLiveGoal
+  :: ToolProfile -> (WorkerEvent -> IO ()) -> TVar Bool -> AgentAlgebra IO -> AgentConfig
+  -> GoalState -> Text -> [Message] -> IO ()
+runLiveGoal profile post detached algebra config goal prompt priorHistory = do
+  -- Release notices with the continuation, the resolved verdict, or the final idle state.
+  notices <- newIORef []
+  let defer event = modifyIORef' notices (event :)
+      flush = atomicModifyIORef' notices (\events -> ([], reverse events))
+      stopEvaluation = atomically (readTVar detached >>= check)
+      sessionAlgebra = algebra
+        { interpLog = \event -> case event of
+            EvGoalMessage{} -> defer event
+            EvGoalSettled gs history _ -> flush >>= post . WorkerGoalResolved gs history
+            EvGoalUpdated gs | gsStatus gs /= GoalActive -> pure ()
+            EvGoalUpdated{} -> do
+              pending <- readIORef notices
+              if null pending then interpLog algebra event else defer event
+            EvTurnStart{} -> do
+              flush >>= mapM_ (interpLog algebra)
+              interpLog algebra event
+            _ -> interpLog algebra event
+        , interpPrompt = \history tools -> do
+            response <- interpPrompt algebra history tools
+            case response of
+              Left _ -> post (WorkerCheckpoint history)
+              Right _ -> pure ()
+            pure response
+        , interpEvaluate = \condition history -> do
+            post (WorkerCheckpoint history)
+            stopped <- atomically (readTVar detached)
+            let interrupted = GoalEvaluatorError "Goal no longer active" Nothing
+            if stopped then pure interrupted else do
+              result <- race stopEvaluation (interpEvaluate algebra condition history)
+              pure (either (const interrupted) id result)
+        }
+  runGoalFrom profile sessionAlgebra config goal prompt priorHistory $ \history event -> do
+    pending <- flush
+    post (WorkerGoalFinished pending history event)
 
 -- | Construct the 'AgentConfig' for a goal-directed run in the TUI. The model
 -- comes from the run environment, so callers route it through 'runEnvForModel'
@@ -474,95 +548,74 @@ runGoalWorkerWithHistory
   -> [Message]
   -> ([Message] -> AgentEvent -> IO ())
   -> IO ()
-runGoalWorkerWithHistory profile algebra agentConfig condition priorHistory emit = do
-  let sysPrompt = fromMaybe "" (cfgSystemPrompt agentConfig)
-      initHistory = buildSessionHistory sysPrompt (Just priorHistory) condition
-  res <- trySync (foldAgentProgram algebra
-              (goalLoop agentConfig (toolsForProfile profile) condition defaultBlockCap initHistory))
-  case res of
-    Left (ex :: SomeException) ->
-      emit initHistory (EvError (T.pack (show ex)))
-    Right (result, finalHistory, goalState, _spent) ->
-      emit finalHistory (runOutcomeEvent (runOutcome result (Just goalState)))
+runGoalWorkerWithHistory profile algebra agentConfig condition priorHistory emit =
+  runGoalFrom profile algebra agentConfig (initialGoalState condition) (goalKickoff condition) priorHistory $ \history event ->
+    emit (fromMaybe priorHistory history) event
 
--- | The terminal TUI event for a finished run: only success ends the run as
--- done; a stopped or failed run, including an unmet goal, ends in error.
+runGoalFrom
+  :: ToolProfile
+  -> AgentAlgebra IO
+  -> AgentConfig
+  -> GoalState
+  -> Text
+  -> [Message]
+  -> (Maybe [Message] -> AgentEvent -> IO ())
+  -> IO ()
+runGoalFrom profile algebra config goal prompt priorHistory emit = do
+  let sysPrompt = fromMaybe "" (cfgSystemPrompt config)
+      initHistory = buildSessionHistory sysPrompt (Just priorHistory) prompt
+  res <- trySync $ do
+    cap <- goalBlockCap
+    foldAgentProgram algebra (goalLoopFrom config (toolsForProfile profile) goal cap initHistory)
+  case res of
+    Left ex -> emit Nothing (EvError (T.pack (show ex)))
+    Right (result, finalHistory, finalGoal, _) ->
+      emit (Just finalHistory) (runOutcomeEvent (runOutcome result (Just finalGoal)))
+
+-- | Map a run result to a terminal TUI event. Goal verdicts are separate notices.
 runOutcomeEvent :: RunOutcome -> AgentEvent
 runOutcomeEvent outcome = case outcome of
   RunSucceeded ans -> EvDone ans
   _                -> EvError (renderRunOutcome outcome)
 
--- | Trigger background goal-directed agent execution.
-triggerGoalRun
-  :: BChan TuiEvent
-  -> TVar (Maybe (Async ()))
-  -> PermissionGate
-  -> IOEnv
-  -> Text         -- ^ model currently selected in the TUI
-  -> Text
-  -> Maybe Int
-  -> Maybe Double
-  -> Text          -- ^ goal condition (also used as the first-turn directive)
-  -> [Message]
-  -> EventM Name TuiState ()
-triggerGoalRun eventChan workerVar gate ioEnv selectedModel sysPrompt mMaxTurns mMaxBudgetUsd condition priorHistory = liftIO $ do
-  cancelPermissionAsk gate
-  mOldWorker <- atomically $ do
-    w <- readTVar workerVar
-    writeTVar workerVar Nothing
-    pure w
-  interruptWorker mOldWorker
-
-  newWorker <- async $ do
-    let runEnv = runEnvForModel selectedModel ioEnv
-        agentConfig = goalAgentConfig runEnv sysPrompt mMaxTurns mMaxBudgetUsd
-    runGoalWorkerWithHistory (ioToolProfile runEnv) (tuiAlgebra eventChan runEnv) agentConfig condition priorHistory
-      (emitRunEnd eventChan)
-
-  atomically $ writeTVar workerVar (Just newWorker)
+applyTransition :: TuiRuntime -> TuiState -> TuiState -> [TuiAction] -> EventM Name TuiState ()
+applyTransition runtime prev next actions = do
+  let oldGoal = gsCondition <$> activeTuiGoal prev
+      newGoal = gsCondition <$> activeTuiGoal next
+      interrupted = ActionCancelAgent `elem` actions && oldGoal /= Nothing
+      detached = ActionDetachGoal `elem` actions
+      resolved = oldGoal /= Nothing && newGoal == Nothing && not interrupted && not detached
+  when detached (liftIO (detachWorkerGoal runtime))
+  when (resolved || (interrupted && newGoal /= Nothing)) $
+    liftIO (rtSaveSession runtime next)
+  when (oldGoal /= newGoal || interrupted) $
+    liftIO (rtSaveGoal runtime newGoal)
+  put next
+  forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime)
+  final <- get
+  let transcriptChanged = trVersion (tsTranscript final) /= trVersion (tsTranscript prev)
+      changed = transcriptChanged
+             || tsFocus final /= tsFocus prev
+             || tsSelectedToolIndex final /= tsSelectedToolIndex prev
+             || tsTranscriptManualScroll final /= tsTranscriptManualScroll prev
+             || tsStatus final /= tsStatus prev
+  when changed (invalidateCacheEntry VpTranscriptCache)
+  when ((transcriptChanged || tsFocus prev /= FocusInput) && tsFocus final == FocusInput && not (tsTranscriptManualScroll final)) $
+    vScrollToEnd (viewportScroll VpTranscript)
 
 -- | Handle Brick UI events.
-handleBrickEvent
-  :: BChan TuiEvent
-  -> TVar (Maybe (Async ()))
-  -> PermissionGate
-  -> IOEnv
-  -> Text
-  -> Maybe Double
-  -> BrickEvent Name TuiEvent
-  -> EventM Name TuiState ()
-handleBrickEvent eventChan workerVar gate ioEnv sysPrompt mMaxBudgetUsd = \case
-  AppEvent tuiEvent -> do
-    currentState <- get
-    let (nextState, _) = updateTui tuiEvent currentState
-    put nextState
-    invalidateIfTranscriptChanged currentState nextState
-    case tuiEvent of
-      EvHarness agentEv | shouldAutoScroll currentState agentEv ->
-        vScrollToEnd (viewportScroll VpTranscript)
-      _ -> pure ()
-
-  VtyEvent (Vty.EvResize _ _) ->
-    invalidateCacheEntry VpTranscriptCache
-
-  event -> do
-    case brickToUserKey event of
-      Just key -> do
-        currentState <- get
-        let (nextState, actions) = updateTui (EvUserKey key) currentState
-        put nextState
-        invalidateIfTranscriptChanged currentState nextState
-        forM_ actions (runTuiAction eventChan workerVar gate ioEnv sysPrompt mMaxBudgetUsd)
-        afterActions <- get
-        invalidateIfTranscriptChanged nextState afterActions
-      Nothing ->
-        pure ()
+handleBrickEvent :: TuiRuntime -> BrickEvent Name TuiEvent -> EventM Name TuiState ()
+handleBrickEvent runtime = \case
+  AppEvent event -> dispatch event
+  VtyEvent (Vty.EvResize _ _) -> invalidateCacheEntry VpTranscriptCache
+  event -> mapM_ (dispatch . EvUserKey) (brickToUserKey event)
   where
-    invalidateIfTranscriptChanged prev next =
-      let changed =
-               trVersion (tsTranscript next) /= trVersion (tsTranscript prev)
-            || tsFocus next /= tsFocus prev
-            || tsSelectedToolIndex next /= tsSelectedToolIndex prev
-            || tsTranscriptManualScroll next /= tsTranscriptManualScroll prev
-            || tsStatus next /= tsStatus prev
-      in if changed then invalidateCacheEntry VpTranscriptCache else pure ()
+    dispatch event = do
+      prev <- get
+      (next, actions) <- case (event, activeTuiGoal prev) of
+        (EvWorker _ WorkerGoalResolved{}, _) -> pure (updateTui event prev)
+        (_, Nothing) -> pure (updateTui event prev)
+        (_, Just goal) -> do
+          now <- liftIO getMonotonicTime
+          pure (updateTui event prev { tsGoalState = Just (goalStateAt now goal) })
+      applyTransition runtime prev next actions

@@ -221,15 +221,10 @@ spec = modifyMaxSuccess (const 1000) $ do
         let (_, _, gs, _) = runScenario s
         in gsStatus gs == GoalAchieved ==> gsLastVerdict gs == Just GoalMet
 
-    it "GoalFailed implies impossible-verdict or unrecoverable content" $
+    it "only an impossible verdict fails a goal" $
       forAll genScenario $ \s ->
-        let (result, _, gs, _) = runScenario s
-            fromImpossible = gsLastVerdict gs == Just GoalImpossible
-            fromUnrec = case result of
-              AgentCompleted c -> classifyCompletion c == GoalErrUnrecoverable
-              AgentFailed e    -> classifyError e == GoalErrUnrecoverable
-              _                -> False
-        in gsStatus gs == GoalFailed ==> (fromImpossible || fromUnrec)
+        let (_, _, gs, _) = runScenario s
+        in gsStatus gs /= GoalFailed || gsLastVerdict gs == Just GoalImpossible
 
     it "history only ever grows from the initial prefix" $
       forAll genScenario $ \s ->
@@ -291,29 +286,19 @@ spec = modifyMaxSuccess (const 1000) $ do
           (_, _, gs, _) = runScenario s
       gsStatus gs `shouldBe` GoalActive
 
-    it "goalLoop fails the goal on a realistic unrecoverable API error" $
+    it "goalLoop clears the goal on a realistic unrecoverable API error" $
       forAll genUnrecoverableErrorScenario $ \s ->
         let (_, _, gs, _) = runScenario s
-        in gsStatus gs == GoalFailed
+        in gsStatus gs == GoalCleared
 
-  -- Edge case: a degenerate block cap of 0 (or negative) is clamped to 1.
-  describe "CGPT: block-cap edge case" $ do
-
-    it "gsNoProgressCount never exceeds max 1 blockCap (incl. degenerate caps)" $
-      forAll (choose (-3, 0)) $ \cap ->
+  describe "CGPT: disabled block cap" $ do
+    it "still respects the configured turn limit" $
+      forAll (choose (9, 20)) $ \limit ->
         let step _ _ = Right (AssistantResponse (Just "done.") [] Nothing)
-            eval _ _ = GoalEvaluation GoalNotYetMet "no" Nothing
-            env = emptyMockEnv
-                  { mockLLMSteps        = repeat step
-                  , mockGoalEvaluations = repeat eval
-                  }
-            cfg = AgentConfig "m" (Just "sys") (Just 20) Nothing
-            ((_, _, gs, _), _) = runPure env (goalLoop cfg [] "c" cap [UserMsg "c"])
-            effectiveCap = max 1 cap
-        in -- The loop blocks after one no-progress turn when the cap is
-           -- degenerate, so the counter equals the clamped cap.
-           gsNoProgressCount gs <= effectiveCap
-             && gsStatus gs == GoalActive
+            env = emptyMockEnv { mockLLMSteps = repeat step }
+            cfg = AgentConfig "m" (Just "sys") (Just limit) Nothing
+            ((result, _, gs, _), _) = runPure env (goalLoop cfg [] "c" 0 [UserMsg "c"])
+        in result == AgentMaxTurnsReached limit && gsStatus gs == GoalActive
 
   -- Bug 2 regression: a /goal condition whose first word is a clear alias
   -- must NOT be treated as a clear command when trailing text follows.
