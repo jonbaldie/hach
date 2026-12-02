@@ -59,7 +59,7 @@ module Hach.Core
 
 import Hach.Types
 import Hach.Tools (resolveTool, resolveToolIdentity, resolvedToolCanonicalName, resolvedToolAuthority)
-import Control.Monad (forM)
+import Control.Monad (forM, when)
 import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (Pair)
@@ -600,6 +600,7 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
     executed _ = False
 
     done result hist gs spent = do
+      when (gsStatus gs /= GoalActive) (logEvent (EvGoalSettled gs hist spent))
       logEvent (EvGoalUpdated gs)
       pure (result, hist, gs, spent)
 

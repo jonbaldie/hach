@@ -124,8 +124,10 @@ updateTui event state = case event of
         in (if current then applyWorkerEvent agentEv billed else billed, [])
       WorkerCheckpoint messages
         | current -> (state { tsConversation = messages }, [])
-      WorkerGoalResolved goal goalEvents
-        | current -> (foldl (flip applyWorkerEvent) state (goalEvents ++ [EvGoalUpdated goal]), [])
+      WorkerGoalResolved goal history goalEvents
+        | current && tsRunUsesGoal state ->
+            let resolved = foldl (flip applyWorkerEvent) state (goalEvents ++ [EvGoalUpdated goal])
+            in (resolved { tsConversation = history }, [])
       WorkerFinished messages terminal
         | current -> finishRun runId [] messages terminal state
       WorkerGoalFinished goalEvents messages terminal
@@ -923,6 +925,7 @@ handleAgentEvent event state@TuiState{..}
       _            -> state { tsGoalState = Just updated }
   EvGoalUpdated{} -> state
   EvGoalMessage message -> appendNotice message state
+  EvGoalSettled{} -> state
   EvGoalSet{} -> state
   EvGoalEvaluated{} -> state
   EvGoalEvaluationUsage{} -> state

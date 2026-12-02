@@ -461,8 +461,8 @@ runLiveGoal profile post detached algebra config goal prompt priorHistory = do
       sessionAlgebra = algebra
         { interpLog = \event -> case event of
             EvGoalMessage{} -> defer event
-            EvGoalUpdated gs | gsStatus gs /= GoalActive ->
-              flush >>= post . WorkerGoalResolved gs
+            EvGoalSettled gs history _ -> flush >>= post . WorkerGoalResolved gs history
+            EvGoalUpdated gs | gsStatus gs /= GoalActive -> pure ()
             EvGoalUpdated{} -> do
               pending <- readIORef notices
               if null pending then interpLog algebra event else defer event

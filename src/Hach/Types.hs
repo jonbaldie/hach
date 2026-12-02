@@ -726,6 +726,7 @@ data AgentEvent
   | EvGoalFailed !Text !Text
   | EvGoalCleared !Text
   | EvGoalBlocked !Text
+  | EvGoalSettled !GoalState ![Message] !Double
   | EvGoalUpdated !GoalState
   | EvGoalMessage !Text
   | EvPermissionDenied !Text !Text

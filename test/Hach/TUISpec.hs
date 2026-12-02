@@ -1704,11 +1704,11 @@ spec = do
             (first, _) = activateGoal 0 "balance ledger" baseState
             achieved = (initialGoalState "balance ledger")
               { gsStatus = GoalAchieved, gsElapsedSeconds = 12, gsTurnCount = 2, gsTokens = 42 }
-            resolved = step (EvWorker 1 (WorkerGoalResolved achieved [])) first
+            resolved = step (EvWorker 1 (WorkerGoalResolved achieved [] [])) first
             idle = step (EvWorker 1 (WorkerGoalFinished [] Nothing (EvDone "Balanced"))) resolved
             (second, _) = activateGoal 20 "recover receipt" idle
             impossible = (initialGoalState "recover receipt") { gsStatus = GoalFailed }
-            failed = step (EvWorker 2 (WorkerGoalResolved impossible [])) second
+            failed = step (EvWorker 2 (WorkerGoalResolved impossible [] [])) second
             summary = DiNotice "Goal achieved: balance ledger (12s · 2 turns · 42 tokens)\n/goal <condition> to set another"
         status second `shouldSatisfy` \case
           DiNotice msg -> "Goal active: recover receipt" `T.isPrefixOf` msg

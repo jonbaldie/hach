@@ -190,6 +190,23 @@ spec = describe "TUI on a pseudo-terminal" $ do
           awaitText tui "/goal is only available in trusted workspaces"
         fixtureRequests fx `shouldReturn` []
 
+  it "keeps a visible verdict when the user interrupts the Stop hook" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws ".claude/settings.json"
+        "{\"hooks\":[[\"stop\",[{\"handler\":{\"type\":\"command\",\"command\":\"i=0; while test ! -f release-stop && test $i -lt 200; do sleep 0.1; i=$((i+1)); done\"}}]]]}"
+      withInferenceFixture [completion "prepared", completion "{\"ok\":true,\"reason\":\"settled-71852\"}",
+                            completion "checked", completion "{\"ok\":true,\"reason\":\"verified\"}"] $ \fx -> do
+        withTui ws goalEnv (goalArgs fx) $ \tui -> do
+          submit tui "/goal prepare archive"
+          awaitText tui "Evaluator: settled-71852"
+          sendKeys tui "\ESC"
+          awaitText tui "cancelled"
+          writeWorkspaceFile ws "release-stop" "ok"
+          submit tui "/goal recall the evidence"
+          awaitText tui "Evaluator: verified"
+        [_, _, agent, judge] <- fixtureRequests fx
+        mapM_ (\request -> crBody request `shouldSatisfy` BC.isInfixOf "settled-71852") [agent, judge]
+
   it "restores an interrupted goal only on resume and evaluates the next ordinary prompt" $
     withSandbox $ \ws ->
       withInferenceFixture
