@@ -90,7 +90,7 @@ themeNotice = \case
 memoryNotice :: Maybe FilePath -> T.Text
 memoryNotice = \case
   Just file -> "Project memory: " <> T.pack file <> " was loaded into the system prompt at launch."
-  Nothing   -> "Project memory: none loaded; no AGENTS.md, AGENT.md or CLAUDE.md with content was found at launch."
+  Nothing   -> "Project memory: no instructions were inlined at launch."
 
 -- | Pure state reducer for the TUI.
 -- Evaluates an incoming 'TuiEvent' against the current 'TuiState',

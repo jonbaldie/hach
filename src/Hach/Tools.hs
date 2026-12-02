@@ -4,6 +4,8 @@
 module Hach.Tools
   ( -- * Tool Definitions
     allToolDefs
+  , toolsForProfile
+  , executeProfileTool
   , readFileToolDef
   , writeFileToolDef
   , replaceFileContentToolDef
@@ -202,7 +204,7 @@ import System.FilePath
 import System.IO (IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hIsEOF, hSeek, withBinaryFile)
 import System.IO.Error (isDoesNotExistError)
 import System.Posix.Signals (sigKILL)
-import System.Process (CreateProcess(..), StdStream(CreatePipe), cleanupProcess, createProcess, getPid, shell, waitForProcess)
+import System.Process (CreateProcess(..), StdStream(CreatePipe), cleanupProcess, createProcess, getPid, proc, shell, waitForProcess)
 import System.Timeout (timeout)
 
 --------------------------------------------------------------------------------
@@ -636,6 +638,14 @@ endConversationToolDef = ToolDef
   , toolDescription = "End the active conversation."
   , toolParameters = object [ "type" .= ("object" :: Text), "properties" .= object [] ]
   }
+
+toolsForProfile :: ToolProfile -> [ToolDef]
+toolsForProfile StandardTools = allToolDefs
+toolsForProfile Slimline = [ToolDef "bash" "Run Bash in the workspace." $ object
+  [ "type" .= ("object" :: Text)
+  , "properties" .= object ["command" .= object ["type" .= ("string" :: Text)]]
+  , "required" .= (["command"] :: [Text])
+  ]]
 
 -- | Standard set of coding tools exposed to the agent.
 allToolDefs :: [ToolDef]
@@ -1143,7 +1153,15 @@ isProtectedRawPath ws rawPath
 
 -- | Execute any supported tool within the given workspace directory.
 executeCodingTool :: Workspace -> ToolCall -> IO ToolResult
-executeCodingTool ws call = fmap truncateResult $ case resolveTool call of
+executeCodingTool = executeProfileTool StandardTools
+
+executeProfileTool :: ToolProfile -> Workspace -> ToolCall -> IO ToolResult
+executeProfileTool profile ws call = fmap truncateResult $ case resolveTool call of
+  _ | profile == Slimline -> case functionName call of
+        "bash" -> case parseRunCommandArgs call of
+          Left err -> pure (ToolError (T.pack err))
+          Right args -> executeCommandWith (\cmd -> proc "/bin/bash" ["-c", cmd]) (wsRoot ws) args
+        name -> pure (ToolError ("Unavailable tool: " <> name))
   Just (Left err) -> pure (ToolError err)
   Just (Right resolved) -> executeResolvedTool ws call resolved
   Nothing -> pure (ToolError ("Unknown tool function: " <> functionName call))
@@ -1237,10 +1255,10 @@ trySync = tryJust $ \e ->
 
 -- | Run a shell command in the workspace, killing its whole process group
 -- (the shell plus anything it backgrounded) if it times out or is interrupted.
-runWorkspaceShell :: FilePath -> Text -> Maybe Int -> IO (Either Text (ExitCode, Text, Text))
-runWorkspaceShell root cmd mTimeout = do
+runWorkspaceShell :: (String -> CreateProcess) -> FilePath -> Text -> Maybe Int -> IO (Either Text (ExitCode, Text, Text))
+runWorkspaceShell launch root cmd mTimeout = do
   let secs = maybe 60 (max 1) mTimeout
-      sh = (shell (T.unpack cmd))
+      sh = (launch (T.unpack cmd))
         { cwd = Just root
         , std_in = CreatePipe
         , std_out = CreatePipe
@@ -1285,8 +1303,11 @@ runGroupWithTimeout micros cp = do
   pure result
 
 executeRunCommand :: FilePath -> RunCommandArgs -> IO ToolResult
-executeRunCommand root (RunCommandArgs cmd mTimeout) = do
-  outcome <- runWorkspaceShell root cmd mTimeout
+executeRunCommand = executeCommandWith shell
+
+executeCommandWith :: (String -> CreateProcess) -> FilePath -> RunCommandArgs -> IO ToolResult
+executeCommandWith launch root (RunCommandArgs cmd mTimeout) = do
+  outcome <- runWorkspaceShell launch root cmd mTimeout
   case outcome of
     Left err -> pure $ ToolError err
     Right (exitCode, outTxt, errTxt) ->
@@ -1306,7 +1327,7 @@ executeRunCommand root (RunCommandArgs cmd mTimeout) = do
 -- the error stream.
 runExecCommand :: FilePath -> Maybe Int -> Text -> IO (ExitCode, Text, Text)
 runExecCommand root mTimeout cmd = do
-  outcome <- runWorkspaceShell root cmd mTimeout
+  outcome <- runWorkspaceShell shell root cmd mTimeout
   case outcome of
     Left err -> pure (ExitFailure 1, T.empty, err <> "\n")
     Right triple -> pure triple

@@ -43,7 +43,8 @@ import Hach.TUI.State
 import Hach.TUI.Types
 import Hach.TUI.UI (drawUI, formatCompactLimit, formatToolTarget, formatTokens, renderMaxTurns, tuiAttrMap)
 import Hach.Types
-  ( AgentConfig(..)
+  ( ToolProfile(..)
+  , AgentConfig(..)
   , AgentEvent(..)
   , AssistantResponse(..)
   , GoalEvaluation(..)
@@ -1496,7 +1497,7 @@ spec = do
               , ToolMsg "call_1" "list_dir" "MARKER.txt"
               ]
             captureResult history event = writeIORef resultRef (Just (history, event))
-        runAgentWorker mockAlgebra config "next task" priorHistory captureResult
+        runAgentWorker StandardTools mockAlgebra config "next task" priorHistory captureResult
         historySeen <- readIORef historySeenRef
         historySeen `shouldBe`
           [ SystemMsg "current system"
@@ -1524,7 +1525,7 @@ spec = do
       it "saves a completed run's billed cost once (Issues #253, #275)" $
         Fixture.withInferenceFixture [Fixture.completionWith "answer" (Just (Fixture.usage 10 5 (Just 0.25)))] $ \fx -> do
           final <- runThroughTui fx $ \algebra config emit ->
-            runAgentWorker algebra config "task" [] emit
+            runAgentWorker StandardTools algebra config "task" [] emit
           tsIncurredSpendUsd final `shouldBe` 0.25
           stuTotalCost (tsDisplayedSessionTokens final) `shouldBe` Just 0.25
 
@@ -1534,7 +1535,7 @@ spec = do
           , Fixture.completionWith "{\"verdict\":\"met\",\"reason\":\"ok\"}" (Just (Fixture.usage 10 5 (Just 0.5)))
           ] $ \fx -> do
             final <- runThroughTui fx $ \algebra config emit ->
-              runGoalWorkerWithHistory algebra config "goal" [] emit
+              runGoalWorkerWithHistory StandardTools algebra config "goal" [] emit
             tsIncurredSpendUsd final `shouldBe` 0.75
             stuTotalCost (tsDisplayedSessionTokens final) `shouldBe` Just 0.75
 
@@ -2102,7 +2103,7 @@ spec = do
 
       it "handles /memory and /init" $ do
         let (sMem, _) = updateTui (EvSubmit "/memory") baseState
-        tsHistory sMem `shouldContain` [DiNotice "Project memory: none loaded; no AGENTS.md, AGENT.md or CLAUDE.md with content was found at launch."]
+        tsHistory sMem `shouldContain` [DiNotice "Project memory: no instructions were inlined at launch."]
 
         let (sLoaded, _) = updateTui (EvSubmit "/memory") baseState { tsProjectInstructions = Just "CLAUDE.md" }
         tsHistory sLoaded `shouldContain` [DiNotice "Project memory: CLAUDE.md was loaded into the system prompt at launch."]
