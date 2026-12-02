@@ -170,6 +170,7 @@ parseCallArgs tc = Aeson.eitherDecodeStrict (TE.encodeUtf8 (callArgsRaw tc))
 data Message
   = SystemMsg !Text
   | UserMsg !Text
+  | GoalNoticeMsg !Text
   | AssistantMsg !(Maybe Text) ![ToolCall]
   | ToolMsg !Text !Text !Text -- callId, toolName, content
   deriving (Show, Eq, Generic)
@@ -180,6 +181,7 @@ instance ToJSON Message where
       [ "role" .= ("system" :: Text)
       , "content" .= c
       ]
+    GoalNoticeMsg c -> object ["role" .= ("user" :: Text), "content" .= c, "hach_goal_notice" .= True]
     UserMsg c -> object
       [ "role" .= ("user" :: Text)
       , "content" .= c
@@ -207,7 +209,9 @@ instance FromJSON Message where
     role <- o .: "role"
     case (role :: Text) of
       "system" -> SystemMsg <$> (o .: "content" >>= parseRequiredContent)
-      "user" -> UserMsg <$> (o .: "content" >>= parseRequiredContent)
+      "user" -> do
+        notice <- o .:? "hach_goal_notice" .!= False
+        (if notice then GoalNoticeMsg else UserMsg) <$> (o .: "content" >>= parseRequiredContent)
       "assistant" -> AssistantMsg <$> (o .:? "content" >>= parseOptionalContent) <*> (o .:? "tool_calls" .!= [])
       "tool" -> ToolMsg <$> o .: "tool_call_id" <*> (o .:? "name" .!= "") <*> (o .: "content" >>= parseRequiredContent)
       other -> fail ("Unknown message role: " <> show other)

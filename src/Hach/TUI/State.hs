@@ -40,6 +40,7 @@ import Hach.Types
   , permissionModeName
   , PermissionMode(..)
   )
+import Control.Applicative ((<|>))
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -277,6 +278,7 @@ handleSubmitPrompt rawPrompt state
                  , tsPromptHistoryIndex = Nothing
                  , tsPromptDraft        = ""
                  , tsGoalState          = Nothing
+                 , tsLastAchievedGoal   = Nothing
                  , tsRunState           = stopRun (tsRunState state)
                  , tsRunUsesGoal        = False
                  , tsQueuedGoal         = False
@@ -575,7 +577,7 @@ handleSubmitPrompt rawPrompt state
       let submitted = rememberPrompt trimmed state
           tell notice = (appendNotice notice submitted, [])
       in case command of
-        GoalStatusQuery -> tell (goalStatusText (tsGoalState state))
+        GoalStatusQuery -> tell (goalStatusText (activeTuiGoal state <|> tsLastAchievedGoal state))
         ClearGoal -> clearGoal submitted
         InvalidGoal notice -> tell notice
         SetGoal condition -> (submitted, [ActionSetGoal condition])
@@ -914,10 +916,11 @@ handleAgentEvent event state@TuiState{..}
     state
 
   EvGoalUpdated goal | Just current <- activeTuiGoal state ->
-    state { tsGoalState = case gsStatus goal of
-      GoalCleared -> Nothing
-      _ -> Just goal { gsElapsedSeconds = max (gsElapsedSeconds current) (gsElapsedSeconds goal) }
-      }
+    let updated = goal { gsElapsedSeconds = max (gsElapsedSeconds current) (gsElapsedSeconds goal) }
+    in case gsStatus goal of
+      GoalCleared  -> state { tsGoalState = Nothing }
+      GoalAchieved -> state { tsGoalState = Just updated, tsLastAchievedGoal = Just updated }
+      _            -> state { tsGoalState = Just updated }
   EvGoalUpdated{} -> state
   EvGoalMessage message -> appendNotice message state
   EvGoalSet{} -> state

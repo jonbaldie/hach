@@ -1698,6 +1698,25 @@ spec = do
         tsHistory s1 `shouldSatisfy` \h ->
           any (\case DiNotice msg -> "Goal active: all tests pass" `T.isInfixOf` msg; _ -> False) h
 
+      it "reports the last achievement after a later goal fails or is cleared (#334)" $ do
+        let step event = fst . updateTui event
+            status state = last (tsHistory (step (EvSubmit "/goal") state))
+            (first, _) = activateGoal 0 "balance ledger" baseState
+            achieved = (initialGoalState "balance ledger")
+              { gsStatus = GoalAchieved, gsElapsedSeconds = 12, gsTurnCount = 2, gsTokens = 42 }
+            resolved = step (EvWorker 1 (WorkerGoalResolved achieved [])) first
+            idle = step (EvWorker 1 (WorkerGoalFinished [] Nothing (EvDone "Balanced"))) resolved
+            (second, _) = activateGoal 20 "recover receipt" idle
+            impossible = (initialGoalState "recover receipt") { gsStatus = GoalFailed }
+            failed = step (EvWorker 2 (WorkerGoalResolved impossible [])) second
+            summary = DiNotice "Goal achieved: balance ledger (12s · 2 turns · 42 tokens)\n/goal <condition> to set another"
+        status second `shouldSatisfy` \case
+          DiNotice msg -> "Goal active: recover receipt" `T.isPrefixOf` msg
+          _ -> False
+        status failed `shouldBe` summary
+        status (step (EvSubmit "/goal clear") second) `shouldBe` summary
+        status (step (EvSubmit "/clear") idle) `shouldBe` DiNotice "No goal set. Usage: /goal <condition>"
+
       it "shows no goal set when /goal is typed with no active goal" $ do
         let s0 = baseState { tsInputBuffer = "/goal" }
             (s1, actions) = updateTui (EvUserKey KeyEnter) s0

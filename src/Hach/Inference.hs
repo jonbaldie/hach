@@ -380,7 +380,13 @@ encodeChatRequestWithMaxTokens :: InferenceInterface -> Maybe Int -> ChatRequest
 encodeChatRequestWithMaxTokens iface maxTokens ChatRequest{..} =
   object (base ++ toolsPart ++ effortPart ++ [maxTokensField .= n | Just n <- [maxTokens]])
   where
-    base = [ "model" .= reqModel, "messages" .= reqMessages ]
+    base = [ "model" .= reqModel, "messages" .= wireMessages reqMessages ]
+    -- Goal notices are session entries, not a provider role or a model reply.
+    wireMessages (GoalNoticeMsg note : UserMsg prompt : rest) =
+      UserMsg (note <> "\n\n" <> prompt) : wireMessages rest
+    wireMessages (GoalNoticeMsg note : rest) = UserMsg note : wireMessages rest
+    wireMessages (msg : rest) = msg : wireMessages rest
+    wireMessages [] = []
     toolsPart
       | null reqTools = []
       | otherwise =

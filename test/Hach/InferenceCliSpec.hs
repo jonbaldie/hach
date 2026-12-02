@@ -828,6 +828,18 @@ goalSpec = describe "goal evaluation" $ do
         after <- cli ["--continue", "/goal"]
         hrStdout after `shouldSatisfy` ("No goal set" `isInfixOf`)
 
+  it "carries a previous evaluator's evidence into the next agent and judge requests" $
+    withSandbox $ \ws -> withInferenceFixture
+      [completion "prepared", evaluatorReply "met" "archive-proof-819",
+       completion "checked", evaluatorReply "met" "archive verified"] $ \fx -> do
+        let run = runWith ws [] . (compatible fx <>)
+        hrExit <$> run ["/goal prepare archive"] `shouldReturn` ExitSuccess
+        hrExit <$> run ["--continue", "/goal confirm previous evidence"] `shouldReturn` ExitSuccess
+        [_, _, nextAgent, nextJudge] <- fixtureRequests fx
+        forM_ [nextAgent, nextJudge] $ \request -> do
+          bodyText request `shouldSatisfy` T.isInfixOf "archive-proof-819"
+          bodyText request `shouldNotSatisfy` T.isInfixOf "hach_goal_notice"
+
   it "ignores and clears a damaged goal sidecar without losing the session" $
     withSandbox $ \ws -> withInferenceFixture [completion "attempt", completion "???"] $ \fx -> do
       _ <- runWith ws [] (compatible fx <> ["/goal finish"])

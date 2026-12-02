@@ -340,6 +340,7 @@ renderGoalTranscript budget messages =
     renderMessage = \case
       SystemMsg _ -> Nothing
       UserMsg text -> Just ("User: " <> text)
+      GoalNoticeMsg notice -> Just ("Goal evaluator: " <> notice)
       AssistantMsg content calls -> Just
         ("Assistant: " <> T.intercalate "\n" (maybe [] pure content ++ map renderCall calls))
       ToolMsg _ name text -> Just

@@ -417,6 +417,7 @@ data TuiState = TuiState
   , tsUsageStatus        :: !UsageStatus
   , tsSkills             :: !SkillCatalog
   , tsGoalState          :: !(Maybe GoalState)
+  , tsLastAchievedGoal   :: !(Maybe GoalState)
   , tsRunState           :: !RunState
   , tsRunUsesGoal        :: !Bool
   , tsQueuedGoal         :: !Bool
@@ -482,6 +483,7 @@ initialTuiState model maxTurns = TuiState
   , tsUsageStatus        = UsageVerified
   , tsSkills             = Map.empty
   , tsGoalState          = Nothing
+  , tsLastAchievedGoal   = Nothing
   , tsRunState           = RunIdle 0
   , tsRunUsesGoal        = False
   , tsQueuedGoal         = False

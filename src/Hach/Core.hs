@@ -673,9 +673,10 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
       where
         finish status event title gs' reason total = do
           logEvent event
-          logEvent (EvGoalMessage (title <> " (" <> goalSummaryText gs' <> "): " <> condition
-            <> if T.null reason then "" else "\nEvaluator: " <> reason))
-          done result hist (gs' { gsStatus = status }) total
+          let notice = title <> " (" <> goalSummaryText gs' <> "): " <> condition
+                <> if T.null reason then "" else "\nEvaluator: " <> reason
+          logEvent (EvGoalMessage notice)
+          done result (hist ++ [GoalNoticeMsg notice]) (gs' { gsStatus = status }) total
 
     tshow = T.pack . show
 

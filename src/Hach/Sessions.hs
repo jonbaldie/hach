@@ -144,6 +144,7 @@ formatHistoryForCompaction = T.unlines . map msgText
     msgText = \case
       SystemMsg c        -> "[System Instructions]: " <> c
       UserMsg c          -> "[User]: " <> c
+      GoalNoticeMsg c    -> "[Goal evaluator]: " <> c
       AssistantMsg mc tc ->
         let mainTxt = case mc of
               Just c  -> "[Assistant]: " <> c
