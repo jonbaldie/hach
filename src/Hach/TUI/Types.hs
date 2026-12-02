@@ -525,6 +525,7 @@ data TuiEvent
 data WorkerEvent
   = WorkerAgent !AgentEvent
   | WorkerCheckpoint ![Message]
+  | WorkerGoalResolved !GoalState ![AgentEvent]
   | WorkerFinished !(Maybe [Message]) !AgentEvent
   | WorkerGoalFinished ![AgentEvent] !(Maybe [Message]) !AgentEvent
   deriving (Show, Eq)

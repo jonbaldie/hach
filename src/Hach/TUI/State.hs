@@ -123,6 +123,8 @@ updateTui event state = case event of
         in (if current then applyWorkerEvent agentEv billed else billed, [])
       WorkerCheckpoint messages
         | current -> (state { tsConversation = messages }, [])
+      WorkerGoalResolved goal goalEvents
+        | current -> (foldl (flip applyWorkerEvent) state (goalEvents ++ [EvGoalUpdated goal]), [])
       WorkerFinished messages terminal
         | current -> finishRun runId [] messages terminal state
       WorkerGoalFinished goalEvents messages terminal
@@ -914,8 +916,7 @@ handleAgentEvent event state@TuiState{..}
   EvGoalUpdated goal | Just current <- activeTuiGoal state ->
     state { tsGoalState = case gsStatus goal of
       GoalCleared -> Nothing
-      GoalActive -> Just goal { gsElapsedSeconds = max (gsElapsedSeconds current) (gsElapsedSeconds goal) }
-      _ -> Just goal
+      _ -> Just goal { gsElapsedSeconds = max (gsElapsedSeconds current) (gsElapsedSeconds goal) }
       }
   EvGoalUpdated{} -> state
   EvGoalMessage message -> appendNotice message state

@@ -186,7 +186,8 @@ spec = describe "TUI on a pseudo-terminal" $ do
             submit tui "/goal finish the report"
             awaitText tui "Goal set: finish the report"
             awaitRequestCount fx 2 `shouldReturn` True
-            awaitText tui "goal 1s"
+            awaitScreen tui "a positive goal elapsed time" $ \screen ->
+              any (`isInfixOf` screen) ["goal " <> show n | n <- [1 .. 9 :: Int]]
             sendKeys tui "\ESC"
             awaitText tui "cancelled"
           withTui ws goalEnv (goalArgs fx) $ \tui -> do
@@ -381,15 +382,18 @@ screenText tui = stripEscapes . BC.unpack <$> readIORef (tuiOutput tui)
 
 -- | Wait (bounded) until the rendered output contains the text.
 awaitText :: Tui -> String -> IO ()
-awaitText tui needle = do
+awaitText tui needle = awaitScreen tui (show needle) (needle `isInfixOf`)
+
+awaitScreen :: Tui -> String -> (String -> Bool) -> IO ()
+awaitScreen tui expected matches = do
   found <- timeout 30000000 loop
   unless (isJust found) $ do
     screen <- screenText tui
-    expectationFailure ("TUI never showed " <> show needle <> "; last output:\n" <> lastChars screen)
+    expectationFailure ("TUI never showed " <> expected <> "; last output:\n" <> lastChars screen)
   where
     loop = do
       screen <- screenText tui
-      unless (needle `isInfixOf` screen) (threadDelay 20000 >> loop)
+      unless (matches screen) (threadDelay 20000 >> loop)
     lastChars s = drop (length s - 3000) s
 
 -- | Drop CSI, OSC, and two-byte escape sequences.

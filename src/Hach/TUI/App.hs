@@ -74,7 +74,7 @@ import Control.Exception (SomeAsyncException(..), SomeException, finally, fromEx
 import Control.Monad (forM_, forever, void, when)
 import System.Timeout (timeout)
 import Control.Monad.IO.Class (liftIO)
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -460,47 +460,40 @@ runLiveGoal
   :: (WorkerEvent -> IO ()) -> TVar Bool -> AgentAlgebra IO -> AgentConfig
   -> GoalState -> Text -> [Message] -> IO ()
 runLiveGoal post detached algebra config goal prompt priorHistory = do
-  terminalEvents <- newIORef []
-  lastChecked <- newIORef Nothing
-  skipped <- newIORef Nothing
-  let detachedReason = "Goal no longer active"
-      defer event = modifyIORef' terminalEvents (event :)
+  -- Release notices with the continuation, the resolved verdict, or the final idle state.
+  notices <- newIORef []
+  let defer event = modifyIORef' notices (event :)
+      flush = atomicModifyIORef' notices (\events -> ([], reverse events))
       stopEvaluation = atomically (readTVar detached >>= check)
       sessionAlgebra = algebra
         { interpLog = \event -> case event of
-            EvGoalAchieved{} -> defer event
-            EvGoalFailed{} -> defer event
-            EvGoalCleared{} -> defer event
-            EvGoalUpdated gs | gsStatus gs /= GoalActive -> defer event
-            EvGoalMessage{} -> do
-              pending <- readIORef terminalEvents
+            EvGoalMessage{} -> defer event
+            EvGoalUpdated gs | gsStatus gs /= GoalActive ->
+              flush >>= post . WorkerGoalResolved gs
+            EvGoalUpdated{} -> do
+              pending <- readIORef notices
               if null pending then interpLog algebra event else defer event
+            EvTurnStart{} -> do
+              flush >>= mapM_ (interpLog algebra)
+              interpLog algebra event
             _ -> interpLog algebra event
+        , interpPrompt = \history tools -> do
+            response <- interpPrompt algebra history tools
+            case response of
+              Left _ -> post (WorkerCheckpoint history)
+              Right _ -> pure ()
+            pure response
         , interpEvaluate = \condition history -> do
-            writeIORef lastChecked (Just history)
             post (WorkerCheckpoint history)
             stopped <- atomically (readTVar detached)
-            let interrupted = GoalEvaluatorError detachedReason Nothing
+            let interrupted = GoalEvaluatorError "Goal no longer active" Nothing
             if stopped then pure interrupted else do
               result <- race stopEvaluation (interpEvaluate algebra condition history)
               pure (either (const interrupted) id result)
-        , interpPrompt = \history tools -> do
-            checked <- readIORef lastChecked
-            writeIORef lastChecked Nothing
-            stopped <- atomically (readTVar detached)
-            case checked of
-              Just previous | stopped -> do
-                writeIORef skipped (Just previous)
-                pure (Left detachedReason)
-              _ -> interpPrompt algebra history tools
         }
   runGoalFrom sessionAlgebra config goal prompt priorHistory $ \history event -> do
-    goalEvents <- reverse <$> readIORef terminalEvents
-    previous <- readIORef skipped
-    let lastAnswer messages = listToMaybe [answer | AssistantMsg (Just answer) _ <- reverse messages]
-    case previous of
-      Just messages -> post (WorkerGoalFinished [] (Just messages) (EvDone (fromMaybe "" (lastAnswer messages))))
-      Nothing -> post (WorkerGoalFinished goalEvents history event)
+    pending <- flush
+    post (WorkerGoalFinished pending history event)
 
 -- | Construct the 'AgentConfig' for a goal-directed run in the TUI. The model
 -- comes from the run environment, so callers route it through 'runEnvForModel'
@@ -623,9 +616,10 @@ handleBrickEvent runtime = \case
   where
     dispatch event = do
       prev <- get
-      (next, actions) <- case activeTuiGoal prev of
-        Nothing -> pure (updateTui event prev)
-        Just goal -> do
+      (next, actions) <- case (event, activeTuiGoal prev) of
+        (EvWorker _ WorkerGoalResolved{}, _) -> pure (updateTui event prev)
+        (_, Nothing) -> pure (updateTui event prev)
+        (_, Just goal) -> do
           now <- liftIO getMonotonicTime
           pure (updateTui event prev { tsGoalState = Just (goalStateAt now goal) })
       applyTransition runtime prev next actions
