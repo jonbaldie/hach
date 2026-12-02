@@ -391,14 +391,16 @@ withTui ws extraEnv args action = do
       awaitText tui "tui-model"
       result <- action tui
       sendKeys tui "\DC1"  -- Ctrl+Q
-      exited <- timeout 10000000 (waitForProcess ph)
+      exited <- timeout 10000000 (awaitExit ph)
       unless (isJust exited) (expectationFailure "hach did not exit after Ctrl+Q")
       pure result
   where
     stop masterH (_, _, _, ph) = do
       terminateProcess ph
-      void (timeout 5000000 (waitForProcess ph))
       void (try (hClose masterH) :: IO (Either SomeException ()))
+      void (timeout 5000000 (awaitExit ph))
+    -- A blocking waitpid stops the PTY reader on the non-threaded test RTS.
+    awaitExit ph = getProcessExitCode ph >>= maybe (threadDelay 20000 >> awaitExit ph) pure
 
 sendKeys :: Tui -> BS.ByteString -> IO ()
 sendKeys tui keys = BS.hPut (tuiInput tui) keys >> hFlush (tuiInput tui)
