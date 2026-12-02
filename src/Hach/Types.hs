@@ -29,6 +29,12 @@ module Hach.Types
   , goalStatusName
   , GoalState(..)
   , initialGoalState
+  , goalStateAt
+  , goalStatusText
+  , goalSummaryText
+  , goalDurationText
+  , goalTokensText
+  , goalUnrecoverableReason
   , GoalErrorKind(..)
   , classifyCompletion
   , classifyError
@@ -38,6 +44,9 @@ module Hach.Types
   , goalClearAliases
   , maxGoalConditionLength
   , goalArgIsClear
+  , goalKickoff
+  , goalLength
+  , goalLengthError
 
     -- * Agent Configuration & Results
   , AgentConfig(..)
@@ -100,7 +109,7 @@ import Data.Aeson
 import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (FromJSONKeyFunction(..), Parser, parseMaybe, toJSONKeyText)
 import qualified Data.ByteString.Lazy as LBS
-import Data.Char (isSpace)
+import Data.Char (isAlphaNum, isDigit, isSpace)
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -445,13 +454,14 @@ instance FromJSON GoalVerdict where
       "impossible"   -> pure GoalImpossible
       other          -> fail ("Unknown goal verdict: " <> show other)
 
--- | Full evaluation result: verdict, a short reason, and the evaluator
--- request's reported token usage (which carries its cost).
-data GoalEvaluation = GoalEvaluation
-  { geVerdict :: !GoalVerdict
-  , geReason  :: !Text
-  , geUsage   :: !(Maybe TokenUsage)
-  } deriving (Show, Eq, Generic)
+data GoalEvaluation
+  = GoalEvaluation
+    { geVerdict :: !GoalVerdict
+    , geReason  :: !Text
+    , geUsage   :: !(Maybe TokenUsage)
+    }
+  | GoalEvaluatorError !Text !(Maybe TokenUsage)
+  deriving (Show, Eq, Generic)
 
 instance FromJSON GoalEvaluation where
   parseJSON = withObject "GoalEvaluation" $ \o ->
@@ -500,6 +510,9 @@ data GoalState = GoalState
   , gsLastReason      :: !(Maybe Text)
   , gsLastVerdict     :: !(Maybe GoalVerdict)
   , gsNoProgressCount :: !Int
+  , gsStartedAt       :: !(Maybe Double)
+  , gsElapsedSeconds  :: !Double
+  , gsTokens          :: !Int
   } deriving (Show, Eq)
 
 -- | Construct an active goal state from a condition.
@@ -511,7 +524,62 @@ initialGoalState cond = GoalState
   , gsLastReason      = Nothing
   , gsLastVerdict     = Nothing
   , gsNoProgressCount = 0
+  , gsStartedAt       = Nothing
+  , gsElapsedSeconds  = 0
+  , gsTokens          = 0
   }
+
+-- | Refresh an active goal with the current monotonic time in seconds.
+goalStateAt :: Double -> GoalState -> GoalState
+goalStateAt now gs
+  | gsStatus gs /= GoalActive = gs
+  | otherwise = case gsStartedAt gs of
+      Nothing    -> gs { gsStartedAt = Just now }
+      Just start -> gs { gsElapsedSeconds = max (gsElapsedSeconds gs) (now - start) }
+
+goalDurationText :: Double -> Text
+goalDurationText elapsed
+  | seconds < 60 = showText seconds <> "s"
+  | minutes < 60 = showText minutes <> "m " <> showText (seconds `mod` 60) <> "s"
+  | otherwise = showText (minutes `div` 60) <> "h " <> showText (minutes `mod` 60) <> "m"
+  where
+    seconds = max 0 (floor (elapsed + 0.5) :: Integer)
+    minutes = seconds `div` 60
+
+goalTokensText :: Int -> Text
+goalTokensText tokens
+  | tokens >= 1000000 = scaled 1000000 <> "M"
+  | tokens >= 1000 = scaled 1000 <> "k"
+  | otherwise = showText tokens
+  where
+    scaled scale =
+      let tenths = floor (toRational (fromIntegral tokens / scale :: Double) * 10 + 0.5) :: Integer
+      in showText (tenths `div` 10) <> "." <> showText (tenths `mod` 10)
+
+goalTurnText :: GoalState -> Text
+goalTurnText gs = showText turns <> if turns == 1 then " turn" else " turns"
+  where turns = gsTurnCount gs
+
+goalSummaryText :: GoalState -> Text
+goalSummaryText gs = T.intercalate " · "
+  [goalDurationText (gsElapsedSeconds gs), goalTurnText gs, goalTokensText (gsTokens gs) <> " tokens"]
+
+goalStatusText :: Maybe GoalState -> Text
+goalStatusText = \case
+  Just gs | gsStatus gs == GoalActive -> T.intercalate "\n" $
+    [ "Goal active: " <> gsCondition gs <> " (" <> turns gs <> ")"
+    , "Running for " <> goalDurationText (gsElapsedSeconds gs) <> " · " <> goalTokensText (gsTokens gs) <> " tokens"
+    ] <> ["Last check: " <> reason | Just reason <- [gsLastReason gs], not (T.null reason)]
+      <> ["/goal clear to stop early"]
+  Just gs | gsStatus gs == GoalAchieved ->
+    "Goal achieved: " <> gsCondition gs <> " (" <> goalSummaryText gs <> ")\n/goal <condition> to set another"
+  _ -> "No goal set. Usage: /goal <condition>"
+  where
+    turns gs | gsTurnCount gs == 0 = "not yet evaluated"
+             | otherwise = goalTurnText gs
+
+showText :: Show a => a -> Text
+showText = T.pack . show
 
 -- | Classification of a completed turn's content for goal error handling.
 data GoalErrorKind = GoalErrUnrecoverable | GoalErrTransient | GoalNoError
@@ -532,32 +600,51 @@ classifyCompletion content
   where
     errPrefix = "[API Error]: "
 
--- | Classify an error message that arrived via 'AgentFailed' (i.e. from the
--- IO interpreter).  Unlike 'classifyCompletion', the text is always an error,
--- so we search the whole (lowercased) message for unrecoverable keywords
--- without requiring any prefix — the real interpreter emits errors such as
--- @"OpenRouter API error: 401 Unauthorized"@ which carry no @"[API Error]: "@
--- prefix.  Returns 'GoalErrUnrecoverable' for auth, credit, context-overflow,
--- and model-unavailable errors; 'GoalErrTransient' otherwise.
 classifyError :: Text -> GoalErrorKind
-classifyError err =
-  let lower = T.toLower err
-      hasAny = any (`T.isInfixOf` lower)
-  in if hasAny unrecoverableKeywords
-       then GoalErrUnrecoverable
-       else GoalErrTransient
+classifyError = maybe GoalErrTransient (const GoalErrUnrecoverable) . goalUnrecoverableReason
 
--- | Keywords that mark an API error as unrecoverable (the goal should be
--- failed rather than left active for retry).
+-- | Pass a prompt failure, not assistant or tool output.
+goalUnrecoverableReason :: Text -> Maybe Text
+goalUnrecoverableReason err
+  | any transientStatus explicitStatuses || matches [] rateLimitPhrases = Nothing
+  | matches ["401", "403"] authPhrases = Just "authentication"
+  | matches ["402"] creditPhrases || any ("credit" `T.isPrefixOf`) wordsInError = Just "credits"
+  | matches [] contextPhrases = Just "context overflow"
+  | matches ["404"] modelPhrases || modelUnavailable = Just "model unavailable"
+  | otherwise = Nothing
+  where
+    lower = T.toLower (T.stripStart err)
+    explicitStatuses =
+      [ code
+      | prefix <- ["openrouter api error (http ", "openai-compatible api error (http ", "http "
+                  , "openrouter api error:", "openai-compatible api error:"]
+      , Just rest <- [T.stripPrefix prefix lower]
+      , let (code, suffix) = T.span isDigit (T.stripStart rest)
+      , T.length code == 3
+      , maybe True (\(c, _) -> isSpace c || c == ':' || c == ')') (T.uncons suffix)
+      ]
+    transientStatus code = code `elem` ["408", "425", "429"]
+      || (T.length code == 3 && "5" `T.isPrefixOf` code)
+    wordsInError = T.split (\c -> not (isAlphaNum c || c == '_')) lower
+    matches codes phrases = any (`elem` explicitStatuses) codes || any (`T.isInfixOf` lower) phrases
+    afterModel = snd (T.breakOn "model" lower)
+    modelUnavailable = any (`T.isInfixOf` afterModel)
+      ["not found", "unavailable", "does not exist", "not available", "unsupported"]
+
 unrecoverableKeywords :: [Text]
-unrecoverableKeywords = concat
-  [ ["401", "unauthorized", "authentication", "api key"]
-  , ["402", "payment", "credit", "balance", "quota exceeded", "quota exhausted", "billing"]
-  , ["context length", "context window", "context overflow"
-    , "maximum context length", "prompt is too long", "token limit"
-    ]
-  , ["404", "model not found", "model unavailable", "model does not exist", "unknown model"]
-  ]
+unrecoverableKeywords = ["401", "403", "402", "404", "credit"]
+  <> authPhrases <> creditPhrases <> contextPhrases <> modelPhrases
+
+rateLimitPhrases, authPhrases, creditPhrases, contextPhrases, modelPhrases :: [Text]
+rateLimitPhrases = ["rate limit", "rate_limit", "per-minute", "per minute", "per-second", "per second"]
+authPhrases = ["unauthorized", "unauthorised", "authentication", "invalid api key", "invalid api-key", "invalid key", "x-api-key"]
+creditPhrases =
+  ["payment required", "billing", "insufficient funds", "insufficient balance", "insufficient quota"
+  , "insufficient_funds", "insufficient_balance", "insufficient_quota"]
+contextPhrases =
+  ["context length", "context window", "context overflow", "prompt is too long", "input is too long"
+  , "maximum input length", "maximum input tokens", "maximum context tokens"]
+modelPhrases = ["unknown model", "no such model", "not_found_error"]
 
 -- | Maximum length of a goal condition text.
 maxGoalConditionLength :: Int
@@ -578,6 +665,22 @@ goalArgIsClear argText =
       argWord = T.toLower (T.takeWhile (not . isSpace) clean)
       rest    = T.strip (T.dropWhile (not . isSpace) clean)
   in argWord `elem` goalClearAliases && T.null rest
+
+goalKickoff :: Text -> Text
+goalKickoff condition =
+  "A session-scoped Stop hook is now active with condition: \"" <> condition
+  <> "\". Briefly acknowledge the goal, then immediately start (or continue) working toward it: "
+  <> "treat the condition itself as your directive and do not pause to ask the user what to do. "
+  <> "The hook will block stopping until the condition holds. It auto-clears once the condition is met, "
+  <> "so do not tell the user to run `/goal clear` after success; that is only for clearing a goal early."
+
+-- | Pi checks the condition length in UTF-16 code units.
+goalLength :: Text -> Int
+goalLength = T.foldl' (\n c -> n + if c > '\xFFFF' then 2 else 1) 0
+
+goalLengthError :: Text -> Text
+goalLengthError condition = "Goal condition is limited to " <> showText maxGoalConditionLength
+  <> " characters (got " <> showText (goalLength condition) <> ")"
 
 -- | Configuration parameters for the agent.
 data AgentConfig = AgentConfig
@@ -616,6 +719,8 @@ data AgentEvent
   | EvGoalFailed !Text !Text
   | EvGoalCleared !Text
   | EvGoalBlocked !Text
+  | EvGoalUpdated !GoalState
+  | EvGoalMessage !Text
   | EvPermissionDenied !Text !Text
   | EvPermissionAsk !Int !Text !Text !Text
   | EvPermissionModeChanged !PermissionMode

@@ -7,12 +7,15 @@ module Hach.TUI.State
   , handleAgentEvent
   , applyProjectInitializationResult
   , applySlashCommandResult
+  , activateGoal
+  , appendNotice
   , toggleToolExpanded
   , shouldAutoScroll
   , isTranscriptAppendingEvent
   ) where
 
 import Hach.Inference (CostPolicy(..))
+import Hach.GoalCommand (GoalCommand(..), parseGoalCommand)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (inputSlashCompletion, parseSkillInvocations, skillName)
 import Hach.TUI.Conversation (compactTranscriptHistory)
@@ -21,22 +24,24 @@ import Hach.TUI.UI (formatTokens)
 import Hach.Types
   ( AgentEvent(..)
   , GoalState(..)
+  , Message
   , GoalStatus(..)
-  , GoalVerdict(..)
   , SessionTokenUsage(..)
   , TokenUsage(..)
   , ToolCall(..)
   , addUsageToSession
   , contextSaturationPercent
-  , goalArgIsClear
+  , goalKickoff
+  , goalStateAt
+  , goalStatusText
+  , goalSummaryText
   , initialGoalState
   , initialSessionTokenUsage
-  , maxGoalConditionLength
   , permissionModeName
   , PermissionMode(..)
   )
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import Text.Printf (printf)
 
@@ -110,6 +115,40 @@ updateTui event state = case event of
     | tsCancelRequested state -> (state, [])
     | otherwise -> (state { tsConversation = messages }, [])
 
+  EvWorker runId workerEvent ->
+    let current = tsRunState state == RunActive runId
+    in case workerEvent of
+      WorkerAgent agentEv ->
+        let billed = recordBilledUsage agentEv state
+        in (if current then applyWorkerEvent agentEv billed else billed, [])
+      WorkerCheckpoint messages
+        | current -> (state { tsConversation = messages }, [])
+      WorkerFinished messages terminal
+        | current -> finishRun runId [] messages terminal state
+      WorkerGoalFinished goalEvents messages terminal
+        | current -> finishRun runId goalEvents messages terminal state
+      _ -> (state, [])
+
+  EvGoalTick -> (state, [])
+
+applyWorkerEvent :: AgentEvent -> TuiState -> TuiState
+applyWorkerEvent event state = case event of
+  EvGoalUpdated{} | not (tsRunUsesGoal state) -> state
+  EvGoalMessage{} | not (tsRunUsesGoal state) -> state
+  _ -> handleAgentEvent event state
+
+finishRun :: Int -> [AgentEvent] -> Maybe [Message] -> AgentEvent -> TuiState -> (TuiState, [TuiAction])
+finishRun runId goalEvents messages terminal state =
+  let reported = foldl (flip applyWorkerEvent) state goalEvents
+      finished = (handleAgentEvent terminal reported)
+        { tsRunState = RunIdle runId
+        , tsRunUsesGoal = False
+        , tsConversation = fromMaybe (tsConversation state) messages
+        }
+  in case activeTuiGoal finished of
+    Just goal | tsQueuedGoal finished -> startGoalRun (gsCondition goal) finished
+    _ -> (finished { tsQueuedGoal = False }, [])
+
 -- | Add a billed request's usage to the session the moment the TUI observes
 -- it. This is the only adder of session usage and spend. It runs before the
 -- cancel guard because a request is billed even when its run is interrupted
@@ -169,6 +208,54 @@ formatCostReport state@TuiState{..} =
           "\nAPI Cost: not reported by the endpoint (no estimate is made)"
   in contextLine <> "\n" <> sessionLine <> costLine
 
+appendNotice :: T.Text -> TuiState -> TuiState
+appendNotice notice state = state { tsTranscript = appendTranscript [TiNotice notice] (tsTranscript state) }
+
+rememberPrompt :: T.Text -> TuiState -> TuiState
+rememberPrompt prompt state = state
+  { tsInputBuffer = ""
+  , tsPromptHistory = tsPromptHistory state ++ [prompt]
+  , tsPromptHistoryIndex = Nothing
+  , tsPromptDraft = ""
+  }
+
+startRun :: [TranscriptItem] -> T.Text -> TuiState -> (TuiState, [TuiAction])
+startRun items prompt state =
+  ( state { tsRunState = RunActive (generation + 1)
+          , tsRunUsesGoal = isJust (activeTuiGoal state)
+          , tsQueuedGoal = False
+          , tsTranscript = appendTranscript items (transcriptCancelUnresolved (tsTranscript state))
+          , tsTranscriptManualScroll = False
+          , tsStatus = StatusThinking
+          , tsFocus = FocusTranscript
+          , tsCancelRequested = False
+          , tsPendingAsk = Nothing
+          }
+  , [ActionRunAgent prompt]
+  )
+  where
+    generation = case tsRunState state of
+      RunIdle n -> n
+      RunActive n -> n
+
+stopRun :: RunState -> RunState
+stopRun (RunActive n) = RunIdle n
+stopRun idle = idle
+
+activateGoal :: Double -> T.Text -> TuiState -> (TuiState, [TuiAction])
+activateGoal now condition state =
+  let activated = appendNotice ("Goal set: " <> condition)
+        state { tsGoalState = Just (goalStateAt now (initialGoalState condition)) }
+  in case tsRunState state of
+    RunIdle _ -> startGoalRun condition activated
+    RunActive _ -> (activated { tsRunUsesGoal = False, tsQueuedGoal = True }, [ActionDetachGoal])
+
+startGoalRun :: T.Text -> TuiState -> (TuiState, [TuiAction])
+startGoalRun condition state =
+  let kickoff = goalKickoff condition
+      (started, _) = startRun [TiUser kickoff] kickoff state
+  in (started, [ActionKickoffGoal kickoff])
+
 -- | Handle submitting a user task prompt.
 handleSubmitPrompt :: T.Text -> TuiState -> (TuiState, [TuiAction])
 handleSubmitPrompt rawPrompt state
@@ -188,6 +275,9 @@ handleSubmitPrompt rawPrompt state
                  , tsPromptHistoryIndex = Nothing
                  , tsPromptDraft        = ""
                  , tsGoalState          = Nothing
+                 , tsRunState           = stopRun (tsRunState state)
+                 , tsRunUsesGoal        = False
+                 , tsQueuedGoal         = False
                  , tsStatus             = newStatus
                  , tsCancelRequested    = if busy then True else False
                  , tsContextTokens      = 0
@@ -368,7 +458,8 @@ handleSubmitPrompt rawPrompt state
   | trimmed == "/status" =
       let newPromptHistory = tsPromptHistory state ++ [trimmed]
           notice = "Status: " <> (if isBusy (tsStatus state) then "busy" else "idle") <> " | Model: " <> tsModelName state <> " | Turn: " <> T.pack (show (tsCurrentTurn state)) <> "/" <> T.pack (show (tsMaxTurns state))
-          newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
+          goalLine = maybe "" (\goal -> "\nGoal active (" <> goalSummaryText goal <> "): " <> gsCondition goal) (activeTuiGoal state)
+          newTranscript = appendTranscript [DiNotice (notice <> goalLine)] (tsTranscript state)
       in ( state { tsTranscript         = newTranscript
                  , tsInputBuffer        = ""
                  , tsPromptHistory      = newPromptHistory
@@ -478,102 +569,40 @@ handleSubmitPrompt rawPrompt state
                  }
          , []
          )
-  | trimmed == "/goal" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          (goalNotice, _) = goalStatusText (tsGoalState state)
-          newTranscript = appendTranscript [DiNotice goalNotice] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
-  | T.isPrefixOf "/goal " trimmed =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          argText = T.drop (T.length ("/goal " :: T.Text)) trimmed
-      in if goalArgIsClear argText
-           then
-             let (clearNotice, newGoalState) = case tsGoalState state of
-                   Just gs | gsStatus gs `notElem` [GoalCleared, GoalFailed, GoalAchieved] ->
-                     ( "Goal cleared: " <> gsCondition gs
-                     , Just gs { gsStatus = GoalCleared } )
-                   _ ->
-                     ( "No goal set", Nothing )
-                 newTranscript = appendTranscript [DiNotice clearNotice] (tsTranscript state)
-             in ( state { tsTranscript         = newTranscript
-                        , tsInputBuffer        = ""
-                        , tsPromptHistory      = newPromptHistory
-                        , tsPromptHistoryIndex = Nothing
-                        , tsPromptDraft        = ""
-                        , tsGoalState          = newGoalState
-                        }
-                , [] )
-           else if T.null (T.strip argText)
-             then
-               let newTranscript = appendTranscript
-                     [DiNotice "Usage: /goal <condition> or /goal clear"]
-                     (tsTranscript state)
-               in ( state { tsTranscript         = newTranscript
-                          , tsInputBuffer        = ""
-                          , tsPromptHistory      = newPromptHistory
-                          , tsPromptHistoryIndex = Nothing
-                          , tsPromptDraft        = ""
-                          }
-                  , [] )
-           else if T.length argText > maxGoalConditionLength
-             then
-               let newTranscript = appendTranscript
-                     [DiNotice ("Goal condition too long (max " <>
-                       T.pack (show maxGoalConditionLength) <> " characters).")]
-                     (tsTranscript state)
-               in ( state { tsTranscript         = newTranscript
-                          , tsInputBuffer        = ""
-                          , tsPromptHistory      = newPromptHistory
-                          , tsPromptHistoryIndex = Nothing
-                          , tsPromptDraft        = ""
-                          }
-                  , [] )
-           else
-             let condition = T.strip argText
-                 gs = initialGoalState condition
-                 newTranscript = appendTranscript
-                   [ DiUser trimmed
-                   , DiNotice ("Goal set: " <> condition)
-                   ]
-                   (tsTranscript state)
-             in ( state { tsTranscript         = newTranscript
-                        , tsInputBuffer        = ""
-                        , tsStatus             = StatusThinking
-                        , tsFocus              = FocusTranscript
-                        , tsPromptHistory      = newPromptHistory
-                        , tsPromptHistoryIndex = Nothing
-                        , tsPromptDraft        = ""
-                        , tsGoalState          = Just gs
-                        , tsTranscriptManualScroll = False
-                        , tsCancelRequested    = False
-                        }
-                , [ActionRunGoal condition] )
+  | Just command <- parseGoalCommand trimmed =
+      let submitted = rememberPrompt trimmed state
+          tell notice = (appendNotice notice submitted, [])
+      in case command of
+        GoalStatusQuery -> tell (goalStatusText (tsGoalState state))
+        ClearGoal -> clearGoal submitted
+        InvalidGoal notice -> tell notice
+        SetGoal condition -> (submitted, [ActionSetGoal condition])
   | otherwise =
       let (_, invokedSkills) = parseSkillInvocations (tsSkills state) trimmed
           skillNotices = [ DiNotice ("Activated skill: " <> skillName s) | s <- invokedSkills ]
-          newTranscript = appendTranscript (DiUser trimmed : skillNotices) (tsTranscript state)
-          newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newState = state
-            { tsTranscript         = newTranscript
-            , tsInputBuffer        = ""
-            , tsStatus             = StatusThinking
-            , tsFocus              = FocusTranscript
-            , tsPromptHistory      = newPromptHistory
-            , tsPromptHistoryIndex = Nothing
-            , tsPromptDraft        = ""
-            , tsCancelRequested    = False
-            , tsTranscriptManualScroll = False
-            }
-      in (newState, [ActionRunAgent trimmed])
+      in startRun (DiUser trimmed : skillNotices) trimmed (rememberPrompt trimmed state)
   where
     trimmed = T.strip rawPrompt
+
+clearGoal :: TuiState -> (TuiState, [TuiAction])
+clearGoal state = case activeTuiGoal state of
+  Nothing -> (appendNotice "No goal set" state, [])
+  Just goal ->
+    let cleared = appendNotice ("Goal cleared: " <> gsCondition goal) state
+          { tsGoalState = Nothing, tsRunUsesGoal = False, tsQueuedGoal = False }
+    in (cleared, [ActionDetachGoal | tsRunUsesGoal state])
+
+interruptRun :: TuiStatus -> TuiState -> TuiState
+interruptRun status state = state
+  { tsRunState = stopRun (tsRunState state)
+  , tsRunUsesGoal = False
+  , tsQueuedGoal = False
+  , tsCancelRequested = True
+  , tsStatus = status
+  , tsFocus = FocusInput
+  , tsTranscript = transcriptCancelUnresolved (tsTranscript state)
+  , tsPendingAsk = Nothing
+  }
 
 -- | Process user keypress events.
 handleUserKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
@@ -585,27 +614,13 @@ handleUserKey key state@TuiState{..} =
 
     KeyCtrl 'c'
       | isBusy tsStatus ->
-          ( state { tsCancelRequested = True
-                  , tsStatus = StatusError "Turn cancelled by user."
-                  , tsFocus = FocusInput
-                  , tsTranscript = transcriptCancelUnresolved tsTranscript
-                  , tsPendingAsk = Nothing
-                  }
-          , [ActionCancelAgent]
-          )
+          (interruptRun (StatusError "Turn cancelled by user.") state, [ActionCancelAgent])
       | otherwise ->
           (state { tsShouldQuit = True }, [ActionQuit])
 
     KeyEsc
       | isBusy tsStatus ->
-          ( state { tsCancelRequested = True
-                  , tsStatus = StatusError "Turn cancelled by user."
-                  , tsFocus = FocusInput
-                  , tsTranscript = transcriptCancelUnresolved tsTranscript
-                  , tsPendingAsk = Nothing
-                  }
-          , [ActionCancelAgent]
-          )
+          (interruptRun (StatusError "Turn cancelled by user.") state, [ActionCancelAgent])
       | tsShowHelp ->
           (state { tsShowHelp = False }, [])
       | otherwise ->
@@ -708,10 +723,7 @@ isTranscriptAppendingEvent = \case
   EvHookTriggered{}        -> True
   EvSessionSaved{}         -> True
   EvNotificationSent{}     -> True
-  EvGoalEvaluated{}        -> True
-  EvGoalAchieved{}         -> True
-  EvGoalFailed{}           -> True
-  EvGoalBlocked{}          -> True
+  EvGoalMessage{}          -> True
   _                        -> False
 
 -- | Key handling inside the input text area.
@@ -852,7 +864,10 @@ handleAgentEvent event state@TuiState{..}
                     | tc <- calls
                     ]
         newTranscript = appendTranscript (textItems ++ cardItems) tsTranscript
-        newStatus = if null calls then StatusFinished else tsStatus
+        newStatus = case tsRunState of
+          RunActive _ -> tsStatus
+          RunIdle _ | null calls -> StatusFinished
+          _ -> tsStatus
         (newContextTokens, newUsage, newUsageStatus) = case mUsage of
           Just u  -> (tuTotalTokens u, Just u, UsageVerified)
           Nothing -> (tsContextTokens, tsTokenUsage, UsageMissing)
@@ -880,9 +895,9 @@ handleAgentEvent event state@TuiState{..}
     in state { tsTranscript = newTranscript, tsStatus = StatusThinking }
 
   EvDone ans ->
-    let finalTranscript = case transcriptLast tsTranscript of
-          Just lastItem | lastItem == TiAssistant ans -> tsTranscript
-          _ -> appendTranscript [TiAssistant ans] tsTranscript
+    let finalTranscript
+          | transcriptLastAssistant tsTranscript == Just ans = tsTranscript
+          | otherwise = appendTranscript [TiAssistant ans] tsTranscript
     in state { tsTranscript = finalTranscript, tsStatus = StatusFinished, tsFocus = FocusInput, tsPendingAsk = Nothing }
 
   EvError err ->
@@ -896,56 +911,21 @@ handleAgentEvent event state@TuiState{..}
   EvTurnComplete _ ->
     state
 
-  EvGoalSet cond ->
-    state { tsGoalState = Just (initialGoalState cond) }
-
-  EvGoalEvaluated verdict reason ->
-    case tsGoalState of
-      Just gs -> state
-        { tsGoalState = Just gs
-          { gsLastVerdict = Just verdict
-          , gsLastReason  = Just reason
-          , gsTurnCount   = gsTurnCount gs + 1
-          }
-        , tsTranscript = appendTranscript [TiNotice ("Goal evaluated: " <> verdictText verdict <> " — " <> reason)] tsTranscript
-        }
-      Nothing -> state
-
-  -- Recorded by 'recordBilledUsage'.
-  EvGoalEvaluationUsage _ ->
-    state
-
-  EvGoalAchieved cond ->
-    case tsGoalState of
-      Just gs -> state
-        { tsGoalState = Just gs { gsStatus = GoalAchieved }
-        , tsTranscript = appendTranscript [TiNotice ("Goal achieved: " <> cond)] tsTranscript
-        , tsFocus = FocusInput
-        }
-      Nothing -> state
-
-  EvGoalFailed cond reason ->
-    case tsGoalState of
-      Just gs -> state
-        { tsGoalState = Just gs { gsStatus = GoalFailed }
-        , tsTranscript = appendTranscript [TiNotice ("Goal failed: " <> cond <> " — " <> reason)] tsTranscript
-        , tsFocus = FocusInput
-        }
-      Nothing -> state
-
-  EvGoalCleared _ ->
-    state { tsGoalState = Nothing }
-
-  EvGoalBlocked cond ->
-    case tsGoalState of
-      Just _ -> state
-        { tsTranscript = appendTranscript
-          [ TiNotice ("No progress detected. Goal still active: " <> cond)
-          , TiNotice "Run /goal again to continue after your next prompt."
-          ] tsTranscript
-        , tsFocus = FocusInput
-        }
-      Nothing -> state
+  EvGoalUpdated goal | Just current <- activeTuiGoal state ->
+    state { tsGoalState = case gsStatus goal of
+      GoalCleared -> Nothing
+      GoalActive -> Just goal { gsElapsedSeconds = max (gsElapsedSeconds current) (gsElapsedSeconds goal) }
+      _ -> Just goal
+      }
+  EvGoalUpdated{} -> state
+  EvGoalMessage message -> appendNotice message state
+  EvGoalSet{} -> state
+  EvGoalEvaluated{} -> state
+  EvGoalEvaluationUsage{} -> state
+  EvGoalAchieved{} -> state
+  EvGoalFailed{} -> state
+  EvGoalCleared{} -> state
+  EvGoalBlocked{} -> state
 
   EvPartialResponse _ -> state
   EvToolCallDelta _ -> state
@@ -967,40 +947,6 @@ handleAgentEvent event state@TuiState{..}
     state { tsTranscript = appendTranscript [DiNotice ("Session saved to " <> path)] tsTranscript }
   EvNotificationSent msg ->
     state { tsTranscript = appendTranscript [DiNotice ("Notification: " <> msg)] tsTranscript }
-
--- | Render a goal verdict as display text.
-verdictText :: GoalVerdict -> T.Text
-verdictText = \case
-  GoalMet         -> "met"
-  GoalNotYetMet   -> "not yet met"
-  GoalImpossible  -> "impossible"
-
--- | Produce a status notice and updated goal state for the `/goal` command.
-goalStatusText :: Maybe GoalState -> (T.Text, Maybe GoalState)
-goalStatusText Nothing = ("No goal set", Nothing)
-goalStatusText (Just gs) =
-  case gsStatus gs of
-    GoalActive ->
-      let reasonText = case gsLastReason gs of
-            Just r  -> "  Reason: " <> r
-            Nothing -> ""
-      in ( "Goal active: " <> gsCondition gs
-         <> "  Turns: " <> T.pack (show (gsTurnCount gs))
-         <> reasonText
-         , Just gs )
-    GoalAchieved ->
-      ( "Goal achieved: " <> gsCondition gs
-      <> "  Turns: " <> T.pack (show (gsTurnCount gs))
-      , Just gs )
-    GoalFailed ->
-      let reasonText = case gsLastReason gs of
-            Just r  -> "  Reason: " <> r
-            Nothing -> ""
-      in ( "Goal failed: " <> gsCondition gs <> reasonText
-         , Just gs )
-    GoalCleared ->
-      ( "Goal cleared: " <> gsCondition gs
-      , Just gs )
 
 -- | Determine whether the transcript viewport should automatically scroll to the bottom.
 -- Manual scrolling takes precedence over following incoming output.

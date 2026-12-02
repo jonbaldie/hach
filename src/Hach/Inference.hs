@@ -36,6 +36,7 @@ module Hach.Inference
     -- * Transport
   , newInferenceManager
   , sendInference
+  , sendInferenceWithMaxTokens
   , diagnosticExcerpt
   , maxDiagnosticLength
   ) where
@@ -44,13 +45,15 @@ import Hach.Types
 import Hach.Version (userAgent)
 import Control.Applicative ((<|>))
 import Control.Exception
-  ( SomeAsyncException, SomeException, displayException, fromException
+  ( IOException, SomeAsyncException, SomeException, displayException, fromException
   , throwIO, toException, try
   )
 import Data.Aeson
   ( FromJSON(..), ToJSON(..), Value, object, withObject, (.:), (.:?), (.=)
   )
 import qualified Data.Aeson as Aeson
+import Data.Bifunctor (first)
+import qualified Data.ByteString as BS
 import Control.Monad (forM, forM_, void)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -304,12 +307,12 @@ loadOpenRouterModelsCache path = do
   if not exists
     then pure Nothing
     else do
-      bsRes <- try (LBS.readFile path) :: IO (Either SomeException LBS.ByteString)
+      bsRes <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
       case bsRes of
         Left _ -> pure Nothing
-        Right bs -> case Aeson.decode bs of
+        Right bs -> case Aeson.decodeStrict bs of
           Just limits -> pure (Just limits)
-          Nothing -> case parseOpenRouterModels bs of
+          Nothing -> case parseOpenRouterModels (LBS.fromStrict bs) of
             Right limits -> pure (Just limits)
             Left _       -> pure Nothing
 
@@ -371,8 +374,11 @@ instance ToJSON ChatRequest where
 -- | Encode a request in the interface's dialect. The dialects differ only in
 -- how a configured effort is spelled; an unset effort sends neither form.
 encodeChatRequest :: InferenceInterface -> ChatRequest -> Value
-encodeChatRequest iface ChatRequest{..} =
-  object (base ++ toolsPart ++ effortPart)
+encodeChatRequest iface = encodeChatRequestWithMaxTokens iface Nothing
+
+encodeChatRequestWithMaxTokens :: InferenceInterface -> Maybe Int -> ChatRequest -> Value
+encodeChatRequestWithMaxTokens iface maxTokens ChatRequest{..} =
+  object (base ++ toolsPart ++ effortPart ++ [maxTokensField .= n | Just n <- [maxTokens]])
   where
     base = [ "model" .= reqModel, "messages" .= reqMessages ]
     toolsPart
@@ -385,6 +391,9 @@ encodeChatRequest iface ChatRequest{..} =
       (_, Nothing) -> []
       (InterfaceOpenRouter, Just effort) -> [ "reasoning" .= object ["effort" .= effort] ]
       (InterfaceOpenAICompatible, Just effort) -> [ "reasoning_effort" .= effort ]
+    maxTokensField = case iface of
+      InterfaceOpenRouter -> "max_tokens"
+      InterfaceOpenAICompatible -> "max_completion_tokens"
 
 --------------------------------------------------------------------------------
 -- Responses
@@ -402,19 +411,19 @@ instance FromJSON ChoiceWire where
 data CompletionEnvelope = CompletionEnvelope ![ChoiceWire] !(Maybe TokenUsage)
 
 instance FromJSON CompletionEnvelope where
-  parseJSON = withObject "CompletionEnvelope" $ \o -> do
-    choices <- o .: "choices"
-    mUsage <- o .:? "usage"
-    mCost <- o .:? "cost"
-    mTotalCost <- o .:? "total_cost"
-    let mRootCost = mCost <|> mTotalCost
-        finalUsage = case (mUsage, mRootCost) of
-          (Just u, Just rc)
-            | Nothing <- tuCost u -> Just u { tuCost = Just rc }
-          (Just u, _) -> Just u
-          (Nothing, Just rc) -> Just (TokenUsage 0 0 0 0 (Just rc))
-          (Nothing, Nothing) -> Nothing
-    pure (CompletionEnvelope choices finalUsage)
+  parseJSON = withObject "CompletionEnvelope" $ \o ->
+    CompletionEnvelope <$> o .: "choices" <*> parseResponseUsage o
+
+parseResponseUsage :: Aeson.Object -> AesonTypes.Parser (Maybe TokenUsage)
+parseResponseUsage o = do
+  mUsage <- o .:? "usage"
+  mCost <- o .:? "cost"
+  mTotalCost <- o .:? "total_cost"
+  pure $ case (mUsage, mCost <|> mTotalCost) of
+    (Just u, Just rc) | Nothing <- tuCost u -> Just u { tuCost = Just rc }
+    (Just u, _) -> Just u
+    (Nothing, Just rc) -> Just (TokenUsage 0 0 0 0 (Just rc))
+    (Nothing, Nothing) -> Nothing
 
 -- | Parse an OpenRouter response body.
 parseChatResponse :: LBS.ByteString -> Either Text AssistantResponse
@@ -515,12 +524,24 @@ newInferenceManager =
 -- controls, and has the connection's key redacted. Asynchronous exceptions
 -- (cancellation) propagate rather than becoming an API error.
 sendInference :: Manager -> InferenceConnection -> ChatRequest -> IO (Either Text AssistantResponse)
-sendInference mgr InferenceConnection{..} chatReq = do
+sendInference mgr conn req =
+  first fst <$> sendInferenceRequest Nothing mgr conn req
+
+-- | Bound the output and retain reported usage even if the reply is unusable.
+sendInferenceWithMaxTokens
+  :: Int -> Manager -> InferenceConnection -> ChatRequest
+  -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
+sendInferenceWithMaxTokens = sendInferenceRequest . Just
+
+sendInferenceRequest
+  :: Maybe Int -> Manager -> InferenceConnection -> ChatRequest
+  -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
+sendInferenceRequest maxTokens mgr InferenceConnection{..} chatReq = do
   initReq <- parseRequest (T.unpack icEndpoint)
   let req = initReq
         { method = "POST"
         , requestHeaders = authHeader ++ (hContentType, "application/json") : attributionHeaders
-        , requestBody = RequestBodyLBS (Aeson.encode (encodeChatRequest icInterface chatReq))
+        , requestBody = RequestBodyLBS (Aeson.encode (encodeChatRequestWithMaxTokens icInterface maxTokens chatReq))
         , redirectCount = 0
         , checkResponse = \_ _ -> pure ()
         }
@@ -528,8 +549,8 @@ sendInference mgr InferenceConnection{..} chatReq = do
   case res of
     Left ex
       | Just (_ :: SomeAsyncException) <- fromException ex -> throwIO ex
-      | otherwise -> pure (Left (safe (requestFailure ex)))
-    Right response -> pure (either (Left . safe) Right (classify response))
+      | otherwise -> pure (Left (safe (requestFailure ex), Nothing))
+    Right response -> pure (first (\err -> (safe err, responseUsage response)) (classify response))
   where
     authHeader = [ (hAuthorization, "Bearer " <> TE.encodeUtf8 k) | Just k <- [icApiKey] ]
     attributionHeaders = case icInterface of
@@ -541,6 +562,12 @@ sendInference mgr InferenceConnection{..} chatReq = do
 
     safe = sanitizeWith icApiKey
     label = interfaceLabel icInterface
+
+    responseUsage response
+      | code >= 200 && code < 300 =
+          Aeson.decode (responseBody response) >>= AesonTypes.parseMaybe parseResponseUsage >>= id
+      | otherwise = Nothing
+      where code = statusCode (responseStatus response)
 
     classify response
       | code >= 200 && code < 300 = parseCompletion icInterface body

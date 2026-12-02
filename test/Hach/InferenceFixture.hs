@@ -94,6 +94,7 @@ data FixtureReply
     -- ^ Hold the connection open, never answering, until the fixture closes.
   | ReplyKeepAlive !Int ![(BS.ByteString, BS.ByteString)] !LBS.ByteString
     -- ^ As 'Reply', but keep the connection open for the next request.
+  | After !(MVar ()) !FixtureReply
   | Hangup
     -- ^ Read the request, then close the connection without answering.
 
@@ -154,13 +155,13 @@ withInferenceFixture script action =
             next <- modifyMVar remaining $ \case
               (r : rs) -> pure (rs, Just r)
               [] -> pure ([], Nothing)
-            case next of
-              Just (Reply status headers body) -> sendResponse conn True status headers body
-              Just (ReplyKeepAlive status headers body) -> sendResponse conn False status headers body >> serve conn
-              Just Hangup -> pure ()
-              Just Stall -> forever (threadDelay 1000000)
-              Nothing -> sendResponse conn True 599 []
-                "{\"error\":{\"message\":\"fixture: unexpected request beyond the script\"}}"
+            let respond = \case
+                  Reply status headers body -> sendResponse conn True status headers body
+                  ReplyKeepAlive status headers body -> sendResponse conn False status headers body >> serve conn
+                  After signal response -> readMVar signal >> respond response
+                  Hangup -> pure ()
+                  Stall -> forever (threadDelay 1000000)
+            maybe (sendResponse conn True 599 [] "{\"error\":{\"message\":\"fixture: unexpected request beyond the script\"}}") respond next
         acceptLoop = forever $ do
           (conn, _) <- accept listener
           handler <- async (serve conn `finally` close conn)
@@ -347,6 +348,9 @@ sandboxEnvironment workspace extra = do
              [ "HOME", "CLAUDE_CONFIG_DIR", "GHCRTS", "HACH_PROVIDER"
              , "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"
              , "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"
+             , "HACH_GOAL_TRUST", "ANTHROPIC_DEFAULT_HAIKU_MODEL"
+             , "CLAUDE_CODE_GOAL_PROVIDER", "CLAUDE_CODE_GOAL_REASONING_EFFORT"
+             , "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP"
              ]
         || "OPENROUTER_" `isPrefixOf` name
         || "OPENAI_" `isPrefixOf` name

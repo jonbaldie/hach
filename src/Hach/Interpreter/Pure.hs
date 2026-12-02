@@ -194,6 +194,7 @@ pureAlgebra = AgentAlgebra
   , interpLog = \ev ->
       modifyEnv $ \env -> env { mockEvents = mockEvents env ++ [ev] }
 
+  , interpMonotonicTime = pure 0
   , interpEvaluate = \cond msgs -> do
       env <- getEnv
       let (mUsage, restUsages) = case mockGoalEvaluationUsages env of
@@ -202,15 +203,14 @@ pureAlgebra = AgentAlgebra
           (evalRes, restEvals) = case mockGoalEvaluations env of
             (evalFn : rest) -> (evalFn cond msgs, rest)
             []              -> (GoalEvaluation GoalNotYetMet "No evaluator steps left; defaulting to not yet met." Nothing, [])
-          usageEvents = case mUsage of
-            Just u  -> [EvGoalEvaluationUsage u]
-            Nothing -> []
       putEnv env
         { mockGoalEvaluationUsages = restUsages
         , mockGoalEvaluations      = restEvals
-        , mockEvents               = mockEvents env ++ usageEvents
         }
-      pure evalRes { geUsage = mUsage }
+      pure $ case (evalRes, mUsage) of
+        (_, Nothing) -> evalRes
+        (GoalEvaluatorError err _, _) -> GoalEvaluatorError err mUsage
+        (GoalEvaluation verdict reason _, _) -> GoalEvaluation verdict reason mUsage
 
   , interpCheckPermission = \tool args -> do
       env <- getEnv

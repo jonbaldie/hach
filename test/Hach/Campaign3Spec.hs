@@ -94,10 +94,7 @@ appendingProfile = \case
   EvHookTriggered{}    -> "hook"
   EvSessionSaved{}     -> "session"
   EvNotificationSent{} -> "notice"
-  EvGoalEvaluated{}    -> "goal-eval"
-  EvGoalAchieved{}     -> "goal-ok"
-  EvGoalFailed{}       -> "goal-fail"
-  EvGoalBlocked{}      -> "goal-block"
+  EvGoalMessage{}      -> "goal-notice"
   _                    -> "other"
 
 -- ---------------------------------------------------------------------------
@@ -354,8 +351,5 @@ genAppendingEvent = elements
   , EvHookTriggered "PreToolUse" "ok"
   , EvSessionSaved "s.jsonl"
   , EvNotificationSent "hi"
-  , EvGoalEvaluated GoalMet "ok"
-  , EvGoalAchieved "c"
-  , EvGoalFailed "c" "no"
-  , EvGoalBlocked "c"
+  , EvGoalMessage "Goal achieved"
   ]

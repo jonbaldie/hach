@@ -10,26 +10,39 @@ module Hach.Settings
   , mergeSettings
   , loadSettingsFromFile
   , loadLayeredSettings
+  , goalUnavailable
+  , goalUnavailableWithManagedFile
   ) where
 
 import Hach.Types
 import Control.Applicative ((<|>))
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException, try, tryJust)
+import Control.Monad (unless)
 import Data.Bifunctor (bimap)
 import Data.Aeson
   ( FromJSON(..), ToJSON(..), (.:?), (.!=), object, (.=), withObject
   )
 import qualified Data.Aeson as Aeson
-import Data.Aeson.Types (Parser, explicitParseFieldMaybe)
+import Data.Aeson.Types (Parser, explicitParseFieldMaybe, parseEither)
 import qualified Data.ByteString as BS
+import Data.Char (isSpace, isUpper)
+import Data.Foldable (asum)
+import Data.List (sortOn)
+import Data.Maybe (catMaybes, isJust)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import GHC.Generics (Generic)
-import System.Directory (doesFileExist, getHomeDirectory)
+import System.Directory (canonicalizePath, doesDirectoryExist, doesFileExist, getHomeDirectory, listDirectory)
 import System.Environment (lookupEnv)
-import System.FilePath ((</>))
+import System.FilePath ((</>), takeDirectory, takeExtension, takeFileName)
+import System.Info (os)
+import System.IO.Error (isDoesNotExistError, tryIOError)
+import System.Posix.Files (fileOwner, getFileStatus, getSymbolicLinkStatus, isRegularFile)
+import System.Posix.User (getEffectiveUserID)
 
 -- | Global, project, and local settings record.
 data Settings = Settings
@@ -184,23 +197,10 @@ loadSettingsFromFile path = do
 -- layer's permission rules quietly dropped is the one outcome we must avoid.
 loadLayeredSettings :: FilePath -> IO (Either SettingsError Settings)
 loadLayeredSettings workspace = do
-  mCustomConfig <- lookupEnv "CLAUDE_CONFIG_DIR"
-  homeDir <- getHomeDirectory
-  let userBase = case mCustomConfig of
-        Just p  -> p
-        Nothing -> homeDir
-
+  home <- getHomeDirectory
+  userBase <- userSettingsBase home
   layers <- traverse loadFirst
-    [ [ userBase  </> ".claude" </> "settings.json"
-      , userBase  </> ".agents" </> "settings.json"
-      ]
-    , [ workspace </> ".claude" </> "settings.json"
-      , workspace </> ".agents" </> "settings.json"
-      ]
-    , [ workspace </> ".claude" </> "settings.local.json"
-      , workspace </> ".agents" </> "settings.local.json"
-      ]
-    ]
+    (settingsCandidates userBase "settings.json" : projectSettingsCandidates workspace)
 
   pure (foldl mergeSettings defaultSettings <$> sequence layers)
   where
@@ -211,3 +211,210 @@ loadLayeredSettings workspace = do
         Left err       -> pure (Left err)
         Right (Just s) -> pure (Right s)
         Right Nothing  -> loadFirst ps
+
+userSettingsBase :: FilePath -> IO FilePath
+userSettingsBase home = maybe home id <$> lookupEnv "CLAUDE_CONFIG_DIR"
+
+settingsCandidates :: FilePath -> FilePath -> [FilePath]
+settingsCandidates base name = [base </> dir </> name | dir <- [".claude", ".agents"]]
+
+projectSettingsCandidates :: FilePath -> [[FilePath]]
+projectSettingsCandidates workspace =
+  map (settingsCandidates workspace) ["settings.json", "settings.local.json"]
+
+goalUnavailable :: FilePath -> IO (Maybe Text)
+goalUnavailable = goalUnavailableWithManagedFile managedSettingsPath
+
+-- | The same gate with an explicit managed policy file for trusted callers.
+-- The CLI uses only the platform path; there is no environment or project override.
+goalUnavailableWithManagedFile :: FilePath -> FilePath -> IO (Maybe Text)
+goalUnavailableWithManagedFile managedFile workspace = do
+  result <- tryIOError $ do
+    managed <- readManagedHookPolicy managedFile
+    if hooksRestricted managed
+      then pure (Just hooksGate)
+      else do
+        home <- getHomeDirectory
+        userDisabled <- userDisablesGoalHooks home
+        if userDisabled
+          then pure (Just hooksGate)
+          else do
+            canonical <- canonicalizePath workspace
+            isDirectory <- doesDirectoryExist canonical
+            unless isDirectory $
+              ioError (userError ("Workspace is not a directory: " <> show workspace))
+            canonicalHome <- canonicalizePath home
+            extraLocal <- checkoutLocalSettings canonical canonicalHome
+            trusted <- isGoalWorkspaceTrusted canonical canonicalHome extraLocal
+            if not trusted
+              then pure (Just trustGate)
+              else do
+                disabled <- orM (map layerDisablesHooks (projectSettingsCandidates canonical ++ map pure extraLocal))
+                pure (if disabled then Just hooksGate else Nothing)
+  pure $ either (Just . ("/goal could not verify settings or workspace trust: " <>) . T.pack . show) id result
+  where
+    hooksGate = "/goal can't run while hooks are restricted (disableAllHooks or allowManagedHooksOnly is set in settings or by policy)."
+    trustGate = "/goal is only available in trusted workspaces. Review this workspace and set HACH_GOAL_TRUST from a trusted shell (see docs/goal-trust.md)."
+
+userDisablesGoalHooks :: FilePath -> IO Bool
+userDisablesGoalHooks home = do
+  userBase <- userSettingsBase home
+  custom <- lookupEnv "CLAUDE_CONFIG_DIR"
+  let claudeCompat = [expandHome dir </> "settings.json" | dir <- maybe [] pure custom, not (all isSpace dir)]
+      expandHome ('~' : '/' : rest) = home </> rest
+      expandHome "~"               = home
+      expandHome dir               = dir
+  orM [layerDisablesHooks (settingsCandidates userBase "settings.json"), layerDisablesHooks claudeCompat]
+
+checkoutLocalSettings :: FilePath -> FilePath -> IO [FilePath]
+checkoutLocalSettings workspace home = do
+  checkout <- findPath (pathExists . (</> ".git")) (takeWhile (/= home) (ancestorDirectories workspace))
+  case checkout of
+    Nothing -> pure []
+    Just root -> do
+      mainCheckout <- linkedMainCheckout root
+      uid <- getEffectiveUserID
+      let roots = filter (`notElem` [home, workspace]) (ordNub (root : maybe [] pure mainCheckout))
+          owned path = maybe False ((== uid) . fileOwner) <$> ifPresent (getFileStatus path)
+          findOwnedLocal dir = do
+            selected <- findPath pathExists (settingsCandidates dir "settings.local.json")
+            case selected of
+              Nothing -> pure Nothing
+              Just file -> do
+                owners <- traverse owned [dir, dir </> ".git", takeDirectory file, file]
+                pure (if and owners then Just file else Nothing)
+      catMaybes <$> traverse findOwnedLocal roots
+
+findPath :: (FilePath -> IO Bool) -> [FilePath] -> IO (Maybe FilePath)
+findPath _ [] = pure Nothing
+findPath matches (path : rest) = do
+  found <- matches path
+  if found then pure (Just path) else findPath matches rest
+
+linkedMainCheckout :: FilePath -> IO (Maybe FilePath)
+linkedMainCheckout root = do
+  let dotGit = root </> ".git"
+  pointer <- readPointer dotGit
+  case pointer >>= T.stripPrefix "gitdir:" of
+    Just raw | not (T.null (T.strip raw)) -> do
+      admin <- canonicalizePath (root </> T.unpack (T.strip raw))
+      let worktrees = takeDirectory admin
+          mainGit = takeDirectory worktrees
+      if takeFileName worktrees == "worktrees" && takeFileName mainGit == ".git"
+        then do
+          backlink <- readPointer (admin </> "gitdir")
+          case backlink of
+            Just target | not (T.null (T.strip target)) -> do
+              back <- canonicalizePath (admin </> T.unpack (T.strip target))
+              own <- canonicalizePath dotGit
+              pure (if back == own then Just (takeDirectory mainGit) else Nothing)
+            _ -> pure Nothing
+        else pure Nothing
+    _ -> pure Nothing
+  where
+    readPointer path = do
+      status <- ifPresent (getSymbolicLinkStatus path)
+      case status of
+        Just s | isRegularFile s -> do
+          bytes <- BS.readFile path
+          pure (either (const Nothing) (Just . T.takeWhile (/= '\n')) (TE.decodeUtf8' bytes))
+        _ -> pure Nothing
+
+managedSettingsPath :: FilePath
+managedSettingsPath = case os of
+  "darwin" -> "/Library/Application Support/ClaudeCode/managed-settings.json"
+  _        -> "/etc/claude-code/managed-settings.json"
+
+data ManagedHookPolicy = ManagedHookPolicy (Maybe Bool) (Maybe Bool)
+
+hooksRestricted :: ManagedHookPolicy -> Bool
+hooksRestricted (ManagedHookPolicy disabled managedOnly) =
+  disabled == Just True || managedOnly == Just True
+
+readManagedHookPolicy :: FilePath -> IO ManagedHookPolicy
+readManagedHookPolicy base = do
+  let dropInDir = takeDirectory base </> "managed-settings.d"
+      isDropIn ('.' : _) = False
+      isDropIn name = takeExtension name == ".json"
+  entries <- maybe [] id <$> ifPresent (listDirectory dropInDir)
+  policies <- traverse (readPolicyFile parsePolicy)
+    (base : map (dropInDir </>) (sortOn dropInOrder (filter isDropIn entries)))
+  pure (foldl merge (ManagedHookPolicy Nothing Nothing) policies)
+  where
+    dropInOrder name = (T.toCaseFold (T.pack name), map isUpper name, name)
+    parsePolicy o = ManagedHookPolicy <$> o .:? "disableAllHooks" <*> o .:? "allowManagedHooksOnly"
+    merge earlier Nothing = earlier
+    merge (ManagedHookPolicy disabled managedOnly) (Just (ManagedHookPolicy laterDisabled laterManagedOnly)) =
+      ManagedHookPolicy (laterDisabled <|> disabled) (laterManagedOnly <|> managedOnly)
+
+layerDisablesHooks :: [FilePath] -> IO Bool
+layerDisablesHooks [] = pure False
+layerDisablesHooks (file : rest) = do
+  policy <- readPolicyFile (\o -> o .:? "disableAllHooks" .!= False) file
+  maybe (layerDisablesHooks rest) pure policy
+
+readPolicyFile :: (Aeson.Object -> Parser a) -> FilePath -> IO (Maybe a)
+readPolicyFile parser path = do
+  entry <- ifPresent (getSymbolicLinkStatus path)
+  traverse (const readEntry) entry
+  where
+    readEntry = do
+      status <- getFileStatus path
+      unless (isRegularFile status) (invalid "expected a regular file")
+      bytes <- BS.readFile path
+      either invalid pure (Aeson.eitherDecodeStrict bytes >>= parseEither (withObject "settings" parser))
+    invalid :: String -> IO b
+    invalid message = ioError (userError (show path <> ": " <> message))
+
+ifPresent :: IO a -> IO (Maybe a)
+ifPresent action = do
+  result <- tryJust (\err -> if isDoesNotExistError err then Just () else Nothing) action
+  pure (either (const Nothing) Just result)
+
+isGoalWorkspaceTrusted :: FilePath -> FilePath -> [FilePath] -> IO Bool
+isGoalWorkspaceTrusted workspace home extraLocal = do
+  raw <- lookupEnv "HACH_GOAL_TRUST"
+  decisions <- case raw of
+    Nothing -> pure Map.empty
+    Just value -> either (const invalidTrust) pure (Aeson.eitherDecodeStrict (TE.encodeUtf8 (T.pack value)))
+  case asum (map (`Map.lookup` decisions) (ancestorDirectories workspace)) of
+    Just decision -> pure decision
+    Nothing       -> not <$> orM
+      [ hasProjectConfig workspace
+      , pure (not (null extraLocal))
+      , orM [pathExists (dir </> ".agents" </> "skills") | dir <- takeWhile (/= home) ancestors]
+      ]
+  where
+    ancestors = ancestorDirectories workspace
+    invalidTrust = ioError (userError "HACH_GOAL_TRUST must be a JSON object mapping workspace paths to booleans")
+    hasProjectConfig dir
+      | dir == home = pure False
+      | otherwise = do
+          found <- orM (map (pathExists . (dir </>)) trustRequiringPaths)
+          let parent = takeDirectory dir
+          if found
+            then pure True
+            else do
+              boundary <- pathExists (dir </> ".git")
+              if boundary || parent == dir then pure False else hasProjectConfig parent
+
+pathExists :: FilePath -> IO Bool
+pathExists path = isJust <$> ifPresent (getSymbolicLinkStatus path)
+
+ancestorDirectories :: FilePath -> [FilePath]
+ancestorDirectories dir = dir : if parent == dir then [] else ancestorDirectories parent
+  where parent = takeDirectory dir
+
+trustRequiringPaths :: [FilePath]
+trustRequiringPaths =
+  [dir </> item | dir <- [".claude", ".agents"], item <- projectResources]
+  ++ ["CLAUDE.local.md", ".mcp.json"]
+  ++ map (".pi" </>) ["settings.json", "mcp.json", "agents", "extensions", "skills", "prompts", "themes", "SYSTEM.md", "APPEND_SYSTEM.md"]
+  where
+    projectResources = ["settings.json", "settings.local.json", "agents", "hooks", "output-styles", "rules", "skills", "commands", "CLAUDE.md"]
+
+orM :: [IO Bool] -> IO Bool
+orM [] = pure False
+orM (check : rest) = do
+  found <- check
+  if found then pure True else orM rest

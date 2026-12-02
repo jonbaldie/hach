@@ -9,6 +9,7 @@ module Hach.InferenceCliSpec (spec) where
 import Control.Monad (forM_)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Key as Key
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy.Char8 as LBC
@@ -20,7 +21,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
 import Network.Socket
-import System.Directory (doesFileExist, listDirectory, doesDirectoryExist, createDirectoryIfMissing, copyFile, renameDirectory)
+import System.Directory (canonicalizePath, doesFileExist, listDirectory, doesDirectoryExist, createDirectoryIfMissing, copyFile, renameDirectory)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), dropExtension)
 import Test.Hspec
@@ -41,6 +42,7 @@ spec = describe "hach against an inference fixture" $ do
   sessionSpec
   budgetSpec
   localOnlySpec
+  evaluatorOverrideSpec
 
 --------------------------------------------------------------------------------
 -- Helpers
@@ -164,7 +166,8 @@ evaluatorReply verdict reason = completion (verdictJson verdict reason)
 
 verdictJson :: Text -> Text -> Text
 verdictJson verdict reason =
-  TE.decodeUtf8 (LBC.toStrict (Aeson.encode (object ["verdict" .= verdict, "reason" .= reason])))
+  TE.decodeUtf8 (LBC.toStrict (Aeson.encode (object
+    ["ok" .= (verdict == "met"), "impossible" .= (verdict == "impossible"), "reason" .= reason])))
 
 -- | A loopback port with nothing listening on it.
 closedPort :: IO Int
@@ -718,13 +721,20 @@ goalSpec = describe "goal evaluation" $ do
   it "evaluates a met goal through the same connection without tools" $
     withSandbox $ \ws -> withInferenceFixture [completion "worked on it", evaluatorReply "met" "looks done"] $ \fx -> do
       writeSettings ws $ object ["effort_level" .= ("medium" :: Text)]
-      result <- runWith ws [("OPENAI_API_KEY", "sk-goal")] (compatible fx <> ["/goal the work is done"])
+      root <- canonicalizePath ws
+      let trust = LBC.unpack (Aeson.encode (object [Key.fromString root .= True]))
+      result <- runWith ws [("OPENAI_API_KEY", "sk-goal"), ("HACH_GOAL_TRUST", trust)]
+        (compatible fx <> ["/goal the work is done"])
       hrExit result `shouldBe` ExitSuccess
       [turn, evaluation] <- fixtureRequests fx
       crPath evaluation `shouldBe` crPath turn
       requestHeader "authorization" evaluation `shouldBe` Just "Bearer sk-goal"
       field ["model"] evaluation `shouldBe` Just (String "local-model")
-      field ["reasoning_effort"] evaluation `shouldBe` Just (String "medium")
+      field ["reasoning_effort"] turn `shouldBe` Just (String "medium")
+      field ["reasoning_effort"] evaluation `shouldBe` Nothing
+      bodyText turn `shouldSatisfy` T.isInfixOf "Briefly acknowledge the goal"
+      bodyText evaluation `shouldSatisfy` T.isInfixOf "worked on it"
+      hrStderr result `shouldSatisfy` ("Evaluator: looks done" `isInfixOf`)
       field ["tools"] evaluation `shouldBe` Nothing
       field ["tool_choice"] evaluation `shouldBe` Nothing
       field ["tools"] turn `shouldSatisfy` isJust
@@ -745,14 +755,59 @@ goalSpec = describe "goal evaluation" $ do
         reqs <- fixtureRequests fx
         map (isJust . field ["tools"]) reqs `shouldBe` [True, False, True, False]
 
-  it "treats an evaluator HTTP failure as not yet met, without a transport retry, under a finite cap" $
+  it "pauses immediately on evaluator HTTP failure, without a transport retry" $
     withSandbox $ \ws -> withInferenceFixture [completion "first", reply 500 "evaluator down"] $ \fx -> do
-      result <- runWith ws [] (compatible fx <> ["--max-turns", "1", "/goal finish"])
+      result <- runWith ws [] (compatible fx <> ["/goal finish"])
       hrExit result `shouldNotBe` ExitSuccess
       output result `shouldSatisfy` ("evaluator down" `isInfixOf`)
       reqs <- fixtureRequests fx
       map (isJust . field ["tools"]) reqs `shouldBe` [True, False]
       map crPath reqs `shouldBe` ["/v1/chat/completions", "/v1/chat/completions"]
+
+  it "pauses at the no-tool cap, restores the condition on a normal prompt, then auto-clears" $
+    withSandbox $ \ws -> withInferenceFixture
+      [completion "first answer", evaluatorReply "not_yet_met" "missing a receipt",
+       completion "receipt ABC", evaluatorReply "met" "receipt ABC"] $ \fx -> do
+        let cli = runWith ws [("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP", "1")] . (compatible fx <>)
+        paused <- cli ["/goal present the receipt"]
+        hrExit paused `shouldNotBe` ExitSuccess
+        hrStderr paused `shouldSatisfy` ("Goal paused after 1 turns" `isInfixOf`)
+        status <- cli ["--continue", "/goal"]
+        hrStdout status `shouldSatisfy` ("Goal active: present the receipt (not yet evaluated)" `isInfixOf`)
+        finished <- cli ["--continue", "use the receipt in hand"]
+        hrExit finished `shouldBe` ExitSuccess
+        hrStderr finished `shouldSatisfy` ("Goal achieved" `isInfixOf`)
+        [_, _, resumed, judge] <- fixtureRequests fx
+        jsonAt ["content"] (last (maybe [] arrayItems (field ["messages"] resumed)))
+          `shouldBe` Just (String "use the receipt in hand")
+        bodyText judge `shouldSatisfy` T.isInfixOf "present the receipt"
+        after <- cli ["--continue", "/goal"]
+        hrStdout after `shouldSatisfy` ("No goal set" `isInfixOf`)
+
+  it "ignores and clears a damaged goal sidecar without losing the session" $
+    withSandbox $ \ws -> withInferenceFixture [completion "attempt", completion "???"] $ \fx -> do
+      _ <- runWith ws [] (compatible fx <> ["/goal finish"])
+      let dir = ws </> ".agents/sessions"
+      [sidecar] <- filter (T.isSuffixOf ".goal.json" . T.pack) <$> listDirectory dir
+      writeFile (dir </> sidecar) "{broken"
+      status <- runWith ws [] ["--print", "--output-format", "json", "--continue", "/goal"]
+      hrExit status `shouldBe` ExitSuccess
+      (Aeson.decode (LBC.pack (hrStdout status)) :: Maybe Value) `shouldSatisfy` isJust
+      hrStdout status `shouldSatisfy` ("No goal set" `isInfixOf`)
+      cleared <- runWith ws [] ["--print", "--continue", "/goal clear"]
+      hrExit cleared `shouldBe` ExitSuccess
+      doesFileExist (dir </> sidecar) `shouldReturn` False
+
+  it "can clear a saved goal after an unreadable verdict without making another request" $
+    withSandbox $ \ws -> withInferenceFixture [completion "attempt", completion "???"] $ \fx -> do
+      failed <- runWith ws [] (compatible fx <> ["/goal finish"])
+      hrStderr failed `shouldSatisfy` ("Goal evaluator error:" `isInfixOf`)
+      cleared <- runWith ws [] ["--print", "--resume", "/goal OFF"]
+      hrExit cleared `shouldBe` ExitSuccess
+      hrStdout cleared `shouldSatisfy` ("Goal cleared: finish" `isInfixOf`)
+      status <- runWith ws [] ["--print", "--continue", "/goal"]
+      hrStdout status `shouldSatisfy` ("No goal set" `isInfixOf`)
+      length <$> fixtureRequests fx `shouldReturn` 2
 
 --------------------------------------------------------------------------------
 -- Sessions
@@ -903,3 +958,60 @@ localOnlySpec = describe "local-only intents" $ do
         result <- runWith ws invalid args
         hrExit result `shouldBe` ExitSuccess
         output result `shouldNotSatisfy` ("Configuration error" `isInfixOf`)
+
+evaluatorOverrideSpec :: Spec
+evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
+  let runGoal ws args extra = do
+        root <- canonicalizePath ws
+        let trust = LBC.unpack (Aeson.encode (object [Key.fromString root .= True]))
+        runWith ws (extra <> [("HACH_GOAL_TRUST", trust), ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "typo-model")])
+          (args <> ["/goal finish"])
+      achieved = evaluatorReply "met" "receipt observed"
+      models fx = map (field ["model"]) <$> fixtureRequests fx
+
+  let router fx = ["--print", "--provider", "openrouter", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "session-model"]
+  it "uses the session model immediately on an OpenRouter catalog miss" $
+    withSandbox $ \ws -> withInferenceFixture [completion "receipt", achieved] $ \fx -> do
+      writeWorkspaceFile ws "cache/openrouter-models.json" "{\"session-model\":8192}"
+      result <- runGoal ws (router fx)
+        [("CLAUDE_CODE_GOAL_PROVIDER", "openrouter"), ("OPENROUTER_API_KEY", "session-key"), ("HACH_CACHE_DIR", ws </> "cache")]
+      hrExit result `shouldBe` ExitSuccess
+      models fx `shouldReturn` replicate 2 (Just (String "session-model"))
+
+  it "resolves a valid OpenRouter override even before the catalog has been cached" $
+    withSandbox $ \ws -> withInferenceFixture
+      [completion "receipt", reply 200 "{\"data\":[{\"id\":\"vendor/typo-model\",\"context_length\":8192}]}", achieved] $ \fx -> do
+        result <- runGoal ws (router fx)
+          [("CLAUDE_CODE_GOAL_PROVIDER", "openrouter"), ("OPENROUTER_API_KEY", "session-key"), ("HACH_CACHE_DIR", ws </> "cache")]
+        hrExit result `shouldBe` ExitSuccess
+        requests <- fixtureRequests fx
+        map crPath requests `shouldBe` ["/v1/chat/completions", "/v1/models", "/v1/chat/completions"]
+        map (field ["model"]) requests `shouldBe` [Just (String "session-model"), Nothing, Just (String "vendor/typo-model")]
+
+  it "returns to the session connection after a compatible endpoint explicitly reports the model missing" $
+    withSandbox $ \ws -> withInferenceFixture [completion "receipt", achieved] $ \session ->
+      withInferenceFixture [reply 404 "model 'typo-model' not found"] $ \judge -> do
+        result <- runGoal ws (router session)
+          [("CLAUDE_CODE_GOAL_PROVIDER", "openai-compatible"), ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl judge))
+          , ("OPENROUTER_API_KEY", "session-key"), ("HACH_CACHE_DIR", ws </> "cache")]
+        hrExit result `shouldBe` ExitSuccess
+        hrStderr result `shouldSatisfy` ("Evaluator: receipt observed" `isInfixOf`)
+        models judge `shouldReturn` [Just (String "typo-model")]
+        models session `shouldReturn` replicate 2 (Just (String "session-model"))
+        map (isJust . field ["tools"]) <$> fixtureRequests session `shouldReturn` [True, False]
+
+  it "recognizes a compatible model_not_found error object without a message" $
+    withSandbox $ \ws -> withInferenceFixture
+      [completion "receipt", reply 404 "{\"error\":{\"code\":\"model_not_found\"}}", achieved] $ \fx -> do
+        result <- runGoal ws (compatible fx) [("CLAUDE_CODE_GOAL_PROVIDER", "openai-compatible")]
+        hrExit result `shouldBe` ExitSuccess
+        models fx `shouldReturn` map (Just . String) ["local-model", "typo-model", "local-model"]
+
+  forM_ [(404, "route not found"), (404, "The model 'typo-model' does not exist or you do not have access to it.")
+        , (500, "model not found")] $ \(status, detail) ->
+    it ("does not retry an evaluator override on " <> show status <> " " <> LBC.unpack detail) $
+      withSandbox $ \ws -> withInferenceFixture [completion "receipt", reply status detail] $ \fx -> do
+        result <- runGoal ws (compatible fx) [("CLAUDE_CODE_GOAL_PROVIDER", "openai-compatible")]
+        hrExit result `shouldNotBe` ExitSuccess
+        hrStderr result `shouldSatisfy` (LBC.unpack detail `isInfixOf`)
+        models fx `shouldReturn` map (Just . String) ["local-model", "typo-model"]

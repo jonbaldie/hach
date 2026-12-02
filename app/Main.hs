@@ -6,6 +6,7 @@ module Main (main) where
 import Hach.Core
 import Hach.CLI
 import Hach.Env
+import Hach.GoalCommand
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile)
 import Hach.Inference (InferenceConnection(..), interfaceName)
 import qualified Hach.Git as Git
@@ -13,12 +14,14 @@ import Hach.Interpreter.IO
 import Hach.Sessions
   ( buildSessionHistory
   , generateSessionId
+  , loadSessionGoal
+  , saveSessionGoal
   , resolveSessionLoad
   , resolveSessionTarget
   , saveRunSession
   )
 import Hach.Skills (expandSlashInvokedPrompt)
-import Hach.Settings (Settings (..))
+import Hach.Settings (Settings (..), goalUnavailable)
 import Hach.Tools
 import Hach.TUI.App (runTui)
 import Hach.Types
@@ -97,6 +100,20 @@ runHach = do
           else putStrLn err
         exitFailure
 
+  let sessionTarget = resolveSessionTarget optContinue optResume optSessionId
+  sessionRes <- resolveSessionLoad activeWorkspace sessionTarget
+  mLoadedSession <- either failConfiguration pure sessionRes
+  activeSid <- maybe generateSessionId (pure . siId . fst) mLoadedSession
+  let mPrevInfo = fmap fst mLoadedSession
+      mLoadedHistory = fmap snd mLoadedSession
+
+  headlessTurn <- case intent of
+    IntentHeadless -> do
+      restored <- if isJust mLoadedSession then loadSessionGoal activeWorkspace activeSid else pure Nothing
+      mapM_ (TIO.hPutStrLn stderr . ("Goal restored: " <>)) restored
+      Just <$> prepareHeadlessTurn opts cwd activeWorkspace activeSid restored
+    _ -> pure Nothing
+
   envRes <- resolveEnvConfig (InferenceFlags optProvider optBaseUrl optModel) (Just ".env")
   EnvConfig{..} <- either (failConfiguration . renderEnvError) pure envRes
 
@@ -118,31 +135,13 @@ runHach = do
     Nothing -> pure ()
     Just _  -> interpEnterWorktree (ioAlgebra ioEnv) activeWorkspace
 
-  targetWorkspace <- currentIOWorkspace ioEnv
-  let sessionTarget = resolveSessionTarget optContinue optResume optSessionId
-  sessionRes <- resolveSessionLoad targetWorkspace sessionTarget
-  (activeSid, mLoadedSession) <- case sessionRes of
-    Left err -> do
-      if optPrint
-        then TIO.putStrLn (formatPrintResult optOutputFormat (AgentFailed (T.pack err)))
-        else putStrLn err
-      exitFailure
-    Right Nothing -> do
-      sid <- generateSessionId
-      pure (sid, Nothing)
-    Right (Just sess@(info, _)) ->
-      pure (siId info, Just sess)
-
-  let mPrevInfo = fmap fst mLoadedSession
-      mLoadedHistory = fmap snd mLoadedSession
-
   _ <- runIO ioEnv (sessionStartHook activeSid (isJust mLoadedSession))
 
   let maxBudgetUsd = resolveMaxBudgetUsd optMaxBudgetUsd envSettings
 
-  case intent of
-    IntentTui -> runTui ioEnv optPrompt optMaxTurns maxBudgetUsd optAppendSystemPrompt (setTheme envSettings) activeSid mLoadedSession
-    _ -> do
+  case headlessTurn of
+    Nothing -> runTui ioEnv optPrompt optMaxTurns maxBudgetUsd optAppendSystemPrompt (setTheme envSettings) activeSid mLoadedSession
+    Just turn -> do
       currentWorkspace <- currentIOWorkspace ioEnv
       when (headlessEmitsBanners opts) $ do
         putStrLn "========================================================"
@@ -155,43 +154,32 @@ runHach = do
         putStrLn ("Permissions: " <> T.unpack (permissionModeName (iopInitialMode perms)))
         putStrLn "========================================================"
 
-      taskPrompt <- case optPrompt of
-        Just p  -> pure p
-        Nothing -> do
-          when (not optPrint) $
-            putStrLn "Enter your task/request:"
-          result <- tryJust (\err -> if isEOFError err then Just () else Nothing) TIO.getLine
-          pure (either (const T.empty) id result)
-
-      when (T.null (T.strip taskPrompt)) $ do
-        let err = "Empty task prompt provided. Exiting."
-        if optPrint
-          then TIO.putStrLn (formatPrintResult optOutputFormat (AgentFailed err))
-          else TIO.putStrLn err
-        exitFailure
-
+      case turn of
+        UserTurn input _ | T.null input -> failConfiguration "Empty task prompt provided. Exiting."
+        _ -> pure ()
+      prompt <- case turn of
+        NewGoal c -> pure (goalKickoff c)
+        UserTurn input _ -> expandSlashInvokedPrompt currentWorkspace input
       mGuidelines <- loadProjectInstructions currentWorkspace
       let sysPrompt = buildSystemPromptWithAppend mGuidelines optAppendSystemPrompt
+          agentConfig = AgentConfig envModel (Just sysPrompt) optMaxTurns maxBudgetUsd
+          initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
+          save = saveRunSession currentWorkspace activeSid envModel mPrevInfo
 
-      case validateHeadlessGoalPrompt taskPrompt of
-        Just (Left err) -> do
-          if optPrint
-            then TIO.putStrLn (formatPrintResult optOutputFormat (AgentFailed err))
-            else TIO.putStrLn err
-          exitFailure
-        Just (Right condition) -> do
-          when (not optPrint) $
-            putStrLn ("\nStarting goal-directed agent loop for condition: " <> T.unpack condition)
-          let agentConfig = AgentConfig
-                { cfgModel        = envModel
-                , cfgSystemPrompt = Just sysPrompt
-                , cfgMaxTurns     = optMaxTurns
-                , cfgMaxBudgetUsd = maxBudgetUsd
-                }
-              initialHistory = buildSessionHistory sysPrompt mLoadedHistory condition
-          (result, finalHistory, goalState, spentUsd) <-
-            runIO ioEnv (goalLoop agentConfig allToolDefs condition defaultBlockCap initialHistory)
-          saveRunSession currentWorkspace activeSid envModel mPrevInfo spentUsd finalHistory
+      let goalRun = case turn of
+            NewGoal c -> Just (goalLoop agentConfig allToolDefs c)
+            UserTurn _ condition -> goalLoopFrom agentConfig allToolDefs . initialGoalState <$> condition
+      case goalRun of
+        Just run -> do
+          case turn of
+            NewGoal c -> do
+              saveSessionGoal currentWorkspace activeSid (Just c)
+              save 0 initialHistory
+            _ -> pure ()
+          cap <- goalBlockCap
+          (result, finalHistory, goalState, spentUsd) <- runIO ioEnv (run cap initialHistory)
+          when (gsStatus goalState /= GoalActive) $ saveSessionGoal currentWorkspace activeSid Nothing
+          save spentUsd finalHistory
 
           if optPrint
             then TIO.putStrLn (formatPrintGoalResult optOutputFormat goalState result)
@@ -202,18 +190,8 @@ runHach = do
           exitOnHeadlessFailureWith (Just goalState) result
 
         Nothing -> do
-          let trimmedPrompt = T.strip taskPrompt
-          finalPrompt <- expandSlashInvokedPrompt currentWorkspace trimmedPrompt
-          let agentConfig = AgentConfig
-                { cfgModel        = envModel
-                , cfgSystemPrompt = Just sysPrompt
-                , cfgMaxTurns     = optMaxTurns
-                , cfgMaxBudgetUsd = maxBudgetUsd
-                }
-              initialHistory = buildSessionHistory sysPrompt mLoadedHistory finalPrompt
-
           when (not optPrint) $
-            putStrLn ("\nStarting agent loop for task: " <> T.unpack taskPrompt)
+            putStrLn ("\nStarting agent loop for task: " <> T.unpack prompt)
           (result, finalHistory, spentUsd) <- runIO ioEnv (agentLoop agentConfig allToolDefs initialHistory)
           saveRunSession currentWorkspace activeSid envModel mPrevInfo spentUsd finalHistory
 
@@ -222,6 +200,41 @@ runHach = do
             else reportHeadlessOutcome "Task successfully completed!" finalHistory (runOutcome result Nothing)
 
           exitOnHeadlessFailure result
+
+data HeadlessTurn = NewGoal T.Text | UserTurn T.Text (Maybe T.Text)
+
+-- Status and clear are session commands, not inference requests. They also
+-- work without a configured model or credential.
+prepareHeadlessTurn :: CliOptions -> FilePath -> FilePath -> T.Text -> Maybe T.Text -> IO HeadlessTurn
+prepareHeadlessTurn CliOptions{..} startup workspace sid restored = do
+  input <- case optPrompt of
+    Just p -> pure p
+    Nothing -> do
+      when (not optPrint) (putStrLn "Enter your task/request:")
+      result <- tryJust (\err -> if isEOFError err then Just () else Nothing) TIO.getLine
+      pure (either (const T.empty) id result)
+  let report :: AgentResult -> IO a
+      report result = do
+        TIO.putStrLn (formatPrintResult (if optPrint then optOutputFormat else OutputText) result)
+        case result of
+          AgentFailed _ -> exitFailure
+          _ -> exitSuccess
+      checkGate root = goalUnavailable root >>= mapM_ (report . AgentFailed)
+      requireGoal = do
+        checkGate workspace
+        when (startup /= workspace) (checkGate startup)
+  case parseGoalCommand input of
+    Just GoalStatusQuery -> report (AgentCompleted (goalStatusText (initialGoalState <$> restored)))
+    Just ClearGoal -> do
+      saveSessionGoal workspace sid Nothing
+      report (AgentCompleted (maybe "No goal set" ("Goal cleared: " <>) restored))
+    Just (InvalidGoal err) -> report (AgentFailed err)
+    Just (SetGoal condition) -> do
+      requireGoal
+      pure (NewGoal condition)
+    Nothing -> do
+      when (isJust restored) requireGoal
+      pure (UserTurn (T.strip input) restored)
 
 -- | Print how a headless (non-'--print') run ended, from its classified
 -- outcome.

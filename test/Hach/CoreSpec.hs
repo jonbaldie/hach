@@ -3,11 +3,13 @@
 
 module Hach.CoreSpec (spec) where
 
+import Control.Exception (bracket)
 import Hach.Core
 import Hach.CLI (isHeadlessGoalSuccess, resolveHeadlessExitCode)
 import Hach.Interpreter.Pure
 import Hach.Tools
 import Hach.Types
+import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode(..))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
@@ -443,9 +445,26 @@ spec = do
           (_, endEnv) = runPure env (goalLoop baseConfig [] "Build passes" defaultBlockCap [UserMsg "Build passes"])
       hookEvents endEnv `shouldBe` [HookUserPromptSubmit, HookStop]
 
+  describe "goalBlockCap" $ do
+    let key = "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP"
+        set = maybe (unsetEnv key) (setEnv key)
+    it "defaults to eight and reads nonnegative integer overrides" $
+      bracket (lookupEnv key) set $ \_ -> do
+        set Nothing
+        goalBlockCap `shouldReturn` 8
+        set (Just " +1_0e1 ")
+        goalBlockCap `shouldReturn` 100
+        set (Just "0")
+        goalBlockCap `shouldReturn` 0
+    it "rejects blank, fractional, negative, and non-finite overrides" $
+      bracket (lookupEnv key) set $ \_ ->
+        mapM_ (\value -> set (Just value) >> (goalBlockCap `shouldReturn` 8))
+          ["", "1.5", "-1", "1e999", "not a number"]
+
   describe "goalLoop with Pure Interpreter" $ do
     let goalConfig = baseConfig { cfgMaxTurns = Just 20 }
         condition = "All tests pass"
+        answer _ _ = Right $ AssistantResponse (Just "Done.") [] Nothing
 
     it "continues when evaluator says not yet met, then stops when met" $ do
       let step1 _ _ = Right $ AssistantResponse (Just "Working on it.") [] Nothing
@@ -463,7 +482,8 @@ spec = do
       result `shouldBe` AgentCompleted "All tests pass now."
       gsStatus goalState `shouldBe` GoalAchieved
       gsTurnCount goalState `shouldBe` 2
-      mockEvents endEnv `shouldContain` [EvGoalAchieved condition]
+      mockEvents endEnv `shouldContain`
+        [EvGoalMessage "Goal achieved (0s · 2 turns · 0 tokens): All tests pass\nEvaluator: Tests pass."]
 
     it "stops and marks goal failed when evaluator says impossible" $ do
       let step1 _ _ = Right $ AssistantResponse (Just "I cannot do this.") [] Nothing
@@ -479,7 +499,8 @@ spec = do
       result `shouldBe` AgentCompleted "I cannot do this."
       gsStatus goalState `shouldBe` GoalFailed
       gsTurnCount goalState `shouldBe` 1
-      mockEvents endEnv `shouldContain` [EvGoalFailed condition "The test framework is missing."]
+      mockEvents endEnv `shouldContain`
+        [EvGoalMessage "Goal could not be achieved (0s · 1 turn · 0 tokens): All tests pass\nEvaluator: The test framework is missing."]
 
     it "stops with block cap warning when agent makes no progress for consecutive turns" $ do
       let step _ _ = Right $ AssistantResponse (Just "Thinking...") [] Nothing
@@ -495,8 +516,10 @@ spec = do
 
       result `shouldBe` AgentCompleted "Thinking..."
       gsStatus goalState `shouldBe` GoalActive
-      gsNoProgressCount goalState `shouldBe` cap
-      mockEvents endEnv `shouldContain` [EvGoalBlocked condition]
+      gsNoProgressCount goalState `shouldBe` 0
+      gsTurnCount goalState `shouldBe` cap
+      mockEvents endEnv `shouldContain`
+        [EvGoalMessage "Goal paused after 2 turns in a row without tool use; it stays set and evaluation resumes after your next prompt."]
 
     it "ends in a state the headless path maps to failure when evaluator always returns GoalNotYetMet with no progress (Issue #223)" $ do
       let step _ _ = Right $ AssistantResponse (Just "Thinking...") [] Nothing
@@ -520,71 +543,83 @@ spec = do
             , functionName = "read_file"
             , callArgsRaw = "{\"path\":\"hello.txt\"}"
             }
-          -- Turn 1: agent completes without tools (no progress)
-          step1 _ _ = Right $ AssistantResponse (Just "Thinking.") [] Nothing
-          -- Turn 2: agent calls a tool (progress — resets counter)
-          step2 _ _ = Right $ AssistantResponse Nothing [toolCall] Nothing
-          -- Turn 3: agent completes without tools (no progress again)
-          step3 _ _ = Right $ AssistantResponse (Just "Done reading.") [] Nothing
-          -- Turn 4: agent completes without tools, goal met
-          step4 _ _ = Right $ AssistantResponse (Just "All done.") [] Nothing
-          eval1 _ _ = GoalEvaluation GoalNotYetMet "Keep going." Nothing
-          eval2 _ _ = GoalEvaluation GoalNotYetMet "Almost there." Nothing
-          eval3 _ _ = GoalEvaluation GoalMet "Done." Nothing
-          cap = 2
+          step1 _ _ = Right $ AssistantResponse Nothing [toolCall] (Just (mkTokenUsage 30 12 42))
+          step2 _ _ = Right $ AssistantResponse (Just "Done reading.") [] Nothing
+          step3 _ _ = Right $ AssistantResponse (Just "All done.") [] Nothing
+          eval1 _ _ = GoalEvaluation GoalNotYetMet "Almost there." Nothing
+          eval2 _ _ = GoalEvaluation GoalMet "Done." Nothing
           env = emptyMockEnv
-            { mockLLMSteps = [step1, step2, step3, step4]
-            , mockGoalEvaluations = [eval1, eval2, eval3]
+            { mockLLMSteps = [step1, step2, step3]
+            , mockGoalEvaluations = [eval1, eval2]
             , mockFiles = Map.fromList [("hello.txt", "data")]
             }
           initHist = [UserMsg condition]
-          ((result, _, goalState, _), _) =
-            runPure env (goalLoop goalConfig allToolDefs condition cap initHist)
+          ((result, _, goalState, _), endEnv) =
+            runPure env (goalLoop goalConfig allToolDefs condition 1 initHist)
 
-      -- Without the tool call in turn 2 resetting the counter, turns 1 and 3
-      -- would hit cap=2 and block.  With the reset, turn 3 only reaches
-      -- no-progress=1, so turn 4 runs and the evaluator says met.
       result `shouldBe` AgentCompleted "All done."
       gsStatus goalState `shouldBe` GoalAchieved
+      gsTokens goalState `shouldBe` 42
+      mockEvents endEnv `shouldNotContain` [EvGoalBlocked condition]
 
-    it "clears the goal when a turn fails with an authentication error" $ do
-      let step1 _ _ = Right $ AssistantResponse (Just "[API Error]: 401 Unauthorized") [] Nothing
+      let denied = env { mockPermissions = \_ _ -> False }
+          ((deniedResult, _, deniedGoal, _), deniedEnv) =
+            runPure denied (goalLoop goalConfig allToolDefs condition 1 initHist)
+      deniedResult `shouldBe` AgentCompleted "Done reading."
+      gsStatus deniedGoal `shouldBe` GoalActive
+      mockEvents deniedEnv `shouldContain` [EvGoalBlocked condition]
+
+    it "clears the goal only when an actual prompt failure is unrecoverable" $ do
+      let err = "OpenRouter API error: 401 Unauthorized"
           env = emptyMockEnv
-            { mockLLMSteps = [step1]
-            , mockGoalEvaluations = []
+            { mockLLMSteps = [\_ _ -> Left err]
+            , mockGoalEvaluations = [\_ _ -> GoalEvaluation GoalMet "should not run" Nothing]
             }
-          initHist = [UserMsg condition]
           ((result, _, goalState, _), endEnv) =
-            runPure env (goalLoop goalConfig [] condition defaultBlockCap initHist)
+            runPure env (goalLoop goalConfig [] condition defaultBlockCap [UserMsg condition])
 
-      result `shouldBe` AgentCompleted "[API Error]: 401 Unauthorized"
-      gsStatus goalState `shouldBe` GoalFailed
+      result `shouldBe` AgentFailed err
+      gsStatus goalState `shouldBe` GoalCleared
+      mockEvents endEnv `shouldContain` [EvGoalCleared condition]
       mockEvents endEnv `shouldContain`
-        [EvGoalFailed condition "[API Error]: 401 Unauthorized"]
+        [EvGoalMessage "Goal cleared after an unrecoverable error (authentication): \"OpenRouter API error: 401 Unauthorized\". Run /goal again to continue."]
+      mockEvents endEnv `shouldNotContain` [EvGoalEvaluated GoalMet "should not run"]
 
-    it "clears the goal when a turn fails with a credit balance error" $ do
-      let step1 _ _ = Right $ AssistantResponse (Just "[API Error]: 402 Payment required, credit balance exhausted") [] Nothing
-          env = emptyMockEnv
-            { mockLLMSteps = [step1]
-            , mockGoalEvaluations = []
+    it "evaluates a normal model answer that looks like a provider error" $ do
+      let env = emptyMockEnv
+            { mockLLMSteps = [\_ _ -> Right (AssistantResponse (Just "[API Error]: 401 Unauthorized") [] Nothing)]
+            , mockGoalEvaluations = [\_ _ -> GoalEvaluation GoalMet "The requested example was printed." Nothing]
             }
-          initHist = [UserMsg condition]
           ((_, _, goalState, _), _) =
-            runPure env (goalLoop goalConfig [] condition defaultBlockCap initHist)
+            runPure env (goalLoop goalConfig [] condition defaultBlockCap [UserMsg condition])
+      gsStatus goalState `shouldBe` GoalAchieved
 
-      gsStatus goalState `shouldBe` GoalFailed
-
-    it "keeps the goal active when a turn fails with a transient error" $ do
-      let step1 _ _ = Right $ AssistantResponse (Just "[API Error]: 429 Too many requests") [] Nothing
+    it "keeps the goal active without evaluating a transient prompt failure" $ do
+      let err = "OpenRouter API error (HTTP 429): per-minute token limit exceeded"
           env = emptyMockEnv
-            { mockLLMSteps = [step1]
-            , mockGoalEvaluations = []
+            { mockLLMSteps = [\_ _ -> Left err]
+            , mockGoalEvaluations = [\_ _ -> GoalEvaluation GoalMet "should not run" Nothing]
             }
-          initHist = [UserMsg condition]
-          ((_, _, goalState, _), _) =
-            runPure env (goalLoop goalConfig [] condition defaultBlockCap initHist)
-
+          ((result, _, goalState, _), endEnv) =
+            runPure env (goalLoop goalConfig [] condition defaultBlockCap [UserMsg condition])
+      result `shouldBe` AgentFailed err
       gsStatus goalState `shouldBe` GoalActive
+      gsTurnCount goalState `shouldBe` 0
+      mockEvents endEnv `shouldNotContain` [EvGoalEvaluated GoalMet "should not run"]
+
+    it "keeps the goal active when a prompt hook rejects the submission" $ do
+      let env = emptyMockEnv
+            { mockHooks = \event _ -> if event == HookUserPromptSubmit
+                then defaultHookResult { hrDecision = Just (PermDeny "401 Unauthorized") }
+                else defaultHookResult
+            }
+          initial = (initialGoalState condition) { gsTurnCount = 2, gsLastReason = Just "Keep going" }
+          ((result, _, gs, _), endEnv) =
+            runPure env (goalLoopFrom goalConfig [] initial defaultBlockCap [UserMsg "retry"])
+      result `shouldBe` AgentFailed "Prompt blocked by user_prompt_submit hook: 401 Unauthorized"
+      gsStatus gs `shouldBe` GoalActive
+      gsTurnCount gs `shouldBe` 2
+      mockEvents endEnv `shouldNotContain` [EvGoalCleared condition]
 
     it "logs EvGoalSet when the goal loop starts" $ do
       let step1 _ _ = Right $ AssistantResponse (Just "Done.") [] Nothing
@@ -628,7 +663,48 @@ spec = do
           (_, endEnv) =
             runPure env (goalLoop goalConfig [] condition defaultBlockCap initHist)
 
-      mockEvents endEnv `shouldContain` [EvGoalEvaluationUsage evalUsage]
+      [u | EvGoalEvaluationUsage u <- mockEvents endEnv] `shouldBe` [evalUsage]
+
+    it "pauses on evaluator errors without inventing a verdict or dropping usage" $ do
+      let turnUsage = (mkTokenUsage 10 5 15) { tuCost = Just 0.125 }
+          evalUsage = (mkTokenUsage 1000 25 1025) { tuCost = Just 0.25 }
+          step1 _ _ = Right $ AssistantResponse (Just "Working.") [] (Just turnUsage)
+          eval1 _ _ = GoalEvaluatorError "unreadable verdict: maybe" (Just evalUsage)
+          env = emptyMockEnv
+            { mockLLMSteps = [step1]
+            , mockGoalEvaluations = [eval1]
+            }
+          gs = (initialGoalState condition)
+            { gsTurnCount = 3, gsLastReason = Just "Old reason", gsLastVerdict = Just GoalNotYetMet }
+          ((result, history, gs', spent), endEnv) =
+            runPure env (goalLoopFrom goalConfig [] gs 1 [UserMsg "Try again"])
+      result `shouldBe` AgentCompleted "Working."
+      history `shouldBe` [UserMsg "Try again", AssistantMsg (Just "Working.") []]
+      gsStatus gs' `shouldBe` GoalActive
+      gsTurnCount gs' `shouldBe` 3
+      gsLastVerdict gs' `shouldBe` Just GoalNotYetMet
+      gsLastReason gs' `shouldBe` Just "Old reason"
+      gsTokens gs' `shouldBe` 1040
+      spent `shouldBe` 0.375
+      [u | EvGoalEvaluationUsage u <- mockEvents endEnv] `shouldBe` [evalUsage]
+      [v | EvGoalEvaluated v _ <- mockEvents endEnv] `shouldBe` []
+      mockEvents endEnv `shouldContain`
+        [EvGoalMessage "Goal evaluator error: unreadable verdict: maybe. The goal stays set; the next turn is evaluated again."]
+
+    it "does not start an evaluator request after turn spend reaches the budget" $ do
+      let cfg = goalConfig { cfgMaxBudgetUsd = Just 1 }
+          usage = (mkTokenUsage 10 5 15) { tuCost = Just 1 }
+          step _ _ = Right $ AssistantResponse (Just "Done.") [] (Just usage)
+          env = emptyMockEnv
+            { mockLLMSteps = [step]
+            , mockGoalEvaluations = [\_ _ -> GoalEvaluation GoalMet "should not run" Nothing]
+            }
+          ((result, _, gs, spent), endEnv) =
+            runPure env (goalLoop cfg [] condition defaultBlockCap [UserMsg condition])
+      result `shouldBe` AgentBudgetExceeded 1 1
+      gsTokens gs `shouldBe` 15
+      spent `shouldBe` 1
+      mockEvents endEnv `shouldNotContain` [EvGoalEvaluated GoalMet "should not run"]
 
     it "stops with AgentBudgetExceeded when evaluator spend brings the total to the budget" $ do
       let cfg = goalConfig { cfgMaxBudgetUsd = Just 1 }
@@ -663,6 +739,7 @@ spec = do
             runPure env (goalLoop goalConfig [] condition defaultBlockCap [UserMsg condition])
 
       gsStatus gs `shouldBe` GoalAchieved
+      gsTokens gs `shouldBe` 60
       spent `shouldBe` 1
 
     it "accumulates evaluator spend across several goal turns" $ do
@@ -700,10 +777,75 @@ spec = do
           ((result, finalHist, _, _), _) =
             runPure env (goalLoop goalConfig [] condition defaultBlockCap initHist)
 
-      result `shouldBe` AgentCompleted "Received: Goal not yet met. Run the tests. Continue working toward: All tests pass"
-      -- The guidance message should be in the history
-      finalHist `shouldSatisfy` \h ->
-        any (\case UserMsg m -> "Run the tests." `T.isInfixOf` m; _ -> False) h
+      let guidance = "Goal not yet met (turn 1 · 0s · 0 tokens): Run the tests.\nGoal: All tests pass"
+      result `shouldBe` AgentCompleted ("Received: " <> guidance)
+      finalHist `shouldContain` [UserMsg guidance]
+
+    it "resumes a paused goal without reinitializing its elapsed time or accounting" $ do
+      let initial = (goalStateAt (-64) (initialGoalState condition))
+            { gsTurnCount = 8
+            , gsNoProgressCount = 8
+            , gsLastVerdict = Just GoalNotYetMet
+            , gsLastReason = Just "Still working."
+            , gsTokens = 1000
+            }
+          env = emptyMockEnv
+            { mockLLMSteps = [answer, answer]
+            , mockGoalEvaluations =
+                [ \_ _ -> GoalEvaluation GoalNotYetMet "Not yet." Nothing
+                , \_ _ -> GoalEvaluation GoalMet "Met." Nothing
+                ]
+            }
+          initialHistory = [UserMsg "Keep going."]
+          ((_, finalHistory, gs, _), endEnv) =
+            runPure env (goalLoopFrom goalConfig [] initial 2 initialHistory)
+      take 1 finalHistory `shouldBe` initialHistory
+      gsStatus gs `shouldBe` GoalAchieved
+      gsTurnCount gs `shouldBe` 10
+      gsElapsedSeconds gs `shouldBe` 64
+      gsTokens gs `shouldBe` 1000
+      mockEvents endEnv `shouldNotContain` [EvGoalSet condition]
+      mockEvents endEnv `shouldContain`
+        [EvGoalMessage "Goal achieved (1m 4s · 10 turns · 1.0k tokens): All tests pass\nEvaluator: Met."]
+
+    it "lets a zero block cap disable pauses without disabling the turn limit" $ do
+      let cfg = goalConfig { cfgMaxTurns = Just 10 }
+          env = emptyMockEnv
+            { mockLLMSteps = repeat answer
+            , mockGoalEvaluations = repeat (\_ _ -> GoalEvaluation GoalNotYetMet "Not yet." Nothing)
+            }
+          ((result, _, gs, _), endEnv) =
+            runPure env (goalLoop cfg [] condition 0 [UserMsg condition])
+      result `shouldBe` AgentMaxTurnsReached 10
+      gsStatus gs `shouldBe` GoalActive
+      gsTurnCount gs `shouldBe` 10
+      mockEvents endEnv `shouldNotContain` [EvGoalBlocked condition]
+
+    it "does not queue guidance or report a pause when the turn limit is reached" $ do
+      let cfg = goalConfig { cfgMaxTurns = Just 1 }
+          env = emptyMockEnv
+            { mockLLMSteps = [answer]
+            , mockGoalEvaluations = [\_ _ -> GoalEvaluation GoalNotYetMet "Not yet." Nothing]
+            }
+          initialHistory = [UserMsg condition]
+          run cap = runPure env (goalLoop cfg [] condition cap initialHistory)
+      mapM_ (\cap -> do
+        let ((result, history, _, _), endEnv) = run cap
+        result `shouldBe` AgentMaxTurnsReached 1
+        history `shouldBe` initialHistory ++ [AssistantMsg (Just "Done.") []]
+        [msg | EvGoalMessage msg <- mockEvents endEnv] `shouldBe` []) [1, 2]
+
+    it "does not let invalid negative usage reduce the goal token summary" $ do
+      let usage = mkTokenUsage 0 0 (-10)
+          initial = (initialGoalState condition) { gsTokens = 40 }
+          env = emptyMockEnv
+            { mockLLMSteps = [\_ _ -> Right $ AssistantResponse (Just "Done.") [] (Just usage)]
+            , mockGoalEvaluations = [\_ _ -> GoalEvaluation GoalMet "Met." (Just usage)]
+            }
+          ((_, _, gs, _), _) =
+            runPure env (goalLoopFrom goalConfig [] initial defaultBlockCap [UserMsg condition])
+      gsStatus gs `shouldBe` GoalAchieved
+      gsTokens gs `shouldBe` 40
 
     it "runs past the old default of 20 turns when cfgMaxTurns is Nothing (unlimited)" $ do
       let stepLoop hist _ =
@@ -773,19 +915,19 @@ spec = do
         Just (GoalEvaluation v r _) -> do
           v `shouldBe` GoalMet
           r `shouldBe` "Tests pass."
-        Nothing -> expectationFailure "Failed to parse GoalEvaluation"
+        other -> expectationFailure ("Expected a parsed verdict, got: " <> show other)
 
     it "parses a valid not_yet_met verdict" $ do
       let json = "{\"verdict\":\"not_yet_met\",\"reason\":\"Still working.\"}"
       case Aeson.decodeStrict (TE.encodeUtf8 json) of
         Just (GoalEvaluation v _ _) -> v `shouldBe` GoalNotYetMet
-        Nothing -> expectationFailure "Failed to parse GoalEvaluation"
+        other -> expectationFailure ("Expected a parsed verdict, got: " <> show other)
 
     it "parses a valid impossible verdict" $ do
       let json = "{\"verdict\":\"impossible\",\"reason\":\"Missing framework.\"}"
       case Aeson.decodeStrict (TE.encodeUtf8 json) of
         Just (GoalEvaluation v _ _) -> v `shouldBe` GoalImpossible
-        Nothing -> expectationFailure "Failed to parse GoalEvaluation"
+        other -> expectationFailure ("Expected a parsed verdict, got: " <> show other)
 
     it "parses with a missing reason field" $ do
       let json = "{\"verdict\":\"met\"}"
@@ -793,7 +935,7 @@ spec = do
         Just (GoalEvaluation v r _) -> do
           v `shouldBe` GoalMet
           r `shouldBe` ""
-        Nothing -> expectationFailure "Failed to parse GoalEvaluation"
+        other -> expectationFailure ("Expected a parsed verdict, got: " <> show other)
 
     it "fails on an unknown verdict" $ do
       let json = "{\"verdict\":\"maybe\",\"reason\":\"Unsure.\"}"

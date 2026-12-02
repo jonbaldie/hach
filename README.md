@@ -203,6 +203,17 @@ Hach sends `reasoning_effort` only when `effort_level` is set. Many models serve
 
 Compatible APIs often do not report a cost. When the cost is missing, the terminal UI's `/cost` report says so and does not show an estimate.
 
+### Session goals
+
+Use `/goal <condition>` when Hach should keep working until there is evidence that a condition holds. Setting a goal starts work immediately and replaces any previous goal. A separate, tool-free model call checks the transcript after each completed turn. If something is missing, its reason becomes the next turn's instructions. An achieved or impossible goal stops automatically.
+
+- `/goal` shows the active condition, elapsed time, judged turns, token usage and last check. `/goal clear` stops it early; `stop`, `off`, `reset`, `none` and `cancel` are aliases. Conditions are limited to 4,000 UTF-16 code units.
+- Eight consecutive not-met checks without tool use pause the loop. Set `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` to change that number (`0` disables the cap). An interrupt or an evaluator error also leaves the goal set. Your next ordinary prompt continues it.
+- `hach --print '/goal all tests pass'` runs the same loop. Goal notices go to stderr; stdout retains the requested text or JSON format. Use `--continue`, `--resume`, or `--session-id` to inspect, clear or continue a saved goal. Only active goals are restored; their timer, turn count and token counters restart.
+- The judge defaults to the session model, without reasoning effort. `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `CLAUDE_CODE_GOAL_PROVIDER`, and `CLAUDE_CODE_GOAL_REASONING_EFFORT` configure the judge separately. Hach supports its OpenRouter and OpenAI-compatible inference connections, not Pi's provider registry.
+
+See [goal trust and hook policy](docs/goal-trust.md) for workspaces with project configuration. Pi's background check-ins are for live subagents. Hach has no asynchronous subagent lifecycle; ordinary background shell tasks are not subagents.
+
 ### Spending limits
 
 `--max-budget-usd` (or `max_budget_usd` in settings) is a best-effort limit, not a hard cap:
@@ -210,7 +221,7 @@ Compatible APIs often do not report a cost. When the cost is missing, the termin
 - A limit of zero stops Hach before its first model request.
 - Hach checks the limit before each request, using the costs the API has reported so far. A single request can therefore take the total past the limit. A final answer that crosses the limit still completes normally.
 - A request whose cost the API does not report adds nothing to the total. With such an API, a positive limit cannot bound what you spend.
-- Goal-evaluation requests count toward the total. In a `/goal` run, an evaluation request follows each answer without a limit check, so an answer and its evaluation together can take the total past the limit.
+- Goal-evaluation requests count toward the total. If the answer has already reached the limit, Hach pauses before paying for a goal check.
 
 ## Development and testing
 

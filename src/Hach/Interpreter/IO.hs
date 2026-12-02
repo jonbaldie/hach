@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 
@@ -23,6 +24,7 @@ module Hach.Interpreter.IO
   ) where
 
 import Hach.Core
+import Hach.Env (EnvConfig(envConnection), InferenceFlags(..), inferenceEnvNames, noInferenceFlags, resolveInferenceConfig)
 import qualified Hach.Git as Git
 import Hach.Hooks (executeHooks)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile, loadHierarchicalMemory, resolveMemoryImports)
@@ -31,21 +33,31 @@ import Hach.Paths (Workspace(..), relativeToWorkspace, resolveWorkspacePath)
 import Hach.Inference
 import Hach.Permissions (evalPermission, evalPermissionForAuthorityPaths, extractPathArg)
 import qualified Hach.Sessions as Sessions
+import Hach.Settings (defaultSettings)
 import Hach.Tools
 import Hach.Types
-import Control.Exception (SomeException, try)
+import Control.Applicative ((<|>))
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (race, wait, withAsync)
+import Control.Exception (IOException, SomeException, try)
 import Control.Monad (when)
 import qualified Data.Aeson as Aeson
+import Data.Aeson ((.:), (.:?))
+import qualified Data.Aeson.Types as AesonTypes
+import qualified Data.ByteString.Lazy as LBS
+import Data.Char (isAlphaNum, isAscii)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Data.List (nub)
+import Data.List (find, nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
+import GHC.Clock (getMonotonicTime)
 import Network.HTTP.Client (Manager)
+import System.Environment (lookupEnv)
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 
@@ -223,29 +235,20 @@ renderEventIO verbose = \case
   EvError err ->
     notice ("\n[Agent Error]: " <> T.unpack err)
 
-  EvGoalSet cond ->
-    notice ("\n[Goal] Set: " <> T.unpack cond)
-
-  EvGoalEvaluated verdict reason ->
-    notice ("\n[Goal] Evaluated: " <> show verdict <> " — " <> T.unpack reason)
+  EvGoalSet cond -> notice ("Goal set: " <> T.unpack cond)
+  EvGoalMessage msg -> notice (T.unpack msg)
+  EvGoalUpdated _ -> pure ()
+  EvGoalEvaluated _ _ -> pure ()
+  EvGoalAchieved _ -> pure ()
+  EvGoalFailed _ _ -> pure ()
+  EvGoalCleared _ -> pure ()
+  EvGoalBlocked _ -> pure ()
 
   EvGoalEvaluationUsage TokenUsage{..} ->
     when verbose $
       putStrLn ("\n[Goal Evaluator Usage] " <> show tuPromptTokens <> " prompt, "
                 <> show tuCompletionTokens <> " completion, "
                 <> show tuTotalTokens <> " total tokens")
-
-  EvGoalAchieved cond ->
-    notice ("\n[Goal] Achieved: " <> T.unpack cond)
-
-  EvGoalFailed cond reason ->
-    notice ("\n[Goal] Failed: " <> T.unpack cond <> " — " <> T.unpack reason)
-
-  EvGoalCleared cond ->
-    notice ("\n[Goal] Cleared: " <> T.unpack cond)
-
-  EvGoalBlocked cond ->
-    notice ("\n[Goal] No progress detected. Goal not met in this run: " <> T.unpack cond)
 
   EvPartialResponse delta ->
     when verbose $ TIO.putStr delta
@@ -274,35 +277,201 @@ renderEventIO verbose = \case
     -- so notices move to stderr instead of disappearing.
     notice = if verbose then putStrLn else hPutStrLn stderr
 
--- | System prompt instructing the evaluator LLM to judge goal completion.
 evaluatorSystemPrompt :: Text
-evaluatorSystemPrompt =
-  "You are a goal evaluator. You must determine whether a completion condition \
-  \is met, not yet met, or impossible, based only on the conversation transcript. \
-  \You cannot run tools or read files. You see only what the agent has surfaced. \
-  \Respond with JSON only: {\"verdict\": \"met\" | \"not_yet_met\" | \"impossible\", \"reason\": \"<short reason>\"}"
+evaluatorSystemPrompt = T.intercalate "\n"
+  [ "You are evaluating a stop-condition hook for a coding agent session. Read the conversation transcript carefully, then judge whether the user-provided condition is satisfied."
+  , "Your response must be a JSON object with one of these shapes:"
+  , "- {\"ok\": true, \"reason\": \"<quote evidence from the transcript that satisfies the condition>\"}"
+  , "- {\"ok\": false, \"reason\": \"<quote what is missing or what blocks the condition>\"}"
+  , "- {\"ok\": false, \"impossible\": true, \"reason\": \"<explain why the condition can never be satisfied>\"}"
+  , "Always include a \"reason\" field, quoting specific text from the transcript whenever possible. If the transcript does not contain clear evidence that the condition is satisfied, return {\"ok\": false, \"reason\": \"insufficient evidence in transcript\"}."
+  , "Only use {\"ok\": false, \"impossible\": true} when the condition is genuinely unachievable in this session, for example: the condition is self-contradictory, it depends on a resource or capability that is unavailable, or the assistant has explicitly tried, exhausted reasonable approaches, and stated it cannot be done. Apply your own judgment when deciding this: the assistant claiming the goal is impossible is evidence, not proof; independently confirm the condition is genuinely unachievable rather than deferring to the assistant's self-assessment. Do not use it just because the goal has not been reached yet or because progress is slow. When in doubt, return {\"ok\": false} without \"impossible\"."
+  , "Output the JSON object only, with no text before or after it and no code fence."
+  ]
 
--- | Parse the evaluator LLM response content into a 'GoalEvaluation'.
--- Handles raw JSON, markdown-wrapped JSON, and JSON embedded in prose.
 parseGoalEvaluation :: Text -> GoalEvaluation
-parseGoalEvaluation content =
-  case Aeson.eitherDecodeStrict (TE.encodeUtf8 content) of
-    Right ge -> ge
-    Left _   -> extractJson content
+parseGoalEvaluation = parseEvaluatorReply Nothing Nothing
+
+parseEvaluatorReply :: Maybe Text -> Maybe TokenUsage -> Text -> GoalEvaluation
+parseEvaluatorReply key usage content =
+  fromMaybe unreadable $ case T.breakOn "{" content of
+    (_, rest) | T.null rest ->
+      let (word, _) = T.span isWord (T.stripStart content)
+      in case T.toLower word of
+        "yes" -> Just (evaluation GoalMet (T.strip content))
+        "no" -> Just (evaluation GoalNotYetMet (T.strip content))
+        _ -> Nothing
+    (_, rest) ->
+      Aeson.decodeStrict (TE.encodeUtf8 (fst (T.breakOnEnd "}" rest)))
+        >>= AesonTypes.parseMaybe (Aeson.withObject "goal verdict" parseVerdict)
   where
-    extractJson txt =
-      case T.breakOn "{" txt of
-        (_, rest) | not (T.null rest) ->
-          -- Extract from the first '{' to the last '}' to handle
-          -- markdown code fences and trailing text.
-          let jsonPart = fst (T.breakOnEnd "}" rest)
-          in if T.null jsonPart
-               then fallback
-               else case Aeson.eitherDecodeStrict (TE.encodeUtf8 jsonPart) of
-                      Right ge -> ge
-                      Left _   -> fallback
-        _ -> fallback
-    fallback = GoalEvaluation GoalNotYetMet "Could not parse evaluator response." Nothing
+    isWord c = isAscii c && (isAlphaNum c || c == '_')
+    parseVerdict o = do
+      ok <- o .: "ok"
+      reason <- o .:? "reason"
+      impossible <- o .:? "impossible"
+      let verdict | ok = GoalMet
+                  | impossible == Just (Aeson.Bool True) = GoalImpossible
+                  | otherwise = GoalNotYetMet
+          explanation = case reason of
+            Just (Aeson.String reasonText) -> T.strip reasonText
+            _ -> ""
+      pure (evaluation verdict explanation)
+    evaluation verdict reason = GoalEvaluation verdict reason usage
+    unreadable = GoalEvaluatorError
+      ("unreadable verdict: " <> T.take 200 (diagnosticExcerpt key content)) usage
+
+renderGoalTranscript :: Int -> [Message] -> Text
+renderGoalTranscript budget messages =
+  case reverse (mapMaybe (fmap (truncateGoalText 6000) . renderMessage) messages) of
+    [] -> ""
+    newest : rest
+      | goalLength newest > budget -> takeGoalChars budget newest
+      | otherwise -> T.intercalate "\n\n" (keep (budget - goalLength newest) [newest] rest)
+  where
+    keep _ kept [] = kept
+    keep remaining kept (block : older)
+      | cost <= remaining = keep (remaining - cost) (block : kept) older
+      | otherwise = "[earlier transcript omitted]" : kept
+      where cost = goalLength block + 2
+
+    renderMessage = \case
+      SystemMsg _ -> Nothing
+      UserMsg text -> Just ("User: " <> text)
+      AssistantMsg content calls -> Just
+        ("Assistant: " <> T.intercalate "\n" (maybe [] pure content ++ map renderCall calls))
+      ToolMsg _ name text -> Just
+        ("Tool result (" <> (if T.null name then "tool" else name) <> "): " <> text)
+
+    renderCall call =
+      let raw = callArgsRaw call
+          args = case parseCallArgs call of
+            Right value -> TE.decodeUtf8 (LBS.toStrict (Aeson.encode value))
+            Left _ -> raw
+      in "[tool call " <> functionName call <> "(" <> truncateGoalText 400 args <> ")]"
+
+truncateGoalText :: Int -> Text -> Text
+truncateGoalText limit text
+  | extra <= 0 = text
+  | otherwise = takeGoalChars limit text <> "... [truncated " <> T.pack (show extra) <> " chars]"
+  where extra = goalLength text - limit
+
+takeGoalChars :: Int -> Text -> Text
+takeGoalChars limit text = T.take (go limit 0 text) text
+  where
+    go remaining !count rest = case T.uncons rest of
+      Just (c, tailText) | let width = if c > '\xffff' then 2 else 1, remaining >= width ->
+        go (remaining - width) (count + 1) tailText
+      _ -> count
+
+evaluateGoalIO :: IOEnv -> Text -> [Message] -> IO GoalEvaluation
+evaluateGoalIO env condition transcript = do
+  result <- race (threadDelay (timeoutSeconds * 1000000)) evaluate
+  pure $ case result of
+    Left () -> GoalEvaluatorError ("timed out after " <> T.pack (show timeoutSeconds) <> " seconds") Nothing
+    Right evaluation -> evaluation
+  where
+    timeoutSeconds = 30
+    evaluate = do
+      modelOverride <- nonBlankEnv "ANTHROPIC_DEFAULT_HAIKU_MODEL"
+      provider <- fmap T.toLower <$> nonBlankEnv "CLAUDE_CODE_GOAL_PROVIDER"
+      effort <- nonBlankEnv "CLAUDE_CODE_GOAL_REASONING_EFFORT"
+      target@(conn, model, _) <- evaluatorTarget env modelOverride provider
+      result <- ask effort target
+      case result of
+        GoalEvaluatorError err _
+          | icInterface conn == InterfaceOpenAICompatible
+          , conn /= ioConnection env || model /= ioModel env
+          , missingCompatibleModel model err -> evaluatorTarget env Nothing Nothing >>= ask effort
+        _ -> pure result
+
+    ask effort (conn, model, contextWindow) =
+      if T.null (T.strip model)
+        then pure (GoalEvaluatorError "no model to run on" Nothing)
+        else do
+          let history = renderGoalTranscript (2 * contextWindow) transcript
+              prompt = "<transcript>\n" <> history <> "\n</transcript>\n\n"
+                <> "Based on the conversation transcript above, has the following stopping condition been satisfied? Answer based on transcript evidence only.\nCondition: "
+                <> condition
+              request = ChatRequest model [SystemMsg evaluatorSystemPrompt, UserMsg prompt] [] Nothing
+                (case effort >>= either (const Nothing) Just . parseEffortLevel of
+                   Just e | e /= EffortNone -> Just e
+                   _ -> Nothing)
+          response <- sendInferenceWithMaxTokens 512 (ioManager env) conn request
+          pure $! case response of
+            Left (err, usage) -> GoalEvaluatorError err usage
+            Right AssistantResponse{..} -> case respContent of
+              Just text | not (T.null (T.strip text)) -> parseEvaluatorReply (icApiKey conn) respUsage text
+              _ -> GoalEvaluatorError "empty evaluator response" respUsage
+
+-- Compatible endpoints have no local model catalog. Only a model-specific
+-- rejection counts as a lookup miss; a missing route or failed run does not.
+missingCompatibleModel :: Text -> Text -> Bool
+missingCompatibleModel model err = any matches ["400", "404", "422"]
+  where
+    matches status = case T.stripPrefix ("OpenAI-compatible API error (HTTP " <> status <> "): ") err of
+      Nothing -> False
+      Just detail -> normalize detail `elem` missingMessages || missingCode detail
+    -- The transport renders the error object itself when it has no message.
+    missingCode detail = (Aeson.decodeStrict (TE.encodeUtf8 detail) >>= AesonTypes.parseMaybe (.: "code"))
+      == Just (Aeson.String "model_not_found")
+    normalize = T.dropWhileEnd (== '.') . T.unwords . T.words . T.toLower . T.filter (`notElem` ("'\"`" :: String))
+    name = normalize model
+    missingMessages = ["model_not_found", "model not found", "unknown model", "model does not exist"]
+      ++ [prefix <> separator <> name | prefix <- ["model not found", "unknown model"], separator <- [": ", " "]]
+      ++ [prefix <> name <> suffix | prefix <- ["model ", "the model "], suffix <-
+           [" not found", " not found, try pulling it first", " was not found", " does not exist"]]
+
+nonBlankEnv :: String -> IO (Maybe Text)
+nonBlankEnv name = fmap nonBlank (lookupEnv name)
+  where
+    nonBlank raw = do
+      text <- T.strip . T.pack <$> raw
+      if T.null text then Nothing else Just text
+
+evaluatorTarget :: IOEnv -> Maybe Text -> Maybe Text -> IO (InferenceConnection, Text, Int)
+evaluatorTarget env modelOverride provider =
+  case traverse (parseInferenceInterface . providerName) provider of
+    Left _ -> select session Nothing
+    Right (Just iface) | iface /= icInterface session -> do
+      vars <- mapM (\name -> fmap ((,) name) <$> nonBlankEnv (T.unpack name)) inferenceEnvNames
+      dotEnv <- try (TIO.readFile (ioWorkspace env </> ".env")) :: IO (Either IOException Text)
+      let flags = noInferenceFlags
+            { flagProvider = Just (interfaceName iface), flagModel = modelOverride <|> Just (ioModel env) }
+      case resolveInferenceConfig flags (Map.fromList (catMaybes vars))
+             (either (const Nothing) Just dotEnv) defaultSettings of
+        Left _ -> select session Nothing
+        Right config -> select (envConnection config) (modelOverride <|> Just (ioModel env))
+    _ -> select session modelOverride
+  where
+    session = ioConnection env
+    providerName "openai" = "openai-compatible"
+    providerName name = name
+
+    select conn requested = do
+      limits <- case icInterface conn of
+        InterfaceOpenRouter -> do
+          cached <- openRouterCacheFilePath >>= maybe (pure Nothing) loadOpenRouterModelsCache
+          case (cached, requested) of
+            -- Isolate the metadata helper's catch-all offline fallback so a
+            -- cancelled lookup never goes on to issue a completion request.
+            (Nothing, Just _) -> withAsync (fetchOpenRouterModels (ioManager env) conn) wait
+            _ -> pure cached
+        InterfaceOpenAICompatible -> pure Nothing
+      let target model = (conn, model, case limits >>= Map.lookup model of
+            Just n | n > 0 -> min n (maxBound `div` 2)
+            _ -> 200000)
+      case requested of
+        Nothing -> pure (target (ioModel env))
+        Just name | icInterface conn == InterfaceOpenAICompatible -> pure (target name)
+        Just name -> case limits >>= findCachedModel name . Map.keys of
+          Just model -> pure (target model)
+          Nothing | conn == session -> pure (target (ioModel env))
+                  | otherwise -> select session Nothing
+
+    findCachedModel name ids = find (== name) ids <|> find ((== needle) . T.toLower) ids
+      <|> find (T.isInfixOf needle . T.toLower) ids
+      where needle = T.toLower name
 
 -- | Concrete IO algebra interpreting agent instructions against the configured inference endpoint and OS.
 ioAlgebra :: IOEnv -> AgentAlgebra IO
@@ -368,21 +537,8 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
 
   , interpLog = logger
 
-  , interpEvaluate = \condition transcript -> do
-      let evalMsgs = SystemMsg evaluatorSystemPrompt
-                   : UserMsg ("Condition: " <> condition <> "\n\nTranscript:\n" <> transcriptToText transcript)
-                   : []
-          req = chatRequestFor env evalMsgs [] Nothing
-      res <- sendInference ioManager ioConnection req
-      case res of
-        Right asstResp -> do
-          mapM_ (logger . EvGoalEvaluationUsage) (respUsage asstResp)
-          let eval = case respContent asstResp of
-                Just content -> parseGoalEvaluation content
-                Nothing      -> GoalEvaluation GoalNotYetMet "Empty evaluator response." Nothing
-          pure eval { geUsage = respUsage asstResp }
-        Left err ->
-          pure (GoalEvaluation GoalNotYetMet ("Evaluator error: " <> err) Nothing)
+  , interpEvaluate = evaluateGoalIO env
+  , interpMonotonicTime = getMonotonicTime
 
   , interpCheckPermission = \tool args -> do
       mode <- readIORef prtMode
@@ -461,8 +617,6 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
   where
     PermissionRuntime{..} = ioPerms
 
-    transcriptToText = T.unlines . map messageToText
-
     -- Core delivers hook payloads as "<tool> <json-or-text>"; split the tool
     -- name off and pass the remainder as JSON when it parses as such.
     splitHookPayload :: Text -> (Maybe Text, Aeson.Value)
@@ -486,12 +640,6 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
             Right rel -> nub [rawPath, rel]
             Left _    -> [rawPath]
         _ -> pure [rawPath]
-
-    messageToText = \case
-      SystemMsg c    -> "[System] " <> c
-      UserMsg c      -> "[User] " <> c
-      AssistantMsg mc _ -> "[Assistant] " <> fromMaybe "" mc
-      ToolMsg _ name c -> "[Tool " <> name <> "] " <> c
 
 -- | Run an 'AgentProgram' using the configured inference endpoint and local filesystem.
 runIO :: IOEnv -> AgentProgram a -> IO a

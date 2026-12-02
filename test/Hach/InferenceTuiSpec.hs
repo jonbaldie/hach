@@ -10,12 +10,13 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync)
 import Control.Exception (SomeException, bracket, try)
 import Control.Monad (unless, void)
-import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
+import Data.Foldable (toList)
 import Data.IORef
-import Data.List (isInfixOf)
-import Data.Maybe (isJust)
+import Data.List (isInfixOf, isPrefixOf)
+import Data.Maybe (isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import System.IO (Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering, BufferMode (..))
@@ -25,6 +26,7 @@ import System.Process
 import System.Timeout (timeout)
 import Test.Hspec
 
+import Control.Concurrent.MVar (newEmptyMVar, putMVar)
 import Hach.InferenceFixture
 
 spec :: Spec
@@ -105,6 +107,155 @@ spec = describe "TUI on a pseudo-terminal" $ do
             reqs3 <- fixtureRequests fx
             length reqs3 `shouldBe` 5
             screenText tui >>= (`shouldNotSatisfy` ("sk-tui" `isInfixOf`))
+  it "follows the evaluator's not-met guidance automatically and reports the achieved goal through /goal" $
+    withSandbox $ \ws -> withInferenceFixture
+      [ completion "Draft receipt"
+      , completion "{\"ok\":false,\"reason\":\"missing receipt number\"}"
+      , completion "Receipt number R-29"
+      , completion "{\"ok\":true,\"reason\":\"number confirmed\"}"
+      ] $ \fx -> do
+        withTui ws (trustedGoalEnv "2") (goalArgs fx) $ \tui -> do
+          submit tui "/goal number the receipt"
+          awaitText tui "Goal not yet met (turn 1"
+          awaitText tui "Evaluator: number confirmed"
+          awaitText tui "ready"
+          submit tui "/goal"
+          awaitText tui "Goal achieved: number the receipt"
+          awaitText tui "/goal <condition> to set another"
+        reqs@[_, _, followup, judge] <- fixtureRequests fx
+        map (isJust . field ["tools"]) reqs `shouldBe` [True, False, True, False]
+        contents followup `shouldContain` ["Draft receipt"]
+        lastUserPrompt followup `shouldSatisfy` maybe False (\text ->
+          "missing receipt number" `T.isInfixOf` text && "number the receipt" `T.isInfixOf` text)
+        lastUserPrompt judge `shouldSatisfy` maybe False (T.isInfixOf "Receipt number R-29")
+
+  it "retains a completed tool exchange when /goal replaces a goal during its next model request" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws "receipt.txt" "observed-receipt-97"
+      let readReceipt = toolCall "read-receipt" "read_file" (object ["path" .= ("receipt.txt" :: Text)])
+      release <- newEmptyMVar
+      withInferenceFixture
+        [ toolCallCompletion [readReceipt] Nothing
+        , After release (completion "inspection finished")
+        , completion "receipt filed"
+        , completion "{\"ok\":true,\"reason\":\"filing confirmed\"}"
+        ] $ \fx -> do
+          withTui ws goalEnv (goalArgs fx) $ \tui -> do
+            submit tui "/goal inspect the receipt"
+            awaitRequestCount fx 2 `shouldReturn` True
+            sendKeys tui "\t"  -- A running turn focuses the transcript; Tab returns to input.
+            submit tui "/goal file the receipt"
+            awaitText tui "Goal set: file the receipt"
+            putMVar release ()
+            awaitText tui "Evaluator: filing confirmed"
+          [_, stalled, replacement, judge] <- fixtureRequests fx
+          let exchange = filter (\msg -> jsonAt ["role"] msg `elem` [Just (String "assistant"), Just (String "tool")])
+              retained = exchange (messages stalled)
+          [call, result] <- pure retained
+          jsonAt ["tool_calls"] call `shouldBe` Just (toJSON [readReceipt])
+          jsonAt ["tool_call_id"] result `shouldBe` Just (String "read-receipt")
+          content result `shouldSatisfy` maybe False (T.isInfixOf "observed-receipt-97")
+          exchange (messages replacement) `shouldSatisfy` (retained `isPrefixOf`)
+          lastUserPrompt replacement `shouldSatisfy` maybe False (T.isInfixOf "condition: \"file the receipt\"")
+          lastUserPrompt judge `shouldSatisfy` maybe False (T.isSuffixOf "Condition: file the receipt")
+
+  it "refuses an ordinary prompt for a saved goal after workspace trust is revoked" $
+    withSandbox $ \ws -> do
+      withInferenceFixture
+        [ completion "started work"
+        , completion "{\"ok\":false,\"reason\":\"more work needed\"}"
+        ] $ \fx -> withTui ws goalEnv (goalArgs fx) $ \tui -> do
+          submit tui "/goal finish the ledger"
+          awaitText tui "Goal paused after 1 turns"
+      withInferenceFixture [] $ \fx -> do
+        withTui ws [("HACH_GOAL_TRUST", "{\"/\":false}")] (goalArgs fx ++ ["--continue"]) $ \tui -> do
+          awaitText tui "Goal restored: finish the ledger"
+          submit tui "continue working on the ledger"
+          awaitText tui "/goal is only available in trusted workspaces"
+        fixtureRequests fx `shouldReturn` []
+
+  it "restores an interrupted goal only on resume and evaluates the next ordinary prompt" $
+    withSandbox $ \ws ->
+      withInferenceFixture
+        [ completion "work before interruption"
+        , Stall
+        , completion "work after interruption"
+        , completion "{\"ok\":true,\"reason\":\"confirmed-complete\"}"
+        ] $ \fx -> do
+          withTui ws goalEnv (goalArgs fx) $ \tui -> do
+            submit tui "/goal finish the report"
+            awaitText tui "Goal set: finish the report"
+            awaitRequestCount fx 2 `shouldReturn` True
+            awaitText tui "goal 1s"
+            sendKeys tui "\ESC"
+            awaitText tui "cancelled"
+          withTui ws goalEnv (goalArgs fx) $ \tui -> do
+            submit tui "/goal"
+            awaitText tui "No goal set. Usage: /goal <condition>"
+            length <$> fixtureRequests fx `shouldReturn` 2
+          withTui ws goalEnv (goalArgs fx ++ ["--continue"]) $ \tui -> do
+            awaitText tui "Goal restored: finish the report"
+            submit tui "/goal"
+            awaitText tui "Goal active: finish the report (not yet evaluated)"
+            length <$> fixtureRequests fx `shouldReturn` 2
+            submit tui "check the report now"
+            awaitText tui "Goal achieved"
+            awaitText tui "Evaluator: confirmed-complete"
+          [kickoff, _, resumed, _] <- fixtureRequests fx
+          contents kickoff `shouldSatisfy` any (T.isInfixOf "Stop hook is now active with condition: \"finish the report\"")
+          contents resumed `shouldContain` ["work before interruption", "check the report now"]
+          filter (T.isInfixOf "Stop hook is now active") (contents resumed) `shouldBe`
+            filter (T.isInfixOf "Stop hook is now active") (contents kickoff)
+          withTui ws goalEnv (goalArgs fx ++ ["--continue"]) $ \tui -> do
+            submit tui "/goal"
+            awaitText tui "No goal set. Usage: /goal <condition>"
+            length <$> fixtureRequests fx `shouldReturn` 4
+
+  it "keeps a paused goal available for status and clear even when activation becomes restricted" $
+    withSandbox $ \ws ->
+      withInferenceFixture
+        [ completion "work has started"
+        , completion "{\"ok\":false,\"reason\":\"not finished\"}"
+        ] $ \fx -> do
+          withTui ws goalEnv (goalArgs fx) $ \tui -> do
+            submit tui "/goal original condition"
+            awaitText tui "Goal paused after 1 turns"
+          writeWorkspaceFile ws ".claude/settings.json" "{\"disableAllHooks\":true}"
+          withTui ws goalEnv (goalArgs fx ++ ["--continue"]) $ \tui -> do
+            submit tui "/goal replacement condition"
+            awaitText tui "/goal can't run while hooks are restricted"
+            submit tui "/goal"
+            awaitText tui "Goal active: original condition"
+            submit tui "continue working"
+            awaitText tui "Error: /goal can't run while hooks are restricted"
+            submit tui "/goal clear"
+            awaitText tui "Goal cleared: original condition"
+          withTui ws goalEnv (goalArgs fx ++ ["--continue"]) $ \tui -> do
+            submit tui "/goal"
+            awaitText tui "No goal set. Usage: /goal <condition>"
+          length <$> fixtureRequests fx `shouldReturn` 2
+
+  it "replaces a goal during evaluation without losing the prior turn or showing its verdict" $
+    withSandbox $ \ws ->
+      withInferenceFixture
+        [ completion "the-original-work"
+        , Stall
+        , completion "the-replacement-work"
+        , completion "{\"ok\":false,\"impossible\":true,\"reason\":\"impossible-fixture-condition\"}"
+        ] $ \fx -> do
+          withTui ws goalEnv (goalArgs fx) $ \tui -> do
+            submit tui "/goal original condition"
+            awaitRequestCount fx 2 `shouldReturn` True
+            sendKeys tui "\t"
+            submit tui "/goal replacement condition"
+            awaitText tui "Goal set: replacement condition"
+            awaitText tui "Goal could not be achieved"
+            awaitText tui "Evaluator: impossible-fixture-condition"
+            screenText tui >>= (`shouldNotSatisfy` ("Goal evaluator error" `isInfixOf`))
+          [_, _, replacement, _] <- fixtureRequests fx
+          contents replacement `shouldContain` ["the-original-work"]
+          contents replacement `shouldSatisfy` any (T.isInfixOf "Stop hook is now active with condition: \"replacement condition\"")
+
   it "reports the cost and cached tokens the endpoint returns, without estimating" $
     withSandbox $ \ws ->
       withInferenceFixture
@@ -145,6 +296,19 @@ spec = describe "TUI on a pseudo-terminal" $ do
             length <$> fixtureRequests fx `shouldReturn` 1
   where
     field path req = requestJson req >>= jsonAt path
+    messages req = case field ["messages"] req of
+      Just (Array xs) -> toList xs
+      _ -> []
+    content msg = case jsonAt ["content"] msg of
+      Just (String text) -> Just text
+      _ -> Nothing
+    contents = mapMaybe content . messages
+    lastUserPrompt req = case reverse (messages req) of
+      msg : _ | jsonAt ["role"] msg == Just (String "user") -> content msg
+      _ -> Nothing
+    goalEnv = trustedGoalEnv "1"
+    trustedGoalEnv cap = [("HACH_GOAL_TRUST", "{\"/\":true}"), ("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP", cap)]
+    goalArgs fx = ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"]
     reportedUsage = object
       [ "prompt_tokens" .= (50 :: Int)
       , "completion_tokens" .= (7 :: Int)

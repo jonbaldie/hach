@@ -5,7 +5,8 @@ module Hach.InterpreterIOSpec (spec) where
 import Hach.Core (AgentAlgebra (..), agentLoop, goalLoop, foldAgentProgram)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Env (resolveEffortLevel, resolvePermissionMode)
-import Hach.Inference (openRouterConnection)
+import Hach.Inference (InferenceInterface(..), mkInferenceConnection, openRouterConnection, saveOpenRouterModelsCache)
+import qualified Hach.InferenceFixture as Fixture
 import Hach.Interpreter.IO
 import Hach.Permissions (isProtectedPath)
 import Hach.Settings (Settings (..), defaultSettings, loadLayeredSettings)
@@ -23,7 +24,8 @@ import Hach.TUI.App
 import Hach.TUI.State (updateTui)
 import Hach.TUI.Types
 import Control.Concurrent (forkIO, killThread, newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (SomeException, finally, try)
+import Control.Concurrent.Async (cancel, poll, withAsync)
+import Control.Exception (SomeException, bracket, finally, try)
 import Control.Monad (forM_, when)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KeyMap
@@ -51,7 +53,7 @@ import System.Process (callProcess)
 import Test.Hspec
 
 spec :: Spec
-spec = (renderEventQuietSpec >>) $ describe "Hach.Interpreter.IO (permission + hook enforcement)" $ do
+spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.IO (permission + hook enforcement)" $ do
   let testDir = "dist-newstyle/test-ioperms"
       planPerms = defaultIOEnvPermissions { iopInitialMode = ModePlan }
       bypassPerms = defaultIOEnvPermissions { iopInitialMode = ModeBypassPermissions }
@@ -860,8 +862,6 @@ spec = (renderEventQuietSpec >>) $ describe "Hach.Interpreter.IO (permission + h
             pure env0 { ioEffortLevel = effort }
           productionJson env =
             Aeson.toJSON (chatRequestFor env [UserMsg "hello"] [] (Just "auto"))
-          evaluatorJson env =
-            Aeson.toJSON (chatRequestFor env [UserMsg "eval"] [] Nothing)
 
       it "emits reasoning.effort from loaded project settings" $ withUserConfig $ do
         writeSettings (".agents" </> "settings.json")
@@ -879,11 +879,6 @@ spec = (renderEventQuietSpec >>) $ describe "Hach.Interpreter.IO (permission + h
         writeSettings (".agents" </> "settings.json") "{\"permission_mode\":\"default\"}"
         env <- envFromLoadedSettings
         reasoningEffort (productionJson env) `shouldBe` Nothing
-
-      it "includes effort on goal-evaluator requests" $ withUserConfig $ do
-        writeSettings (".agents" </> "settings.json") "{\"effort_level\":\"high\"}"
-        env <- envFromLoadedSettings
-        reasoningEffort (evaluatorJson env) `shouldBe` Just "high"
 
       it "preserves effort when the active model changes" $ withUserConfig $ do
         writeSettings (".agents" </> "settings.json") "{\"effort_level\":\"high\"}"
@@ -909,18 +904,189 @@ reasoningEffort (Aeson.Object o) =
     _ -> Nothing
 reasoningEffort _ = Nothing
 
--- | '--print' / '-p' runs the interpreter with verbose off; Main then writes
--- the formatted result as the only stdout. Rendering must not add to it.
+evaluatorSpec :: Spec
+evaluatorSpec = describe "goal evaluator" $ do
+  describe "verdict protocol" $ do
+    it "uses ok and treats impossible as meaningful only for a negative verdict" $ do
+      parseGoalEvaluation "```json\n{\"ok\":true,\"impossible\":true,\"reason\":\"  Tests passed.  \"}\n```"
+        `shouldBe` GoalEvaluation GoalMet "Tests passed." Nothing
+      parseGoalEvaluation "A verdict: {\"ok\":false,\"impossible\":true,\"reason\":\"Contradiction\"}."
+        `shouldBe` GoalEvaluation GoalImpossible "Contradiction" Nothing
+      parseGoalEvaluation "{\"ok\":false,\"impossible\":\"true\",\"reason\":123}"
+        `shouldBe` GoalEvaluation GoalNotYetMet "" Nothing
+
+    it "accepts a leading yes or no when there is no object" $ do
+      parseGoalEvaluation " YES. The tool reported success. "
+        `shouldBe` GoalEvaluation GoalMet "YES. The tool reported success." Nothing
+      parseGoalEvaluation "No, the output does not prove success."
+        `shouldBe` GoalEvaluation GoalNotYetMet "No, the output does not prove success." Nothing
+
+    it "reports malformed or ambiguous output as an evaluator error, never a block" $ do
+      forM_ ["", "unknown", "Nobody knows", "Yes_please", "Yes, but {", "{\"ok\":\"true\"}", "{\"verdict\":\"met\"}"] $ \text ->
+        parseGoalEvaluation text `shouldSatisfy` \case
+          GoalEvaluatorError reason Nothing -> "unreadable verdict" `T.isPrefixOf` reason
+          _ -> False
+
+  around_ withDefaultGoalEnv $ describe "completion request" $ do
+    it "asks with rendered transcript evidence, no tools, no inherited effort, and a 512-token cap" $
+      Fixture.withInferenceFixture [Fixture.completion "{\"ok\":true,\"reason\":\"TESTS PASSED\"}"] $ \fx -> do
+        env <- evaluatorTestEnv InterfaceOpenAICompatible fx (Just "session-key") "."
+        let history =
+              [ SystemMsg "private instructions"
+              , UserMsg "Run the tests"
+              , AssistantMsg (Just "Checking now") [ToolCall "id" "Bash" "{ \"command\": \"make test\" }"]
+              , ToolMsg "id" "Bash" "TESTS PASSED"
+              , AssistantMsg (Just "Done") []
+              ]
+            alg = ioAlgebra (env { ioEffortLevel = Just EffortHigh })
+        interpEvaluate alg "tests pass" history `shouldReturn` GoalEvaluation GoalMet "TESTS PASSED" Nothing
+        request <- evaluatorTestRequest fx
+        requestField ["model"] request `shouldBe` Just (Aeson.String "session-model")
+        requestField ["max_completion_tokens"] request `shouldBe` Just (Aeson.Number 512)
+        requestField ["tools"] request `shouldBe` Nothing
+        requestField ["tool_choice"] request `shouldBe` Nothing
+        requestField ["reasoning_effort"] request `shouldBe` Nothing
+        case Aeson.fromJSON <$> requestField ["messages"] request of
+          Just (Aeson.Success [SystemMsg instructions, UserMsg prompt]) -> do
+            instructions `shouldSatisfy` T.isInfixOf "independently confirm"
+            instructions `shouldSatisfy` T.isInfixOf "quoting specific text from the transcript"
+            prompt `shouldBe` T.intercalate "\n"
+              [ "<transcript>"
+              , "User: Run the tests\n"
+              , "Assistant: Checking now"
+              , "[tool call Bash({\"command\":\"make test\"})]\n"
+              , "Tool result (Bash): TESTS PASSED\n"
+              , "Assistant: Done"
+              , "</transcript>\n"
+              , "Based on the conversation transcript above, has the following stopping condition been satisfied? Answer based on transcript evidence only."
+              , "Condition: tests pass"
+              ]
+          _ -> expectationFailure "expected one evaluator system message and one user prompt"
+
+    it "fits the transcript to the resolved judge's cached window, with argument and result bounds" $
+      Fixture.withSandbox $ \ws ->
+        withTestEnvs [("HACH_CACHE_DIR", Just ws), ("ANTHROPIC_DEFAULT_HAIKU_MODEL", Just "small-judge")] $
+          Fixture.withInferenceFixture [Fixture.completion "No."] $ \fx -> do
+            saveOpenRouterModelsCache (ws </> "openrouter-models.json") (Map.singleton "anthropic/small-judge" 3500)
+            env <- evaluatorTestEnv InterfaceOpenRouter fx (Just "router-key") ws
+            let raw = "{\"input\":\"" <> T.replicate 450 "a" <> "\"}"
+                history =
+                  [ UserMsg (T.replicate 2000 "o")
+                  , AssistantMsg Nothing [ToolCall "id" "read_file" raw]
+                  , ToolMsg "id" "read_file" (T.replicate 6500 "r")
+                  , AssistantMsg (Just "Newest evidence") []
+                  ]
+            interpEvaluate (ioAlgebra env) "done" history `shouldReturn` GoalEvaluation GoalNotYetMet "No." Nothing
+            request <- evaluatorTestRequest fx
+            requestField ["model"] request `shouldBe` Just (Aeson.String "anthropic/small-judge")
+            requestField ["max_tokens"] request `shouldBe` Just (Aeson.Number 512)
+            case Aeson.fromJSON <$> requestField ["messages"] request of
+              Just (Aeson.Success [SystemMsg _, UserMsg prompt]) -> do
+                prompt `shouldSatisfy` T.isInfixOf "<transcript>\n[earlier transcript omitted]\n\nAssistant: [tool call read_file("
+                prompt `shouldSatisfy` T.isInfixOf "[truncated 62 chars])]"
+                prompt `shouldSatisfy` T.isInfixOf ("[truncated 525 chars]\n\nAssistant: Newest evidence\n</transcript>")
+                prompt `shouldNotSatisfy` T.isInfixOf (T.replicate 100 "o")
+              _ -> expectationFailure "expected an evaluator transcript"
+
+    it "routes the evaluator's model and effort override through the selected provider's own connection" $
+      Fixture.withInferenceFixture [] $ \sessionFx ->
+        Fixture.withInferenceFixture [Fixture.completion "Yes."] $ \judgeFx ->
+          withTestEnvs
+            [ ("OPENAI_API_KEY", Just "judge-key")
+            , ("OPENAI_BASE_URL", Just (T.unpack (Fixture.fixtureBaseUrl judgeFx)))
+            , ("ANTHROPIC_DEFAULT_HAIKU_MODEL", Just "  judge-model  ")
+            , ("CLAUDE_CODE_GOAL_REASONING_EFFORT", Just "  XHIGH ")
+            , ("CLAUDE_CODE_GOAL_PROVIDER", Just "  OpenAI-Compatible  ")
+            ] $ do
+              env <- evaluatorTestEnv InterfaceOpenRouter sessionFx (Just "session-key") "."
+              interpEvaluate (ioAlgebra env) "done" [] `shouldReturn` GoalEvaluation GoalMet "Yes." Nothing
+              Fixture.fixtureRequests sessionFx `shouldReturn` []
+              request <- evaluatorTestRequest judgeFx
+              requestField ["model"] request `shouldBe` Just (Aeson.String "judge-model")
+              requestField ["reasoning_effort"] request `shouldBe` Just (Aeson.String "xhigh")
+              Fixture.requestHeader "authorization" request `shouldBe` Just "Bearer judge-key"
+
+    it "uses the session model when the requested provider is unknown" $
+      Fixture.withInferenceFixture [Fixture.completion "Yes."] $ \fx ->
+        withTestEnvs [("CLAUDE_CODE_GOAL_PROVIDER", Just "unknown"), ("ANTHROPIC_DEFAULT_HAIKU_MODEL", Just "judge-model")] $ do
+          env <- evaluatorTestEnv InterfaceOpenAICompatible fx (Just "session-key") "."
+          interpEvaluate (ioAlgebra env) "done" [] `shouldReturn` GoalEvaluation GoalMet "Yes." Nothing
+          request <- evaluatorTestRequest fx
+          requestField ["model"] request `shouldBe` Just (Aeson.String "session-model")
+
+    it "retains usage on unreadable output and redacts credentials from the diagnostic" $ do
+      let reply = Fixture.completionWith "unclear judge-key" (Just (Fixture.usage 12 5 Nothing))
+      Fixture.withInferenceFixture [reply] $ \fx -> do
+        env <- evaluatorTestEnv InterfaceOpenAICompatible fx (Just "judge-key") "."
+        interpEvaluate (ioAlgebra env) "done" [] `shouldReturn`
+          GoalEvaluatorError "unreadable verdict: unclear [REDACTED]" (Just (mkTokenUsage 12 5 17))
+
+    it "retains usage on a completion without a verdict" $ do
+      let reply = Fixture.completionWith "" (Just (Fixture.usage 12 5 Nothing))
+      Fixture.withInferenceFixture [reply] $ \fx -> do
+        env <- evaluatorTestEnv InterfaceOpenAICompatible fx Nothing "."
+        result <- interpEvaluate (ioAlgebra env) "done" []
+        result `shouldSatisfy` \case
+          GoalEvaluatorError _ (Just reported) -> reported == mkTokenUsage 12 5 17
+          _ -> False
+
+    it "returns an API error rather than a block and does not retry" $
+      Fixture.withInferenceFixture [Fixture.reply 500 "judge offline"] $ \fx -> do
+        env <- evaluatorTestEnv InterfaceOpenAICompatible fx Nothing "."
+        result <- interpEvaluate (ioAlgebra env) "done" []
+        result `shouldSatisfy` \case
+          GoalEvaluatorError reason Nothing -> "judge offline" `T.isInfixOf` reason
+          _ -> False
+        (length <$> Fixture.fixtureRequests fx) `shouldReturn` 1
+
+    it "does not turn cancellation of an in-flight request into a verdict" $
+      Fixture.withInferenceFixture [Fixture.Stall] $ \fx -> do
+        env <- evaluatorTestEnv InterfaceOpenAICompatible fx Nothing "."
+        withAsync (interpEvaluate (ioAlgebra env) "done" []) $ \evaluator -> do
+          Fixture.awaitRequestCount fx 1 `shouldReturn` True
+          cancel evaluator
+          result <- poll evaluator
+          result `shouldSatisfy` \case
+            Just (Left _) -> True
+            _ -> False
+
+withDefaultGoalEnv :: IO a -> IO a
+withDefaultGoalEnv = withTestEnvs
+  [ ("ANTHROPIC_DEFAULT_HAIKU_MODEL", Nothing)
+  , ("CLAUDE_CODE_GOAL_REASONING_EFFORT", Nothing)
+  , ("CLAUDE_CODE_GOAL_PROVIDER", Nothing)
+  ]
+
+withTestEnvs :: [(String, Maybe String)] -> IO a -> IO a
+withTestEnvs bindings action = foldr (uncurry withTestEnv) action bindings
+
+withTestEnv :: String -> Maybe String -> IO a -> IO a
+withTestEnv name value action = bracket (lookupEnv name) set (\_ -> set value >> action)
+  where
+    set = maybe (unsetEnv name) (setEnv name)
+
+evaluatorTestEnv :: InferenceInterface -> Fixture.Fixture -> Maybe Text -> FilePath -> IO IOEnv
+evaluatorTestEnv iface fx key workspace = do
+  conn <- either fail pure (mkInferenceConnection iface (Fixture.fixtureBaseUrl fx) key)
+  newIOEnvWithPermissions defaultIOEnvPermissions conn "session-model" workspace False
+
+evaluatorTestRequest :: Fixture.Fixture -> IO Fixture.CapturedRequest
+evaluatorTestRequest fx = do
+  requests <- Fixture.fixtureRequests fx
+  case requests of
+    [request] -> pure request
+    _ -> fail ("expected one evaluator request, got " <> show (length requests))
+
+requestField :: [Text] -> Fixture.CapturedRequest -> Maybe Aeson.Value
+requestField keys request = Fixture.requestJson request >>= Fixture.jsonAt keys
+
 renderEventQuietSpec :: Spec
 renderEventQuietSpec = describe "renderEventIO in quiet (--print) mode" $ do
   let notices =
         [ EvError "boom"
         , EvGoalSet "cond"
-        , EvGoalEvaluated GoalNotYetMet "reason"
-        , EvGoalAchieved "cond"
-        , EvGoalFailed "cond" "reason"
-        , EvGoalCleared "cond"
-        , EvGoalBlocked "cond"
+        , EvGoalMessage "Goal achieved (1s): cond\nEvaluator: tool output confirms it."
+        , EvGoalMessage "Goal evaluator error: unavailable. The goal stays set."
         , EvPermissionDenied "bash" "denied"
         , EvPermissionAsk 1 "bash" "{}" "ask"
         , EvNotificationSent "note"
@@ -942,13 +1108,12 @@ renderEventQuietSpec = describe "renderEventIO in quiet (--print) mode" $ do
     out `shouldContain` "Final Answer"
     out `shouldContain` "4"
 
-  it "does not claim goal is still active when goal is blocked (Issue #223)" $ do
-    (out, _) <- captureStdStreams (renderEventIO True (EvGoalBlocked "the file unicorn.txt exists"))
-    out `shouldNotContain` "Goal still active"
-    out `shouldContain` "Goal not met in this run: the file unicorn.txt exists"
-    (_, err) <- captureStdStreams (renderEventIO False (EvGoalBlocked "the file unicorn.txt exists"))
-    err `shouldNotContain` "Goal still active"
-    err `shouldContain` "Goal not met in this run: the file unicorn.txt exists"
+  it "prints a goal warning exactly once when the core also emits lifecycle telemetry" $ do
+    let warning = "Goal paused after 8 turns in a row without tool use; it stays set and evaluation resumes after your next prompt."
+    (out, err) <- captureStdStreams $ mapM_ (renderEventIO False)
+      [EvGoalEvaluated GoalNotYetMet "evidence missing", EvGoalBlocked "cond", EvGoalMessage warning]
+    out `shouldBe` ""
+    err `shouldBe` T.unpack warning <> "\n"
 
 captureStdStreams :: IO () -> IO (String, String)
 captureStdStreams action = do
