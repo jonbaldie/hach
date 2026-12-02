@@ -33,8 +33,7 @@ module Hach.TUI.App
 import Hach.Clipboard (copyToClipboard)
 import Hach.Core
 import Hach.CLI (renderRunOutcome)
-import Hach.Env (buildSystemPromptWithAppend)
-import Hach.Memory (loadProjectInstructions, loadProjectInstructionsFile)
+import Hach.Env (loadProfilePrompt)
 import Hach.Git (getGitDiff)
 import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels)
 import Hach.Interpreter.IO
@@ -71,7 +70,7 @@ import Control.Exception (SomeAsyncException(..), SomeException, fromException, 
 import Control.Monad (forM_, void)
 import System.Timeout (timeout)
 import Control.Monad.IO.Class (liftIO)
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Graphics.Vty as Vty
@@ -265,9 +264,7 @@ runTuiAction eventChan workerVar gate ioEnv sysPrompt mMaxBudgetUsd = \case
 
 -- | Build the active system prompt for the TUI given workspace and optional custom appended prompt.
 buildTuiSystemPrompt :: FilePath -> Maybe Text -> IO Text
-buildTuiSystemPrompt workspace mAppendPrompt = do
-  mGuidelines <- loadProjectInstructions workspace
-  pure (buildSystemPromptWithAppend mGuidelines mAppendPrompt)
+buildTuiSystemPrompt workspace extra = fst <$> loadProfilePrompt StandardTools workspace extra
 
 -- | Run the full modern TUI application.
 runTui :: IOEnv -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> IO ()
@@ -279,11 +276,7 @@ runTui ioEnv0 initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeS
 
   activeWorkspace <- currentIOWorkspace ioEnv
   skills <- discoverSkills activeWorkspace
-  mInstructions <- loadProjectInstructionsFile activeWorkspace
-  let sysPrompt = buildSystemPromptWithAppend (fmap snd mInstructions) mAppendPrompt
-      -- Blank instructions files are left out of the system prompt.
-      loadedInstructions =
-        [ file | Just (file, content) <- [mInstructions], not (T.null (T.strip content)) ]
+  (sysPrompt, instructions) <- loadProfilePrompt (ioToolProfile ioEnv) activeWorkspace mAppendPrompt
   initialMode <- currentIOPermissionMode ioEnv
 
   let loadedConversation = maybe [] snd mLoadedSession
@@ -300,7 +293,7 @@ runTui ioEnv0 initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeS
         , tsConversation = loadedConversation
         , tsCurrentTurn = loadedTurns
         , tsTheme = mTheme
-        , tsProjectInstructions = listToMaybe loadedInstructions
+        , tsProjectInstructions = instructions
         , tsCostPolicy = connectionCostPolicy (ioConnection ioEnv)
         , tsModelLimits = modelLimits
         }
@@ -416,7 +409,7 @@ triggerAgentRun eventChan workerVar gate ioEnv selectedModel sysPrompt mMaxTurns
     newWorker <- async $ do
       let runEnv = runEnvForModel selectedModel ioEnv
           agentConfig = goalAgentConfig runEnv sysPrompt mMaxTurns mMaxBudgetUsd
-      runAgentWorker (tuiAlgebra eventChan runEnv) agentConfig finalPrompt priorHistory
+      runAgentWorker (ioToolProfile runEnv) (tuiAlgebra eventChan runEnv) agentConfig finalPrompt priorHistory
         (emitRunEnd eventChan)
 
     atomically $ writeTVar workerVar (Just newWorker)
@@ -443,16 +436,17 @@ emitRunEnd eventChan history event = do
 -- | Run a normal agent turn from the canonical conversation and return the
 -- run's final history before emitting its terminal event.
 runAgentWorker
-  :: AgentAlgebra IO
+  :: ToolProfile
+  -> AgentAlgebra IO
   -> AgentConfig
   -> Text
   -> [Message]
   -> ([Message] -> AgentEvent -> IO ())
   -> IO ()
-runAgentWorker algebra agentConfig prompt priorHistory emit = do
+runAgentWorker profile algebra agentConfig prompt priorHistory emit = do
   let sysPrompt = fromMaybe "" (cfgSystemPrompt agentConfig)
       initHistory = buildSessionHistory sysPrompt (Just priorHistory) prompt
-  res <- trySync (foldAgentProgram algebra (agentLoop agentConfig allToolDefs initHistory))
+  res <- trySync (foldAgentProgram algebra (agentLoop agentConfig (toolsForProfile profile) initHistory))
   case res of
     Left (ex :: SomeException) ->
       emit initHistory (EvError (T.pack (show ex)))
@@ -468,22 +462,23 @@ runGoalWorker
   -> (AgentEvent -> IO ())
   -> IO ()
 runGoalWorker algebra agentConfig condition priorHistory emitEvent =
-  runGoalWorkerWithHistory algebra agentConfig condition priorHistory (\_ event -> emitEvent event)
+  runGoalWorkerWithHistory StandardTools algebra agentConfig condition priorHistory (\_ event -> emitEvent event)
 
 -- | Goal worker variant that returns the run's canonical history before its
 -- terminal event so the TUI can save and resume the exact model conversation.
 runGoalWorkerWithHistory
-  :: AgentAlgebra IO
+  :: ToolProfile
+  -> AgentAlgebra IO
   -> AgentConfig
   -> Text
   -> [Message]
   -> ([Message] -> AgentEvent -> IO ())
   -> IO ()
-runGoalWorkerWithHistory algebra agentConfig condition priorHistory emit = do
+runGoalWorkerWithHistory profile algebra agentConfig condition priorHistory emit = do
   let sysPrompt = fromMaybe "" (cfgSystemPrompt agentConfig)
       initHistory = buildSessionHistory sysPrompt (Just priorHistory) condition
   res <- trySync (foldAgentProgram algebra
-              (goalLoop agentConfig allToolDefs condition defaultBlockCap initHistory))
+              (goalLoop agentConfig (toolsForProfile profile) condition defaultBlockCap initHistory))
   case res of
     Left (ex :: SomeException) ->
       emit initHistory (EvError (T.pack (show ex)))
@@ -521,7 +516,7 @@ triggerGoalRun eventChan workerVar gate ioEnv selectedModel sysPrompt mMaxTurns 
   newWorker <- async $ do
     let runEnv = runEnvForModel selectedModel ioEnv
         agentConfig = goalAgentConfig runEnv sysPrompt mMaxTurns mMaxBudgetUsd
-    runGoalWorkerWithHistory (tuiAlgebra eventChan runEnv) agentConfig condition priorHistory
+    runGoalWorkerWithHistory (ioToolProfile runEnv) (tuiAlgebra eventChan runEnv) agentConfig condition priorHistory
       (emitRunEnd eventChan)
 
   atomically $ writeTVar workerVar (Just newWorker)

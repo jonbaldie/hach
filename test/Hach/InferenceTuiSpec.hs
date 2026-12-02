@@ -13,6 +13,7 @@ import Control.Monad (unless, void)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
+import Data.Foldable (toList)
 import Data.IORef
 import Data.List (isInfixOf)
 import Data.Maybe (isJust)
@@ -29,6 +30,22 @@ import Hach.InferenceFixture
 
 spec :: Spec
 spec = describe "TUI on a pseudo-terminal" $ do
+  it "uses the slimline prefix and sole bash schema in both normal and goal turns" $
+    withSandbox $ \ws -> withInferenceFixture
+      [completion "ordinary answer", completion "goal answer", completion "{\"verdict\":\"met\",\"reason\":\"observed\"}"] $ \fx -> do
+        writeWorkspaceFile ws "AGENTS.md" "do-not-inline-this-marker"
+        withTui ws [] ["--slimline", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+          submit tui "ordinary task"
+          awaitText tui "ordinary answer"
+          submit tui "/goal finish"
+          awaitRequestCount fx 3 `shouldReturn` True
+          [normal, goal, evaluator] <- fixtureRequests fx
+          mapM_ (\req -> do
+            Just (Array defs) <- pure (field ["tools"] req)
+            map (jsonAt ["function", "name"]) (toList defs) `shouldBe` [Just (String "bash")]
+            crBody req `shouldNotSatisfy` BC.isInfixOf "do-not-inline-this-marker") [normal, goal]
+          field ["tools"] evaluator `shouldBe` Nothing
+
   it "shows a persisted TodoWrite checklist after restart through /tasks (#222)" $
     withSandbox $ \ws -> do
       withInferenceFixture

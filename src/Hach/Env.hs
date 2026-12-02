@@ -23,6 +23,7 @@ module Hach.Env
   , loadProjectInstructionsFile
   , buildSystemPrompt
   , buildSystemPromptWithAppend
+  , loadProfilePrompt
   ) where
 
 import Hach.Memory (loadProjectInstructions, loadProjectInstructionsFile)
@@ -42,7 +43,8 @@ import Hach.Inference
   , parseInferenceInterface
   )
 import Hach.Types
-  ( EffortLevel
+  ( ToolProfile(..)
+  , EffortLevel
   , PermissionMode(..)
   , parseEffortLevel
   )
@@ -338,8 +340,22 @@ buildSystemPrompt mProjectGuidelines =
 -- | Build the combined system prompt, appending project guidelines and optional custom instructions.
 buildSystemPromptWithAppend :: Maybe Text -> Maybe Text -> Text
 buildSystemPromptWithAppend mProjectGuidelines mAppend =
-  let basePrompt = buildSystemPrompt mProjectGuidelines
-  in case mAppend of
+  appendInstructions (buildSystemPrompt mProjectGuidelines) mAppend
+
+loadProfilePrompt :: ToolProfile -> FilePath -> Maybe Text -> IO (Text, Maybe FilePath)
+loadProfilePrompt StandardTools workspace extra = do
+  file <- loadProjectInstructionsFile workspace
+  let loaded = case file of
+        Just (path, content) | not (T.null (T.strip content)) -> Just path
+        _ -> Nothing
+  pure (buildSystemPromptWithAppend (snd <$> file) extra, loaded)
+loadProfilePrompt Slimline _ extra = pure (appendInstructions prompt extra, Nothing)
+  where
+    prompt = "Use bash to work in the workspace. Before working, read and follow the first existing file: AGENTS.md, AGENT.md, or CLAUDE.md. Verify changes."
+
+appendInstructions :: Text -> Maybe Text -> Text
+appendInstructions basePrompt mAppend =
+  case mAppend of
     Just extra | not (T.null (T.strip extra)) ->
       basePrompt <> "\n\n" <> extra
     _ -> basePrompt

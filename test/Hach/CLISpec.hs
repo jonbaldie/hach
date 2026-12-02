@@ -1241,7 +1241,7 @@ cliModuleSpec = do
 
   describe "--help / -h (Issue #153)" $ do
     let everyAcceptedFlag =
-          [ "-h", "--help", "-v", "--version", "-m", "--model", "--no-tui"
+          [ "-h", "--help", "-v", "--version", "-m", "--model", "--no-tui", "--slimline"
           , "-p", "--print", "--output-format", "-c", "--continue"
           , "-r", "--resume", "--session-id", "--max-turns", "--max-budget-usd"
           , "--append-system-prompt", "--add-dir", "-w", "--worktree"

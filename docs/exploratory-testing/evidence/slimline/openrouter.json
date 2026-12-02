@@ -1,0 +1,100 @@
+{
+  "utc": "2026-12-02T20:24:55.539152+00:00",
+  "catalog_page": "https://openrouter.ai/models",
+  "catalog_page_status": 200,
+  "catalog_api": "https://openrouter.ai/api/v1/models",
+  "catalog_model": "openai/gpt-6.2-astra",
+  "catalog_description": "GPT-6.2 Astra is the flagship model in the GPT-6.2 series from OpenAI, built for the hardest projects. It is suited for real-world engineering, professional work and scientific research, with stronger...",
+  "supported_parameters": [
+    "include_reasoning",
+    "max_completion_tokens",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "response_format",
+    "seed",
+    "structured_outputs",
+    "tool_choice",
+    "tools",
+    "verbosity"
+  ],
+  "fixture": "Isolated copies of Hach AGENTS.md and a fresh random proof.txt for each mode. Identical user task. Loopback relay supplied an expiring test key and allowed only the exact read command. No management credential was supplied to Hach.",
+  "counting": "System text plus compact tools JSON, counted separately with o200k_base (gpt-tokenizer 4.1.2). Provider prompt_tokens includes the user task and provider formatting.",
+  "verified_key_deleted": true,
+  "standard": {
+    "provider": "OpenAI",
+    "model": "openai/gpt-6.2-astra",
+    "effort": "high",
+    "advertised_tools": [
+      "read_file",
+      "write_file",
+      "replace_file_content",
+      "run_command",
+      "list_dir",
+      "find_files",
+      "grep_search",
+      "Edit",
+      "Bash",
+      "Glob",
+      "Grep",
+      "WebFetch",
+      "WebSearch",
+      "Agent",
+      "TodoWrite",
+      "Skill",
+      "ListAgents",
+      "SendMessage",
+      "AskUserQuestion",
+      "PushNotification",
+      "Monitor",
+      "TaskCreate",
+      "TaskGet",
+      "TaskList",
+      "TaskUpdate",
+      "TaskStop",
+      "EnterWorktree",
+      "ExitWorktree",
+      "EnterPlanMode",
+      "ExitPlanMode",
+      "EndConversation"
+    ],
+    "prefix_system_tokens": 436,
+    "prefix_tools_tokens": 1840,
+    "prefix_tokens": 2276,
+    "prefix_utf8_bytes": 10768,
+    "first_request_prompt_tokens": 1580,
+    "second_request_prompt_tokens": 2018,
+    "tool_call": [
+      {
+        "name": "run_command",
+        "arguments": "{\"command\":\"cat AGENTS.md proof.txt\"}"
+      }
+    ],
+    "observed_proof_in_tool_result": true,
+    "exit_code": 0,
+    "returned_exact_proof": true
+  },
+  "slimline": {
+    "provider": "OpenAI",
+    "model": "openai/gpt-6.2-astra",
+    "effort": "high",
+    "advertised_tools": [
+      "bash"
+    ],
+    "prefix_system_tokens": 36,
+    "prefix_tools_tokens": 42,
+    "prefix_tokens": 78,
+    "prefix_utf8_bytes": 330,
+    "first_request_prompt_tokens": 106,
+    "second_request_prompt_tokens": 549,
+    "tool_call": [
+      {
+        "name": "bash",
+        "arguments": "{\"command\":\"cat AGENTS.md proof.txt\"}"
+      }
+    ],
+    "observed_proof_in_tool_result": true,
+    "exit_code": 0,
+    "returned_exact_proof": true
+  }
+}

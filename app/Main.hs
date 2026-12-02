@@ -113,7 +113,7 @@ runHach = do
   -- enters a worktree.
   workingDirs <- mapM makeAbsolute (resolveWorkingDirs optAddDir envSettings)
   ioEnv0 <- newIOEnvWithPermissions perms envConnection envModel cwd (headlessVerbose opts)
-  let ioEnv = ioEnv0 { ioEffortLevel = effort, ioWorkingDirs = workingDirs }
+  let ioEnv = ioEnv0 { ioEffortLevel = effort, ioWorkingDirs = workingDirs, ioToolProfile = optToolProfile }
   case optWorktree of
     Nothing -> pure ()
     Just _  -> interpEnterWorktree (ioAlgebra ioEnv) activeWorkspace
@@ -170,8 +170,8 @@ runHach = do
           else TIO.putStrLn err
         exitFailure
 
-      mGuidelines <- loadProjectInstructions currentWorkspace
-      let sysPrompt = buildSystemPromptWithAppend mGuidelines optAppendSystemPrompt
+      (sysPrompt, _) <- loadProfilePrompt optToolProfile currentWorkspace optAppendSystemPrompt
+      let tools = toolsForProfile optToolProfile
 
       case validateHeadlessGoalPrompt taskPrompt of
         Just (Left err) -> do
@@ -190,7 +190,7 @@ runHach = do
                 }
               initialHistory = buildSessionHistory sysPrompt mLoadedHistory condition
           (result, finalHistory, goalState, spentUsd) <-
-            runIO ioEnv (goalLoop agentConfig allToolDefs condition defaultBlockCap initialHistory)
+            runIO ioEnv (goalLoop agentConfig tools condition defaultBlockCap initialHistory)
           saveRunSession currentWorkspace activeSid envModel mPrevInfo spentUsd finalHistory
 
           if optPrint
@@ -214,7 +214,7 @@ runHach = do
 
           when (not optPrint) $
             putStrLn ("\nStarting agent loop for task: " <> T.unpack taskPrompt)
-          (result, finalHistory, spentUsd) <- runIO ioEnv (agentLoop agentConfig allToolDefs initialHistory)
+          (result, finalHistory, spentUsd) <- runIO ioEnv (agentLoop agentConfig tools initialHistory)
           saveRunSession currentWorkspace activeSid envModel mPrevInfo spentUsd finalHistory
 
           if optPrint
