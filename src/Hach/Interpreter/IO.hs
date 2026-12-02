@@ -94,6 +94,7 @@ data IOEnv = IOEnv
   , ioConnection       :: !InferenceConnection
   , ioModel            :: !Text
   , ioWorkspace        :: !FilePath
+  , ioToolProfile      :: !ToolProfile
   , ioWorkingDirs      :: ![FilePath]
   , ioCurrentWorkspace :: !(IORef FilePath)
   , ioCurrentWorktree  :: !(IORef (Maybe FilePath))
@@ -123,6 +124,7 @@ newIOEnvWithPermissions perms conn model workspace verbose = do
     , ioConnection       = conn
     , ioModel            = model
     , ioWorkspace        = workspace
+    , ioToolProfile      = StandardTools
     , ioWorkingDirs      = []
     , ioCurrentWorkspace = wsRef
     , ioCurrentWorktree  = wtRef
@@ -497,6 +499,9 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
 
   , interpTool = \call -> do
       case resolveToolIdentity (functionName call) of
+        _ | ioToolProfile == Slimline -> do
+          scope <- currentIOWorkspaceScope env
+          executeProfileTool Slimline scope call
         Just ("EnterWorktree", _) ->
           case parseEnterWorktreeArgs call of
             Left err   -> pure $ ToolError ("Failed to parse EnterWorktree args: " <> T.pack err)

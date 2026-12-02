@@ -11,7 +11,7 @@ import Hach.Interpreter.IO
 import Hach.Permissions (isProtectedPath)
 import Hach.Settings (Settings (..), defaultSettings, loadLayeredSettings)
 import Hach.Paths (workspaceAt)
-import Hach.Tools (ReplaceFileContentArgs (..), WriteFileArgs (..), executeCodingTool, executeReplaceFileContent, executeWriteFile)
+import Hach.Tools (ReplaceFileContentArgs (..), WriteFileArgs (..), allToolDefs, executeCodingTool, executeReplaceFileContent, executeWriteFile)
 import Hach.Types
 import Hach.TUI.App
   ( awaitPermissionAsk
@@ -258,7 +258,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
                   , cfgMaxTurns = Nothing
                   , cfgMaxBudgetUsd = Nothing
                   }
-            _ <- foldAgentProgram alg (agentLoop cfg [] [UserMsg "run the skill"])
+            _ <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg "run the skill"])
             readIORef eventsRef
 
       it "blocks a write_file tool call into a protected path end to end" $ do
@@ -285,7 +285,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
               , cfgMaxTurns     = Nothing
               , cfgMaxBudgetUsd = Nothing
               }
-        (_result, hist, _) <- foldAgentProgram alg (agentLoop cfg [] [UserMsg "write it"])
+        (_result, hist, _) <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg "write it"])
         hist `shouldSatisfy` any (\case
           ToolMsg _ _ c -> "denied" `T.isInfixOf` T.toLower c
           _ -> False)
@@ -340,7 +340,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
                   , cfgMaxTurns     = Nothing
                   , cfgMaxBudgetUsd = Nothing
                   }
-            result <- foldAgentProgram alg (agentLoop cfg [] [UserMsg "write hello.txt"])
+            result <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg "write hello.txt"])
             events <- readIORef eventsRef
             pure (result, events)
 
@@ -463,7 +463,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
                   , cfgMaxTurns     = Nothing
                   , cfgMaxBudgetUsd = Nothing
                   }
-            result <- foldAgentProgram alg (agentLoop cfg [] [UserMsg prompt])
+            result <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg prompt])
             events <- readIORef eventsRef
             pure (result, events)
           runHeadlessWrite env = runHeadlessTool env writeCall "write hello.txt"
@@ -490,7 +490,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
               , interpEvaluate = \_ _ -> pure (GoalEvaluation GoalMet "marker exists" Nothing)
               }
             cfg = AgentConfig "test-model" Nothing (Just 4) Nothing
-        (result, hist, state, _) <- foldAgentProgram alg (goalLoop cfg [] "create marker" 1 [UserMsg "work"])
+        (result, hist, state, _) <- foldAgentProgram alg (goalLoop cfg allToolDefs "create marker" 1 [UserMsg "work"])
         result `shouldBe` AgentCompleted "done"
         gsStatus state `shouldBe` GoalAchieved
         TIO.readFile (testDir </> "marker.txt") `shouldReturn` "blocked\n"
@@ -616,7 +616,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
                     [] -> pure (Right (AssistantResponse (Just "done") [] Nothing))
               }
             cfg = AgentConfig "test-model" Nothing Nothing Nothing
-        (result, _, _) <- foldAgentProgram alg (agentLoop cfg [] [UserMsg "do mixed"])
+        (result, _, _) <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg "do mixed"])
         case result of
           AgentFailed err ->
             err `shouldBe` headlessAskBlockedMessage ModeDefault [AuthorityWorkspaceWrite, AuthorityCommand]
@@ -644,7 +644,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
               , cfgMaxTurns     = Just 1
               , cfgMaxBudgetUsd = Nothing
               }
-        (result, _, _) <- foldAgentProgram alg (agentLoop cfg [] [UserMsg "write hello.txt"])
+        (result, _, _) <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg "write hello.txt"])
         result `shouldBe` AgentMaxTurnsReached 1
         doesFileExist (testDir </> "hello.txt") `shouldReturn` False
 

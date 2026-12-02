@@ -18,6 +18,7 @@ module Hach.Types
   , contextSaturationPercent
 
     -- * Tools & Schemas
+  , ToolProfile(..)
   , ToolDef(..)
   , ToolResult(..)
   , toolResultToText
@@ -384,6 +385,8 @@ instance FromJSON AssistantResponse where
       <$> (o .:? "content" >>= parseOptionalContent)
       <*> (o .:? "tool_calls" .!= [])
       <*> o .:? "usage"
+
+data ToolProfile = StandardTools | Slimline deriving (Eq, Show)
 
 -- | Definition of a tool exposed to the model.
 data ToolDef = ToolDef

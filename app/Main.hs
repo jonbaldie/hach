@@ -130,7 +130,7 @@ runHach = do
   -- enters a worktree.
   workingDirs <- mapM makeAbsolute (resolveWorkingDirs optAddDir envSettings)
   ioEnv0 <- newIOEnvWithPermissions perms envConnection envModel cwd (headlessVerbose opts)
-  let ioEnv = ioEnv0 { ioEffortLevel = effort, ioWorkingDirs = workingDirs }
+  let ioEnv = ioEnv0 { ioEffortLevel = effort, ioWorkingDirs = workingDirs, ioToolProfile = optToolProfile }
   case optWorktree of
     Nothing -> pure ()
     Just _  -> interpEnterWorktree (ioAlgebra ioEnv) activeWorkspace
@@ -160,15 +160,15 @@ runHach = do
       prompt <- case turn of
         NewGoal c -> pure (goalKickoff c)
         UserTurn input _ -> expandSlashInvokedPrompt currentWorkspace input
-      mGuidelines <- loadProjectInstructions currentWorkspace
-      let sysPrompt = buildSystemPromptWithAppend mGuidelines optAppendSystemPrompt
+      (sysPrompt, _) <- loadProfilePrompt optToolProfile currentWorkspace optAppendSystemPrompt
+      let tools = toolsForProfile optToolProfile
           agentConfig = AgentConfig envModel (Just sysPrompt) optMaxTurns maxBudgetUsd
           initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
           save = saveRunSession currentWorkspace activeSid envModel mPrevInfo
 
       let goalRun = case turn of
-            NewGoal c -> Just (goalLoop agentConfig allToolDefs c)
-            UserTurn _ condition -> goalLoopFrom agentConfig allToolDefs . initialGoalState <$> condition
+            NewGoal c -> Just (goalLoop agentConfig tools c)
+            UserTurn _ condition -> goalLoopFrom agentConfig tools . initialGoalState <$> condition
       case goalRun of
         Just run -> do
           case turn of
@@ -192,7 +192,7 @@ runHach = do
         Nothing -> do
           when (not optPrint) $
             putStrLn ("\nStarting agent loop for task: " <> T.unpack prompt)
-          (result, finalHistory, spentUsd) <- runIO ioEnv (agentLoop agentConfig allToolDefs initialHistory)
+          (result, finalHistory, spentUsd) <- runIO ioEnv (agentLoop agentConfig tools initialHistory)
           saveRunSession currentWorkspace activeSid envModel mPrevInfo spentUsd finalHistory
 
           if optPrint

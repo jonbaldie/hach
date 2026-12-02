@@ -439,7 +439,10 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
               -- Execute each tool call in sequence, checking hooks and permissions.
               toolResults <- forM calls $ \call -> do
                 logEvent (EvToolCall (functionName call) (callArgsRaw call))
-                case resolveTool call of
+                let offered = map toolName tools
+                    name = functionName call
+                    available = name `elem` offered || maybe False ((`elem` offered) . fst) (resolveToolIdentity name)
+                case if available then resolveTool call else Nothing of
                   Just (Right _) -> do
                     -- 1. Hook PreToolUse
                     preHook <- runHook HookPreToolUse (functionName call <> " " <> callArgsRaw call)

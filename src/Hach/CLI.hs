@@ -35,6 +35,7 @@ import Hach.Types
   , GoalStatus(..)
   , goalStatusName
   , PermissionMode(..)
+  , ToolProfile(..)
   )
 import System.Exit (ExitCode(..))
 import Data.Aeson ((.=))
@@ -58,6 +59,7 @@ data CliOptions = CliOptions
   , optProvider             :: !(Maybe Text)
   , optBaseUrl              :: !(Maybe Text)
   , optPrompt               :: !(Maybe Text)
+  , optToolProfile          :: !ToolProfile
   , optNoTui                :: !Bool
   , optPrint                :: !Bool
   , optOutputFormat         :: !OutputFormat
@@ -85,6 +87,7 @@ defaultCliOptions = CliOptions
   , optProvider             = Nothing
   , optBaseUrl              = Nothing
   , optPrompt               = Nothing
+  , optToolProfile          = StandardTools
   , optNoTui                = False
   , optPrint                = False
   , optOutputFormat         = OutputText
@@ -323,6 +326,7 @@ cliFlags =
       "Inference API: openrouter (default) or openai-compatible"
   , CliFlag ["--base-url"] (Just "URL")
       "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)"
+  , CliFlag ["--slimline"] Nothing "Offer only bash; read project instructions on demand"
   , CliFlag ["--no-tui"] Nothing "Run the agent headless instead of the terminal UI"
   , CliFlag ["-p", "--print"] Nothing "Run headless and print only the final answer"
   , CliFlag ["--output-format"] (Just "text|json") "Format of the --print answer (default: text)"
@@ -417,6 +421,8 @@ parseCliArgs args = go args defaultCliOptions []
     go (arg : _) opts _
       | arg `elem` ["--help", "-h"] = Right opts { optHelp = True }
 
+    go ("--slimline" : rest) opts promptWords =
+      go rest opts { optToolProfile = Slimline } promptWords
     go ("--no-tui" : rest) opts promptWords =
       go rest opts { optNoTui = True } promptWords
 

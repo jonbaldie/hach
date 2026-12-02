@@ -35,6 +35,7 @@ spec = describe "hach against an inference fixture" $ do
   baseUrlSpec
   requestShapeSpec
   toolCycleSpec
+  slimlineSpec
   checklistSpec
   responseSpec
   failureSpec
@@ -47,6 +48,49 @@ spec = describe "hach against an inference fixture" $ do
 --------------------------------------------------------------------------------
 -- Helpers
 --------------------------------------------------------------------------------
+
+slimlineSpec :: Spec
+slimlineSpec = describe "--slimline" $ do
+  it "keeps a fresh prefix under 350 UTF-8 bytes even with a large instructions file" $
+    withSandbox $ \ws -> withInferenceFixture [completion "done"] $ \fx -> do
+      writeWorkspaceFile ws "AGENTS.md" (T.replicate 5000 "guideline ")
+      result <- runWith ws [] (compatible fx <> ["--slimline", "task"])
+      hrExit result `shouldBe` ExitSuccess
+      req <- singleRequest fx
+      Just (Array msgs) <- pure (field ["messages"] req)
+      [sys, _] <- pure (toList msgs)
+      Just (String prompt) <- pure (jsonAt ["content"] sys)
+      prompt `shouldSatisfy` T.isInfixOf "AGENTS.md"
+      Just tools <- pure (field ["tools"] req)
+      map (jsonAt ["function", "name"]) (arrayItems tools) `shouldBe` [Just (String "bash")]
+      BS.length (TE.encodeUtf8 prompt) + fromIntegral (LBC.length (Aeson.encode tools)) `shouldSatisfy` (< 350)
+
+  it "runs Bash syntax but rejects unoffered tools and shell aliases before they can write" $
+    withSandbox $ \ws -> withInferenceFixture
+      [ toolCallCompletion
+        [ toolCall "write" "write_file" (object ["path" .= ("denied" :: Text), "content" .= ("no" :: Text)])
+        , toolCall "alias" "run_command" (object ["command" .= ("touch alias-denied" :: Text)])
+        , toolCall "allowed" "bash" (object ["command" .= ("a=(real bash); printf '%s' \"${a[1]}\" > allowed" :: Text)])
+        ] Nothing
+      , completion "done" ] $ \fx -> do
+        result <- runWith ws [] (compatible fx <> ["--slimline", "--permission-mode", "dontAsk", "--append-system-prompt", "custom instruction", "task"])
+        hrExit result `shouldBe` ExitSuccess
+        [first, second] <- fixtureRequests fx
+        bodyText first `shouldSatisfy` T.isInfixOf "custom instruction"
+        lookup "write" (toolResults second) `shouldBe` Just "Error: Unknown tool function: write_file"
+        lookup "alias" (toolResults second) `shouldBe` Just "Error: Unknown tool function: run_command"
+        doesFileExist (ws </> "denied") `shouldReturn` False
+        doesFileExist (ws </> "alias-denied") `shouldReturn` False
+        BS.readFile (ws </> "allowed") `shouldReturn` "bash"
+
+  it "still denies bash in plan mode" $
+    withSandbox $ \ws -> withInferenceFixture
+      [ toolCallCompletion [toolCall "no" "bash" (object ["command" .= ("touch denied" :: Text)])] Nothing
+      , completion "done" ] $ \fx -> do
+        _ <- runWith ws [] (compatible fx <> ["--slimline", "--permission-mode", "plan", "task"])
+        [_, second] <- fixtureRequests fx
+        lookup "no" (toolResults second) `shouldSatisfy` maybe False (T.isInfixOf "read-only")
+        doesFileExist (ws </> "denied") `shouldReturn` False
 
 -- Exercise the public tool-dispatch path in a fresh process on every run.
 checklistSpec :: Spec
