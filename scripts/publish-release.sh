@@ -2,7 +2,8 @@
 set -euo pipefail
 tag=$1
 if ! metadata=$(gh release view "$tag" --json isDraft,isPrerelease,assets); then
-  gh release create "$tag" --verify-tag --title "hach ${tag#v}" --generate-notes hach_*.tar.gz checksums.txt
+  migration="Upgrading from 0.1.26 or earlier? [Move your Hach permission rules, hooks and managed /goal policy before installing](https://github.com/jonbaldie/hach/blob/$tag/README.md#configuration)."
+  gh release create "$tag" --verify-tag --title "hach ${tag#v}" --generate-notes --notes "$migration" hach_*.tar.gz checksums.txt
   exit 0
 fi
 

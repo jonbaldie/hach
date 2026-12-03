@@ -27,7 +27,7 @@ class ReleaseRetry(unittest.TestCase):
 set -eu
 case "$2" in
  view) cat ../metadata ;;
- create) touch ../created ;;
+ create) printf '%s\\n' "$@" > ../created ;;
  download) cp ../remote/* "$5/" ;;
  *) exit 3 ;;
 esac
@@ -39,6 +39,11 @@ esac
                                       env=dict(os.environ, PATH=tmp + ':' + os.environ['PATH'])).returncode
 
             self.assertEqual(publish(), 0)
+            args = (root / 'created').read_text().splitlines()
+            self.assertIn('--generate-notes', args)
+            notice = args[args.index('--notes') + 1]
+            self.assertIn('before installing', notice)
+            self.assertIn('/v1.2.3/README.md#configuration', notice)
             (root / 'created').unlink()
             metadata = dict(isDraft=False, isPrerelease=False, assets=[{'name': p.name} for p in dist.iterdir()])
             (root / 'metadata').write_text(json.dumps(metadata))
