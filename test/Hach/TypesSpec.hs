@@ -4,6 +4,7 @@ module Hach.TypesSpec (spec) where
 
 import Control.Monad (forM_)
 import qualified Data.Text as T
+import Hach.ChatGPT.Responses (responsesHttpError)
 import Hach.Types
 import Test.Hspec
 
@@ -55,6 +56,36 @@ errorSpec = describe "classifyError" $ do
     classifyError "OpenRouter API error: per-minute token limit exceeded" `shouldBe` GoalErrTransient
     classifyError "OpenRouter API error: too many tokens per minute" `shouldBe` GoalErrTransient
     classifyError "OpenRouter API error: Too many tokens" `shouldBe` GoalErrTransient
+
+  it "recognizes ChatGPT authentication statuses even when the response detail omits sign-in" $ do
+    let body = "{\"error\":{\"code\":\"subscription_sharing_usage_unavailable\"}}"
+    forM_ [401, 403] $ \status ->
+      goalUnrecoverableReason (responsesHttpError status body) `shouldBe` Just "authentication"
+
+  it "recognizes sign-in and scope failures from a ChatGPT stream or credential refresh" $ do
+    let failures =
+          [ "ChatGPT sign-in was rejected. Sign in again."
+          , "The ChatGPT connection lacks permission for this request. Check the granted permissions."
+          , "This ChatGPT account or workspace is ineligible for plan sharing."
+          , "Sign in with ChatGPT before using your plan."
+          , "ChatGPT sign-in returned an invalid access token. Sign in again."
+          , "OpenAI rejected the ChatGPT authorization grant. Sign in with ChatGPT again."
+          , "ChatGPT token exchange was denied by OpenAI. Check your ChatGPT plan permissions."
+          , "ChatGPT did not grant the permissions Hach needs to use your plan."
+          , "ChatGPT returned a different account. Sign in to the original account again."
+          ]
+    forM_ failures $ \err -> goalUnrecoverableReason err `shouldBe` Just "authentication"
+
+  it "keeps ChatGPT rate limits and temporary credential failures transient" $ do
+    let failures =
+          [ responsesHttpError 429 "{}"
+          , responsesHttpError 429 "{\"error\":{\"code\":\"invalid_token\"}}"
+          , "ChatGPT rate limited this request. Check your plan usage or try again later."
+          , "ChatGPT sign-in discovery was rate limited. Try again shortly."
+          , "ChatGPT identity verification could not reach OpenAI. Try again shortly."
+          , "The ChatGPT access token expired before it could be used. Try again shortly."
+          ]
+    forM_ failures $ \err -> classifyError err `shouldBe` GoalErrTransient
 
   it "describes the unrecoverable error category to the user" $ do
     goalUnrecoverableReason "OpenRouter API error: 403 Forbidden" `shouldBe` Just "authentication"

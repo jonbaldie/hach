@@ -630,7 +630,7 @@ goalUnrecoverableReason err
     lower = T.toLower (T.stripStart err)
     explicitStatuses =
       [ code
-      | prefix <- ["openrouter api error (http ", "openai-compatible api error (http ", "http "
+      | prefix <- ["openrouter api error (http ", "openai-compatible api error (http ", "chatgpt (http ", "http "
                   , "openrouter api error:", "openai-compatible api error:"]
       , Just rest <- [T.stripPrefix prefix lower]
       , let (code, suffix) = T.span isDigit (T.stripStart rest)
@@ -651,7 +651,14 @@ unrecoverableKeywords = ["401", "403", "402", "404", "credit"]
 
 rateLimitPhrases, authPhrases, creditPhrases, contextPhrases, modelPhrases :: [Text]
 rateLimitPhrases = ["rate limit", "rate_limit", "per-minute", "per minute", "per-second", "per second"]
-authPhrases = ["unauthorized", "unauthorised", "authentication", "invalid api key", "invalid api-key", "invalid key", "x-api-key"]
+authPhrases =
+  [ "unauthorized", "unauthorised", "authentication", "invalid api key", "invalid api-key", "invalid key", "x-api-key"
+  , "chatgpt sign-in was rejected", "the chatgpt connection lacks permission"
+  , "this chatgpt account or workspace is ineligible for plan sharing"
+  , "sign in with chatgpt", "chatgpt sign-in returned an invalid access token"
+  , "check your chatgpt plan permissions", "chatgpt did not grant the permissions"
+  , "chatgpt returned a different account"
+  ]
 creditPhrases =
   ["payment required", "billing", "insufficient funds", "insufficient balance", "insufficient quota"
   , "insufficient_funds", "insufficient_balance", "insufficient_quota"]
