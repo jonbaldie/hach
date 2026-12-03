@@ -7,6 +7,7 @@ module Hach.Types
     Role(..)
   , ToolCall(..)
   , Message(..)
+  , isGoalEntry
   , AssistantResponse(..)
   , parseCallArgs
   , TokenUsage(..)
@@ -175,6 +176,11 @@ data Message
   | AssistantMsg !(Maybe Text) ![ToolCall]
   | ToolMsg !Text !Text !Text -- callId, toolName, content
   deriving (Show, Eq, Generic)
+
+isGoalEntry :: Message -> Bool
+isGoalEntry GoalNoticeMsg{} = True
+isGoalEntry GoalGuidanceMsg{} = True
+isGoalEntry _ = False
 
 instance ToJSON Message where
   toJSON = \case
@@ -739,8 +745,7 @@ data AgentEvent
   | EvGoalFailed !Text !Text
   | EvGoalCleared !Text
   | EvGoalBlocked !Text
-  | EvGoalCheckpoint ![Message]
-  | EvGoalSettled !GoalState ![Message] !Double
+  | EvGoalCheckpoint !GoalState ![Message] !Double -- ^ Canonical history and cumulative spend for this run.
   | EvGoalUpdated !GoalState
   | EvGoalMessage !Text
   | EvPermissionDenied !Text !Text

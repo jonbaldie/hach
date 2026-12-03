@@ -23,10 +23,11 @@ module Hach.Sessions
   , resolveSessionLoad
   , buildSessionHistory
   , saveRunSession
+  , checkpointRunSession
   ) where
 
 import Hach.Types
-import Control.Exception (Exception, SomeException, bracketOnError, catch, throwIO, try)
+import Control.Exception (Exception, SomeException, bracket, bracketOnError, catch, finally, mask_, onException, throwIO, try)
 import Control.Monad (when)
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
@@ -50,28 +51,46 @@ import System.Directory
   )
 import System.FilePath ((</>), (<.>), takeFileName)
 import System.IO (hClose, hPutStrLn, openBinaryTempFile, stderr)
-import System.IO.Error (catchIOError, isDoesNotExistError)
+import System.IO.Error (catchIOError, isDoesNotExistError, tryIOError)
 
--- | Save session metadata and message transcript to JSONL under the given sessions directory.
+-- | Best-effort interpreter save. Run checkpoints use the throwing writer below.
 saveSession :: FilePath -> SessionInfo -> [Message] -> IO ()
-saveSession dir info msgs = do
-  result <- try $ do
-    createDirectoryIfMissing True dir
-    let sid = T.unpack (siId info)
-        metaFile = dir </> (sid <.> "meta.json")
-        jsonlFile = dir </> (sid <.> "jsonl")
+saveSession dir info msgs = writeSession dir info msgs `catchIOError` \err ->
+  hPutStrLn stderr ("Session save error: " <> show err)
 
-    -- Write metadata
-    BSL.writeFile metaFile (Aeson.encode info)
+-- Stage both files before publishing either. With one writer, a failed
+-- second rename restores the old metadata, assuming the filesystem still
+-- permits rollback. Readers can see a mixed pair between renames; the pair
+-- is not crash-atomic and successful return does not imply an fsync.
+writeSession :: FilePath -> SessionInfo -> [Message] -> IO ()
+writeSession dir info msgs = do
+  createDirectoryIfMissing True dir
+  let base = dir </> T.unpack (siId info)
+      meta = base <.> "meta.json"
+      transcript = base <.> "jsonl"
+      jsonl = BSL.intercalate "\n" (map Aeson.encode msgs) <> "\n"
+      publish newMeta newTranscript rollback = mask_ $ do
+        renameFile newMeta meta
+        renameFile newTranscript transcript `onException` rollback
+  withStaged dir (Aeson.encode info) $ \newMeta ->
+    withStaged dir jsonl $ \newTranscript -> do
+      previous <- tryIOError (BS.readFile meta)
+      case previous of
+        Left err | isDoesNotExistError err -> publish newMeta newTranscript (removeFile meta)
+                 | otherwise -> ioError err
+        Right bytes -> withStaged dir (BSL.fromStrict bytes) $ \backup ->
+          publish newMeta newTranscript (renameFile backup meta)
 
-    -- Write JSONL messages
-    let encodedLines = [ BSL.toStrict (Aeson.encode m) | m <- msgs ]
-        joined = BS.intercalate "\n" encodedLines <> "\n"
-    BS.writeFile jsonlFile joined
-  case result of
-    Left (ex :: SomeException) ->
-      hPutStrLn stderr ("Session save error: " <> show ex)
-    Right () -> pure ()
+withStaged :: FilePath -> BSL.ByteString -> (FilePath -> IO a) -> IO a
+withStaged dir bytes use = bracket (openBinaryTempFile dir "session.tmp") cleanup $ \(path, h) -> do
+  BSL.hPut h bytes
+  hClose h
+  use path
+  where
+    cleanup (path, h) = hClose h `finally` removeTemp path
+    removeTemp path = removeFile path `catchIOError` \err ->
+      when (not (isDoesNotExistError err)) $
+        hPutStrLn stderr ("Session temp cleanup error: " <> show err)
 
 -- | A selected transcript is not an absent session. Keep this failure distinct
 -- so workspace lookup cannot fall back to an older, legacy copy.
@@ -299,7 +318,6 @@ dropTrailingUnansweredUser :: [Message] -> [Message]
 dropTrailingUnansweredUser = reverse . dropWhile isUserMsg . reverse
   where
     isUserMsg UserMsg{} = True
-    isUserMsg GoalGuidanceMsg{} = True
     isUserMsg _ = False
 
 isToolMsg :: Message -> Bool
@@ -339,7 +357,7 @@ buildSessionHistory sysPrompt mPriorHistory prompt =
 -- | Persist agent dialogue or billed spend to the workspace session directory,
 -- adding the run's reported spend to the session's saved cost. Interrupted-only
 -- sessions may have empty history, but must not lose their incurred spend.
-saveRunSession
+saveRunSession, checkpointRunSession
   :: FilePath
   -> Text
   -> Text
@@ -347,7 +365,11 @@ saveRunSession
   -> Double          -- ^ reported spend of this run, in USD
   -> [Message]
   -> IO ()
-saveRunSession workspace activeSid model mPrevInfo runSpendUsd finalHistory = do
+saveRunSession workspace sid model previous spend history =
+  checkpointRunSession workspace sid model previous spend history `catchIOError` \err ->
+    hPutStrLn stderr ("Session save error: " <> show err)
+
+checkpointRunSession workspace activeSid model mPrevInfo runSpendUsd finalHistory = do
   let cleanHistory = cleanHistoryForSession finalHistory
       totalTurns = length [() | AssistantMsg _ _ <- cleanHistory]
       totalCost = maybe 0.0 siCostUsd mPrevInfo + runSpendUsd
@@ -362,5 +384,5 @@ saveRunSession workspace activeSid model mPrevInfo runSpendUsd finalHistory = do
           , siTurns     = totalTurns
           , siCostUsd   = totalCost
           }
-    saveWorkspaceSession workspace sessionInfo cleanHistory
+    writeSession (defaultSessionsDir workspace) sessionInfo cleanHistory
 

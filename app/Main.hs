@@ -13,6 +13,7 @@ import qualified Hach.Git as Git
 import Hach.Interpreter.IO
 import Hach.Sessions
   ( buildSessionHistory
+  , checkpointRunSession
   , generateSessionId
   , loadSessionGoal
   , saveSessionGoal
@@ -35,8 +36,8 @@ import System.Environment (getArgs)
 import Data.Version (showVersion)
 import qualified Paths_hach as Paths
 import System.Exit (ExitCode(..), exitFailure, exitSuccess, exitWith)
-import System.IO (stderr)
-import System.IO.Error (isEOFError)
+import System.IO (hSetEncoding, stderr, stdout, utf8)
+import System.IO.Error (catchIOError, isEOFError)
 
 -- | Background tasks run in their own process groups, so nothing else would
 -- stop them when Hach exits, however it exits.
@@ -56,6 +57,7 @@ runHach = do
     Right parsed -> pure parsed
 
   let intent = startupIntent opts
+  when (intent == IntentHeadless) $ mapM_ (`hSetEncoding` utf8) [stdout, stderr]
   case intent of
     IntentHelp -> do
       putStr cliHelpText
@@ -165,7 +167,10 @@ runHach = do
       let tools = toolsForProfile optToolProfile
           agentConfig = AgentConfig envModel (Just sysPrompt) optMaxTurns maxBudgetUsd autoCompactLimit
           initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
-          save = saveRunSession currentWorkspace activeSid envModel mPrevInfo
+          goalCheckpoint action = action `catchIOError` \err ->
+            failConfiguration ("Goal checkpoint failed: " <> show err)
+          save spent history = goalCheckpoint (checkpointRunSession currentWorkspace activeSid envModel mPrevInfo spent history)
+          saveGoal condition = goalCheckpoint (saveSessionGoal currentWorkspace activeSid condition)
 
       let goalRun = case turn of
             NewGoal c -> Just (goalLoop agentConfig tools c)
@@ -174,15 +179,15 @@ runHach = do
         Just run -> do
           case turn of
             NewGoal c -> do
-              saveSessionGoal currentWorkspace activeSid (Just c)
+              saveGoal (Just c)
               save 0 initialHistory
             _ -> pure ()
           cap <- goalBlockCap
           let algebra = ioAlgebra ioEnv
               checkpoint ev = case ev of
-                EvGoalSettled _ history spent -> do
+                EvGoalCheckpoint goal history spent -> do
                   save spent history
-                  saveSessionGoal currentWorkspace activeSid Nothing
+                  when (gsStatus goal /= GoalActive) (saveGoal Nothing)
                 _ -> interpLog algebra ev
           (result, finalHistory, goalState, spentUsd) <-
             foldAgentProgram algebra { interpLog = checkpoint } (run cap initialHistory)

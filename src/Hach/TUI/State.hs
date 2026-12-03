@@ -24,7 +24,7 @@ import Hach.TUI.UI (formatTokens)
 import Hach.Types
   ( AgentEvent(..)
   , GoalState(..)
-  , Message
+  , Message(..), isGoalEntry
   , GoalStatus(..)
   , SessionTokenUsage(..)
   , TokenUsage(..)
@@ -126,6 +126,8 @@ updateTui event state = case event of
         let billed = recordBilledUsage agentEv state
         in (if current then applyWorkerEvent agentEv billed else billed, [])
       WorkerCheckpoint messages
+        | current, not (tsRunUsesGoal state), msg : _ <- reverse messages, isGoalEntry msg ->
+            (state, [])  -- Keep the preceding answer, not the detached worker's proposed prompt.
         | current -> (state { tsConversation = messages
                             , tsTranscript = transcriptCommitToolContexts (Just runId) (tsTranscript state) }, [])
       WorkerGoalResolved goal history goalEvents
@@ -940,7 +942,6 @@ handleAgentEvent event state@TuiState{..}
   EvInferenceRetry message -> appendNotice message state
   EvGoalMessage message -> appendNotice message state
   EvGoalCheckpoint{} -> state
-  EvGoalSettled{} -> state
   EvGoalSet{} -> state
   EvGoalEvaluated{} -> state
   EvGoalEvaluationUsage{} -> state

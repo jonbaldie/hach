@@ -295,7 +295,9 @@ spec = do
                 ]
             }
           ((result, history, goal, _), endEnv) = runPure env (goalLoop config allToolDefs condition 8 prompt)
-          checkpoints = [saved | EvGoalCheckpoint saved <- mockEvents endEnv]
+          checkpoints = [saved | EvGoalCheckpoint gs saved _ <- mockEvents endEnv, gsStatus gs == GoalActive,
+                                 AssistantMsg (Just answer) [] : _ <- [reverse saved],
+                                 answer `elem` ["Report checked.", "The report passed."]]
       result `shouldBe` AgentCompleted "The report passed."
       gsStatus goal `shouldBe` GoalAchieved
       length checkpoints `shouldBe` 2
@@ -1049,7 +1051,7 @@ spec = do
       let step1 _ _ = Right $ AssistantResponse (Just "Working.") [] Nothing
           step2 hist _ =
             case last hist of
-              UserMsg guidance ->
+              GoalNoticeMsg guidance ->
                 Right $ AssistantResponse (Just ("Received: " <> guidance)) [] Nothing
               _ ->
                 Right $ AssistantResponse (Just "No guidance received.") [] Nothing
@@ -1065,7 +1067,7 @@ spec = do
 
       let guidance = "Goal not yet met (turn 1 · 0s · 0 tokens): Run the tests.\nGoal: All tests pass"
       result `shouldBe` AgentCompleted ("Received: " <> guidance)
-      finalHist `shouldContain` [UserMsg guidance]
+      finalHist `shouldContain` [GoalNoticeMsg guidance]
 
     it "resumes a paused goal without reinitializing its elapsed time or accounting" $ do
       let initial = (goalStateAt (-64) (initialGoalState condition))

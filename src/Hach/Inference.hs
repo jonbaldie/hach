@@ -383,6 +383,8 @@ encodeChatRequestWithMaxTokens iface maxTokens ChatRequest{..} =
   where
     base = [ "model" .= reqModel, "messages" .= wireMessages reqMessages ]
     -- Goal entries use the provider's user role without session metadata.
+    wireMessages (GoalGuidanceMsg guidance : UserMsg prompt : rest) =
+      UserMsg (guidance <> "\n\n" <> prompt) : wireMessages rest
     wireMessages (GoalNoticeMsg note : UserMsg prompt : rest) =
       UserMsg (note <> "\n\n" <> prompt) : wireMessages rest
     wireMessages (GoalNoticeMsg note : GoalGuidanceMsg guidance : rest) =
@@ -538,7 +540,7 @@ sendInference mgr conn req =
   first fst <$> sendInferenceRequest Nothing Nothing mgr conn req
 
 -- | Replay only the pending interactive completion, once and on the same connection.
-sendInteractiveInference :: IO () -> Manager -> InferenceConnection -> ChatRequest -> IO (Either Text AssistantResponse)
+sendInteractiveInference :: IO Bool -> Manager -> InferenceConnection -> ChatRequest -> IO (Either Text AssistantResponse)
 sendInteractiveInference onRetry mgr conn req =
   first fst <$> sendInferenceRequest retryNotice Nothing mgr conn req
   where
@@ -553,7 +555,7 @@ sendInferenceWithMaxTokens
 sendInferenceWithMaxTokens = sendInferenceRequest Nothing . Just
 
 sendInferenceRequest
-  :: Maybe (IO ()) -> Maybe Int -> Manager -> InferenceConnection -> ChatRequest
+  :: Maybe (IO Bool) -> Maybe Int -> Manager -> InferenceConnection -> ChatRequest
   -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
 sendInferenceRequest onRetry maxTokens mgr InferenceConnection{..} chatReq = do
   initReq <- parseRequest (T.unpack icEndpoint)
@@ -567,7 +569,9 @@ sendInferenceRequest onRetry maxTokens mgr InferenceConnection{..} chatReq = do
   let attempt = try (httpLbs req mgr)
   initial <- attempt
   res <- case (initial, onRetry) of
-    (Left ex, Just notify) | transientConnectionFailure ex -> notify >> attempt
+    (Left ex, Just permitRetry) | transientConnectionFailure ex -> do
+      permitted <- permitRetry
+      if permitted then attempt else pure initial
     _ -> pure initial
   case res of
     Left ex

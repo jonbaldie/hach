@@ -245,7 +245,6 @@ renderEventIO verbose = \case
   EvGoalMessage msg -> notice (T.unpack msg)
   EvGoalUpdated _ -> pure ()
   EvGoalCheckpoint{} -> pure ()
-  EvGoalSettled{} -> pure ()
   EvGoalEvaluated _ _ -> pure ()
   EvGoalAchieved _ -> pure ()
   EvGoalFailed _ _ -> pure ()
@@ -551,6 +550,7 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
   , interpLog = logger
 
   , interpEvaluate = evaluateGoalIO env
+  , interpGoalAttached = pure True
   , interpMonotonicTime = getMonotonicTime
 
   , interpCheckPermission = \tool args -> do
