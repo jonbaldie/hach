@@ -20,6 +20,7 @@ import Hach.GoalCommand (GoalCommand(..), parseGoalCommand)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (parseSkillInvocations, skillName)
 import Hach.TUI.Conversation (compactVisibleConversation)
+import Hach.TUI.Grapheme (graphemes)
 import Hach.TUI.Types
 import Hach.TUI.UI (formatTokens, transcriptTailStart)
 import Hach.Types
@@ -42,7 +43,8 @@ import Hach.Types
   , PermissionMode(..)
   )
 import Control.Applicative ((<|>))
-import Data.Char (isAlphaNum, isMark)
+import Data.Char (isAlphaNum)
+import qualified Data.Foldable as Foldable
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -533,7 +535,7 @@ handleUnaskedKey key state@TuiState{..} = case key of
   KeyTab ->
     case promptCompletion state of
       Just suffix | tsFocus == FocusInput ->
-        (editInputBuffer (tsInputBuffer <> suffix) "" state, [])
+        (editInputBuffer (tsInputBuffer <> suffix) "" 0 state, [])
       _ -> changeFocus (nextFocus tsFocus)
 
   KeyBackTab -> changeFocus (prevFocus tsFocus)
@@ -566,13 +568,37 @@ scrollTranscript delta state@TuiState{..} =
      , [ActionScrollTranscript delta]
      )
 
--- | Apply a buffer edit and leave history browse mode.
-editInputBuffer :: T.Text -> T.Text -> TuiState -> TuiState
-editInputBuffer before after state = state
-  { tsInputBuffer = before <> after
-  , tsInputCaretFromEnd = T.length after
+-- | Apply a buffer edit and leave history browse mode. The offset counts
+-- code points in the new right-hand text, before snapping to a boundary.
+editInputBuffer :: T.Text -> T.Text -> Int -> TuiState -> TuiState
+editInputBuffer before after offset state = state
+  { tsInputBuffer = buffer
+  , tsInputCaretFromEnd = caretFromEnd
   , tsPromptHistoryIndex = Nothing
   }
+  where
+    buffer = before <> after
+    -- Insertion or deletion can join text across the edit point. Segment
+    -- the edited prompt and place the caret at or after that point, never
+    -- inside the newly formed cluster. At either end or between two
+    -- printable ASCII code points the edit point is already a boundary.
+    caretFromEnd
+      | T.null before || T.null after = offset
+      | Just (_, l) <- T.unsnoc before
+      , Just (r, _) <- T.uncons after
+      , asciiBoundary l r = offset
+      | otherwise = offset - overshoot (T.length before) (graphemes buffer)
+    overshoot remaining _ | remaining <= 0 = negate remaining
+    overshoot remaining (cluster : rest) = overshoot (remaining - T.length cluster) rest
+    overshoot _ [] = 0
+
+-- | A boundary that needs no additional context. Restrict this shortcut
+-- to printable ASCII: CR/LF can join, and non-ASCII on either side can
+-- join with ASCII (e.g. Prepend on the left or Extend on the right).
+asciiBoundary :: Char -> Char -> Bool
+asciiBoundary l r = printableAscii l && printableAscii r
+  where
+    printableAscii c = c >= ' ' && c <= '~'
 
 -- | True when a Harness event changes the transcript view — either by
 -- appending a Transcript Item or by updating a Tool Card in place.
@@ -639,37 +665,43 @@ handleInputKey key state@TuiState{..} = case key of
 
   KeyLeft -> moveCaret (tsInputCaretFromEnd + leftStep)
   KeyRight -> moveCaret (tsInputCaretFromEnd - rightStep)
-  KeyWordLeft -> moveCaret (tsInputCaretFromEnd + wordStep (reverse (clusters before)))
-  KeyWordRight -> moveCaret (tsInputCaretFromEnd - wordStep (clusters after))
+  KeyWordLeft -> moveCaret (tsInputCaretFromEnd + wordStep leftClusters)
+  KeyWordRight -> moveCaret (tsInputCaretFromEnd - wordStep rightClusters)
   KeyHome -> moveCaret (T.length tsInputBuffer)
   KeyEnd -> moveCaret 0
 
-  KeyChar c -> edit (T.snoc before c) after
-  KeyBackspace | not (T.null before) -> edit (T.dropEnd leftStep before) after
+  KeyChar c -> edit (T.snoc before c) after tsInputCaretFromEnd
+  KeyBackspace | not (T.null before) -> backspace
   KeyDelete
-    | not (T.null after) -> edit before (T.drop rightStep after)
+    | not (T.null after) -> edit before (T.drop rightStep after) (tsInputCaretFromEnd - rightStep)
     -- Preserve Delete as Backspace at the end of the prompt.
-    | not (T.null before) -> edit (T.dropEnd leftStep before) after
-  KeyCtrl 'u' -> edit "" ""
+    | not (T.null before) -> backspace
+  KeyCtrl 'u' -> edit "" "" 0
 
   _ ->
     (state, [])
   where
-    (before, after)
-      | tsInputCaretFromEnd == 0 = (tsInputBuffer, "")
-      | otherwise = T.splitAt (T.length tsInputBuffer - tsInputCaretFromEnd) tsInputBuffer
-    clusters = T.groupBy (\_ c -> isMark c)
-    wordStep chars = sum (map T.length (separators ++ takeWhile isWord rest))
+    before = T.dropEnd tsInputCaretFromEnd tsInputBuffer
+    after = T.takeEnd tsInputCaretFromEnd tsInputBuffer
+    -- Every edit leaves the caret on a boundary, so each side can be
+    -- segmented independently. Traverse whole clusters in either direction.
+    leftClusters = reverse (graphemes before)
+    rightClusters = graphemes after
+    wordStep clusters = sum (map T.length (separators ++ takeWhile isWord rest))
       where
-        (separators, rest) = break isWord chars
-        isWord chunk = let c = T.head chunk in isAlphaNum c || c == '_'
-    leftStep = let marks = T.takeWhileEnd isMark before
-               in T.length marks + fromEnum (marks /= before)
-    rightStep = case T.uncons after of
-      Nothing -> 0
-      Just (_, rest) -> 1 + T.length (T.takeWhile isMark rest)
+        (separators, rest) = break isWord clusters
+    isWord = T.any (\c -> isAlphaNum c || c == '_')
+    leftStep
+      | Just (prefix, r) <- T.unsnoc before
+      , Just (_, l) <- T.unsnoc prefix
+      , asciiBoundary l r = 1
+      | otherwise = Foldable.foldl' (\_ cluster -> T.length cluster) 0 (graphemes before)
+    rightStep = clusterStep rightClusters
+    clusterStep [] = 0
+    clusterStep (cluster : _) = T.length cluster
     moveCaret offset = (state { tsInputCaretFromEnd = offset }, [])
-    edit left right = (editInputBuffer left right state, [])
+    backspace = edit (T.dropEnd leftStep before) after tsInputCaretFromEnd
+    edit left right offset = (editInputBuffer left right offset state, [])
 
 -- | Key handling when the unified transcript panel is focused.
 handleTranscriptKey :: UserKey -> TuiState -> (TuiState, [TuiAction])

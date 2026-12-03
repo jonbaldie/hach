@@ -110,13 +110,20 @@ jobs:
 
       - name: Stage Linux CLI for independent verification
         if: matrix.os == 'ubuntu-latest'
-        run: cp "$(cabal list-bin exe:hach)" "$RUNNER_TEMP/hach"
+        run: |
+          cp "$(cabal list-bin exe:hach)" "$RUNNER_TEMP/hach"
+          cp cbits/libgrapheme/LICENSE "$RUNNER_TEMP/LICENSE-libgrapheme"
+          cp cbits/libgrapheme/LICENSE-Unicode "$RUNNER_TEMP/LICENSE-Unicode"
 
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'ubuntu-latest'
         with:
           name: hach-linux-ci
-          path: ${{ runner.temp }}/hach
+          path: |
+            ${{ runner.temp }}/hach
+            ${{ runner.temp }}/LICENSE-libgrapheme
+            ${{ runner.temp }}/LICENSE-Unicode
+          if-no-files-found: error
           retention-days: 1
 
       - name: Offline ChatGPT plan CLI acceptance

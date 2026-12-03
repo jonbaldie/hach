@@ -85,7 +85,13 @@ jobs:
 
           mkdir -p staging
           cp "$bin_path" staging/hach
-          cp LICENSE staging/LICENSE
+          {
+            cat LICENSE
+            printf '\n--- libgrapheme ---\n\n'
+            cat cbits/libgrapheme/LICENSE
+            printf '\n--- libgrapheme Unicode data ---\n\n'
+            cat cbits/libgrapheme/LICENSE-Unicode
+          } > staging/LICENSE
           chmod +x staging/hach
           (cd staging && shasum -a 256 hach LICENSE > checksums.txt)
 
