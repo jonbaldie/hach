@@ -45,11 +45,12 @@ spec = describe "TUI on a pseudo-terminal" $ do
   it "leaves mouse reporting off unless the user requests wheel scrolling (#367)" $
     withSandbox $ \ws -> do
       let args = ["--provider", "openai-compatible", "--base-url", "http://127.0.0.1:1/v1", "--model", "tui-model"]
-          dragReporting = BS.isInfixOf "\ESC[?1002h"
+          reportsMouse bytes = any (`BS.isInfixOf` bytes)
+            ["\ESC[?9h", "\ESC[?1000h", "\ESC[?1002h", "\ESC[?1003h"]
       withTui ws [] args $ \tui ->
-        readIORef (tuiOutput tui) >>= (`shouldNotSatisfy` dragReporting)
+        (reportsMouse <$> readIORef (tuiOutput tui)) `shouldReturn` False
       withTui ws [] ("--mouse" : args) $ \tui ->
-        readIORef (tuiOutput tui) >>= (`shouldSatisfy` dragReporting)
+        (BS.isInfixOf "\ESC[?1002h" <$> readIORef (tuiOutput tui)) `shouldReturn` True
 
   it "uses the slimline prefix and sole bash schema in both normal and goal turns" $
     withSandbox $ \ws -> withInferenceFixture
