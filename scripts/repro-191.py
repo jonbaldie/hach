@@ -41,7 +41,7 @@ def run(binary, mode, interaction, write=False, ask=False):
         server.results = []
         server.calls = [interaction]
         if ask:
-            settings = Path(tmp) / ".claude"
+            settings = Path(tmp) / ".hach"
             settings.mkdir()
             (settings / "settings.json").write_text(json.dumps({"permission_rules": [
                 {"action": "ask", "tool": "SendMessage"}]}))

@@ -48,7 +48,8 @@ def run_case(binary, label, *, word="ok", batched=True, allow=True,
              mode="default", write=True, command=True, advice=None, hooks=None, deny=False, claude_user=False):
     with tempfile.TemporaryDirectory(prefix="hach-288-", dir=os.environ.get("TMPDIR")) as tmp:
         root = Path(tmp)
-        (root / ".claude").mkdir()
+        config = root / ".config/hach"
+        config.mkdir(parents=True)
         rules = [{"action": "allow", "tool": "run_command"}] if allow else []
         if deny:
             rules = [{"action": "deny", "tool": "run_command"}]
@@ -60,8 +61,9 @@ def run_case(binary, label, *, word="ok", batched=True, allow=True,
             workspace = root / "workspace"
             workspace.mkdir()
             foreign = [{"hooks": [{"type": "command", "command": "touch unexpected-hook; exit 2"}]}]
-            settings["hooks"] = {"PreToolUse": foreign, "Notification": [], "SessionStart": foreign}
-        (root / ".claude/settings.json").write_text(json.dumps(settings))
+            (root / ".claude").mkdir()
+            (root / ".claude/settings.json").write_text(json.dumps({"hooks": {"PreToolUse": foreign, "SessionStart": foreign}}))
+        (config / "settings.json").write_text(json.dumps(settings))
         server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
         server.batched = batched
         server.calls = []
@@ -87,7 +89,7 @@ def run_case(binary, label, *, word="ok", batched=True, allow=True,
             server.server_close()
             thread.join()
         if claude_user:
-            assert "does not run Claude Code hooks (Notification, PreToolUse, SessionStart)" in result.stderr, result.stderr
+            assert "Claude Code hooks" not in result.stderr, result.stderr
             assert not list(root.rglob("unexpected-hook")), "foreign command ran"
         marker = (workspace / "marker.txt").read_text().strip() if (workspace / "marker.txt").exists() else None
         print(f"{label}: exit={result.returncode}, marker={marker!r}, stdout={result.stdout.strip()}")

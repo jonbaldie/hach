@@ -4,3 +4,4 @@ dist-newstyle/
 *.o
 *.hi
 .claude/
+.hach/settings.local.json

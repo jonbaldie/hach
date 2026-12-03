@@ -851,12 +851,12 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
             createDirectoryIfMissing True (takeDirectory path)
             writeFile path json
           withUserConfig action = do
-            orig <- lookupEnv "CLAUDE_CONFIG_DIR"
+            orig <- lookupEnv "HOME"
             createDirectoryIfMissing True userDir
-            setEnv "CLAUDE_CONFIG_DIR" userDir
+            setEnv "HOME" userDir
             action `finally` case orig of
-              Just v  -> setEnv "CLAUDE_CONFIG_DIR" v
-              Nothing -> unsetEnv "CLAUDE_CONFIG_DIR"
+              Just v  -> setEnv "HOME" v
+              Nothing -> unsetEnv "HOME"
           loadSettingsOrFail = loadLayeredSettings testDir >>= either (fail . show) pure
           envFromLoadedSettings = do
             settings <- loadSettingsOrFail
@@ -869,31 +869,31 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
             Aeson.toJSON (chatRequestFor env [UserMsg "hello"] [] (Just "auto"))
 
       it "emits reasoning.effort from loaded project settings" $ withUserConfig $ do
-        writeSettings (".agents" </> "settings.json")
+        writeSettings (".hach" </> "settings.json")
           "{\"effort_level\":\"high\",\"permission_mode\":\"default\"}"
         env <- envFromLoadedSettings
         reasoningEffort (productionJson env) `shouldBe` Just "high"
 
       it "lets local settings override project effort" $ withUserConfig $ do
-        writeSettings (".agents" </> "settings.json") "{\"effort_level\":\"high\"}"
-        writeSettings (".agents" </> "settings.local.json") "{\"effort_level\":\"low\"}"
+        writeSettings (".hach" </> "settings.json") "{\"effort_level\":\"high\"}"
+        writeSettings (".hach" </> "settings.local.json") "{\"effort_level\":\"low\"}"
         env <- envFromLoadedSettings
         reasoningEffort (productionJson env) `shouldBe` Just "low"
 
       it "omits reasoning when effort is unset" $ withUserConfig $ do
-        writeSettings (".agents" </> "settings.json") "{\"permission_mode\":\"default\"}"
+        writeSettings (".hach" </> "settings.json") "{\"permission_mode\":\"default\"}"
         env <- envFromLoadedSettings
         reasoningEffort (productionJson env) `shouldBe` Nothing
 
       it "preserves effort when the active model changes" $ withUserConfig $ do
-        writeSettings (".agents" </> "settings.json") "{\"effort_level\":\"high\"}"
+        writeSettings (".hach" </> "settings.json") "{\"effort_level\":\"high\"}"
         env <- envFromLoadedSettings
         let runEnv = runEnvForModel "~openai/gpt-mini-latest" env
         ioModel runEnv `shouldBe` "~openai/gpt-mini-latest"
         reasoningEffort (productionJson runEnv) `shouldBe` Just "high"
 
       it "rejects unsupported effort from loaded settings" $ withUserConfig $ do
-        writeSettings (".agents" </> "settings.json") "{\"effort_level\":\"turbo\"}"
+        writeSettings (".hach" </> "settings.json") "{\"effort_level\":\"turbo\"}"
         settings <- loadSettingsOrFail
         case resolveEffortLevel settings of
           Left err -> err `shouldContain` "Unsupported effort_level: turbo"

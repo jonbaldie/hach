@@ -120,6 +120,13 @@ spec = describe "Hach.Permissions" $ do
         PermDeny _ -> pure ()
         other      -> expectationFailure ("Expected PermDeny for .claude write, got " <> show other)
 
+    it "denies edits to Hach settings in a project or home workspace" $ do
+      let decision path = evalPermission ModeAcceptEdits [] "write_file" (object ["path" .= (path :: String)])
+          denied (PermDeny _) = True
+          denied _ = False
+      decision ".hach/settings.local.json" `shouldSatisfy` denied
+      decision ".config/hach/settings.json" `shouldSatisfy` denied
+
     it "denies writes to .agents directory" $ do
       let args = object ["path" .= (".agents/worktrees/feat" :: String), "content" .= ("" :: String)]
       case evalPermission ModeAcceptEdits [] "write_file" args of

@@ -449,6 +449,24 @@ def exercise(plan, workspace, bin_dir):
         "--provider", "chatgpt", "--model", "fixture-hidden", *print_json, "Say hello.",
     ], error="model not available")
 
+    config = HOME / ".config/hach/settings.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps({"llm_provider": "chatgpt", "model": MODEL}))
+    legacy = HOME / ".claude/settings.json"
+    legacy.parent.mkdir(exist_ok=True)
+    legacy.write_text("{")
+    provider = env.pop("HACH_PROVIDER")
+    key = env.pop("OPENROUTER_API_KEY")
+    output("user settings select ChatGPT without flags or an OpenRouter key", [*print_json, "Say hello."],
+           expected={"answer": "Hello."}, replies=(lambda _: answer("Hello."),))
+    managed = Path("/etc/hach/managed-settings.json")
+    managed.write_text('{"disableAllHooks":true}')
+    output("system policy blocks goals in an approved workspace", [*print_json, "/goal Say hello."],
+           error="hooks are restricted")
+    managed.unlink()
+    env.update(HACH_PROVIDER=provider, OPENROUTER_API_KEY=key)
+    config.unlink()
+
     path = f"notes-{secrets.token_hex(6)}.txt"
     contents = f"fixture file contents {secrets.token_hex(24)}"
     (workspace / path).write_text(contents)
@@ -581,7 +599,7 @@ def main():
         binary.chmod(0o755)
         workspace = root / "workspace"
         workspace.mkdir()
-        settings = workspace / ".claude"
+        settings = workspace / ".hach"
         settings.mkdir()
         (settings / "settings.json").write_text(json.dumps({
             "permission_rules": [{"action": "deny", "tool": "write_file"}],

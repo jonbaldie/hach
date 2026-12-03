@@ -15,8 +15,8 @@ run=ARTIFACTS/name
 run.mkdir() # never reuse state
 project=run/'project'; project.mkdir()
 wire=run/'wire'; wire.mkdir()
-(project/'.agents').mkdir()
-(project/'.agents/settings.json').write_text(json.dumps({'effort_level':'high','permission_mode':mode}))
+(project/'.hach').mkdir()
+(project/'.hach/settings.json').write_text(json.dumps({'effort_level':'high','permission_mode':mode}))
 (project/'.gitignore').write_text('__pycache__/\n')
 (project/'AGENTS.md').write_text('This is an isolated Python fixture. All work must stay within this project. Implement directly using the existing public function as the seam. Run python3 -m unittest -v. Review the diff yourself; no delegation, network tools, or publishing. Commit the result locally.\n')
 (project/'numbers.py').write_text('def clamp(value, lower, upper):\n    raise NotImplementedError\n')
