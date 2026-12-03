@@ -179,7 +179,13 @@ getGitStatus root = do
 -- | Fetch the working tree's diff against @HEAD@, or git's error output.
 getGitDiff :: FilePath -> IO (Either Text Text)
 getGitDiff root = do
-  (code, out, err) <- runGit root ["diff", "HEAD"]
+  (headCode, _, _) <- runGit root ["rev-parse", "--verify", "--quiet", "HEAD"]
+  baseline <- if headCode == ExitFailure 1
+    then do
+      (code, hash, _) <- runGit root ["hash-object", "-t", "tree", "/dev/null"]
+      pure $ if code == ExitSuccess then takeWhile (/= '\n') hash else "HEAD"
+    else pure "HEAD"
+  (code, out, err) <- runGit root ["diff", baseline]
   pure $ if code == ExitSuccess
     then Right (T.pack out)
     else Left (T.strip (T.pack err))

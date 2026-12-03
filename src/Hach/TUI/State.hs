@@ -351,7 +351,7 @@ handleSubmitPrompt rawPrompt state
          , []
          )
   | trimmed == "/config" =
-      let notice = "Configuration: model=" <> tsModelName state <> ", maxTurns=" <> T.pack (show (tsMaxTurns state))
+      let notice = "Configuration: model=" <> tsModelName state <> ", maxTurns=" <> renderMaxTurns (tsMaxTurns state)
           newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/context" =
@@ -377,7 +377,7 @@ handleSubmitPrompt rawPrompt state
       let newTranscript = appendTranscript [DiNotice (themeNotice (tsTheme state))] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/status" =
-      let notice = "Status: " <> (if isBusy (tsStatus state) then "busy" else "idle") <> " | Model: " <> tsModelName state <> " | Turn: " <> T.pack (show (tsCurrentTurn state)) <> "/" <> T.pack (show (tsMaxTurns state))
+      let notice = "Status: " <> (if isBusy (tsStatus state) then "busy" else "idle") <> " | Model: " <> tsModelName state <> " | Turn: " <> T.pack (show (tsCurrentTurn state)) <> "/" <> renderMaxTurns (tsMaxTurns state)
           goalLine = maybe "" (\goal -> "\nGoal active (" <> goalSummaryText goal <> "): " <> gsCondition goal) (activeTuiGoal state)
           newTranscript = appendTranscript [DiNotice (notice <> goalLine)] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])

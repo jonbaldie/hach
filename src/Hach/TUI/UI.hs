@@ -202,10 +202,6 @@ formatTokens n
       let s = show x
       in T.pack (replicate (3 - length s) '0' ++ s)
 
--- | Render the max-turns display: the infinity sign when unlimited.
-renderMaxTurns :: Maybe Int -> Text
-renderMaxTurns = maybe "∞" (T.pack . show)
-
 -- | Format a token limit or count compactly (e.g., 0, 8.4k, 128k, 1M, 1.5M).
 formatCompactLimit :: Int -> Text
 formatCompactLimit n

@@ -68,6 +68,7 @@ module Hach.TUI.Types
   , pattern ActionScrollHistory
 
     -- * Built-in slash commands
+  , renderMaxTurns
   , builtinCommands
   ) where
 
@@ -648,6 +649,9 @@ data TuiAction
   | ActionSetPermissionMode !PermissionMode
   | ActionRespondPermission !Int !Bool
   deriving (Show, Eq)
+
+renderMaxTurns :: Maybe Int -> Text
+renderMaxTurns = maybe "∞" (T.pack . show)
 
 -- | Canonical list of built-in slash commands recognised by the TUI.
 builtinCommands :: [Text]
