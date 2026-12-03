@@ -4,7 +4,7 @@ Hach refuses `/goal` if hook policy restricts it or if the workspace is untruste
 
 ## Approve a workspace
 
-Review the workspace configuration first. From a trusted shell in that workspace, launch Hach with this process environment variable:
+Review the workspace configuration first. From a trusted shell in that workspace, prefix your usual Hach launch command with `HACH_GOAL_TRUST`. Keep your provider, model, and other arguments; trust does not select an inference provider. For example, if you normally launch with just `hach`:
 
 ```sh
 HACH_GOAL_TRUST="$(python3 -c 'import json, os; print(json.dumps({os.getcwd(): True}))')" hach

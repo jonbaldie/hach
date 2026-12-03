@@ -254,7 +254,9 @@ goalUnavailableWithManagedFile managedFile workspace = do
   pure $ either (Just . ("/goal could not verify settings or workspace trust: " <>) . T.pack . show) id result
   where
     hooksGate = "/goal can't run while hooks are restricted (disableAllHooks or allowManagedHooksOnly is set in settings or by policy)."
-    trustGate = "/goal is only available in trusted workspaces. Review this workspace and set HACH_GOAL_TRUST from a trusted shell (see docs/goal-trust.md)."
+    trustGate = "/goal is only available in trusted workspaces. Review this directory first. "
+      <> "To approve it and its descendants, prefix your usual launch command in a trusted shell with:\n"
+      <> "HACH_GOAL_TRUST='{\"/path/to/workspace\":true}'\nReplace /path/to/workspace with the output of pwd -P."
 
 userDisablesGoalHooks :: FilePath -> IO Bool
 userDisablesGoalHooks home = do
