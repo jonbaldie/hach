@@ -202,7 +202,7 @@ liveAlgebra goalAttached emit env = (ioAlgebraWithLog forward env)
       emit (EvInferenceRetry "OpenRouter connection interrupted; retrying once…")
       threadDelay 1000000
       case reverse msgs of
-        msg : _ | isGoalEntry msg -> goalAttached
+        GoalGuidanceMsg{} : _ -> goalAttached
         _ -> pure True
     forward = \case
       EvDone{}  -> pure ()

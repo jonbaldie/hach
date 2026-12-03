@@ -730,9 +730,7 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
                         <> " · " <> goalDurationText (gsElapsedSeconds active)
                         <> " · " <> goalTokensText (gsTokens active) <> " tokens): " <> reason
                         <> "\nGoal: " <> condition
-                      message = case evidence of
-                        Just _ -> GoalGuidanceMsg guidance
-                        Nothing -> GoalNoticeMsg guidance
+                      message = GoalGuidanceMsg guidance
                       nextHist = hist ++ [message]
                       permit start = do
                         attached <- Free (GoalStillAttached Pure)

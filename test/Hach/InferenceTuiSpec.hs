@@ -346,6 +346,27 @@ spec = describe "TUI on a pseudo-terminal" $ do
           lastUserPrompt pending `shouldSatisfy` maybe False ("missing stamp" `T.isInfixOf`)
           contents resumed `shouldBe` contents kickoff ++ ["first receipt", "independent inquiry"]
 
+    it ("preserves the prior verdict when clearing a new goal before its first checkpoint: " ++ show args) $
+      withSandbox $ \ws -> withInferenceFixture
+        [completion "first receipt", completion "{\"ok\":true,\"reason\":\"stamp verified\"}", completion "independent reply"] $ \fx -> do
+          withTui ws goalEnv (goalArgs fx ++ args) $ \tui -> do
+            submit tui "/goal stamp receipt"
+            awaitText tui "Evaluator: stamp verified"
+          withInferenceFixture [Stall] $ \hook -> do
+            writeWorkspaceFile ws ".agents/settings.json" ("{\"hooks\":{\"user_prompt_submit\":[{\"handler\":{\"type\":\"http\",\"url\":\"" <> fixtureBaseUrl hook <> "\"}}]}}")
+            withTui ws goalEnv (goalArgs fx ++ args ++ ["--continue"]) $ \tui -> do
+              submit tui "/goal second task"
+              awaitRequestCount hook 1 `shouldReturn` True
+              sendKeys tui "\t"
+              submit tui "/goal clear"
+              awaitText tui "Goal cleared: second task"
+          writeWorkspaceFile ws ".agents/settings.json" "{}"
+          withTui ws goalEnv (goalArgs fx ++ args ++ ["--continue"]) $ \tui -> do
+            submit tui "independent inquiry"
+            awaitText tui "independent reply"
+          [_, _, resumed] <- fixtureRequests fx
+          lastUserPrompt resumed `shouldSatisfy` maybe False ("Evaluator: stamp verified\n\nindependent inquiry" `T.isSuffixOf`)
+
     it ("does not publish a failed guidance checkpoint to a new TUI turn: " ++ show args) $
       withSandbox $ \ws -> do
         release <- newEmptyMVar
@@ -382,7 +403,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
             actions `shouldBe` [ActionDetachGoal]
             atomically (writeTVar detached True)
           post event = case event of
-            WorkerCheckpoint history | not late, GoalNoticeMsg{} : _ <- reverse history -> do
+            WorkerCheckpoint history | not late, GoalGuidanceMsg{} : _ <- reverse history -> do
               clear
               dispatch event
               tsConversation <$> readIORef state `shouldReturn` init history

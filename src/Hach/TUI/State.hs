@@ -24,7 +24,7 @@ import Hach.TUI.UI (formatTokens)
 import Hach.Types
   ( AgentEvent(..)
   , GoalState(..)
-  , Message(..), isGoalEntry
+  , Message(..)
   , GoalStatus(..)
   , SessionTokenUsage(..)
   , TokenUsage(..)
@@ -126,7 +126,7 @@ updateTui event state = case event of
         let billed = recordBilledUsage agentEv state
         in (if current then applyWorkerEvent agentEv billed else billed, [])
       WorkerCheckpoint messages
-        | current, not (tsRunUsesGoal state), msg : _ <- reverse messages, isGoalEntry msg ->
+        | current, not (tsRunUsesGoal state), GoalGuidanceMsg{} : _ <- reverse messages ->
             (state, [])  -- Keep the preceding answer, not the detached worker's proposed prompt.
         | current -> (state { tsConversation = messages
                             , tsTranscript = transcriptCommitToolContexts (Just runId) (tsTranscript state) }, [])
@@ -264,7 +264,7 @@ stopRun idle = idle
 
 -- A detached worker's proposed next prompt is no longer part of the session.
 retireGoalPrompt :: TuiState -> TuiState
-retireGoalPrompt state | tsRunUsesGoal state, msg : rest <- reverse (tsConversation state), isGoalEntry msg =
+retireGoalPrompt state | GoalGuidanceMsg{} : rest <- reverse (tsConversation state) =
   state { tsConversation = reverse rest }
 retireGoalPrompt state = state
 
