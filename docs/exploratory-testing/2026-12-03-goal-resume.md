@@ -31,6 +31,10 @@ Make only the test session directory and its files read-only while the first jud
 
 The Linux checkpoint replay stopped at the status assertion even though the write failure had correctly stopped inference. Against the same saved ASCII condition, the Linux `47d0455` executable exited 0 under `LC_ALL=C.UTF-8` but exited 1 under `LC_ALL=C`, printing only the beginning of the status. GHC could not encode Hach's own `·` separator on stdout. Headless output now uses UTF-8; the replay explicitly selects the C locale and checks the complete token field.
 
+## Counterexample: clearing a goal during reconnect ([#344](https://github.com/jonbaldie/hach/issues/344))
+
+After integrating the TUI’s OpenRouter retry, the fixture dropped the connection on an automatic follow-up. During the retry notice, Tab → `/goal clear` visibly retired the goal, but the fixture still received the old request again. After the fix, the next captured request is the user's independent inquiry, with the original answer but no retired guidance. Ordinary tool-turn reconnection still retries once.
+
 ## Other negative journeys
 
 - A 2,000-astral-character condition (4,000 UTF-16 units) was accepted. A malformed judge reply left it active. Appending one ASCII character to the condition was rejected before inference and left the original condition intact.

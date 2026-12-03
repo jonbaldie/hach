@@ -691,7 +691,12 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
                       nextHist = hist ++ [GoalNoticeMsg guidance]
                       permit start = do
                         attached <- Free (GoalStillAttached Pure)
-                        if attached then start else pure (Left (result, hist, spent'), DetachedFollowup)
+                        let detached = pure (Left (result, hist, spent'), DetachedFollowup)
+                        if not attached then detached else start >>= \case
+                          failed@(_, PromptFailed) -> do
+                            stillAttached <- Free (GoalStillAttached Pure)
+                            if stillAttached then pure failed else detached
+                          completed -> pure completed
                   logEvent (EvGoalCheckpoint active nextHist spent')
                   logEvent (EvGoalUpdated active)
                   logEvent (EvGoalMessage guidance)

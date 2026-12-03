@@ -75,7 +75,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
 
   it "does not retry a disconnected automatic follow-up after /goal clear" $
     withSandbox $ \ws -> withInferenceFixture
-      [Reply 200 [] "{}", completion "first receipt", completion "{\"ok\":false,\"reason\":\"missing stamp\"}", Hangup, completion "stale replay"] $ \fx ->
+      [Reply 200 [] "{}", completion "first receipt", completion "{\"ok\":false,\"reason\":\"missing stamp\"}", Hangup, completion "independent reply"] $ \fx ->
       withTui ws (("OPENROUTER_API_KEY", "fixture") : trustedGoalEnv "2")
         ["--provider", "openrouter", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
           submit tui "/goal stamp receipt"
@@ -83,10 +83,13 @@ spec = describe "TUI on a pseudo-terminal" $ do
           sendKeys tui "\t"
           submit tui "/goal clear"
           awaitText tui "Goal cleared: stamp receipt"
-          replay <- timeout 3000000 (awaitRequestCount fx 5)
-          replay `shouldNotBe` Just True
-          [_, _, _, interrupted] <- fixtureRequests fx
+          awaitScreen tui "ready after clear" $ \s -> case T.breakOn "Goal cleared: stamp receipt" (T.pack s) of
+            (_, suffix) -> "ready" `T.isInfixOf` suffix
+          submit tui "independent inquiry"
+          awaitText tui "independent reply"
+          [_, kickoff, _, interrupted, fresh] <- fixtureRequests fx
           lastUserPrompt interrupted `shouldSatisfy` maybe False ("missing stamp" `T.isInfixOf`)
+          contents fresh `shouldBe` contents kickoff ++ ["first receipt", "independent inquiry"]
 
   it "stops after a second dropped OpenRouter connection" $
     withSandbox $ \ws -> withInferenceFixture [Reply 200 [] "{}", Hangup, Hangup] $ \fx ->

@@ -191,14 +191,19 @@ awaitPermissionAsk gate usec = do
 -- | Pipe live events to Brick. The worker sends terminal events after the
 -- final canonical conversation has reached the reducer.
 tuiAlgebra :: BChan TuiEvent -> IOEnv -> AgentAlgebra IO
-tuiAlgebra chan = liveAlgebra (writeBChan chan . EvHarness)
+tuiAlgebra chan = liveAlgebra (pure True) (writeBChan chan . EvHarness)
 
-liveAlgebra :: (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
-liveAlgebra emit env = (ioAlgebraWithLog forward env)
-  { interpPrompt = \msgs tools -> sendInteractiveInference onRetry (ioManager env) (ioConnection env)
+liveAlgebra :: IO Bool -> (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
+liveAlgebra goalAttached emit env = (ioAlgebraWithLog forward env)
+  { interpPrompt = \msgs tools -> sendInteractiveInference (onRetry msgs) (ioManager env) (ioConnection env)
       (chatRequestFor env msgs tools (Just "auto")) }
   where
-    onRetry = emit (EvInferenceRetry "OpenRouter connection interrupted; retrying once…") >> threadDelay 1000000
+    onRetry msgs = do
+      emit (EvInferenceRetry "OpenRouter connection interrupted; retrying once…")
+      threadDelay 1000000
+      case reverse msgs of
+        GoalNoticeMsg{} : _ -> goalAttached
+        _ -> pure True
     forward = \case
       EvDone{}  -> pure ()
       EvError{} -> pure ()
@@ -444,7 +449,7 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
         emit = post . WorkerAgent
         runEnv = (runEnvForModel (tsModelName state) rtEnv)
           { ioResolveAsk = resolveAskWithGate gate emit }
-        algebra = liveAlgebra emit runEnv
+        algebra = liveAlgebra (not <$> atomically (readTVar detached)) emit runEnv
         config = goalAgentConfig runEnv rtSystemPrompt (tsMaxTurns state) rtBudget
         priorHistory = tsConversation state
         finish history event = post (WorkerFinished history event)
