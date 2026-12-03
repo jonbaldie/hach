@@ -794,6 +794,25 @@ failureSpec = describe "failures" $ do
 
 goalSpec :: Spec
 goalSpec = describe "goal evaluation" $ do
+  it "remembers an operator approval across launches without changing inference flags" $
+    withSandbox $ \ws -> withInferenceFixture [completion "checked", evaluatorReply "met" "receipt verified"] $ \fx -> do
+      writeSettings ws $ object []
+      let launch = runWith ws [] (compatible fx <> ["/goal verify the receipt"])
+          changeTrust verb = hrExit <$> runWith ws [] ["goal", verb]
+      blocked <- launch
+      hrExit blocked `shouldNotBe` ExitSuccess
+      output blocked `shouldSatisfy` ("hach goal trust" `isInfixOf`)
+      shouldHaveNoRequests fx
+      changeTrust "trust" `shouldReturn` ExitSuccess
+      accepted <- launch
+      hrExit accepted `shouldBe` ExitSuccess
+      hrStderr accepted `shouldSatisfy` ("receipt verified" `isInfixOf`)
+      changeTrust "untrust" `shouldReturn` ExitSuccess
+      revoked <- launch
+      hrExit revoked `shouldNotBe` ExitSuccess
+      output revoked `shouldSatisfy` ("hach goal trust" `isInfixOf`)
+      map (field ["model"]) <$> fixtureRequests fx `shouldReturn` replicate 2 (Just (String "local-model"))
+
   it "evaluates a met goal through the same connection without tools" $
     withSandbox $ \ws -> withInferenceFixture [completion "worked on it", evaluatorReply "met" "looks done"] $ \fx -> do
       writeSettings ws $ object ["effort_level" .= ("medium" :: Text)]
