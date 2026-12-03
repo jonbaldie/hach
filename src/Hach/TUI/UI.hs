@@ -651,27 +651,25 @@ wrappedCaret width = go 0
 -- Footer & Help
 --------------------------------------------------------------------------------
 
--- | Quiet, minimalist shortcut bar.
 renderFooter :: Maybe GoalState -> Widget Name
-renderFooter goal =
-  hCenter $
-  hBox
-    [ maybe emptyWidget badge goal
-    , withAttr shortcutKeyAttr (txt "⇥ tab")
-    , withAttr dimAttr (txt " complete/focus  •  ")
-    , withAttr shortcutKeyAttr (txt "↵ enter")
-    , withAttr dimAttr (txt " send  •  ")
-    , withAttr shortcutKeyAttr (txt "esc")
-    , withAttr dimAttr (txt " cancel  •  ")
-    , withAttr shortcutKeyAttr (txt "c")
-    , withAttr dimAttr (txt " clear  •  ")
-    , withAttr shortcutKeyAttr (txt "?")
-    , withAttr dimAttr (txt " help  •  ")
-    , withAttr shortcutKeyAttr (txt "^q")
-    , withAttr dimAttr (txt " quit")
-    ]
-  where
-    badge gs = withAttr brandAttr (txt ("◎ goal " <> goalDurationText (gsElapsedSeconds gs) <> "  •  "))
+renderFooter goal = Widget Greedy Fixed $ do
+  ctx <- getContext
+  let width = ctx ^. availWidthL
+      separator = "  •  "
+      badge = maybe "" (("◎ goal " <>) . goalDurationText . gsElapsedSeconds) goal
+      help = ("F1", "help")
+      quit = ("^Q", "quit")
+      compact = [("↵", "send"), help, quit]
+      full = [("Tab", "complete/focus"), ("Enter", "send"), ("Esc", "cancel"), ("c", "clear"), help, quit]
+      fits parts = displayWidth (T.intercalate separator parts) <= width
+      labels = map (\(key, desc) -> key <> " " <> desc)
+      shortcuts = case filter (fits . labels) [full, compact, [help, quit]] of
+        first : _ -> first
+        [] -> [help]
+      badgeWidget = [withAttr brandAttr (txt badge) | not (T.null badge), fits (badge : labels shortcuts)]
+      shortcutWidget (key, desc) = withAttr shortcutKeyAttr (txt key) <+> withAttr dimAttr (txt (" " <> desc))
+  render $ hCenter $ hBox $ intersperse (withAttr dimAttr (txt separator)) $
+    badgeWidget ++ map shortcutWidget shortcuts
 
 permissionOverlay :: PermissionPrompt -> Widget Name
 permissionOverlay PermissionPrompt{..} = Widget Greedy Greedy $ do
