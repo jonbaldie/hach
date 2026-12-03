@@ -43,6 +43,9 @@ module Hach.TUI.Types
     -- * State
   , TuiState(..)
   , RunState(..)
+  , TranscriptScrollMode(..)
+  , TranscriptViewport(..)
+  , TranscriptScrollEffect(..)
   , activeTuiGoal
   , initialTuiState
   , promptCompletion
@@ -387,6 +390,18 @@ transcriptCancelUnresolved tr@Transcript{..}
 data RunState = RunIdle !Int | RunActive !Int
   deriving (Show, Eq)
 
+data TranscriptScrollMode = FollowTail | BrowseHistory | FollowSelectedTool
+  deriving (Show, Eq)
+
+data TranscriptViewport = TranscriptViewport
+  { tvTop           :: !Int
+  , tvHeight        :: !Int
+  , tvContentHeight :: !Int
+  } deriving (Show, Eq)
+
+data TranscriptScrollEffect = ScrollByRows !Int | ScrollFromEnd !Int | ScrollToEnd
+  deriving (Show, Eq)
+
 -- | Full screen state for the TUI.
 data TuiState = TuiState
   { tsModelName          :: !Text
@@ -405,7 +420,7 @@ data TuiState = TuiState
     -- requests of interrupted runs. Saved as the session's spend; @/cost reset@
     -- does not clear it.
   , tsTranscriptScroll   :: !Int
-  , tsTranscriptManualScroll :: !Bool
+  , tsTranscriptScrollMode :: !TranscriptScrollMode
   , tsSelectedToolIndex  :: !Int
   , tsShowHelp           :: !Bool
   , tsShouldQuit         :: !Bool
@@ -474,7 +489,7 @@ initialTuiState model maxTurns = TuiState
   , tsConversation       = []
   , tsIncurredSpendUsd   = 0
   , tsTranscriptScroll   = 0
-  , tsTranscriptManualScroll = False
+  , tsTranscriptScrollMode = FollowTail
   , tsSelectedToolIndex  = 0
   , tsShowHelp           = False
   , tsShouldQuit         = False

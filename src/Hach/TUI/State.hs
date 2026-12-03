@@ -10,6 +10,7 @@ module Hach.TUI.State
   , activateGoal
   , appendNotice
   , toggleToolExpanded
+  , resolveTranscriptScroll
   , shouldAutoScroll
   , isTranscriptAppendingEvent
   ) where
@@ -20,7 +21,7 @@ import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (parseSkillInvocations, skillName)
 import Hach.TUI.Conversation (compactTranscriptHistory)
 import Hach.TUI.Types
-import Hach.TUI.UI (formatTokens)
+import Hach.TUI.UI (formatTokens, transcriptTailStart)
 import Hach.Types
   ( AgentEvent(..)
   , GoalState(..)
@@ -50,15 +51,15 @@ import Text.Printf (printf)
 -- | Apply the result of the IO-side project initialization action.
 applyProjectInitializationResult :: ProjectInitializationResult -> TuiState -> TuiState
 applyProjectInitializationResult result state =
-  let appendNotice notice = state { tsTranscript = appendTranscript [DiNotice notice] (tsTranscript state) }
+  let tell notice = appendNotice notice state
   in case result of
        ProjectInitialized ->
-         appendNotice "Initialized CLAUDE.md guidelines template."
+         tell "Initialized CLAUDE.md guidelines template."
        ProjectAlreadyPresent ->
-         appendNotice "CLAUDE.md already exists; left it unchanged."
+         tell "CLAUDE.md already exists; left it unchanged."
        ProjectInitializationFailed err ->
          let notice = "Error: " <> err
-         in (appendNotice notice)
+         in (tell notice)
               { tsStatus = StatusError notice
               , tsFocus = FocusInput
               }
@@ -67,21 +68,21 @@ applyProjectInitializationResult result state =
 applySlashCommandResult :: SlashCommandResult -> TuiState -> TuiState
 applySlashCommandResult result state = case result of
   DiffResult (Right diff)
-    | T.null (T.strip diff) -> appendNotice "Diff: no changes to tracked files against HEAD."
-    | otherwise             -> appendNotice ("Diff against HEAD:\n" <> T.stripEnd diff)
+    | T.null (T.strip diff) -> tell "Diff: no changes to tracked files against HEAD."
+    | otherwise             -> tell ("Diff against HEAD:\n" <> T.stripEnd diff)
   DiffResult (Left err) ->
-    appendNotice ("Diff unavailable: " <> err)
+    tell ("Diff unavailable: " <> err)
   TaskListResult tasks ->
-    appendNotice ("Tasks:\n" <> T.stripEnd tasks)
+    tell ("Tasks:\n" <> T.stripEnd tasks)
   ClipboardResult (Right chars) ->
-    appendNotice ("Copied last response to clipboard (" <> T.pack (show chars) <> " characters).")
+    tell ("Copied last response to clipboard (" <> T.pack (show chars) <> " characters).")
   ClipboardResult (Left err) ->
-    appendNotice ("Copy failed: " <> err)
+    tell ("Copy failed: " <> err)
   SkillsReloaded catalog ->
-    (appendNotice ("Skills reloaded: " <> T.pack (show (Map.size catalog)) <> " available"))
+    (tell ("Skills reloaded: " <> T.pack (show (Map.size catalog)) <> " available"))
       { tsSkills = catalog }
   where
-    appendNotice notice = state { tsTranscript = appendTranscript [DiNotice notice] (tsTranscript state) }
+    tell notice = appendNotice notice state
 
 -- | Text of the most recent non-empty assistant reply, if any.
 lastAssistantText :: TuiState -> Maybe T.Text
@@ -235,7 +236,7 @@ startRun items prompt state =
           , tsRunUsesGoal = isJust (activeTuiGoal state)
           , tsQueuedGoal = False
           , tsTranscript = appendTranscript items (transcriptCancelUnresolved (tsTranscript state))
-          , tsTranscriptManualScroll = False
+          , tsTranscriptScrollMode = FollowTail
           , tsStatus = StatusThinking
           , tsFocus = FocusTranscript
           , tsCancelRequested = False
@@ -278,7 +279,7 @@ handleSubmitPrompt rawPrompt state
               { tsTranscript = emptyTranscript
               , tsConversation = []
               , tsTranscriptScroll = 0
-              , tsTranscriptManualScroll = False
+              , tsTranscriptScrollMode = FollowTail
               , tsSelectedToolIndex = 0
               , tsGoalState = Nothing
               , tsLastAchievedGoal = Nothing
@@ -322,6 +323,8 @@ handleSubmitPrompt rawPrompt state
       in ( submitted
               { tsTranscript = newTranscript
               , tsConversation = newConversation
+              , tsTranscriptScrollMode = FollowTail
+              , tsSelectedToolIndex = min (tsSelectedToolIndex state) (max 0 (transcriptToolCount newTranscript - 1))
               }
          , []
          )
@@ -431,6 +434,10 @@ clearGoal state = case activeTuiGoal state of
           { tsGoalState = Nothing, tsRunUsesGoal = False, tsQueuedGoal = False }
     in (cleared, [ActionDetachGoal | tsRunUsesGoal state])
 
+leaveToolFollow :: TranscriptScrollMode -> TranscriptScrollMode
+leaveToolFollow FollowSelectedTool = BrowseHistory
+leaveToolFollow mode = mode
+
 interruptRun :: TuiStatus -> TuiState -> TuiState
 interruptRun status state = state
   { tsRunState = stopRun (tsRunState state)
@@ -439,6 +446,7 @@ interruptRun status state = state
   , tsCancelRequested = True
   , tsStatus = status
   , tsFocus = FocusInput
+  , tsTranscriptScrollMode = leaveToolFollow (tsTranscriptScrollMode state)
   , tsTranscript = transcriptCancelUnresolved (tsTranscript state)
   , tsPendingAsk = Nothing
   }
@@ -521,23 +529,37 @@ handleUnaskedKey key state@TuiState{..} = case key of
     case promptCompletion state of
       Just suffix | tsFocus == FocusInput ->
         (editInputBuffer (tsInputBuffer <> suffix) "" state, [])
-      _ ->
-        (state { tsFocus = nextFocus tsFocus }, [])
+      _ -> changeFocus (nextFocus tsFocus)
 
-  KeyBackTab ->
-    (state { tsFocus = prevFocus tsFocus }, [])
+  KeyBackTab -> changeFocus (prevFocus tsFocus)
 
-  KeyScrollUp ->
-    (state { tsTranscriptScroll = max 0 (tsTranscriptScroll - 2), tsTranscriptManualScroll = True }, [ActionScrollTranscript (-2)])
-
-  KeyScrollDown ->
-    (state { tsTranscriptScroll = tsTranscriptScroll + 2, tsTranscriptManualScroll = True }, [ActionScrollTranscript 2])
+  KeyScrollUp   -> scrollTranscript (-2) state
+  KeyScrollDown -> scrollTranscript 2 state
+  KeyPageUp     -> scrollTranscript (-5) state
+  KeyPageDown   -> scrollTranscript 5 state
 
   _ -> case tsFocus of
     FocusInput ->
       handleInputKey key state
     FocusTranscript ->
       handleTranscriptKey key state
+  where
+    changeFocus focus =
+      let mode
+            | tsFocus == FocusTranscript && focus /= FocusTranscript = leaveToolFollow tsTranscriptScrollMode
+            | otherwise = tsTranscriptScrollMode
+      in (state { tsFocus = focus, tsTranscriptScrollMode = mode }, [])
+
+scrollTranscript :: Int -> TuiState -> (TuiState, [TuiAction])
+scrollTranscript delta state@TuiState{..} =
+  let mode
+        | delta > 0 && tsTranscriptScrollMode == FollowTail = FollowTail
+        | otherwise = BrowseHistory
+  in ( state { tsTranscriptScroll = max 0 (tsTranscriptScroll + delta)
+             , tsTranscriptScrollMode = mode
+             }
+     , [ActionScrollTranscript delta]
+     )
 
 -- | Apply a buffer edit and leave history browse mode.
 editInputBuffer :: T.Text -> T.Text -> TuiState -> TuiState
@@ -623,12 +645,6 @@ handleInputKey key state@TuiState{..} = case key of
     | not (T.null before) -> edit (T.dropEnd leftStep before) after
   KeyCtrl 'u' -> edit "" ""
 
-  KeyPageUp ->
-    (state { tsTranscriptScroll = max 0 (tsTranscriptScroll - 5) }, [ActionScrollTranscript (-5)])
-
-  KeyPageDown ->
-    (state { tsTranscriptScroll = tsTranscriptScroll + 5 }, [ActionScrollTranscript 5])
-
   _ ->
     (state, [])
   where
@@ -645,34 +661,12 @@ handleInputKey key state@TuiState{..} = case key of
 
 -- | Key handling when the unified transcript panel is focused.
 handleTranscriptKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
-handleTranscriptKey key state@TuiState{..} =
-  let totalCards = transcriptToolCount tsTranscript
-  in case key of
-    KeyUp ->
-      let scrolled = state { tsTranscriptScroll = max 0 (tsTranscriptScroll - 1), tsTranscriptManualScroll = False }
-          selected
-            | totalCards > 0 = scrolled { tsSelectedToolIndex = max 0 (tsSelectedToolIndex - 1) }
-            | otherwise      = scrolled
-      in (selected, [ActionScrollTranscript (-1)])
+handleTranscriptKey key state@TuiState{..} = case key of
+    KeyUp -> selectTool (-1) (max 0 (tsSelectedToolIndex - 1))
+    KeyDown -> selectTool 1 (min (totalCards - 1) (tsSelectedToolIndex + 1))
 
-    KeyDown ->
-      let scrolled = state { tsTranscriptScroll = tsTranscriptScroll + 1, tsTranscriptManualScroll = False }
-          selected
-            | totalCards > 0 = scrolled { tsSelectedToolIndex = min (totalCards - 1) (tsSelectedToolIndex + 1) }
-            | otherwise      = scrolled
-      in (selected, [ActionScrollTranscript 1])
-
-    KeyPageUp ->
-      (state { tsTranscriptScroll = max 0 (tsTranscriptScroll - 5) }, [ActionScrollTranscript (-5)])
-
-    KeyPageDown ->
-      (state { tsTranscriptScroll = tsTranscriptScroll + 5 }, [ActionScrollTranscript 5])
-
-    KeyEnter ->
-      (toggleToolExpanded tsSelectedToolIndex (state { tsTranscriptManualScroll = False }), [])
-
-    KeyChar ' ' ->
-      (toggleToolExpanded tsSelectedToolIndex (state { tsTranscriptManualScroll = False }), [])
+    KeyEnter -> toggleSelectedTool
+    KeyChar ' ' -> toggleSelectedTool
 
     KeyChar 'c'
       | isBusy tsStatus ->
@@ -681,10 +675,37 @@ handleTranscriptKey key state@TuiState{..} =
           (state, [])
       | otherwise ->
           -- Clear transcript and reset context window tokens when explicitly idle.
-          (state { tsTranscript = emptyTranscript, tsConversation = [], tsTranscriptScroll = 0, tsTranscriptManualScroll = False, tsSelectedToolIndex = 0, tsContextTokens = 0, tsTokenUsage = Nothing, tsUsageStatus = UsageVerified }, [])
+          (state { tsTranscript = emptyTranscript, tsConversation = [], tsTranscriptScroll = 0, tsTranscriptScrollMode = FollowTail, tsSelectedToolIndex = 0, tsContextTokens = 0, tsTokenUsage = Nothing, tsUsageStatus = UsageVerified }, [])
 
     _ ->
       (state, [])
+  where
+    totalCards = transcriptToolCount tsTranscript
+    selectTool delta idx =
+      let (scrolled, actions) = scrollTranscript delta state
+          selected
+            | totalCards > 0 = scrolled { tsSelectedToolIndex = idx, tsTranscriptScrollMode = FollowSelectedTool }
+            | otherwise = scrolled
+      in (selected, actions)
+    toggleSelectedTool
+      | totalCards > 0 = (toggleToolExpanded tsSelectedToolIndex (state { tsTranscriptScrollMode = FollowSelectedTool }), [])
+      | otherwise = (state, [])
+
+resolveTranscriptScroll :: Maybe TranscriptViewport -> Int -> TranscriptScrollMode -> TuiState -> (TuiState, Maybe TranscriptScrollEffect)
+resolveTranscriptScroll mViewport delta prevMode state
+  | delta == 0 = (state, Nothing)
+  | tsTranscriptScrollMode state == FollowSelectedTool = (state, scrollByRows)
+  | delta < 0 && prevMode == FollowTail && omittedPrefix = (browse, Just (ScrollFromEnd delta))
+  | delta < 0 && prevMode == FollowTail && maybe False ((<= 0) . tvTop) mViewport = (follow, Nothing)
+  | delta > 0 && prevMode == FollowTail = (follow, Nothing)
+  | delta > 0 && (prevMode == BrowseHistory || not omittedPrefix) && maybe False reachesEnd mViewport = (follow, Just ScrollToEnd)
+  | otherwise = (browse, scrollByRows)
+  where
+    browse = state { tsTranscriptScrollMode = BrowseHistory }
+    follow = state { tsTranscriptScrollMode = FollowTail }
+    scrollByRows = Just (ScrollByRows delta)
+    omittedPrefix = transcriptTailStart (maybe 0 tvHeight mViewport) (transcriptLength (tsTranscript state)) > 0
+    reachesEnd viewport = tvTop viewport + delta >= max 0 (tvContentHeight viewport - tvHeight viewport)
 
 -- | Toggle the expanded state of a tool card.
 toggleToolExpanded :: Int -> TuiState -> TuiState
@@ -736,9 +757,9 @@ handleAgentEvent event state@TuiState{..}
 
   EvToolCall name args ->
     let (newTranscript, mIdx) = transcriptUpdateFirstPending name args tsTranscript
-        newSelected = case mIdx of
-          Just idx -> idx
-          Nothing  -> tsSelectedToolIndex
+        newSelected
+          | tsTranscriptScrollMode /= FollowSelectedTool, Just idx <- mIdx = idx
+          | otherwise = tsSelectedToolIndex
     in state
       { tsTranscript        = newTranscript
       , tsStatus            = StatusRunningTool name
@@ -753,13 +774,20 @@ handleAgentEvent event state@TuiState{..}
     let finalTranscript
           | transcriptLastAssistant tsTranscript == Just ans = tsTranscript
           | otherwise = appendTranscript [TiAssistant ans] tsTranscript
-    in state { tsTranscript = finalTranscript, tsStatus = StatusFinished, tsFocus = FocusInput, tsPendingAsk = Nothing }
+    in state
+      { tsTranscript = finalTranscript
+      , tsStatus = StatusFinished
+      , tsFocus = FocusInput
+      , tsTranscriptScrollMode = leaveToolFollow tsTranscriptScrollMode
+      , tsPendingAsk = Nothing
+      }
 
   EvError err ->
     state
       { tsTranscript = appendTranscript [TiNotice ("Error: " <> err)] tsTranscript
       , tsStatus     = StatusError err
       , tsFocus      = FocusInput
+      , tsTranscriptScrollMode = leaveToolFollow tsTranscriptScrollMode
       , tsPendingAsk = Nothing
       }
 
@@ -806,9 +834,6 @@ handleAgentEvent event state@TuiState{..}
     state { tsTranscript = appendTranscript [DiNotice ("Notification: " <> msg)] tsTranscript }
 
 -- | Determine whether the transcript viewport should automatically scroll to the bottom.
--- Manual scrolling takes precedence over following incoming output.
--- Otherwise, follow appending events when focus is on the prompt input.
 shouldAutoScroll :: TuiState -> AgentEvent -> Bool
 shouldAutoScroll state ev =
-  not (tsTranscriptManualScroll state)
-    && tsFocus state == FocusInput && isTranscriptAppendingEvent ev
+  tsTranscriptScrollMode state == FollowTail && isTranscriptAppendingEvent ev

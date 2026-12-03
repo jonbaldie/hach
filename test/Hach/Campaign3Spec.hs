@@ -38,7 +38,6 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Test.Hspec
 import Test.QuickCheck
-import Text.Printf (printf)
 
 -- ---------------------------------------------------------------------------
 -- * Campaign knobs
@@ -140,17 +139,19 @@ spec = do
         `shouldBe` Just "mpact"
 
   describe "CGPT wave-3: auto-scroll covers every appending constructor" $ do
-    it "notice-appending harness events auto-scroll when input is focused" $ vigorous $
+    it "appending harness events follow the tail in either focus" $ vigorous $
       forAll genAppendingEvent $ \ev ->
-        let st = (initialTuiState "m" (Just 10)) { tsFocus = FocusInput }
+        let st = initialTuiState "m" (Just 10)
         in collect (appendingProfile ev) $
              isTranscriptAppendingEvent ev
              && shouldAutoScroll st ev
+             && shouldAutoScroll (st { tsFocus = FocusTranscript }) ev
 
-    it "the same events never auto-scroll when the transcript is focused" $ vigorous $
+    it "appending harness events respect history browsing and tool navigation" $ vigorous $
       forAll genAppendingEvent $ \ev ->
-        let st = (initialTuiState "m" (Just 10)) { tsFocus = FocusTranscript }
-        in not (shouldAutoScroll st ev)
+        let st = initialTuiState "m" (Just 10)
+        in all (\mode -> not (shouldAutoScroll (st { tsTranscriptScrollMode = mode }) ev))
+             [BrowseHistory, FollowSelectedTool]
 
     it "reproducer: EvHookTriggered / EvSessionSaved / EvNotificationSent / EvToolResult append" $ do
       isTranscriptAppendingEvent (EvHookTriggered "PreToolUse" "ok") `shouldBe` True

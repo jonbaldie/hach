@@ -11,6 +11,8 @@ module Hach.TUI.UI
   , tokenWarnAttr
   , tokenCritAttr
   , renderMaxTurns
+  , transcriptRenderWindow
+  , transcriptTailStart
   , Name(..)
   , wideGlyphs
   , installWideGlyphWidths
@@ -28,7 +30,7 @@ import Data.Char (ord)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Graphics.Vty as Vty
-import Lens.Micro ((^.))
+import Lens.Micro ((&), (.~), (^.))
 import Text.Printf (printf)
 import Graphics.Vty.UnicodeWidthTable.Install (TableInstallException, installUnicodeWidthTable)
 import Graphics.Vty.UnicodeWidthTable.Types (UnicodeWidthTable(..), WidthTableRange(..))
@@ -283,41 +285,54 @@ renderTranscriptPanel state@TuiState{..} =
       headerText = if isFocused
                      then " [ 💬 Transcript (Active) ] "
                      else " 💬 Transcript "
-      items = if transcriptNull tsTranscript && tsStatus /= StatusThinking
-                then [padAll 1 (withAttr dimAttr (txtWrap "No dialogue yet. Type a prompt below and press Enter to start."))]
-                else renderTranscriptItems state
   in borderMod $
      withBorderStyle borderGlyph $
      borderWithLabel (txt headerText) $
-     viewport VpTranscript Vertical (cached VpTranscriptCache (vBox items))
+     Widget Greedy Greedy $ do
+       ctx <- getContext
+       let viewH = max 1 (ctx ^. availHeightL)
+           items = if transcriptNull tsTranscript && tsStatus /= StatusThinking
+                     then [padAll 1 (withAttr dimAttr (txtWrap "No dialogue yet. Type a prompt below and press Enter to start."))]
+                     else renderTranscriptItems viewH state
+           content = cached VpTranscriptCache (vBox items)
+       -- Brick drops visibility requests from cached results.
+       render $ viewport VpTranscript Vertical $
+         if tsTranscriptScrollMode == FollowTail then visibleTail viewH content else content
 
--- | Maximum number of transcript items rendered in the active window when
--- auto-following or tracking a selected tool card.
+visibleTail :: Int -> Widget Name -> Widget Name
+visibleTail viewH widget = Widget (hSize widget) (vSize widget) $ do
+  result <- render widget
+  let imgH = Vty.imageHeight (result ^. imageL)
+      screenful = VR (Location (0, max 0 (imgH - viewH))) (1, min imgH viewH)
+  pure $ if imgH == 0 then result else result & visibilityRequestsL .~ [screenful]
+
 transcriptRenderWindow :: Int
 transcriptRenderWindow = 100
 
+transcriptTailStart :: Int -> Int -> Int
+transcriptTailStart viewH totalItems = max 0 (totalItems - max transcriptRenderWindow viewH)
+
 -- | Render the visible window of transcript items in chronological order.
-renderTranscriptItems :: TuiState -> [Widget Name]
-renderTranscriptItems TuiState{..} =
+renderTranscriptItems :: Int -> TuiState -> [Widget Name]
+renderTranscriptItems viewH TuiState{..} =
   let isFocused = tsFocus == FocusTranscript
+      followingTool = tsTranscriptScrollMode == FollowSelectedTool
       totalItems = transcriptLength tsTranscript
       mSelectedItemIdx =
-        if isFocused
+        if isFocused || followingTool
           then transcriptToolItemIndex tsSelectedToolIndex tsTranscript
           else Nothing
-      visibleSlice
-        | tsTranscriptManualScroll =
-            transcriptSlice 0 totalItems tsTranscript
-        | otherwise =
-            let win = transcriptRenderWindow
-                (startIdx, endIdx) = case mSelectedItemIdx of
-                  Just selIdx ->
-                    let half = win `div` 2
-                        s = max 0 (min (max 0 (totalItems - win)) (selIdx - half))
-                    in (s, min totalItems (s + win))
-                  Nothing ->
-                    (max 0 (totalItems - win), totalItems)
-            in transcriptSlice startIdx endIdx tsTranscript
+      tailStart = transcriptTailStart viewH totalItems
+      (startIdx, endIdx) = case tsTranscriptScrollMode of
+        FollowTail -> (tailStart, totalItems)
+        BrowseHistory -> (0, totalItems)
+        FollowSelectedTool -> case mSelectedItemIdx of
+          Just selIdx ->
+            let win = max transcriptRenderWindow viewH
+                start = max 0 (min tailStart (selIdx - win `div` 2))
+            in (start, min totalItems (start + win))
+          Nothing -> (tailStart, totalItems)
+      visibleSlice = transcriptSlice startIdx endIdx tsTranscript
       renderIndexed (itemIdx, item) = case item of
         TiUser u      -> renderUser u
         TiAssistant a -> renderAssistant a
@@ -325,9 +340,8 @@ renderTranscriptItems TuiState{..} =
         TiNotice n    -> renderNotice n
         TiToolCard tc ->
           let selected = mSelectedItemIdx == Just itemIdx
-              card = renderToolCard selected tc
-              reveal = selected && not tsTranscriptManualScroll
-          in if reveal then visible card else card
+              card = renderToolCard (isFocused && selected) tc
+          in if selected && followingTool then visible card else card
       widgets = map renderIndexed visibleSlice
       thinkingWidget = [renderThinkingLine | tsStatus == StatusThinking]
   in widgets ++ thinkingWidget
