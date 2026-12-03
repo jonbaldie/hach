@@ -99,18 +99,44 @@ spec = do
           (result, _) = runPure env (agentLoop config allToolDefs prompt)
       result `shouldBe` (AgentCompleted "Report checked.", nextExchange ++ [answer], 0)
 
-    it "projects the same post-hook result to the TUI card that supplies the stored excerpt" $ do
+    it "publishes each raw result before its post-hook and compacts after the batch" $ do
       let hookNote = "\n[Additional Context]: hook receipt"
+          nextCall = ToolCall "read-2" "read_file" "{\"path\":\"absent.txt\"}"
+          hookStart = EvHookTriggered "PostToolUse" "starting"
+          markPostHook program = case program of
+            Free op@(RunHook HookPostToolUse _ _) -> logEvent hookStart >> Free (markPostHook <$> op)
+            Free op -> Free (markPostHook <$> op)
+            Pure result -> Pure result
           env = emptyMockEnv
             { mockFiles = Map.singleton "report.txt" output
             , mockHooks = \event _ -> if event == HookPostToolUse
                 then defaultHookResult { hrAdditionalContext = Just "hook receipt" } else defaultHookResult
-            , mockLLMSteps = [readReport (usage 150000), \_ _ -> Right (AssistantResponse (Just "Report checked.") [] Nothing)]
+            , mockLLMSteps =
+                [ \_ _ -> Right (AssistantResponse Nothing [call, nextCall] (usage 150000))
+                , \_ _ -> Right (AssistantResponse (Just "Report checked.") [] Nothing)
+                ]
             }
-          ((_, history, _), endEnv) = runPure env (agentLoop config allToolDefs prompt)
-      mockEvents endEnv `shouldContain` [EvToolResult "read_file" (ToolSuccess (output <> hookNote))]
+          ((_, history, _), endEnv) = runPure env (markPostHook (agentLoop config allToolDefs prompt))
+          relevant = \case
+            EvToolResult{} -> True
+            EvPostToolContext{} -> True
+            EvContextCompacted -> True
+            event -> event == hookStart
+          failure = ToolError "File not found: absent.txt"
+          failureWithHook = toolResultToText failure <> hookNote
+      filter relevant (mockEvents endEnv) `shouldBe`
+        [ EvToolResult "read_file" (ToolSuccess output)
+        , hookStart
+        , EvPostToolContext (output <> hookNote)
+        , EvToolResult "read_file" failure
+        , hookStart
+        , EvPostToolContext failureWithHook
+        , EvContextCompacted
+        ]
       [text | ToolMsg _ _ text <- history] `shouldBe`
-        [start <> "\n[Middle of tool result omitted by Hach]\n" <> T.takeEnd 1024 (output <> hookNote)]
+        [ start <> "\n[Middle of tool result omitted by Hach]\n" <> T.takeEnd 1024 (output <> hookNote)
+        , failureWithHook
+        ]
 
     it "leaves history intact below the threshold even when session usage crosses it, and when disabled" $ do
       let full = prompt ++ [callMsg, resultMsg output]

@@ -726,6 +726,9 @@ data AgentEvent
   | EvToolCallDelta !Text
   | EvToolCall !Text !Text
   | EvToolResult !Text !ToolResult
+  -- | Complete model payload for the tool result just emitted, including its hook context.
+  | EvPostToolContext !Text
+  | EvContextCompacted
   | EvTurnComplete !Int
   | EvDone !Text
   | EvError !Text

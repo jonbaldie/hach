@@ -225,6 +225,9 @@ renderEventIO verbose = \case
           putStrLn ("[Tool " <> T.unpack name <> " Error]")
           TIO.putStrLn ("  " <> err)
 
+  EvPostToolContext{} -> pure ()
+  EvContextCompacted -> pure ()
+
   EvTurnComplete n ->
     when verbose $ putStrLn ("--- Completed Turn " <> show n <> " ---")
 

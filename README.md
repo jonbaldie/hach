@@ -224,7 +224,7 @@ Run `hach --autocompact 150k` to shorten conversation history when a model respo
 
 The flag overrides `auto_compact_limit`, a positive integer token count in `settings.json`. Compaction is off when the flag is absent and the setting is absent or non-positive.
 
-After each successful main-model response, Hach compares that response's reported total tokens (prompt plus completion) with the threshold. Missing usage skips the check. Session totals and goal evaluator usage do not trigger compaction.
+After each successful main-model response and its tool batch, Hach compares that response's reported total tokens (prompt plus completion) with the threshold. Missing usage skips the check. Session totals and goal evaluator usage do not trigger compaction.
 
 At or above the threshold, Hach applies these rules in transcript order, preserving each retained message's role.
 
@@ -233,7 +233,7 @@ At or above the threshold, Hach applies these rules in transcript order, preserv
 - A turn begins with a user prompt or with goal evaluator guidance and runs until the next such message. Hach keeps the opening turn, the three most recent turns, the turn that began with the latest user prompt, and any turn containing a retained tool batch. It omits requests and replies from other turns.
 - The latest user prompt and the current turn's text stay in full, including the final answer. In retained earlier turns, Hach shortens other user, guidance, or assistant text longer than 2,048 characters to its first and last 512 characters with an omission marker between them. The same text rule applies to messages before the first turn. If there are no turns, Hach treats those messages as current.
 
-Later requests and resumed sessions use the shortened history. During an active goal run, the next model request sees fresh tool results in full. Each goal check uses the raw tool results from that run, subject to the evaluator's transcript limits. The saved history uses the compacted results. The live TUI still shows the original tool output. Manual `/compact` still selects the last four display cards, including interrupted turns. If the saved history contains the shortened version of a selected tool result, `/compact` uses that excerpt instead of the longer display copy. Compaction makes no extra model requests. The threshold triggers compaction after a response, so both the first request and later requests using compacted history can exceed it.
+Later requests and resumed sessions use the shortened history. During an active goal run, the next model request sees fresh tool results in full. Each goal check uses the raw tool results from that run, subject to the evaluator's transcript limits. The saved history uses the compacted results. The live TUI shows the original tool output. Manual `/compact` selects the last four display cards, including interrupted turns. Each retained tool card supplies its own model context, including completed `PostToolUse` context and any shortening applied to that occurrence by automatic compaction. Compaction makes no extra model requests. The threshold triggers compaction after a response, so both the first request and later requests using compacted history can exceed it.
 
 ### Spending limits
 

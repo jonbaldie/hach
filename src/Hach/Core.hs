@@ -427,11 +427,11 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory freshGoalTool
               -- The assistant did not call any tools; return its final message.
               let content = fromMaybe "" (respContent resp)
                   additions = [AssistantMsg (respContent resp) []]
-                  finalHistory = compactHistory cfg usage (currentHistory ++ additions)
                   result
                     | outcomesBlockedByHeadlessAsks outcomes =
                         AgentFailed (headlessAskBlockedMessageForOutcomes outcomes)
                     | otherwise = AgentCompleted content
+              finalHistory <- compactHistory cfg usage (currentHistory ++ additions)
               case result of
                 AgentCompleted answer -> logEvent (EvDone answer)
                 AgentFailed err -> logEvent (EvError err)
@@ -476,16 +476,16 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory freshGoalTool
                                 pure (ToolMsg (callId effectiveCall) (functionName effectiveCall) reason, ToolPermissionDenied denial)
                               Nothing -> do
                                 res <- executeTool effectiveCall
-                                postHook <- runHook HookPostToolUse (functionName effectiveCall <> " " <> toolResultToText res)
-                                let result = case hrAdditionalContext postHook of
-                                      Nothing -> res
-                                      Just extra ->
-                                        let note = "\n[Additional Context]: " <> extra
-                                        in case res of
-                                          ToolSuccess text -> ToolSuccess (text <> note)
-                                          ToolError text -> ToolError (text <> note)
-                                logEvent (EvToolResult (functionName effectiveCall) result)
-                                pure (ToolMsg (callId effectiveCall) (functionName effectiveCall) (toolResultToText result), ToolExecuted (resolvedToolAuthority tool))
+                                logEvent (EvToolResult (functionName effectiveCall) res)
+                                let output = toolResultToText res
+                                postHook <- runHook HookPostToolUse (functionName effectiveCall <> " " <> output)
+                                finalOutput <- case hrAdditionalContext postHook of
+                                  Nothing -> pure output
+                                  Just extra -> do
+                                    let combined = output <> "\n[Additional Context]: " <> extra
+                                    logEvent (EvPostToolContext combined)
+                                    pure combined
+                                pure (ToolMsg (callId effectiveCall) (functionName effectiveCall) finalOutput, ToolExecuted (resolvedToolAuthority tool))
                           Just (Left err) -> do
                             let res = ToolError err
                             logEvent (EvToolResult (functionName effectiveCall) res)
@@ -506,7 +506,7 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory freshGoalTool
               let (toolMsgs, newOutcomes) = unzip toolResults
                   additions = asstMsg : toolMsgs
                   observation = observed usage newOutcomes additions
-                  updatedHistory = compactHistory cfg usage (currentHistory ++ additions)
+              updatedHistory <- compactHistory cfg usage (currentHistory ++ additions)
               logEvent (EvTurnComplete turn)
               case unproductiveRepeatedToolCall updatedHistory of
                 Just err -> do
@@ -523,10 +523,12 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory freshGoalTool
     observed usage newOutcomes additions =
       PromptSucceeded usage newOutcomes (maybe [] (const additions) freshGoalTools)
 
-compactHistory :: AgentConfig -> Maybe TokenUsage -> [Message] -> [Message]
-compactHistory cfg usage
-  | compactionTriggered cfg usage = compactMessages unproductiveRepeatLimit
-  | otherwise = id
+compactHistory :: AgentConfig -> Maybe TokenUsage -> [Message] -> AgentProgram [Message]
+compactHistory cfg usage history
+  | compactionTriggered cfg usage = do
+      logEvent EvContextCompacted
+      pure (compactMessages unproductiveRepeatLimit history)
+  | otherwise = pure history
 
 compactionLimit :: AgentConfig -> Maybe Int
 compactionLimit = mfilter (> 0) . cfgAutoCompactLimit

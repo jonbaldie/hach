@@ -446,7 +446,7 @@ formatLifecycleSummary = \case
     ("✖ cancelled", toolErrorAttr, toolErrorAttr)
 
 renderToolCard :: Bool -> ToolCard -> Widget Name
-renderToolCard isSelected ToolCard{..} =
+renderToolCard isSelected ToolCardData{..} =
   let cursorMark = if isSelected then withAttr userPromptAttr (txt "▸ ") else txt "  "
       (statusTxt, statusAttr, iconAttr) = formatLifecycleSummary tcLifecycle
       icon = withAttr iconAttr (txt "⏺ ")

@@ -329,15 +329,13 @@ handleSubmitPrompt rawPrompt state
          )
   | trimmed == "/compact" =
       let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          hasEarlierTranscript = transcriptLength (tsTranscript state) > 4
-          retained = transcriptRetainLast 4 (tsTranscript state)
-          retainedItems = transcriptItems retained
+          hasEarlierTranscript = transcriptLength (tsTranscript state) > manualCompactItemLimit
           newTranscript = if hasEarlierTranscript
-            then (transcriptFromList (DiNotice "Prior conversation turns compacted for context efficiency." : retainedItems))
-                   { trVersion = trVersion (tsTranscript state) + 1 }
+            then transcriptRetainLastWithNotice
+                   "Prior conversation turns compacted for context efficiency." (tsTranscript state)
             else appendTranscript [DiNotice "Conversation history compacted."] (tsTranscript state)
           newConversation = if hasEarlierTranscript
-            then compactTranscriptHistory (tsConversation state) retainedItems
+            then compactTranscriptHistory (tsConversation state) (drop 1 (transcriptItems newTranscript))
             else tsConversation state
       in ( state { tsTranscript         = newTranscript
                  , tsConversation       = newConversation
@@ -861,13 +859,7 @@ handleAgentEvent event state@TuiState{..}
     let textItems = case mContent of
           Just c | not (T.null (T.strip c)) -> [TiAssistant c]
           _                                  -> []
-        cardItems = [ TiToolCard ToolCard
-                        { tcId        = callId tc
-                        , tcName      = functionName tc
-                        , tcArgs      = callArgsRaw tc
-                        , tcLifecycle = Pending
-                        , tcExpanded  = False
-                        }
+        cardItems = [ TiToolCard (ToolCard (callId tc) (functionName tc) (callArgsRaw tc) Pending False)
                     | tc <- calls
                     ]
         newTranscript = appendTranscript (textItems ++ cardItems) tsTranscript
@@ -900,6 +892,12 @@ handleAgentEvent event state@TuiState{..}
   EvToolResult _name res ->
     let newTranscript = transcriptUpdateFirstRunning res tsTranscript
     in state { tsTranscript = newTranscript, tsStatus = StatusThinking }
+
+  EvPostToolContext context ->
+    state { tsTranscript = transcriptAttachPostToolContext context tsTranscript }
+
+  EvContextCompacted ->
+    state { tsTranscript = transcriptCompactToolContexts tsTranscript }
 
   EvDone ans ->
     let finalTranscript
@@ -940,7 +938,7 @@ handleAgentEvent event state@TuiState{..}
   EvPartialResponse _ -> state
   EvToolCallDelta _ -> state
   EvPermissionDenied tool reason ->
-    let updatedTranscript = transcriptDenyFirstMatching tool reason tsTranscript
+    let updatedTranscript = transcriptDenyRunning reason tsTranscript
         finalTranscript   = appendTranscript [TiNotice ("Permission denied for " <> tool <> ": " <> reason)] updatedTranscript
     in state { tsTranscript = finalTranscript, tsStatus = StatusThinking, tsPendingAsk = Nothing }
 

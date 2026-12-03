@@ -4,7 +4,8 @@
 
 module Hach.TUISpec (spec) where
 
-import Hach.Core (AgentAlgebra(..))
+import Hach.Core (AgentAlgebra(..), agentLoop)
+import Hach.Interpreter.Pure (MockEnv(..), emptyMockEnv, runPure)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Inference
   ( InferenceInterface(..)
@@ -38,7 +39,7 @@ import Hach.TUI.App
   , vtyToUserKey
   )
 import Test.QuickCheck
-import Hach.Tools (TaskCreateArgs(..), executeTaskCreate, executeTaskList)
+import Hach.Tools (TaskCreateArgs(..), allToolDefs, executeTaskCreate, executeTaskList)
 import Hach.TUI.State
 import Hach.TUI.Types
 import Hach.TUI.UI (drawUI, formatCompactLimit, formatToolTarget, formatTokens, renderMaxTurns, tuiAttrMap)
@@ -51,12 +52,15 @@ import Hach.Types
   , GoalState(..)
   , GoalStatus(..)
   , GoalVerdict(..)
+  , HookEvent(..)
+  , HookResult(..)
   , Message(..)
   , SessionTokenUsage(..)
   , TokenUsage(..)
   , ToolCall(..)
   , ToolResult(..)
   , contextSaturationPercent
+  , defaultHookResult
   , goalKickoff
   , initialGoalState
   , initialSessionTokenUsage
@@ -458,18 +462,19 @@ spec = do
           , TiToolCard (ToolCard "call-1" "read_file" "{\"path\":\"foo.hs\"}" (Finished (ToolSuccess "file contents")) False)
           ]
 
-      it "transitions Pending/Running -> Denied on permission-denied and appends notice" $ do
+      it "denies the running occurrence when permission uses its canonical tool name" $ do
         let calls =
-              [ ToolCall "call-1" "read_file" "{\"path\":\"secret.txt\"}"
+              [ ToolCall "call-1" "ListDir" "{\"path\":\"private\"}"
               , ToolCall "call-2" "run_command" "rm -rf /"
               ]
             s0 = fst $ updateTui (EvHarness (EvLLMResponse (Just "Checking") calls Nothing)) baseState
-            (s1, _) = updateTui (EvHarness (EvPermissionDenied "read_file" "Protected path")) s0
+            sRunning = fst $ updateTui (EvHarness (EvToolCall "ListDir" "{\"path\":\"private\"}")) s0
+            (s1, _) = updateTui (EvHarness (EvPermissionDenied "list_dir" "Protected path")) sRunning
         transcriptItems (tsTranscript s1) `shouldBe`
           [ TiAssistant "Checking"
-          , TiToolCard (ToolCard "call-1" "read_file" "{\"path\":\"secret.txt\"}" (Denied "Protected path") False)
+          , TiToolCard (ToolCard "call-1" "ListDir" "{\"path\":\"private\"}" (Denied "Protected path") False)
           , TiToolCard (ToolCard "call-2" "run_command" "rm -rf /" Pending False)
-          , TiNotice "Permission denied for read_file: Protected path"
+          , TiNotice "Permission denied for list_dir: Protected path"
           ]
 
       it "resets status to Thinking on EvPermissionDenied after EvToolCall" $ do
@@ -1243,39 +1248,99 @@ spec = do
         actions `shouldBe` []
         tsHistory s1 `shouldSatisfy` \h -> any (\case DiNotice msg -> "compacted" `T.isInfixOf` msg; _ -> False) h
 
-      it "reuses a stored excerpt only for a card with matching output, even when IDs repeat" $ do
-        let content = T.replicate 5000 "a"
-            excerpt = T.take 1024 content <> "\n[Middle of tool result omitted by Hach]\n" <> T.takeEnd 1024 content
-            card = ToolCard "call_1" "list_dir" "{\"path\":\".\"}" (Finished (ToolSuccess content)) False
-            transcript =
-              [ TiUser "old turn"
-              , TiAssistant "checking"
-              , TiToolCard card
-              , TiUser "recent turn"
-              , TiAssistant "recent answer"
-              ]
-            s0 = baseState
-              { tsTranscript = transcriptFromList transcript
-              , tsConversation =
-                  [ SystemMsg "old system", SystemMsg "current system"
-                  , UserMsg "old turn", AssistantMsg (Just "old response") []
-                  , UserMsg "expanded question"
-                  , AssistantMsg (Just "checking") [ToolCall "call_1" "list_dir" "{\"path\":\".\"}"]
-                  , ToolMsg "call_1" "list_dir" excerpt
-                  , AssistantMsg Nothing [ToolCall "call_1" "list_dir" "{}"]
-                  , ToolMsg "call_1" "list_dir" "other output"
-                  , UserMsg "recent turn", AssistantMsg (Just "recent answer") []
+      let readCall args = ToolCall "reused" "read_file" args
+          report = readCall "{\"path\":\"report.txt\"}"
+          missing = readCall "{\"path\":\"missing.txt\"}"
+          usage = Just (mkTokenUsage 9999 1 10000)
+          omission = "\n[Middle of tool result omitted by Hach]\n"
+          config = AgentConfig "test-model" Nothing Nothing Nothing (Just 10000)
+          run env = ((history, mockEvents end), displayed)
+            where
+              prompts = [SystemMsg "old system", SystemMsg "current system", UserMsg "Check"]
+              ((_, history, _), end) = runPure env (agentLoop config allToolDefs prompts)
+              displayed = fst (updateTui (EvSubmit "Check") baseState)
+          replay = foldl (\st ev -> fst (updateTui (EvHarness ev) st))
+          compact st = fst (updateTui (EvSubmit "/compact") st)
+          complete history st = fst (updateTui (EvConversation history) st)
+          toolText st = [output | ToolMsg _ _ output <- tsConversation st]
+          rawFailure = ToolError "File not found: missing.txt"
+          extra = T.replicate 5000 "h" <> "hook receipt"
+          combined = toolResultToText rawFailure <> "\n[Additional Context]: " <> extra
+          hookRun tokens = run emptyMockEnv
+            { mockFiles = Map.singleton "report.txt" "Found report."
+            , mockLLMSteps =
+                [ \_ _ -> Right (AssistantResponse (Just "Checking") [report, missing] Nothing)
+                , \_ _ -> Right (AssistantResponse (Just "Done") [] tokens)
+                ]
+            , mockHooks = \event input ->
+                if event == HookPostToolUse && input == "read_file " <> toolResultToText rawFailure
+                  then defaultHookResult { hrAdditionalContext = Just extra }
+                  else defaultHookResult
+            }
+
+      it "shortens only the result present at the trigger when IDs and edges repeat" $ do
+        let start = T.replicate 1024 "a"
+            end = T.replicate 1024 "z"
+            older = start <> T.replicate 5000 "o" <> end
+            newer = start <> T.replicate 5000 "n" <> end
+            newerCall = readCall "{\"path\":\"newer.txt\"}"
+            olderExcerpt = start <> omission <> end
+            ((history, events), displayed) = run emptyMockEnv
+              { mockFiles = Map.fromList [("report.txt", older), ("newer.txt", newer)]
+              , mockLLMSteps =
+                  [ \_ _ -> Right (AssistantResponse (Just "Checking") [report] usage)
+                  , \_ _ -> Right (AssistantResponse Nothing [newerCall] Nothing)
+                  , \_ _ -> Right (AssistantResponse (Just "Done") [] Nothing)
                   ]
-              , tsInputBuffer = "/compact"
               }
-            (s1, _) = updateTui (EvUserKey KeyEnter) s0
-        tsConversation s1 `shouldBe`
+            finished = complete history (replay displayed events)
+        map tcLifecycle (tsTools finished) `shouldBe` map (Finished . ToolSuccess) [older, newer]
+        tsConversation (compact finished) `shouldBe`
           [ SystemMsg "current system"
-          , AssistantMsg (Just "checking") [ToolCall "call_1" "list_dir" "{\"path\":\".\"}"]
-          , ToolMsg "call_1" "list_dir" excerpt
-          , UserMsg "recent turn"
-          , AssistantMsg (Just "recent answer") []
+          , AssistantMsg (Just "Checking") [report, newerCall]
+          , ToolMsg "reused" "read_file" olderExcerpt
+          , ToolMsg "reused" "read_file" newer
+          , AssistantMsg (Just "Done") []
           ]
+
+      it "keeps hook context on the completed card after selection changes and compaction" $ do
+        let excerpt = T.take 1024 combined <> omission <> T.takeEnd 1024 combined
+        forM_ [(Nothing, combined), (usage, excerpt)] $ \(tokens, expected) -> do
+          let ((history, events), displayed) = hookRun tokens
+              (beforeHook, afterHook) = break (== EvPostToolContext combined) events
+              selectedOther = fst (updateTui (EvUserKey KeyUp) (replay displayed beforeHook))
+              withCost = fst (updateTui (EvSubmit "/cost") selectedOther)
+              finished = complete history (replay (compact withCost) afterHook)
+          tsSelectedToolIndex selectedOther `shouldBe` 0
+          map tcLifecycle (tsTools finished) `shouldBe`
+            [Finished (ToolSuccess "Found report."), Finished rawFailure]
+          toolText (compact finished) `shouldBe` ["Found report.", expected]
+
+      it "keeps the raw tool result when Esc interrupts its post-hook" $ do
+        let ((_, events), displayed) = hookRun usage
+            (beforeHook, afterHook) = break (== EvPostToolContext combined) events
+            withCost = fst (updateTui (EvSubmit "/cost") (replay displayed beforeHook))
+            (stopped, actions) = updateTui (EvUserKey KeyEsc) withCost
+            final = replay stopped afterHook
+        actions `shouldBe` [ActionCancelAgent]
+        map tcLifecycle (tsTools final) `shouldBe`
+          [Finished (ToolSuccess "Found report."), Finished rawFailure]
+        toolText (compact final) `shouldBe` ["Found report.", toolResultToText rawFailure]
+
+      it "keeps later results on the right cards when /compact hides unresolved calls" $ do
+        let paths = ["a", "b", "c", "d", "e", "f"]
+            readPath path = readCall ("{\"path\":\"" <> path <> "\"}")
+            calls = map readPath paths
+            ((_, events), displayed) = run emptyMockEnv
+              { mockFiles = Map.fromList [(T.unpack path, path) | path <- paths]
+              , mockLLMSteps =
+                  [ \_ _ -> Right (AssistantResponse Nothing calls Nothing)
+                  , \_ _ -> Right (AssistantResponse (Just "Done") [] Nothing)
+                  ]
+              }
+            (started, remaining) = break (== EvToolResult "read_file" (ToolSuccess "a")) events
+            finished = replay (compact (replay displayed started)) remaining
+        map tcLifecycle (tsTools finished) `shouldBe` map (Finished . ToolSuccess) (drop 2 paths)
 
       it "does not let an uncommitted or repeated prompt displace the last completed reply" $ do
         let turn p a = [UserMsg p, AssistantMsg (Just a) []]

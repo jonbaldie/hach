@@ -1,5 +1,7 @@
-module Hach.Compaction (compactMessages, clipToolResult) where
+module Hach.Compaction (compactMessages, clipToolResult, toolResultExcerpt) where
 
+import Data.Maybe (fromMaybe)
+import Data.Text (Text)
 import qualified Data.Text as T
 import Hach.Types (Message(..))
 
@@ -88,7 +90,12 @@ clipText content
   | otherwise = content
 
 clipToolResult :: Message -> Message
-clipToolResult (ToolMsg cid name output)
-  | T.compareLength output 4096 == GT =
-      ToolMsg cid name (T.take 1024 output <> "\n[Middle of tool result omitted by Hach]\n" <> T.takeEnd 1024 output)
+clipToolResult (ToolMsg cid name output) =
+  ToolMsg cid name (fromMaybe output (toolResultExcerpt output))
 clipToolResult message = message
+
+toolResultExcerpt :: Text -> Maybe Text
+toolResultExcerpt output
+  | T.compareLength output 4096 == GT =
+      Just (T.take 1024 output <> "\n[Middle of tool result omitted by Hach]\n" <> T.takeEnd 1024 output)
+  | otherwise = Nothing

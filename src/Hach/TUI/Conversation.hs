@@ -10,7 +10,7 @@ module Hach.TUI.Conversation
 
 import Hach.TUI.Types
 import Hach.Types
-import Hach.Compaction (clipToolResult)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 
@@ -91,20 +91,15 @@ transcriptItemsToMessages = go . collapseAdjacentTextItems . filter (not . isNot
     go (TiNotice _ : rest) = go rest
 
 -- | Manual /compact selects visible cards, including ones with no committed
--- message after Esc. Reuse an excerpt only if it matches this card's own
--- output as well as its ID and tool name; providers may reuse call IDs.
+-- message after Esc. The canonical history supplies the active system prompt.
 compactTranscriptHistory :: [Message] -> [TranscriptItem] -> [Message]
-compactTranscriptHistory history visible = activeSystem ++ map storedPayload selected
+compactTranscriptHistory history visible = activeSystem ++ selected
   where
     newest = reverse history
     activeSystem = take 1 [m | m@SystemMsg{} <- newest]
     selected = transcriptItemsToMessages [item | item <- visible, not (isSystem item)]
     isSystem TiSystem{} = True
     isSystem _ = False
-    storedPayload m@ToolMsg{}
-      | shortened /= m && shortened `elem` history = shortened
-      where shortened = clipToolResult m
-    storedPayload m = m
 
 cardToToolCall :: ToolCard -> ToolCall
 cardToToolCall card = ToolCall
@@ -115,15 +110,7 @@ cardToToolCall card = ToolCall
 
 cardToToolMessage :: ToolCard -> Message
 cardToToolMessage card =
-  ToolMsg (tcId card) (tcName card) (toolCardContent (tcLifecycle card))
-
-toolCardContent :: ToolLifecycle -> Text
-toolCardContent = \case
-  Finished result -> toolResultToText result
-  Denied reason -> reason
-  Pending -> cancelledToolCallPlaceholder
-  Running -> cancelledToolCallPlaceholder
-  Cancelled -> cancelledToolCallPlaceholder
+  ToolMsg (tcId card) (tcName card) (fromMaybe cancelledToolCallPlaceholder (toolCardModelOutput card))
 
 cancelledToolCallPlaceholder :: Text
 cancelledToolCallPlaceholder = "Tool call was cancelled before completion."
