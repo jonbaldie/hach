@@ -182,6 +182,15 @@ def run_checks(binary, server):
             assert ('user', 'user') not in zip(roles, roles[1:]), 'compacted goal notices broke role alternation'
         print('PASS adjacent older goal notices remain valid after turn eviction')
 
+        run('first receipt', [calls('first', total=150000), answer('ok')], *flag)
+        _, req = run('second receipt', [calls('second', total=150000), answer('ok')], '--continue')
+        outputs = matched_tools(req[1])
+        assert '-MIDDLE-PROOF-' not in outputs['first'] and '-MIDDLE-PROOF-' in outputs['second']
+        run('enable again', [answer('ok', 150000)], '--continue', *flag)
+        _, req = run('inspect receipts', [answer('ok')], '--continue')
+        assert '-MIDDLE-PROOF-' not in matched_tools(req[0])['second']
+        print('PASS disabling stops new compaction; re-enabling compacts at the next qualifying response')
+
 
 if __name__ == '__main__':
     with ThreadingHTTPServer(('127.0.0.1', 0), Endpoint) as server:

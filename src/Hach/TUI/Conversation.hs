@@ -90,20 +90,32 @@ transcriptItemsToMessages = go . collapseAdjacentTextItems . filter (not . isNot
     go (TiSystem text : rest) = SystemMsg text : go rest
     go (TiNotice _ : rest) = go rest
 
--- | Keep four recent dialogue entries for /compact. An assistant call and
--- its results are one entry, so the boundary never cuts a tool batch in half.
+-- | Keep the equivalent of four recent cards, but read their contents from
+-- model history. A partial parallel batch retains each selected call's result.
 compactTranscriptHistory :: [Message] -> [Message]
-compactTranscriptHistory history = activeSystem ++ concat (reverse (take 4 (reverse entries)))
+compactTranscriptHistory history = activeSystem ++ suffix 4 newest []
   where
+    newest = reverse [m | m <- history, not (isSystem m)]
     activeSystem = take 1 [m | m@SystemMsg{} <- reverse history]
-    entries = groups [m | m <- history, not (isSystem m)]
     isSystem SystemMsg{} = True
     isSystem _ = False
-    groups [] = []
-    groups (m@AssistantMsg{} : rest) =
-      let (results, next) = span (\case ToolMsg{} -> True; _ -> False) rest
-      in (m : results) : groups next
-    groups (m : rest) = [m] : groups rest
+    isResult ToolMsg{} = True
+    isResult _ = False
+
+    suffix 0 _ acc = acc
+    suffix _ [] acc = acc
+    suffix slots remaining acc = case span isResult remaining of
+      (results, AssistantMsg text calls : earlier) | not (null calls) ->
+        let selected = reverse (take slots (reverse calls))
+            ids = map callId selected
+            keptResults = [m | m@(ToolMsg cid _ _) <- reverse results, cid `elem` ids]
+            left = slots - length selected
+            keptText = if left > 0 then text else Nothing
+            cost = maybe 0 (const 1) keptText
+            batch = AssistantMsg keptText selected : keptResults
+        in suffix (left - cost) earlier (batch ++ acc)
+      (_, m : earlier) -> suffix (slots - 1) earlier (m : acc)
+      (_, []) -> acc
 
 cardToToolCall :: ToolCard -> ToolCall
 cardToToolCall card = ToolCall

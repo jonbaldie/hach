@@ -1266,12 +1266,26 @@ spec = do
               }
             (s1, _) = updateTui (EvUserKey KeyEnter) s0
         tsConversation s1 `shouldBe`
-          [ SystemMsg "current system", UserMsg "expanded question"
+          [ SystemMsg "current system"
           , AssistantMsg (Just "checking") [ToolCall "call_1" "list_dir" "{\"path\":\".\"}"]
           , ToolMsg "call_1" "list_dir" "canonical excerpt"
           , UserMsg "recent turn"
           , AssistantMsg (Just "recent answer") []
           ]
+
+      it "manually keeps three matching pairs from a ten-call batch followed by a final answer" $ do
+        let ids = map (T.pack . show) [1 .. 10 :: Int]
+            call cid = ToolCall cid "read_file" "{}"
+            result cid = ToolMsg cid "read_file" ("receipt-" <> cid)
+            answer = AssistantMsg (Just "done") []
+            history = [SystemMsg "rules", UserMsg "check", AssistantMsg Nothing (map call ids)]
+                      ++ map result ids ++ [answer]
+            state = baseState { tsConversation = history, tsInputBuffer = "/compact"
+                              , tsTranscript = transcriptFromList (messagesToTranscriptItems history) }
+            (compacted, _) = updateTui (EvUserKey KeyEnter) state
+            kept = drop 7 ids
+        tsConversation compacted `shouldBe`
+          ([SystemMsg "rules", AssistantMsg Nothing (map call kept)] ++ map result kept ++ [answer])
 
       it "invokes discovered skill when user types /skill-name" $ do
         let skillA = mkSkill "to-spec" "Generate spec" "Spec rules here" "/p" SkillGlobal
