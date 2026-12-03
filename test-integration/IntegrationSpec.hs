@@ -51,6 +51,7 @@ main = do
         , cfgSystemPrompt = Just "You are an autonomous coding assistant. Use the provided tools to complete user requests."
         , cfgMaxTurns = Just 6
         , cfgMaxBudgetUsd = Nothing
+        , cfgAutoCompactLimit = Nothing
         }
       initMsgs = [UserMsg prompt]
 

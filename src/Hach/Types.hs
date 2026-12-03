@@ -170,6 +170,7 @@ parseCallArgs tc = Aeson.eitherDecodeStrict (TE.encodeUtf8 (callArgsRaw tc))
 data Message
   = SystemMsg !Text
   | UserMsg !Text
+  | GoalGuidanceMsg !Text
   | GoalNoticeMsg !Text
   | AssistantMsg !(Maybe Text) ![ToolCall]
   | ToolMsg !Text !Text !Text -- callId, toolName, content
@@ -181,6 +182,7 @@ instance ToJSON Message where
       [ "role" .= ("system" :: Text)
       , "content" .= c
       ]
+    GoalGuidanceMsg c -> object ["role" .= ("user" :: Text), "content" .= c, "hach_goal_guidance" .= True]
     GoalNoticeMsg c -> object ["role" .= ("user" :: Text), "content" .= c, "hach_goal_notice" .= True]
     UserMsg c -> object
       [ "role" .= ("user" :: Text)
@@ -211,7 +213,12 @@ instance FromJSON Message where
       "system" -> SystemMsg <$> (o .: "content" >>= parseRequiredContent)
       "user" -> do
         notice <- o .:? "hach_goal_notice" .!= False
-        (if notice then GoalNoticeMsg else UserMsg) <$> (o .: "content" >>= parseRequiredContent)
+        guidance <- o .:? "hach_goal_guidance" .!= False
+        let message
+              | notice = GoalNoticeMsg
+              | guidance = GoalGuidanceMsg
+              | otherwise = UserMsg
+        message <$> (o .: "content" >>= parseRequiredContent)
       "assistant" -> AssistantMsg <$> (o .:? "content" >>= parseOptionalContent) <*> (o .:? "tool_calls" .!= [])
       "tool" -> ToolMsg <$> o .: "tool_call_id" <*> (o .:? "name" .!= "") <*> (o .: "content" >>= parseRequiredContent)
       other -> fail ("Unknown message role: " <> show other)
@@ -697,6 +704,8 @@ data AgentConfig = AgentConfig
   , cfgMaxTurns     :: !(Maybe Int)
   -- | Spending ceiling in USD. 'Nothing' means unlimited.
   , cfgMaxBudgetUsd :: !(Maybe Double)
+  -- | Response context token threshold for compaction. 'Nothing' disables it.
+  , cfgAutoCompactLimit :: !(Maybe Int)
   } deriving (Show, Eq)
 
 -- | Final result of running the agent harness.
@@ -717,6 +726,9 @@ data AgentEvent
   | EvToolCallDelta !Text
   | EvToolCall !Text !Text
   | EvToolResult !Text !ToolResult
+  -- | Complete model payload for the tool result just emitted, including its hook context.
+  | EvPostToolContext !Text
+  | EvContextCompacted
   | EvTurnComplete !Int
   | EvDone !Text
   | EvError !Text

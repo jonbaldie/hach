@@ -20,7 +20,7 @@ READ = {"role": "assistant", "content": None, "tool_calls": [{
 }]}
 
 
-def replay(binary, phase, completed):
+def replay(binary, phase, completed, compact=False):
     waiting = threading.Event()
     release = threading.Event()
     requests = []
@@ -63,6 +63,8 @@ def replay(binary, phase, completed):
             env = dict(PATH=os.environ['PATH'], HOME=workspace, GHCRTS='-N2', LC_ALL='C.UTF-8')
             cmd = [binary, '--print', '--provider', 'openai-compatible', '--base-url',
                    f'http://127.0.0.1:{server.server_port}/v1', '--model', 'fixture']
+            if compact:
+                cmd += ['--autocompact', '6']
             opts = dict(cwd=workspace, env=env, encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             with subprocess.Popen(cmd + ['/goal produce a receipt'], **opts) as proc:
                 try:
@@ -104,7 +106,13 @@ def replay(binary, phase, completed):
             assert history[-1] == {'role': 'user', 'content': final_prompt}
             assert RECEIPT in json.dumps(requests[-1]['messages']) and not requests[-1].get('tools')
             assert json.loads(meta.read_bytes())['cost_usd'] == (len(completed) + 2) * 0.125
-            print(f'{phase}: resumed with exact transcript and no duplicated evidence or spend')
+            if compact and phase == 'after not-met':
+                replies.append('verified')
+                subprocess.run(cmd + ['--continue', 'next task'], **opts, timeout=15, check=True)
+                carried = requests[-1]['messages']
+                assert {'role': 'user', 'content': final_prompt} in carried, carried
+                assert not any(m.get('content') == '[Earlier reply omitted by Hach]' for m in carried)
+            print(f'{phase}: resumed with exact transcript and no duplicated evidence or spend; compaction={compact}')
         finally:
             release.set()
             server.shutdown()
@@ -117,4 +125,5 @@ if __name__ == '__main__':
     binary = parser.parse_args().hach.resolve()
     replay(binary, 'judge', [RECEIPT])
     replay(binary, 'after tool', [READ])
-    replay(binary, 'after not-met', [RECEIPT, json.dumps({'ok': False, 'reason': GUIDANCE})])
+    for compact in (False, True):
+        replay(binary, 'after not-met', [RECEIPT, json.dumps({'ok': False, 'reason': GUIDANCE})], compact)

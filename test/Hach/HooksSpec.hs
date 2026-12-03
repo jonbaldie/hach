@@ -13,8 +13,9 @@ import Hach.Interpreter.IO
   , newIOEnvWithPermissions
   )
 import Hach.Types
-import Control.Concurrent.Async (wait, withAsync)
-import Control.Exception (bracket)
+import Control.Concurrent.Async (AsyncCancelled, cancel, wait, waitCatch, withAsync)
+import qualified Hach.InferenceFixture as Fixture
+import Control.Exception (bracket, fromException)
 import Data.Maybe (fromMaybe)
 import System.Timeout (timeout)
 import Data.Aeson (object, (.=))
@@ -124,6 +125,17 @@ spec = describe "Hach.Hooks" $ do
   -- Regression for issue #168: http handlers used to return a pass without
   -- sending anything.
   describe "HTTP handlers (issue #168)" $ do
+    it "propagates worker cancellation during a stalled HTTP hook" $
+      Fixture.withInferenceFixture [Fixture.Stall] $ \fx -> do
+        let hook = HookHandler (HookHttp (Fixture.fixtureBaseUrl fx)) Nothing False
+        withAsync (runHookHandler "." (object []) hook) $ \worker -> do
+          Fixture.awaitRequestCount fx 1 `shouldReturn` True
+          cancel worker
+          outcome <- waitCatch worker
+          case outcome of
+            Left ex -> (fromException ex :: Maybe AsyncCancelled) `shouldSatisfy` (/= Nothing)
+            Right _ -> expectationFailure "the hook converted cancellation into a result"
+
     let payload = object ["hook_event_name" .= ("stop" :: Text), "result" .= ("completed" :: Text)]
 
     it "POSTs the hook payload as JSON to the configured URL" $ do

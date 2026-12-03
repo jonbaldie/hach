@@ -10,7 +10,7 @@ module Hach.TUI.Conversation
 
 import Hach.TUI.Types
 import Hach.Types
-import Data.Maybe (listToMaybe)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 
@@ -22,6 +22,7 @@ messagesToTranscriptItems = go
     go [] = []
     go (SystemMsg systemPrompt : rest) = TiSystem systemPrompt : go rest
     go (GoalNoticeMsg notice : rest) = TiNotice notice : go rest
+    go (GoalGuidanceMsg guidance : rest) = TiNotice guidance : go rest
     go (UserMsg userText : rest) = TiUser userText : go rest
     go (AssistantMsg response calls : rest) =
       let (toolResults, following) = span isToolMessage rest
@@ -56,8 +57,7 @@ messagesToTranscriptItems = go
         TiToolCard (ToolCard callIdentifier name "" (Finished (ToolSuccess content)) False)
       _ -> error "toolMessageToCard called with a non-tool message"
 
--- | Convert transcript items back to messages for actions that deliberately
--- compact visible history. Notices do not enter model context.
+-- | Reconstruct the selected visible dialogue, including interrupted turns.
 transcriptItemsToMessages :: [TranscriptItem] -> [Message]
 transcriptItemsToMessages = go . collapseAdjacentTextItems . filter (not . isNotice)
   where
@@ -90,14 +90,16 @@ transcriptItemsToMessages = go . collapseAdjacentTextItems . filter (not . isNot
     go (TiSystem text : rest) = SystemMsg text : go rest
     go (TiNotice _ : rest) = go rest
 
--- | Keep the latest visible transcript entries and the active system prompt
--- when the user explicitly compacts the conversation.
+-- | Manual /compact selects visible cards, including ones with no committed
+-- message after Esc. The canonical history supplies the active system prompt.
 compactTranscriptHistory :: [Message] -> [TranscriptItem] -> [Message]
-compactTranscriptHistory currentHistory retainedTranscript =
-  let systemMessages = [message | message@SystemMsg{} <- currentHistory]
-      activeSystem = maybe [] pure (listToMaybe (reverse systemMessages))
-      visibleDialogue = filter (\case TiSystem _ -> False; _ -> True) retainedTranscript
-  in activeSystem ++ transcriptItemsToMessages visibleDialogue
+compactTranscriptHistory history visible = activeSystem ++ selected
+  where
+    newest = reverse history
+    activeSystem = take 1 [m | m@SystemMsg{} <- newest]
+    selected = transcriptItemsToMessages [item | item <- visible, not (isSystem item)]
+    isSystem TiSystem{} = True
+    isSystem _ = False
 
 cardToToolCall :: ToolCard -> ToolCall
 cardToToolCall card = ToolCall
@@ -108,15 +110,7 @@ cardToToolCall card = ToolCall
 
 cardToToolMessage :: ToolCard -> Message
 cardToToolMessage card =
-  ToolMsg (tcId card) (tcName card) (toolCardContent (tcLifecycle card))
-
-toolCardContent :: ToolLifecycle -> Text
-toolCardContent = \case
-  Finished result -> toolResultToText result
-  Denied reason -> reason
-  Pending -> cancelledToolCallPlaceholder
-  Running -> cancelledToolCallPlaceholder
-  Cancelled -> cancelledToolCallPlaceholder
+  ToolMsg (tcId card) (tcName card) (fromMaybe cancelledToolCallPlaceholder (toolCardModelOutput card))
 
 cancelledToolCallPlaceholder :: Text
 cancelledToolCallPlaceholder = "Tool call was cancelled before completion."

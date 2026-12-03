@@ -109,6 +109,16 @@ spec = do
       resolveMaxBudgetUsd Nothing defaultSettings { setMaxBudgetUsd = Just (-1) }
         `shouldBe` Nothing
 
+  describe "resolveAutoCompactLimit" $ do
+    it "uses the CLI limit ahead of the positive setting" $ do
+      let settings = defaultSettings { setAutoCompactLimit = Just 180000 }
+      resolveAutoCompactLimit (Just 150000) settings `shouldBe` Just 150000
+      resolveAutoCompactLimit Nothing settings `shouldBe` Just 180000
+
+    it "disables compaction when the effective setting is absent or non-positive" $
+      map (\limit -> resolveAutoCompactLimit Nothing defaultSettings { setAutoCompactLimit = limit })
+        [Nothing, Just 0, Just (-1)] `shouldBe` replicate 3 Nothing
+
   describe "resolveConfigWith" $ do
     let dotEnvSample = "OPENROUTER_API_KEY=sk-dotenv\nOPENROUTER_MODEL=meta/muse-glimmer-30b\n"
 

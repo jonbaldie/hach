@@ -254,7 +254,7 @@ spec = do
         let steps = replicate n
               (\_ _ -> Right (AssistantResponse (Just "ok") [] Nothing))
             env = emptyMockEnv { mockLLMSteps = steps }
-            cfg = AgentConfig "m" (Just "sys") (Just maxTurns) Nothing
+            cfg = AgentConfig "m" (Just "sys") (Just maxTurns) Nothing Nothing
             initHist = [UserMsg "hi"]
             ((_, finalHist, _), _) = runPure env (agentLoop cfg [] initHist)
         in length finalHist >= length initHist
