@@ -30,6 +30,7 @@ import System.Info (os)
 import System.Posix.Files (setFileMode)
 import Test.Hspec
 
+import Hach.ExecutableFixture
 import Hach.InferenceFixture
 
 spec :: Spec

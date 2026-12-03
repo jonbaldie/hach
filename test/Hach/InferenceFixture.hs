@@ -1,9 +1,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
--- | A scripted loopback Chat Completions server and a bounded runner for the
--- real @hach@ executable. Acceptance tests drive the public executable
--- against this fixture and assert on the HTTP requests it actually sent.
+-- | A scripted loopback Chat Completions server that records requests.
 --
 -- The fixture answers one request per connection, in script order, unless
 -- a 'ReplyKeepAlive' leaves the connection open for the next one. Once the
@@ -33,12 +31,7 @@ module Hach.InferenceFixture
   , toolCall
   , usage
   , keepAlive
-    -- * Running hach
-  , HachRun(..)
-  , HachResult(..)
-  , hachRun
-  , runHach
-  , hachExecutable
+    -- * Sandbox
   , withSandbox
   , sandboxEnvironment
   , writeWorkspaceFile
@@ -68,10 +61,8 @@ import System.Directory
   , removeDirectoryRecursive, removeFile
   )
 import System.Environment (getEnvironment)
-import System.Exit (ExitCode (..))
 import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, openTempFile)
-import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode, readProcess)
 import System.Timeout (timeout)
 
 --------------------------------------------------------------------------------
@@ -285,44 +276,6 @@ usage promptTokens completionTokens mCost = object $
 keepAlive :: FixtureReply -> FixtureReply
 keepAlive (Reply status headers body) = ReplyKeepAlive status headers body
 keepAlive other = other
-
---------------------------------------------------------------------------------
--- Running hach
---------------------------------------------------------------------------------
-
--- | One invocation of the real executable.
-data HachRun = HachRun
-  { hrArgs      :: ![String]
-  , hrEnv       :: ![(String, String)]  -- ^ Inference variables for this run.
-  , hrStdin     :: !String
-  , hrWorkspace :: !FilePath
-  }
-
-data HachResult = HachResult
-  { hrExit   :: !ExitCode
-  , hrStdout :: !String
-  , hrStderr :: !String
-  } deriving (Show)
-
-hachRun :: FilePath -> [String] -> HachRun
-hachRun workspace args = HachRun args [] "" workspace
-
-hachExecutable :: IO FilePath
-hachExecutable = do
-  output <- readProcess "cabal" ["list-bin", "exe:hach"] ""
-  pure (T.unpack (T.strip (T.pack output)))
-
--- | Run hach with a deadline; the process is killed if it overruns.
-runHach :: HachRun -> IO HachResult
-runHach run = do
-  executable <- hachExecutable
-  environment <- sandboxEnvironment (hrWorkspace run) (hrEnv run)
-  let command = (proc executable (hrArgs run))
-        { cwd = Just (hrWorkspace run), env = Just environment }
-  res <- timeout 90000000 (readCreateProcessWithExitCode command (hrStdin run))
-  case res of
-    Just (code, out, err) -> pure (HachResult code out err)
-    Nothing -> fail ("hach did not finish within 90s: " <> unwords (hrArgs run))
 
 -- | The inherited environment with every inference and proxy variable
 -- removed, home and user configuration isolated beside the workspace, the
