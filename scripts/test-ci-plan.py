@@ -27,16 +27,10 @@ class Impact(unittest.TestCase):
         self.assertEqual(p['cli'], ['test-chatgpt-plan.sh'])
         self.assertEqual(p['runners'], ['ubuntu-latest'])
 
-    def test_test_edit_does_not_run_cli_suite(self):
-        p = plan(['test/Hach/EnvSpec.hs'])
-        self.assertEqual(p['specs'], ['Hach.EnvSpec'])
-        self.assertFalse(p['cli'] or p['build'])
-
-    def test_production_edit_reaches_executable_and_specs(self):
-        p = plan(['src/Hach/Env.hs'])
-        self.assertEqual(set(p['cli']), set(CLI))
-        self.assertIn('Hach.EnvSpec', p['specs'])
+    def test_integration_executable_build_does_not_run_unrelated_tests(self):
+        p = plan(['test-integration/IntegrationSpec.hs'])
         self.assertTrue(p['build'])
+        self.assertFalse(p['runners'] or p['scripts'])
 
     def test_full_fallback(self):
         for paths in (None, ['odd path\nwith whitespace'], ['cabal.project.freeze'],

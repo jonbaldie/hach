@@ -4,86 +4,68 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from ci_hspec import selected_specs
+from ci_plan import CLI, plan
 
 
-SUBPROCESS_SPECS = (
-    "Hach.CLISpec",
-    "Hach.InferenceCliSpec",
-    "Hach.InferenceTuiSpec",
-)
-FIXTURE_IMPORTERS = (
-    *SUBPROCESS_SPECS,
-    "Hach.HooksSpec",
-    "Hach.InterpreterIOSpec",
-    "Hach.TUISpec",
-)
+class HaskellImpact(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        patcher = patch('ci_hspec.ROOT', self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for path, source in {
+            'app/Main.hs': 'module Main where\nimport Hach.Core',
+            'src/Hach/Core.hs': 'module Hach.Core where\nimport Hach.Leaf',
+            'src/Hach/Leaf.hs': 'module Hach.Leaf where',
+            'src/Hach/Pure.hs': 'module Hach.Pure where',
+            'test/Spec.hs': 'module Main where\nimport CoreSpec\nimport PureSpec\nimport CliSpec',
+            'test/CoreSpec.hs': 'module CoreSpec where\nimport Hach.Core',
+            'test/PureSpec.hs': 'module PureSpec where\nimport Hach.Pure',
+            'test/CliSpec.hs': 'module CliSpec where\nimport Fixture',
+            'test/Fixture.hs': 'module Fixture where\nbinary = "exe:hach"',
+        }.items():
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(source)
+
+    def test_transitive_source_reaches_spec_and_cli_consumers(self):
+        p = plan(['src/Hach/Leaf.hs'])
+        self.assertEqual(p['specs'], ['CliSpec', 'CoreSpec'])
+        self.assertEqual(set(p['cli']), set(CLI))
+        self.assertTrue(p['build'])
+
+    def test_library_outside_executable_does_not_run_cli(self):
+        p = plan(['src/Hach/Pure.hs'])
+        self.assertEqual(p['specs'], ['PureSpec'])
+        self.assertFalse(p['cli'])
+
+    def test_fixture_and_spec_changes_select_union(self):
+        p = plan(['test/Fixture.hs', 'test/CoreSpec.hs', 'test/CliSpec.hs'])
+        self.assertEqual(p['specs'], ['CliSpec', 'CoreSpec'])
+        self.assertFalse(p['cli'] or p['build'])
+
+    def test_app_reaches_subprocess_specs_and_cli(self):
+        p = plan(['app/Main.hs'])
+        self.assertEqual(p['specs'], ['CliSpec'])
+        self.assertEqual(set(p['cli']), set(CLI))
+
+    def test_deleted_source_and_suite_entrypoint(self):
+        p = plan(['src/Hach/Removed.hs'])
+        self.assertEqual(p['specs'], ['*'])
+        self.assertEqual(set(p['cli']), set(CLI))
+        p = plan(['test/Spec.hs'])
+        self.assertEqual(p['specs'], ['*'])
+        self.assertFalse(p['cli'])
+
+    def test_unusual_import_and_unknown_preprocessor(self):
+        core = self.root / 'src/Hach/Core.hs'
+        core.write_text('module Hach.Core where\nimport qualified {- outer {- nested -} comment -}\n  Hach.Leaf')
+        self.assertEqual(plan(['src/Hach/Leaf.hs'])['specs'], ['CliSpec', 'CoreSpec'])
+        core.write_text('module Hach.Core where\n#include "imports.h"')
+        self.assertEqual(plan(['src/Hach/Leaf.hs'])['specs'], ['*'])
 
 
-class HspecSelection(unittest.TestCase):
-    def test_changed_spec_selects_itself(self):
-        self.assertEqual(selected_specs(["test/Hach/EnvSpec.hs"]), ["Hach.EnvSpec"])
-
-    def test_changed_library_module_selects_importers(self):
-        specs = selected_specs(["src/Hach/Env.hs"])
-        self.assertIn("Hach.EnvSpec", specs)
-        self.assertNotIn("Hach.TypesSpec", specs)
-
-    def test_changed_library_module_reaches_transitive_and_executable_consumers(self):
-        specs = selected_specs(["src/Hach/Clipboard.hs"])
-        self.assertIn("Hach.TUISpec", specs)
-        for spec in SUBPROCESS_SPECS:
-            self.assertIn(spec, specs)
-        self.assertNotIn("Hach.EnvSpec", specs)
-
-    def test_changed_fixture_selects_its_test_importers(self):
-        self.assertCountEqual(
-            selected_specs(["test/Hach/InferenceFixture.hs"]),
-            FIXTURE_IMPORTERS,
-        )
-
-    def test_changed_app_selects_its_subprocess_consumers(self):
-        self.assertCountEqual(selected_specs(["app/Main.hs"]), FIXTURE_IMPORTERS)
-
-    def test_combines_changes_without_duplicates(self):
-        paths = ["test/Hach/EnvSpec.hs", "app/Main.hs", "test/Hach/CLISpec.hs"]
-        specs = selected_specs(paths)
-        self.assertCountEqual(specs, [*selected_specs(["app/Main.hs"]), "Hach.EnvSpec"])
-        self.assertEqual(selected_specs(paths[::-1]), specs)
-
-    def test_unknown_deleted_or_suite_entrypoint_selects_everything(self):
-        for path in ("test-integration/IntegrationSpec.hs", "src/Hach/Removed.hs", "test/Spec.hs"):
-            with self.subTest(path=path):
-                self.assertEqual(selected_specs(["test/Hach/EnvSpec.hs", path]), ["*"])
-
-    def test_empty_haskell_diff_selects_nothing(self):
-        self.assertEqual(selected_specs([]), [])
-
-    def test_unusual_import_keeps_dependency_and_preprocessor_falls_back(self):
-        with TemporaryDirectory() as directory, patch("ci_hspec.ROOT", Path(directory)):
-            root = Path(directory)
-            sources = {
-                "app/Main.hs": "module Main where\n",
-                "src/Hach/Leaf.hs": "module Hach.Leaf where\n",
-                "test/Spec.hs": "module Main where\nimport qualified Hach.LeafSpec\n",
-                "test/Hach/LeafSpec.hs": (
-                    "module Hach.LeafSpec where\n"
-                    "import qualified {- outer {- nested -} comment -}\n"
-                    "  Hach.Leaf\n"
-                ),
-            }
-            for path, source in sources.items():
-                file = root / path
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_text(source, encoding="utf-8")
-
-            self.assertEqual(selected_specs(["src/Hach/Leaf.hs"]), ["Hach.LeafSpec"])
-            (root / "test/Hach/LeafSpec.hs").write_text(
-                'module Hach.LeafSpec where\n#include "imports.h"\n',
-                encoding="utf-8",
-            )
-            self.assertEqual(selected_specs(["test/Hach/LeafSpec.hs"]), ["*"])
-
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

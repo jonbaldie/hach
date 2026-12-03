@@ -42,7 +42,8 @@ jobs:
         run: |
           args=()
           if [[ "$EVENT" == pull_request ]]; then args+=(--base HEAD^1); fi
-          python3 scripts/ci_plan.py "${args[@]}" | tee "$RUNNER_TEMP/ci-plan.json" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci_plan.py "${args[@]}" > "$RUNNER_TEMP/ci-plan.json"
+          cat "$RUNNER_TEMP/ci-plan.json" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: ci-plan
@@ -89,21 +90,6 @@ jobs:
         with:
           component: build
       - run: cabal build exe:hach exe:hach-integration-test
-      - if: runner.os == 'Linux'
-        run: |
-          cp "$(cabal list-bin exe:hach)" "$RUNNER_TEMP/hach"
-          cp cbits/libgrapheme/LICENSE "$RUNNER_TEMP/LICENSE-libgrapheme"
-          cp cbits/libgrapheme/LICENSE-Unicode "$RUNNER_TEMP/LICENSE-Unicode"
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux'
-        with:
-          name: hach-linux-ci
-          path: |
-            ${{ runner.temp }}/hach
-            ${{ runner.temp }}/LICENSE-libgrapheme
-            ${{ runner.temp }}/LICENSE-Unicode
-          if-no-files-found: error
-          retention-days: 1
 
   scripts:
     needs: plan
@@ -139,6 +125,22 @@ jobs:
         env:
           CI_PLAN: ${{ needs.plan.outputs.plan }}
         run: python3 scripts/ci_plan.py --run "$RUNNER_OS"
+      - name: Stage the tested Linux executable and its licenses
+        if: runner.os == 'Linux'
+        run: |
+          cp "$(cabal list-bin exe:hach)" "$RUNNER_TEMP/hach"
+          cp cbits/libgrapheme/LICENSE "$RUNNER_TEMP/LICENSE-libgrapheme"
+          cp cbits/libgrapheme/LICENSE-Unicode "$RUNNER_TEMP/LICENSE-Unicode"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: hach-linux-ci
+          path: |
+            ${{ runner.temp }}/hach
+            ${{ runner.temp }}/LICENSE-libgrapheme
+            ${{ runner.temp }}/LICENSE-Unicode
+          if-no-files-found: error
+          retention-days: 1
 
   tested-tree:
     needs: [plan, lint, typecheck, build, scripts, test]

@@ -31,8 +31,8 @@ def _imported_modules(source: str) -> set[str]:
     return names
 
 
-def selected_specs(paths: list[str]) -> list[str]:
-    """Return sorted spec module names, or ["*"] when selection is uncertain.
+def selected_targets(paths: list[str]) -> list[str]:
+    """Return spec modules and/or exe:hach, or ["*"] for uncertain inputs.
 
     The caller classifies non-Haskell changes and supplies both sides of renames.
     """
@@ -83,9 +83,11 @@ def selected_specs(paths: list[str]) -> list[str]:
 
     selected = []
     covered = set()
-    for name in sorted(spec_names):
+    targets = {name: modules[name] for name in spec_names}
+    targets['exe:hach'] = EXECUTABLE
+    for name, path in sorted(targets.items()):
         reachable = set()
-        pending = [modules[name]]
+        pending = [path]
         while pending:
             dependency = pending.pop()
             if dependency not in reachable:

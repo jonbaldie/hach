@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from ci_hspec import selected_specs
+from ci_hspec import selected_targets
 
 # Each acceptance test consumes the executable in addition to the files listed here.
 CLI = {
@@ -48,8 +48,6 @@ def plan(paths=None):
                 hs.append(path)
             if not path.startswith('test/'):
                 build = True
-            if path.startswith(('src/', 'app/')):
-                cli.update(CLI)
         elif path in {'README.md', 'GLOSSARY.md', 'CODING_STANDARDS.md', 'LICENSE'} or path.startswith('docs/'):
             continue
         else:
@@ -59,7 +57,10 @@ def plan(paths=None):
                 full = True
             cli.update(c)
             scripts.update(s)
-    specs = ['*'] if full else selected_specs(hs) if hs else []
+    targets = ['*'] if full else selected_targets(hs)
+    if 'exe:hach' in targets or ('*' in targets and any(p.startswith(('src/', 'app/')) for p in hs)):
+        cli.update(CLI)
+    specs = [name for name in targets if name != 'exe:hach']
     if full:
         cli.update(CLI)
         scripts.update(SCRIPTS)

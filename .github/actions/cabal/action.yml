@@ -10,7 +10,7 @@ runs:
     - id: ghcup
       shell: bash
       run: |
-        echo "root=$(ghcup whereis basedir)" >> "$GITHUB_OUTPUT"
+        echo "root=${GHCUP_INSTALL_BASE_PREFIX:-$HOME}/.ghcup" >> "$GITHUB_OUTPUT"
         echo "platform=$RUNNER_OS-$RUNNER_ARCH-$ImageOS" >> "$GITHUB_OUTPUT"
     - uses: actions/cache@v4
       with:
