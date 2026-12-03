@@ -730,6 +730,31 @@ spec = do
         screen `shouldSatisfy` ("Tool execution requires approval" `T.isInfixOf`)
         screen `shouldSatisfy` ("approve" `T.isInfixOf`)
 
+      describe "approval display" $ do
+        let overlay tool args = renderTestRows
+              (fst (updateTui (EvHarness (EvPermissionAsk 1 tool args "needs approval")) baseState))
+              (90, 24)
+            has text = any (T.isInfixOf text)
+        it "renders TaskCreate's name and nonblank command for every spelling (#374)" $ do
+          forM_ ["TaskCreate", "task_create", "taskcreate"] $ \tool -> do
+            let rows = overlay tool "{\"name\":\"fixture-task\",\"command\":\"printf fixture\"}"
+            rows `shouldSatisfy` has "fixture-task"
+            rows `shouldSatisfy` has "printf fixture"
+
+        it "keeps the name-only TaskCreate display for missing or blank commands (#374)" $ do
+          let nameOnly = overlay "TaskCreate" "{\"name\":\"fixture-task\"}"
+          nameOnly `shouldSatisfy` has "fixture-task"
+          overlay "TaskCreate" "{\"name\":\"fixture-task\",\"command\":\"  \\n\\t\"}" `shouldBe` nameOnly
+
+        it "starts a long command at its visible head with the decision controls (#378)" $ do
+          let rows = overlay "run_command"
+                ("{\"command\":\"# FIRST-LINE\\n" <> T.replicate 36 "# middle\\n" <> "# LAST-LINE\"}")
+          rows `shouldSatisfy` has "# FIRST-LINE"
+          rows `shouldNotSatisfy` has "# LAST-LINE"
+          rows `shouldSatisfy` has "PgDn: scroll command"
+          rows `shouldSatisfy` has "y approve"
+          rows `shouldSatisfy` has "n deny"
+
       it "transitions all unresolved (Pending or Running) cards -> Cancelled on cancel" $ do
         let calls =
               [ ToolCall "call-1" "tool1" "arg1"

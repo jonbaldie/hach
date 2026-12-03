@@ -630,6 +630,10 @@ applyTransition runtime prev next actions = do
   when (oldGoal /= newGoal || interrupted) $
     liftIO (rtSaveGoal runtime newGoal)
   put next
+  -- A new worker can reuse an ask ID while Brick still has its old offset.
+  case (tsPendingAsk prev, tsPendingAsk next) of
+    (Nothing, Just prompt) -> vScrollToBeginning (viewportScroll (VpApproval (ppId prompt)))
+    _ -> pure ()
   forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime (tsTranscriptScrollMode prev))
   final <- get
   let transcriptChanged = trVersion (tsTranscript final) /= trVersion (tsTranscript prev)

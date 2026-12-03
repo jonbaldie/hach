@@ -90,6 +90,15 @@ jobs:
       - name: TUI autocompaction and manual selection with repeated tool IDs
         run: python3 scripts/test-autocompact-tui.py "$(cabal list-bin exe:hach)"
 
+      - name: TUI approval display and selection regression
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v tmux >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
+          python3 scripts/test-approval-tui.py "$(cabal list-bin exe:hach)"
+
       - name: Public CLI User-Agent regression
         run: python3 scripts/repro-305.py "$(cabal list-bin exe:hach)"
 

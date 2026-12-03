@@ -155,12 +155,12 @@ class Pane:
 
 
 class Terminal:
-    def __init__(self, binary, workspace, url, name):
+    def __init__(self, binary, workspace, url, name, permission_mode="dontAsk"):
         self.command = ["tmux", "-L", f"hach-scroll-{os.getpid()}-{name}", "-f", "/dev/null", "-u"]
         self.workspace = workspace
         self.argv = [
             binary, "--provider", "openrouter", "--base-url", url + "/v1",
-            "--model", "fixture", "--permission-mode", "dontAsk",
+            "--model", "fixture", "--permission-mode", permission_mode,
         ]
         self.env = {
             key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR")

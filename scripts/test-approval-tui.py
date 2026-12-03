@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Exercise approval display and scrolling in the public TUI with tmux and a local provider."""
+import importlib
+import json
+import re
+import sys
+import tempfile
+import threading
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+Terminal = importlib.import_module("repro-tui-scroll").Terminal
+wire = importlib.import_module("test-autocompact")
+
+
+class Endpoint(wire.Endpoint):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "11")
+        self.end_headers()
+        self.wfile.write(b'{"data":[]}')
+
+
+def overlay(pane):
+    return "\n".join(re.findall(r"┃([^┃\n]*)┃", pane.text)) if "Approval required" in pane.text else ""
+
+
+def check_approvals(tui, server):
+    def ask(call_id, tool, **args):
+        server.replies.extend([
+            ({"role": "assistant", "content": None, "tool_calls": [{
+                "id": call_id, "type": "function",
+                "function": {"name": tool, "arguments": json.dumps(args)},
+            }]}, None),
+            wire.answer(f"DONE {call_id}"),
+        ])
+        tui.submit(f"Run fixture {call_id}")
+        return tui.wait(overlay, f"the {call_id} approval")
+
+    def decide(call_id, key, expected_result):
+        tui.key(key)
+        tui.wait(lambda p: f"DONE {call_id}" in p.text and "✔ ready" in p.text,
+                 f"the {call_id} turn to finish")
+        outputs = wire.matched_tools(server.requests[-1]["messages"])
+        assert expected_result in outputs[call_id], outputs[call_id]
+
+    command = "\n".join(f"# fixture row {i:02}" for i in range(1, 33)) + "\ntrue"
+    pane = ask("long", "run_command", command=command)
+    assert "# fixture row 01" in overlay(pane), pane.text
+    for previous, current in [(1, 6), (6, 11)]:
+        tui.key("PageDown")
+        tui.wait(lambda p: f"# fixture row {previous:02}" not in overlay(p)
+                 and f"# fixture row {current:02}" in overlay(p), f"approval row {current} at the top")
+    decide("long", "n", "Permission denied by policy")
+
+    # A later user turn starts a new permission gate and reuses ask ID 1.
+    pane = ask("short", "run_command", command="printf SHORT-APPROVAL")
+    assert "printf SHORT-APPROVAL" in overlay(pane), pane.text
+    decide("short", "y", "SHORT-APPROVAL")
+    print("PASS #378: scrolling persists within an ask and resets across runs")
+
+    # Keep a short transcript with two selectable cards so the selected row is
+    # visible above the centered modal at a tall terminal size.
+    tui.submit("/clear")
+    tui.wait(lambda p: "No dialogue yet." in p.text, "the transcript to clear")
+    pane = ask("name-only", "TaskCreate", name="fixture-name-only")
+    assert "fixture-name-only" in overlay(pane) and "scroll command" not in overlay(pane), pane.text
+    decide("name-only", "y", "fixture-name-only")
+
+    def selected_cards(pane):
+        # Compare the tool and fixture target, not the modal's right-side columns.
+        return re.findall(r"^▸ +⏺ +(\S+) +(\S+)", pane.text, re.MULTILINE)
+
+    def check_controls(pane):
+        assert all(key in overlay(pane) for key in ("y approve", "n deny")), pane.text
+
+    # One shell line, laid out in 84-column chunks (90 columns minus borders
+    # and padding). Only the no-op runs; all the wrap markers are a comment.
+    prefix, tail = ": # TASK-APPROVAL-PREFIX", "TASK-APPROVAL-TAIL"
+    command = prefix.ljust(84, "x") + "".join(f"WRAP-{i:02}-".ljust(84, "x") for i in range(2, 25)) + tail
+    tui.tmux("resize-window", "-x", "90", "-y", "80")
+    ask("task", "task_create", name="fixture-task", command=command)
+    pane = tui.wait(lambda p: overlay(p) and "scroll command" not in overlay(p), "the tall approval")
+    selected = selected_cards(pane)
+    assert selected == [("task_create", "fixture-task")], pane.text
+
+    # Shrink to page the modal, then reveal the transcript again without
+    # dismissing the approval. Up would select the preceding card if leaked.
+    tui.tmux("resize-window", "-x", "90", "-y", "24")
+    pane = tui.wait(lambda p: "scroll command" in overlay(p), "the scrollable approval")
+    assert all(text in overlay(pane) for text in ("fixture-task", prefix, "\n  WRAP-02-")), pane.text
+    assert tail not in overlay(pane), pane.text
+    check_controls(pane)
+    tui.key("Up")
+    for marker in ("WRAP-14-", "WRAP-19-", tail):
+        tui.key("PageDown")
+        pane = tui.wait(lambda p: marker in overlay(p), f"{marker} in the approval")
+        check_controls(pane)
+
+    tui.tmux("resize-window", "-x", "90", "-y", "80")
+    pane = tui.wait(lambda p: overlay(p) and "scroll command" not in overlay(p), "the tall approval again")
+    assert selected_cards(pane) == selected, pane.text
+    decide("task", "Enter", "Created background task")
+    print("PASS #374: wrapped TaskCreate alias shows name and command through its tail; selection and controls survive paging")
+
+
+def main(binary):
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        server.requests, server.replies = [], []
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        tui = Terminal(str(Path(binary).resolve()), Path(tmp), f"http://127.0.0.1:{server.server_port}",
+                       "approvals", permission_mode="default")
+        try:
+            with tui.open():
+                check_approvals(tui, server)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
