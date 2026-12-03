@@ -36,7 +36,7 @@ import Data.Version (showVersion)
 import qualified Paths_hach as Paths
 import System.Exit (ExitCode(..), exitFailure, exitSuccess, exitWith)
 import System.IO (stderr)
-import System.IO.Error (isEOFError)
+import System.IO.Error (catchIOError, isEOFError)
 
 -- | Background tasks run in their own process groups, so nothing else would
 -- stop them when Hach exits, however it exits.
@@ -164,7 +164,10 @@ runHach = do
       let tools = toolsForProfile optToolProfile
           agentConfig = AgentConfig envModel (Just sysPrompt) optMaxTurns maxBudgetUsd
           initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
-          save = saveRunSession currentWorkspace activeSid envModel mPrevInfo
+          goalCheckpoint action = action `catchIOError` \err ->
+            failConfiguration ("Goal checkpoint failed: " <> show err)
+          save spent history = goalCheckpoint (saveRunSession currentWorkspace activeSid envModel mPrevInfo spent history)
+          saveGoal condition = goalCheckpoint (saveSessionGoal currentWorkspace activeSid condition)
 
       let goalRun = case turn of
             NewGoal c -> Just (goalLoop agentConfig tools c)
@@ -173,7 +176,7 @@ runHach = do
         Just run -> do
           case turn of
             NewGoal c -> do
-              saveSessionGoal currentWorkspace activeSid (Just c)
+              saveGoal (Just c)
               save 0 initialHistory
             _ -> pure ()
           cap <- goalBlockCap
@@ -181,7 +184,7 @@ runHach = do
               checkpoint ev = case ev of
                 EvGoalCheckpoint goal history spent -> do
                   save spent history
-                  when (gsStatus goal /= GoalActive) (saveSessionGoal currentWorkspace activeSid Nothing)
+                  when (gsStatus goal /= GoalActive) (saveGoal Nothing)
                 _ -> interpLog algebra ev
           (result, finalHistory, goalState, spentUsd) <-
             foldAgentProgram algebra { interpLog = checkpoint } (run cap initialHistory)

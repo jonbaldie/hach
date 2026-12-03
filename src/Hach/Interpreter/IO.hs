@@ -545,6 +545,7 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
   , interpLog = logger
 
   , interpEvaluate = evaluateGoalIO env
+  , interpGoalAttached = pure True
   , interpMonotonicTime = getMonotonicTime
 
   , interpCheckPermission = \tool args -> do

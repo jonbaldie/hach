@@ -6,6 +6,8 @@
 -- "Hach.InferenceFixture" and asserts on the requests it actually sent.
 module Hach.InferenceCliSpec (spec) where
 
+import Control.Concurrent.Async (wait, withAsync)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar)
 import Control.Monad (forM_)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson as Aeson
@@ -21,7 +23,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
 import Network.Socket
-import System.Directory (canonicalizePath, doesFileExist, listDirectory, doesDirectoryExist, createDirectoryIfMissing, copyFile, renameDirectory)
+import System.Directory (canonicalizePath, doesFileExist, listDirectory, doesDirectoryExist, createDirectoryIfMissing, copyFile, createDirectory, removeDirectory, renameDirectory, renameFile)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), dropExtension)
 import Test.Hspec
@@ -782,6 +784,46 @@ goalSpec = describe "goal evaluation" $ do
       field ["tools"] evaluation `shouldBe` Nothing
       field ["tool_choice"] evaluation `shouldBe` Nothing
       field ["tools"] turn `shouldSatisfy` isJust
+
+  it "stops before the follow-up and preserves the last paid turn if a checkpoint cannot commit" $
+    withSandbox $ \ws -> do
+      releaseJudge <- newEmptyMVar
+      let paid text cost = completionWith text (Just (usage 10 10 (Just cost)))
+          script = [ paid "saved answer" 0.25
+                   , After releaseJudge (paid (verdictJson "not_yet_met" "uncommitted verdict") 0.5)
+                   , paid "resumed answer" 0.125, evaluatorReply "met" "finished" ]
+      withInferenceFixture script $ \fx -> do
+        let args = compatible fx <> ["--output-format", "json", "/goal finish"]
+            dir = ws </> ".agents/sessions"
+        withAsync (runWith ws [] args) $ \run -> do
+          awaitRequestCount fx 2 `shouldReturn` True
+          [name] <- filter (T.isSuffixOf ".jsonl" . T.pack) <$> listDirectory dir
+          let transcript = dir </> name
+              meta = dir </> (dropExtension name <> ".meta.json")
+              held = transcript <> ".held"
+          previous <- BS.readFile meta
+          (Aeson.decodeStrict previous >>= jsonAt ["cost_usd"]) `shouldBe` Just (Number 0.25)
+          -- A directory at the transcript destination rejects rename even as root.
+          renameFile transcript held
+          createDirectory transcript
+          putMVar releaseJudge ()
+          result <- wait run
+          hrExit result `shouldNotBe` ExitSuccess
+          let err = Aeson.decode (LBC.pack (hrStdout result)) >>= jsonAt ["error"]
+          err `shouldSatisfy` \case
+            Just (String t) -> "Goal checkpoint failed" `T.isInfixOf` t
+            _ -> False
+          length <$> fixtureRequests fx `shouldReturn` 2
+          removeDirectory transcript
+          renameFile held transcript
+          BS.readFile meta `shouldReturn` previous
+          resumed <- runWith ws [] (compatible fx <> ["--continue", "try again"])
+          hrExit resumed `shouldBe` ExitSuccess
+          [_, _, next, _] <- fixtureRequests fx
+          bodyText next `shouldSatisfy` T.isInfixOf "saved answer"
+          bodyText next `shouldNotSatisfy` T.isInfixOf "uncommitted verdict"
+          latest <- BS.readFile meta
+          (Aeson.decodeStrict latest >>= jsonAt ["cost_usd"]) `shouldBe` Just (Number 0.375)
 
   it "reports an impossible goal as a failure with the evaluator's reason" $
     withSandbox $ \ws -> withInferenceFixture [completion "tried", evaluatorReply "impossible" "no such file can exist"] $ \fx -> do

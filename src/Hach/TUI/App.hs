@@ -18,6 +18,7 @@ module Hach.TUI.App
   , isTranscriptAppendingEvent
   , runGoalWorker
   , runGoalWorkerWithHistory
+  , runLiveGoal
   , goalAgentConfig
   , runEnvForModel
   , initialTuiLaunch
@@ -71,6 +72,7 @@ import Control.Concurrent.STM
   )
 import Control.Exception (SomeAsyncException(..), SomeException, finally, fromException, tryJust)
 import Control.Monad (forM_, forever, void, when)
+import System.IO.Error (tryIOError)
 import System.Timeout (timeout)
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
@@ -213,7 +215,7 @@ data TuiWorker = TuiWorker
   { workerThread :: !(Async ())
   , workerPermission :: !PermissionGate
   , workerGoalDetached :: !(TVar Bool)
-  , workerCheckpointSaved :: !(TMVar ())
+  , workerCheckpointSaved :: !(TMVar (Either IOError ()))
   }
 
 data TuiRuntime = TuiRuntime
@@ -430,7 +432,9 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
     let post event = do
           writeBChan rtEvents (EvWorker runId event)
           case event of
-            WorkerCheckpoint{} -> atomically (takeTMVar saved)
+            WorkerCheckpoint{} -> do
+              result <- atomically (takeTMVar saved)
+              either (ioError . userError . ("Goal checkpoint failed: " <>) . show) pure result
             _ -> pure ()
         emit = post . WorkerAgent
         runEnv = (runEnvForModel (tsModelName state) rtEnv)
@@ -452,20 +456,23 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
             Left err -> finish Nothing (EvError (T.pack (show err)))
             Right finalPrompt -> case goal of
               Nothing -> runAgentWorker (ioToolProfile runEnv) algebra config finalPrompt priorHistory (finish . Just)
-              Just gs -> runLiveGoal (ioToolProfile runEnv) post detached algebra config gs finalPrompt priorHistory
+              Just gs -> do
+                cap <- goalBlockCap
+                runLiveGoal (ioToolProfile runEnv) post detached algebra config cap gs finalPrompt priorHistory
     atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached saved))
 
 runLiveGoal
   :: ToolProfile -> (WorkerEvent -> IO ()) -> TVar Bool -> AgentAlgebra IO -> AgentConfig
-  -> GoalState -> Text -> [Message] -> IO ()
-runLiveGoal profile post detached algebra config goal prompt priorHistory = do
+  -> Int -> GoalState -> Text -> [Message] -> IO ()
+runLiveGoal profile post detached algebra config cap goal prompt priorHistory = do
   -- Release notices with the continuation, the resolved verdict, or the final idle state.
   notices <- newIORef []
   let defer event = modifyIORef' notices (event :)
       flush = atomicModifyIORef' notices (\events -> ([], reverse events))
       stopEvaluation = atomically (readTVar detached >>= check)
       sessionAlgebra = algebra
-        { interpLog = \event -> case event of
+        { interpGoalAttached = not <$> atomically (readTVar detached)
+        , interpLog = \event -> case event of
             EvGoalMessage{} -> defer event
             EvGoalCheckpoint gs history _
               | gsStatus gs == GoalActive -> post (WorkerCheckpoint history)
@@ -485,7 +492,7 @@ runLiveGoal profile post detached algebra config goal prompt priorHistory = do
               result <- race stopEvaluation (interpEvaluate algebra condition history)
               pure (either (const interrupted) id result)
         }
-  runGoalFrom profile sessionAlgebra config goal prompt priorHistory $ \history event -> do
+  runGoalFrom profile sessionAlgebra config cap goal prompt priorHistory $ \history event -> do
     pending <- flush
     post (WorkerGoalFinished pending history event)
 
@@ -549,29 +556,32 @@ runGoalWorkerWithHistory
   -> [Message]
   -> ([Message] -> AgentEvent -> IO ())
   -> IO ()
-runGoalWorkerWithHistory profile algebra agentConfig condition priorHistory emit =
-  runGoalFrom profile algebra agentConfig (initialGoalState condition) (goalKickoff condition) priorHistory $ \history event ->
+runGoalWorkerWithHistory profile algebra agentConfig condition priorHistory emit = do
+  cap <- goalBlockCap
+  runGoalFrom profile algebra agentConfig cap (initialGoalState condition) (goalKickoff condition) priorHistory $ \history event ->
     emit (fromMaybe priorHistory history) event
 
 runGoalFrom
   :: ToolProfile
   -> AgentAlgebra IO
   -> AgentConfig
+  -> Int
   -> GoalState
   -> Text
   -> [Message]
   -> (Maybe [Message] -> AgentEvent -> IO ())
   -> IO ()
-runGoalFrom profile algebra config goal prompt priorHistory emit = do
+runGoalFrom profile algebra config cap goal prompt priorHistory emit = do
   let sysPrompt = fromMaybe "" (cfgSystemPrompt config)
       initHistory = buildSessionHistory sysPrompt (Just priorHistory) prompt
-  res <- trySync $ do
-    cap <- goalBlockCap
+  res <- trySync $
     foldAgentProgram algebra (goalLoopFrom config (toolsForProfile profile) goal cap initHistory)
   case res of
     Left ex -> emit Nothing (EvError (T.pack (show ex)))
-    Right (result, finalHistory, finalGoal, _) ->
-      emit (Just finalHistory) (runOutcomeEvent (runOutcome result (Just finalGoal)))
+    Right (result, finalHistory, finalGoal, _) -> do
+      attached <- interpGoalAttached algebra
+      let outcome = runOutcome result (if attached then Just finalGoal else Nothing)
+      emit (Just finalHistory) (runOutcomeEvent outcome)
 
 -- | Map a run result to a terminal TUI event. Goal verdicts are separate notices.
 runOutcomeEvent :: RunOutcome -> AgentEvent
@@ -622,7 +632,7 @@ handleBrickEvent runtime = \case
       applyTransition runtime prev next actions
       case event of
         EvWorker runId WorkerCheckpoint{} | tsRunState next == RunActive runId -> liftIO $ do
-          rtSaveSession runtime next
+          result <- tryIOError (rtSaveSession runtime next)
           worker <- atomically (readTVar (rtWorker runtime))
-          forM_ worker $ \w -> atomically (putTMVar (workerCheckpointSaved w) ())
+          forM_ worker $ \w -> atomically (putTMVar (workerCheckpointSaved w) result)
         _ -> pure ()

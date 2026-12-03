@@ -83,6 +83,7 @@ data AgentF next
   | ExecuteTool !ToolCall (ToolResult -> next)
   | LogEvent !AgentEvent next
   | EvaluateGoal !Text ![Message] (GoalEvaluation -> next)
+  | GoalStillAttached (Bool -> next)
   | MonotonicTime (Double -> next)
   | CheckPermission !Text !Text (Maybe PermissionDenial -> next)
   | RunHook !HookEvent !Text (HookResult -> next)
@@ -265,6 +266,7 @@ data AgentAlgebra m = AgentAlgebra
   , interpTool             :: ToolCall -> m ToolResult
   , interpLog              :: AgentEvent -> m ()
   , interpEvaluate         :: Text -> [Message] -> m GoalEvaluation
+  , interpGoalAttached     :: m Bool
   , interpMonotonicTime    :: m Double
   , interpCheckPermission  :: Text -> Text -> m (Maybe PermissionDenial)
   , interpRunHook          :: HookEvent -> Text -> m HookResult
@@ -304,6 +306,7 @@ foldAgentProgram alg = \case
     EvaluateGoal cond msgs k -> do
       eval <- interpEvaluate alg cond msgs
       foldAgentProgram alg (k eval)
+    GoalStillAttached k -> interpGoalAttached alg >>= foldAgentProgram alg . k
     MonotonicTime k -> interpMonotonicTime alg >>= foldAgentProgram alg . k
     CheckPermission tool args k -> do
       decision <- interpCheckPermission alg tool args
@@ -606,6 +609,9 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
 
     loop turn spent outcomes usedTools gs hist = do
       logEvent (EvGoalCheckpoint gs hist spent)
+      runStep turn spent outcomes usedTools gs hist
+
+    runStep turn spent outcomes usedTools gs hist = do
       (step, observation) <- agentStepWithOutcomes cfg tools turn spent outcomes hist
       let newOutcomes = stepOutcomes observation
           outcomes' = outcomes ++ newOutcomes
@@ -670,9 +676,17 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
                         <> " · " <> goalDurationText (gsElapsedSeconds active)
                         <> " · " <> goalTokensText (gsTokens active) <> " tokens): " <> reason
                         <> "\nGoal: " <> condition
-                  logEvent (EvGoalUpdated active)
-                  logEvent (EvGoalMessage guidance)
-                  loop (turn + 1) spent' outcomes False active (hist ++ [GoalNoticeMsg guidance])
+                      nextHist = hist ++ [GoalNoticeMsg guidance]
+                  logEvent (EvGoalCheckpoint active nextHist spent')
+                  attached <- Free (GoalStillAttached Pure)
+                  if attached then do
+                    logEvent (EvGoalUpdated active)
+                    logEvent (EvGoalMessage guidance)
+                    runStep (turn + 1) spent' outcomes False active nextHist
+                  else do
+                    -- Keep the answer, not the abandoned goal's proposed prompt.
+                    logEvent (EvGoalCheckpoint active hist spent')
+                    done result hist active spent'
       where
         finish status event title gs' reason total = do
           logEvent event
