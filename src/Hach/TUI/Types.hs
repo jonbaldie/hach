@@ -53,6 +53,7 @@ module Hach.TUI.Types
   , TranscriptScrollEffect(..)
   , activeTuiGoal
   , initialTuiState
+  , promptCompletion
   , tsHistory
   , tsTools
   , tsHistoryScroll
@@ -73,7 +74,7 @@ module Hach.TUI.Types
 
 import Hach.Compaction (toolResultExcerpt)
 import Hach.Inference (CostPolicy(..))
-import Hach.Skills (SkillCatalog)
+import Hach.Skills (SkillCatalog, inputSlashCompletion)
 import Hach.Types (AgentEvent, GoalState(..), GoalStatus(..), Message, PermissionMode (..), SessionTokenUsage, TokenUsage, ToolResult, initialSessionTokenUsage, modelContextLimit, toolResultToText)
 import Control.Applicative ((<|>))
 import Data.Foldable (toList)
@@ -457,6 +458,8 @@ data TuiState = TuiState
   , tsStatus             :: !TuiStatus
   , tsFocus              :: !FocusArea
   , tsInputBuffer        :: !Text
+  , tsInputCaretFromEnd  :: !Int
+    -- ^ Characters to the right of the caret. Zero means the end of the prompt.
   , tsTranscript         :: !Transcript
   , tsConversation       :: ![Message]
     -- ^ Canonical Core history for model calls and session persistence.
@@ -473,6 +476,7 @@ data TuiState = TuiState
   , tsPromptHistory      :: ![Text]
   , tsPromptHistoryIndex :: !(Maybe Int)
   , tsPromptDraft        :: !Text
+  , tsPromptDraftCaretFromEnd :: !Int
   , tsContextTokens      :: !Int
   , tsTokenUsage         :: !(Maybe TokenUsage)
   , tsDisplayedSessionTokens :: !SessionTokenUsage
@@ -528,6 +532,7 @@ initialTuiState model maxTurns = TuiState
   , tsStatus             = StatusIdle
   , tsFocus              = FocusInput
   , tsInputBuffer        = ""
+  , tsInputCaretFromEnd  = 0
   , tsTranscript         = emptyTranscript
   , tsConversation       = []
   , tsIncurredSpendUsd   = 0
@@ -540,6 +545,7 @@ initialTuiState model maxTurns = TuiState
   , tsPromptHistory      = []
   , tsPromptHistoryIndex = Nothing
   , tsPromptDraft        = ""
+  , tsPromptDraftCaretFromEnd = 0
   , tsContextTokens      = 0
   , tsTokenUsage         = Nothing
   , tsDisplayedSessionTokens = initialSessionTokenUsage
@@ -558,6 +564,11 @@ initialTuiState model maxTurns = TuiState
   , tsModelLimits        = Map.empty
   }
 
+promptCompletion :: TuiState -> Maybe Text
+promptCompletion TuiState{..}
+  | tsInputCaretFromEnd == 0 = inputSlashCompletion tsSkills builtinCommands tsInputBuffer
+  | otherwise = Nothing
+
 -- | Simplified user keystroke events abstracted from Vty.
 data UserKey
   = KeyChar !Char
@@ -569,6 +580,10 @@ data UserKey
   | KeyEsc
   | KeyUp
   | KeyDown
+  | KeyLeft
+  | KeyRight
+  | KeyHome
+  | KeyEnd
   | KeyPageUp
   | KeyPageDown
   | KeyScrollUp

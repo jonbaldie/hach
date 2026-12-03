@@ -18,7 +18,7 @@ module Hach.TUI.State
 import Hach.Inference (CostPolicy(..))
 import Hach.GoalCommand (GoalCommand(..), parseGoalCommand)
 import Hach.Memory (ProjectInitializationResult(..))
-import Hach.Skills (inputSlashCompletion, parseSkillInvocations, skillName)
+import Hach.Skills (parseSkillInvocations, skillName)
 import Hach.TUI.Conversation (compactTranscriptHistory)
 import Hach.TUI.Types
 import Hach.TUI.UI (formatTokens, transcriptTailStart)
@@ -42,6 +42,7 @@ import Hach.Types
   , PermissionMode(..)
   )
 import Control.Applicative ((<|>))
+import Data.Char (isMark)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -231,9 +232,11 @@ appendNotice notice state = state { tsTranscript = appendTranscript [TiNotice no
 rememberPrompt :: T.Text -> TuiState -> TuiState
 rememberPrompt prompt state = state
   { tsInputBuffer = ""
+  , tsInputCaretFromEnd = 0
   , tsPromptHistory = tsPromptHistory state ++ [prompt]
   , tsPromptHistoryIndex = Nothing
   , tsPromptDraft = ""
+  , tsPromptDraftCaretFromEnd = 0
   }
 
 startRun :: [TranscriptItem] -> T.Text -> TuiState -> (TuiState, [TuiAction])
@@ -288,70 +291,45 @@ handleSubmitPrompt :: T.Text -> TuiState -> (TuiState, [TuiAction])
 handleSubmitPrompt rawPrompt state
   | T.null trimmed = (state, [])
   | trimmed == "/clear" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          busy = isBusy (tsStatus state)
+      let busy = isBusy (tsStatus state)
           actions = if busy then [ActionCancelAgent] else []
           newStatus = if busy then StatusIdle else tsStatus state
-      in ( state { tsTranscript         = emptyTranscript
-                 , tsConversation       = []
-                 , tsTranscriptScroll   = 0
-                 , tsTranscriptScrollMode = FollowTail
-                 , tsSelectedToolIndex  = 0
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 , tsGoalState          = Nothing
-                 , tsLastAchievedGoal   = Nothing
-                 , tsRunState           = stopRun (tsRunState state)
-                 , tsRunUsesGoal        = False
-                 , tsQueuedGoal         = False
-                 , tsStatus             = newStatus
-                 , tsCancelRequested    = if busy then True else False
-                 , tsContextTokens      = 0
-                 , tsTokenUsage         = Nothing
-                  , tsUsageStatus        = UsageVerified
-                  , tsPendingAsk         = Nothing
-                  }
+      in ( submitted
+              { tsTranscript = emptyTranscript
+              , tsConversation = []
+              , tsTranscriptScroll = 0
+              , tsTranscriptScrollMode = FollowTail
+              , tsSelectedToolIndex = 0
+              , tsGoalState = Nothing
+              , tsLastAchievedGoal = Nothing
+              , tsRunState = stopRun (tsRunState state)
+              , tsRunUsesGoal = False
+              , tsQueuedGoal = False
+              , tsStatus = newStatus
+              , tsCancelRequested = if busy then True else False
+              , tsContextTokens = 0
+              , tsTokenUsage = Nothing
+              , tsUsageStatus = UsageVerified
+              , tsPendingAsk = Nothing
+              }
          , actions
          )
   | trimmed == "/help" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-      in ( state { tsShowHelp           = True
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      (submitted { tsShowHelp = True }, [])
   | trimmed == "/cost reset" || trimmed == "/cost clear" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newTranscript = appendTranscript [DiNotice "Session token usage reset to 0."] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 , tsDisplayedSessionTokens = initialSessionTokenUsage
-                 }
+      let newTranscript = appendTranscript [DiNotice "Session token usage reset to 0."] (tsTranscript state)
+      in ( submitted
+              { tsTranscript = newTranscript
+              , tsDisplayedSessionTokens = initialSessionTokenUsage
+              }
          , []
          )
   | trimmed == "/cost" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          costNotice = formatCostReport state
+      let costNotice = formatCostReport state
           newTranscript = appendTranscript [DiNotice costNotice] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/compact" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          hasEarlierTranscript = transcriptLength (tsTranscript state) > manualCompactItemLimit
+      let hasEarlierTranscript = transcriptLength (tsTranscript state) > manualCompactItemLimit
           newTranscript = if hasEarlierTranscript
             then transcriptCommitToolContexts Nothing $ transcriptRetainLastWithNotice
                    "Prior conversation turns compacted for context efficiency." (tsTranscript state)
@@ -359,247 +337,99 @@ handleSubmitPrompt rawPrompt state
           newConversation = if hasEarlierTranscript
             then compactTranscriptHistory (tsConversation state) (drop 1 (transcriptItems newTranscript))
             else tsConversation state
-      in ( state { tsTranscript         = newTranscript
-                 , tsConversation       = newConversation
-                 , tsTranscriptScrollMode = FollowTail
-                 , tsSelectedToolIndex  = min (tsSelectedToolIndex state) (max 0 (transcriptToolCount newTranscript - 1))
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
+      in ( submitted
+              { tsTranscript = newTranscript
+              , tsConversation = newConversation
+              , tsTranscriptScrollMode = FollowTail
+              , tsSelectedToolIndex = min (tsSelectedToolIndex state) (max 0 (transcriptToolCount newTranscript - 1))
+              }
          , []
          )
   | trimmed `elem` ["/exit", "/quit"] =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-      in ( state { tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 , tsShouldQuit         = True
-                 }
-         , [ActionQuit]
-         )
+      (submitted { tsShouldQuit = True }, [ActionQuit])
   | trimmed == "/model" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newTranscript = appendTranscript [DiNotice ("Current model: " <> tsModelName state)] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      let newTranscript = appendTranscript [DiNotice ("Current model: " <> tsModelName state)] (tsTranscript state)
+      in (submitted { tsTranscript = newTranscript }, [])
   | T.isPrefixOf "/model " trimmed =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          mName = T.strip (T.drop 7 trimmed)
+      let mName = T.strip (T.drop 7 trimmed)
           (newModel, notice) = if T.null mName
             then (tsModelName state, "Usage: /model <model_name>")
             else (mName, "Model switched to: " <> mName)
           newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsModelName          = newModel
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
+      in ( submitted
+              { tsTranscript = newTranscript
+              , tsModelName = newModel
+              }
          , []
          )
   | trimmed == "/config" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          notice = "Configuration: model=" <> tsModelName state <> ", maxTurns=" <> T.pack (show (tsMaxTurns state))
+      let notice = "Configuration: model=" <> tsModelName state <> ", maxTurns=" <> T.pack (show (tsMaxTurns state))
           newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/context" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          notice = "Context tokens: " <> formatTokens (tsContextTokens state) <> " tracked"
+      let notice = "Context tokens: " <> formatTokens (tsContextTokens state) <> " tracked"
           newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/resume" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newTranscript = appendTranscript [DiNotice "/resume is not available inside the TUI. Restart with hach --continue to resume the latest session in this workspace, or hach --session-id <ID> for a specific one."] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      let newTranscript = appendTranscript [DiNotice "/resume is not available inside the TUI. Restart with hach --continue to resume the latest session in this workspace, or hach --session-id <ID> for a specific one."] (tsTranscript state)
+      in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/plan" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newTranscript = appendTranscript [DiNotice "Plan mode activated. Read-only actions allowed."] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 , tsPermissionMode    = ModePlan
-                 }
+      let newTranscript = appendTranscript [DiNotice "Plan mode activated. Read-only actions allowed."] (tsTranscript state)
+      in ( submitted
+              { tsTranscript = newTranscript
+              , tsPermissionMode = ModePlan
+              }
          , [ActionSetPermissionMode ModePlan]
          )
   | trimmed == "/diff" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-      in ( state { tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , [ActionShowDiff]
-         )
+      (submitted, [ActionShowDiff])
   | trimmed == "/tasks" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-      in ( state { tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , [ActionListTasks]
-         )
+      (submitted, [ActionListTasks])
   | trimmed == "/theme" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newTranscript = appendTranscript [DiNotice (themeNotice (tsTheme state))] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      let newTranscript = appendTranscript [DiNotice (themeNotice (tsTheme state))] (tsTranscript state)
+      in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/status" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          notice = "Status: " <> (if isBusy (tsStatus state) then "busy" else "idle") <> " | Model: " <> tsModelName state <> " | Turn: " <> T.pack (show (tsCurrentTurn state)) <> "/" <> T.pack (show (tsMaxTurns state))
+      let notice = "Status: " <> (if isBusy (tsStatus state) then "busy" else "idle") <> " | Model: " <> tsModelName state <> " | Turn: " <> T.pack (show (tsCurrentTurn state)) <> "/" <> T.pack (show (tsMaxTurns state))
           goalLine = maybe "" (\goal -> "\nGoal active (" <> goalSummaryText goal <> "): " <> gsCondition goal) (activeTuiGoal state)
           newTranscript = appendTranscript [DiNotice (notice <> goalLine)] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/memory" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newTranscript = appendTranscript [DiNotice (memoryNotice (tsProjectInstructions state))] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      let newTranscript = appendTranscript [DiNotice (memoryNotice (tsProjectInstructions state))] (tsTranscript state)
+      in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/init" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newTranscript = tsTranscript state
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , [ActionInitializeProject]
-         )
+      (submitted, [ActionInitializeProject])
   | trimmed == "/permissions" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          notice = "Permissions policy: " <> permissionModeName (tsPermissionMode state)
+      let notice = "Permissions policy: " <> permissionModeName (tsPermissionMode state)
           newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/fewer-permission-prompts" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newTranscript = appendTranscript [DiNotice "Permissions set to acceptEdits: Auto-approving file edits."] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 , tsPermissionMode    = ModeAcceptEdits
-                 }
+      let newTranscript = appendTranscript [DiNotice "Permissions set to acceptEdits: Auto-approving file edits."] (tsTranscript state)
+      in ( submitted
+              { tsTranscript = newTranscript
+              , tsPermissionMode = ModeAcceptEdits
+              }
          , [ActionSetPermissionMode ModeAcceptEdits]
          )
   | trimmed == "/doctor" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newTranscript = appendTranscript [DiNotice "/doctor is not implemented: no health checks were run."] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      let newTranscript = appendTranscript [DiNotice "/doctor is not implemented: no health checks were run."] (tsTranscript state)
+      in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/copy" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          cleared = state { tsInputBuffer        = ""
-                          , tsPromptHistory      = newPromptHistory
-                          , tsPromptHistoryIndex = Nothing
-                          , tsPromptDraft        = ""
-                          }
-      in case lastAssistantText state of
-           Just reply -> (cleared, [ActionCopyToClipboard reply])
+      case lastAssistantText state of
+           Just reply -> (submitted, [ActionCopyToClipboard reply])
            Nothing ->
-             ( cleared { tsTranscript = appendTranscript [DiNotice "Nothing to copy: there is no assistant response yet."] (tsTranscript state) }
+             ( submitted { tsTranscript = appendTranscript [DiNotice "Nothing to copy: there is no assistant response yet."] (tsTranscript state) }
              , []
              )
   | trimmed == "/reload-skills" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-      in ( state { tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , [ActionReloadSkills]
-         )
+      (submitted, [ActionReloadSkills])
   | trimmed == "/mcp" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newTranscript = appendTranscript [DiNotice "/mcp is not implemented: Hach does not connect to MCP servers yet."] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      let newTranscript = appendTranscript [DiNotice "/mcp is not implemented: Hach does not connect to MCP servers yet."] (tsTranscript state)
+      in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/plugin" =
-      let newPromptHistory = tsPromptHistory state ++ [trimmed]
-          newTranscript = appendTranscript [DiNotice "/plugin is not implemented: Hach has no plugin system yet."] (tsTranscript state)
-      in ( state { tsTranscript         = newTranscript
-                 , tsInputBuffer        = ""
-                 , tsPromptHistory      = newPromptHistory
-                 , tsPromptHistoryIndex = Nothing
-                 , tsPromptDraft        = ""
-                 }
-         , []
-         )
+      let newTranscript = appendTranscript [DiNotice "/plugin is not implemented: Hach has no plugin system yet."] (tsTranscript state)
+      in (submitted { tsTranscript = newTranscript }, [])
   | Just command <- parseGoalCommand trimmed =
-      let submitted = rememberPrompt trimmed state
-          tell notice = (appendNotice notice submitted, [])
+      let tell notice = (appendNotice notice submitted, [])
       in case command of
         GoalStatusQuery -> tell (goalStatusText (activeTuiGoal state <|> tsLastAchievedGoal state))
         ClearGoal -> clearGoal submitted
@@ -608,9 +438,10 @@ handleSubmitPrompt rawPrompt state
   | otherwise =
       let (_, invokedSkills) = parseSkillInvocations (tsSkills state) trimmed
           skillNotices = [ DiNotice ("Activated skill: " <> skillName s) | s <- invokedSkills ]
-      in startRun (DiUser trimmed : skillNotices) trimmed (rememberPrompt trimmed state)
+      in startRun (DiUser trimmed : skillNotices) trimmed submitted
   where
     trimmed = T.strip rawPrompt
+    submitted = rememberPrompt trimmed state
 
 clearGoal :: TuiState -> (TuiState, [TuiAction])
 clearGoal state = case activeTuiGoal state of
@@ -712,9 +543,9 @@ handleUnaskedKey key state@TuiState{..} = case key of
         (state { tsShowHelp = not tsShowHelp }, [])
 
   KeyTab ->
-    case inputSlashCompletion tsSkills builtinCommands tsInputBuffer of
+    case promptCompletion state of
       Just suffix | tsFocus == FocusInput ->
-        (editInputBuffer (<> suffix) state, [])
+        (editInputBuffer (tsInputBuffer <> suffix) "" state, [])
       _ -> changeFocus (nextFocus tsFocus)
 
   KeyBackTab -> changeFocus (prevFocus tsFocus)
@@ -747,15 +578,13 @@ scrollTranscript delta state@TuiState{..} =
      , [ActionScrollTranscript delta]
      )
 
--- | Leave prompt-history browse mode so subsequent Up/Down does not
--- overwrite an in-progress edit of a recalled prompt.
-abandonHistoryBrowse :: TuiState -> TuiState
-abandonHistoryBrowse state = state { tsPromptHistoryIndex = Nothing }
-
 -- | Apply a buffer edit and leave history browse mode.
-editInputBuffer :: (T.Text -> T.Text) -> TuiState -> TuiState
-editInputBuffer f state@TuiState{..} =
-  abandonHistoryBrowse state { tsInputBuffer = f tsInputBuffer }
+editInputBuffer :: T.Text -> T.Text -> TuiState -> TuiState
+editInputBuffer before after state = state
+  { tsInputBuffer = before <> after
+  , tsInputCaretFromEnd = T.length after
+  , tsPromptHistoryIndex = Nothing
+  }
 
 -- | True when a Harness event changes the transcript view — either by
 -- appending a Transcript Item or by updating a Tool Card in place.
@@ -784,13 +613,15 @@ handleInputKey key state@TuiState{..} = case key of
     | null tsPromptHistory -> (state, [])
     | otherwise ->
         let total = length tsPromptHistory
-            (newIdx, draft) = case tsPromptHistoryIndex of
-              Nothing  -> (total - 1, tsInputBuffer)
-              Just idx -> (max 0 (idx - 1), tsPromptDraft)
+            (newIdx, draft, draftCaret) = case tsPromptHistoryIndex of
+              Nothing  -> (total - 1, tsInputBuffer, tsInputCaretFromEnd)
+              Just idx -> (max 0 (idx - 1), tsPromptDraft, tsPromptDraftCaretFromEnd)
             newBuffer = tsPromptHistory !! newIdx
         in ( state { tsInputBuffer        = newBuffer
+                   , tsInputCaretFromEnd  = 0
                    , tsPromptHistoryIndex = Just newIdx
                    , tsPromptDraft        = draft
+                   , tsPromptDraftCaretFromEnd = draftCaret
                    }
            , []
            )
@@ -802,6 +633,7 @@ handleInputKey key state@TuiState{..} = case key of
           let newIdx = idx + 1
               newBuffer = tsPromptHistory !! newIdx
           in ( state { tsInputBuffer        = newBuffer
+                     , tsInputCaretFromEnd  = 0
                      , tsPromptHistoryIndex = Just newIdx
                      }
              , []
@@ -809,26 +641,40 @@ handleInputKey key state@TuiState{..} = case key of
       | otherwise ->
           -- Reached past the newest prompt: restore draft buffer
           ( state { tsInputBuffer        = tsPromptDraft
+                  , tsInputCaretFromEnd  = tsPromptDraftCaretFromEnd
                   , tsPromptHistoryIndex = Nothing
                   , tsPromptDraft        = ""
+                  , tsPromptDraftCaretFromEnd = 0
                   }
           , []
           )
 
-  KeyChar c ->
-    (editInputBuffer (`T.snoc` c) state, [])
+  KeyLeft -> moveCaret (tsInputCaretFromEnd + leftStep)
+  KeyRight -> moveCaret (tsInputCaretFromEnd - rightStep)
+  KeyHome -> moveCaret (T.length tsInputBuffer)
+  KeyEnd -> moveCaret 0
 
-  KeyBackspace ->
-    (editInputBuffer (T.dropEnd 1) state, [])
-
-  KeyDelete ->
-    (editInputBuffer (T.dropEnd 1) state, [])
-
-  KeyCtrl 'u' ->
-    (editInputBuffer (const "") state, [])
+  KeyChar c -> edit (T.snoc before c) after
+  KeyBackspace | not (T.null before) -> edit (T.dropEnd leftStep before) after
+  KeyDelete
+    | not (T.null after) -> edit before (T.drop rightStep after)
+    -- Preserve Delete as Backspace at the end of the prompt.
+    | not (T.null before) -> edit (T.dropEnd leftStep before) after
+  KeyCtrl 'u' -> edit "" ""
 
   _ ->
     (state, [])
+  where
+    (before, after)
+      | tsInputCaretFromEnd == 0 = (tsInputBuffer, "")
+      | otherwise = T.splitAt (T.length tsInputBuffer - tsInputCaretFromEnd) tsInputBuffer
+    leftStep = let marks = T.takeWhileEnd isMark before
+               in T.length marks + fromEnum (marks /= before)
+    rightStep = case T.uncons after of
+      Nothing -> 0
+      Just (_, rest) -> 1 + T.length (T.takeWhile isMark rest)
+    moveCaret offset = (state { tsInputCaretFromEnd = offset }, [])
+    edit left right = (editInputBuffer left right state, [])
 
 -- | Key handling when the unified transcript panel is focused.
 handleTranscriptKey :: UserKey -> TuiState -> (TuiState, [TuiAction])

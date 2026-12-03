@@ -100,6 +100,10 @@ vtyToUserKey = \case
   Vty.EvKey Vty.KEsc []                -> Just KeyEsc
   Vty.EvKey Vty.KUp []                 -> Just KeyUp
   Vty.EvKey Vty.KDown []               -> Just KeyDown
+  Vty.EvKey Vty.KLeft []               -> Just KeyLeft
+  Vty.EvKey Vty.KRight []              -> Just KeyRight
+  Vty.EvKey Vty.KHome []               -> Just KeyHome
+  Vty.EvKey Vty.KEnd []                -> Just KeyEnd
   Vty.EvKey Vty.KPageUp _              -> Just KeyPageUp
   Vty.EvKey Vty.KPageDown _            -> Just KeyPageDown
   Vty.EvMouseDown _ _ Vty.BScrollUp _  -> Just KeyScrollUp

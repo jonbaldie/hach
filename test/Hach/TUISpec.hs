@@ -100,6 +100,9 @@ renderTestRows st region =
       Span.Skip n           -> acc <> T.replicate n " "
       Span.RowEnd n         -> acc <> T.replicate n " "
 
+pressKeys :: TuiState -> [UserKey] -> TuiState
+pressKeys = foldl (\st key -> fst (updateTui (EvUserKey key) st))
+
 instance Arbitrary ToolLifecycle where
   arbitrary = oneof
     [ pure Pending
@@ -165,10 +168,36 @@ spec = do
             s2 = fst $ updateTui (EvUserKey KeyBackspace) s1
         tsInputBuffer s2 `shouldBe` "Hell"
 
-      it "handles delete key in input buffer" $ do
+      it "keeps Delete at the end equivalent to Backspace" $ do
         let s1 = baseState { tsInputBuffer = "Hello" }
             s2 = fst $ updateTui (EvUserKey KeyDelete) s1
         tsInputBuffer s2 `shouldBe` "Hell"
+
+      it "keeps edits within the buffer at both ends" $ do
+        let start = baseState { tsInputBuffer = "abc" }
+            atStart = pressKeys start (replicate 5 KeyLeft ++ [KeyBackspace, KeyChar 'X'])
+            atEnd = pressKeys atStart (replicate 5 KeyRight ++ [KeyChar 'Y'])
+        tsInputBuffer atStart `shouldBe` "Xabc"
+        tsInputBuffer atEnd `shouldBe` "XabcY"
+        tsInputBuffer (pressKeys baseState [KeyHome, KeyEnd, KeyLeft, KeyRight, KeyBackspace, KeyDelete])
+          `shouldBe` ""
+
+      it "moves and deletes across a letter and its combining accent together" $ do
+        let start = baseState { tsInputBuffer = "e\x0301" }
+            left = pressKeys start [KeyLeft]
+        tsInputBuffer (pressKeys left [KeyChar 'x']) `shouldBe` "xe\x0301"
+        tsInputBuffer (pressKeys left [KeyDelete]) `shouldBe` ""
+        tsInputBuffer (pressKeys left [KeyRight, KeyBackspace]) `shouldBe` ""
+
+      it "uses Home and End to edit both sides of a wide character" $ do
+        let start = baseState { tsInputBuffer = "a你bc" }
+            edited = pressKeys start [KeyHome, KeyRight, KeyDelete, KeyChar 'X', KeyEnd, KeyChar '!']
+        tsInputBuffer edited `shouldBe` "aXbc!"
+
+      it "starts the next input at the end after clearing or submitting a slash command" $ do
+        let start = pressKeys (baseState { tsInputBuffer = "/status" }) [KeyHome]
+        forM_ [KeyCtrl 'u', KeyEnter] $ \clear ->
+          tsInputBuffer (pressKeys start [clear, KeyChar 'a', KeyChar 'b']) `shouldBe` "ab"
 
       it "handles Ctrl+U to clear the input buffer" $ do
         let s1 = baseState { tsInputBuffer = "Clear me" }
@@ -258,6 +287,31 @@ spec = do
         tsInputBuffer s2 `shouldBe` ""
         actions `shouldBe` [ActionRunAgent prompt]
 
+      it "corrects taxl to tail in a wrapped prompt and submits the whole buffer (#346)" $ do
+        let prefix = T.replicate 49 "word "
+            start = promptState (prefix <> "taxl")
+            edited = pressKeys start [KeyLeft, KeyBackspace, KeyChar 'i']
+            (rows, _) = screenFor 40 edited
+            (_, actions) = updateTui (EvUserKey KeyEnter) edited
+        packedInput rows `shouldSatisfy` T.isSuffixOf "tail"
+        actions `shouldBe` [ActionRunAgent (prefix <> "tail")]
+
+      it "shows the beginning of a tall prompt when Home moves the caret there" $ do
+        let start = promptState (longPrompt 30)
+            atStart = pressKeys start [KeyHome, KeyChar '>']
+            (_, startScreen) = screenFor 40 atStart
+            (endRows, _) = screenFor 40 (pressKeys atStart [KeyEnd, KeyChar '!'])
+        startScreen `shouldSatisfy` T.isInfixOf ("❯ >" <> headMarker)
+        startScreen `shouldNotSatisfy` T.isInfixOf tailMarker
+        packedInput endRows `shouldSatisfy` T.isSuffixOf (tailMarker <> "!")
+
+      it "opens a continuation row for the caret when the last row is exactly full" $ do
+        let fullRow = T.replicate 17 "你"
+            (rows, screen) = screenFor 40 (promptState fullRow)
+        case dropWhile (not . T.isInfixOf fullRow) rows of
+          _ : next : _ -> next `shouldBe` ("┃" <> T.replicate 38 " " <> "┃")
+          _ -> expectationFailure (T.unpack screen)
+
       it "keeps the typing position visible after backspacing across a wrap boundary" $ do
         let prompt = longPrompt 3
             s1 = fst $ updateTui (EvUserKey KeyBackspace) (promptState prompt)
@@ -294,11 +348,19 @@ spec = do
         unless (tailMarker `T.isInfixOf` packedInput rows40) $
           expectationFailure (dumpScreen 40 prompt rows40 screen40)
 
-      it "still shows slash-completion ghost text on a short prompt" $ do
-        let s1 = promptState "/cle"
-            (rows, screen) = screenFor 40 s1
-        unless ("/cle" `T.isInfixOf` screen && "ar" `T.isInfixOf` screen) $
-          expectationFailure (T.unpack (T.unlines rows))
+      it "shows and accepts the slash completion only at the prompt end" $ do
+        let start = promptState "/cle"
+            editing = pressKeys start [KeyLeft]
+            (_, atEnd) = screenFor 40 start
+            (_, inMiddle) = screenFor 40 editing
+            focusSwitched = pressKeys editing [KeyTab]
+            completed = pressKeys editing [KeyEnd, KeyTab, KeyChar '!']
+        atEnd `shouldSatisfy` T.isInfixOf "/clear"
+        inMiddle `shouldSatisfy` T.isInfixOf "/cle"
+        inMiddle `shouldNotSatisfy` T.isInfixOf "/clear"
+        tsInputBuffer focusSwitched `shouldBe` "/cle"
+        tsFocus focusSwitched `shouldBe` FocusTranscript
+        tsInputBuffer completed `shouldBe` "/clear!"
 
     describe "Focus Navigation" $ do
       it "cycles focus with Tab between Input and Transcript" $ do
@@ -934,6 +996,10 @@ spec = do
         any ("SECRET_PAYLOAD_12345" `T.isInfixOf`) rowsExpanded `shouldBe` True
 
     describe "Vty to UserKey Event Conversion" $ do
+      it "maps terminal caret navigation keys" $
+        forM_ [(Vty.KLeft, KeyLeft), (Vty.KRight, KeyRight), (Vty.KHome, KeyHome), (Vty.KEnd, KeyEnd)] $ \(vtyKey, userKey) ->
+          vtyToUserKey (Vty.EvKey vtyKey []) `shouldBe` Just userKey
+
       it "scrolls on Brick mouse events over a viewport in either focus mode" $ do
         forM_ [FocusInput, FocusTranscript] $ \focusArea ->
           forM_ [(Vty.BScrollUp, -2), (Vty.BScrollDown, 2)] $ \(button, delta) -> do
@@ -958,6 +1024,13 @@ spec = do
         vtyToUserKey (Vty.EvKey Vty.KBackTab [Vty.MShift]) `shouldBe` Just KeyBackTab
 
     describe "Prompt History Navigation (Up/Down in FocusInput)" $ do
+      it "recalls at the end and restores the draft's caret when browsing finishes" $ do
+        let start = baseState { tsPromptHistory = ["old", "latest"], tsInputBuffer = "draft" }
+            recalled = pressKeys start [KeyLeft, KeyUp, KeyUp, KeyDown]
+            restored = pressKeys recalled [KeyHome, KeyDown, KeyChar '!']
+        tsInputBuffer (pressKeys recalled [KeyChar '!']) `shouldBe` "latest!"
+        tsInputBuffer restored `shouldBe` "draf!t"
+
       it "recalls the previous prompt on KeyUp" $ do
         let s0 = baseState { tsPromptHistory = ["prompt 1", "prompt 2"] }
             (s1, _) = updateTui (EvUserKey KeyUp) s0
