@@ -161,6 +161,7 @@ test-suite hach-test
         Hach.EnvSpec
         Hach.InferenceSpec
         Hach.InferenceFixture
+        Hach.ExecutableFixture
         Hach.InferenceCliSpec
         Hach.InferenceTuiSpec
         Hach.TUISpec

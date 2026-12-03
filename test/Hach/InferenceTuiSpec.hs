@@ -32,6 +32,7 @@ import Test.Hspec
 
 import Control.Concurrent.MVar (newEmptyMVar, putMVar)
 import Hach.Core (AgentAlgebra(..))
+import Hach.ExecutableFixture
 import Hach.InferenceFixture
 import Hach.Interpreter.IO (ioAlgebra, newIOEnv)
 import Hach.Sessions (defaultSessionsDir, listSessions)
