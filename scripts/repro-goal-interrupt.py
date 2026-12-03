@@ -106,7 +106,13 @@ def replay(binary, phase, completed, compact=False):
             assert history[-1] == {'role': 'user', 'content': final_prompt}
             assert RECEIPT in json.dumps(requests[-1]['messages']) and not requests[-1].get('tools')
             assert json.loads(meta.read_bytes())['cost_usd'] == (len(completed) + 2) * 0.125
-            print(f'{phase}: resumed with exact transcript and no duplicated evidence or spend')
+            if compact and phase == 'after not-met':
+                replies.append('verified')
+                subprocess.run(cmd + ['--continue', 'next task'], **opts, timeout=15, check=True)
+                carried = requests[-1]['messages']
+                assert {'role': 'user', 'content': final_prompt} in carried, carried
+                assert not any(m.get('content') == '[Earlier reply omitted by Hach]' for m in carried)
+            print(f'{phase}: resumed with exact transcript and no duplicated evidence or spend; compaction={compact}')
         finally:
             release.set()
             server.shutdown()

@@ -42,6 +42,8 @@ fillMissingReplies :: [Message] -> [Message]
 fillMissingReplies = go False
   where
     go _ [] = []
+    go waiting (guidance@GoalGuidanceMsg{} : request@UserMsg{} : rest) =
+      withReply waiting (guidance : request : go True rest)
     go waiting (notice@GoalNoticeMsg{} : request : rest)
       | startsTurn request = withReply waiting (notice : request : go True rest)
     go waiting (message : rest)

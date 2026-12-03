@@ -262,10 +262,16 @@ stopRun :: RunState -> RunState
 stopRun (RunActive n) = RunIdle n
 stopRun idle = idle
 
+-- A detached worker's proposed next prompt is no longer part of the session.
+retireGoalPrompt :: TuiState -> TuiState
+retireGoalPrompt state | tsRunUsesGoal state, msg : rest <- reverse (tsConversation state), isGoalEntry msg =
+  state { tsConversation = reverse rest }
+retireGoalPrompt state = state
+
 activateGoal :: Double -> T.Text -> TuiState -> (TuiState, [TuiAction])
 activateGoal now condition state =
   let activated = appendNotice ("Goal set: " <> condition)
-        state { tsGoalState = Just (goalStateAt now (initialGoalState condition)) }
+        (retireGoalPrompt state) { tsGoalState = Just (goalStateAt now (initialGoalState condition)) }
   in case tsRunState state of
     RunIdle _ -> startGoalRun condition activated
     RunActive _ -> (activated { tsRunUsesGoal = False, tsQueuedGoal = True }, [ActionDetachGoal])
@@ -607,7 +613,7 @@ clearGoal :: TuiState -> (TuiState, [TuiAction])
 clearGoal state = case activeTuiGoal state of
   Nothing -> (appendNotice "No goal set" state, [])
   Just goal ->
-    let cleared = appendNotice ("Goal cleared: " <> gsCondition goal) state
+    let cleared = appendNotice ("Goal cleared: " <> gsCondition goal) (retireGoalPrompt state)
           { tsGoalState = Nothing, tsRunUsesGoal = False, tsQueuedGoal = False }
     in (cleared, [ActionDetachGoal | tsRunUsesGoal state])
 

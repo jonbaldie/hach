@@ -642,10 +642,18 @@ handleBrickEvent runtime = \case
         (_, Just goal) -> do
           now <- liftIO getMonotonicTime
           pure (updateTui event prev { tsGoalState = Just (goalStateAt now goal) })
-      applyTransition runtime prev next actions
       case event of
-        EvWorker runId WorkerCheckpoint{} | tsRunState next == RunActive runId -> liftIO $ do
-          result <- tryIOError (rtSaveSession runtime next)
-          worker <- atomically (readTVar (rtWorker runtime))
-          forM_ worker $ \w -> atomically (putTMVar (workerCheckpointSaved w) result)
-        _ -> pure ()
+        EvWorker runId WorkerCheckpoint{} | tsRunState next == RunActive runId -> do
+          result <- liftIO (tryIOError (rtSaveSession runtime next))
+          case result of
+            Right () -> applyTransition runtime prev next actions
+            Left _ -> pure ()  -- The worker reports the failure; keep the acknowledged state.
+          liftIO $ do
+            worker <- atomically (readTVar (rtWorker runtime))
+            forM_ worker $ \w -> atomically (putTMVar (workerCheckpointSaved w) result)
+        _ | ActionDetachGoal `elem` actions, tsConversation prev /= tsConversation next -> do
+              saved <- liftIO (tryIOError (rtSaveSession runtime next))
+              case saved of
+                Right () -> applyTransition runtime prev next actions
+                Left err -> applyTransition runtime prev (appendNotice ("Goal checkpoint failed: " <> T.pack (show err)) prev) []
+          | otherwise -> applyTransition runtime prev next actions
