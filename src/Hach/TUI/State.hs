@@ -19,7 +19,7 @@ import Hach.Inference (CostPolicy(..))
 import Hach.GoalCommand (GoalCommand(..), parseGoalCommand)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (parseSkillInvocations, skillName)
-import Hach.TUI.Conversation (compactTranscriptHistory)
+import Hach.TUI.Conversation (compactVisibleConversation)
 import Hach.TUI.Types
 import Hach.TUI.UI (formatTokens, transcriptTailStart)
 import Hach.Types
@@ -118,7 +118,7 @@ updateTui event state = case event of
     | tsCancelRequested state -> (state, [])
     | otherwise -> (state { tsConversation = messages
                           , tsTranscript = case workerGeneration (tsRunState state) of
-                              Just run -> transcriptCommitToolContexts (Just run) (tsTranscript state)
+                              Just run -> transcriptCommitToolContexts run (tsTranscript state)
                               Nothing -> tsTranscript state }, [])
 
   EvWorker runId workerEvent ->
@@ -131,12 +131,12 @@ updateTui event state = case event of
         | current, not (tsRunUsesGoal state), GoalGuidanceMsg{} : _ <- reverse messages ->
             (state, [])  -- Keep the preceding answer, not the detached worker's proposed prompt.
         | current -> (state { tsConversation = messages
-                            , tsTranscript = transcriptCommitToolContexts (Just runId) (tsTranscript state) }, [])
+                            , tsTranscript = transcriptCommitToolContexts runId (tsTranscript state) }, [])
       WorkerGoalResolved goal history goalEvents
         | current && tsRunUsesGoal state ->
             let resolved = foldl (flip applyWorkerEvent) state (goalEvents ++ [EvGoalUpdated goal])
             in (resolved { tsConversation = history
-                         , tsTranscript = transcriptCommitToolContexts (Just runId) (tsTranscript resolved) }, [])
+                         , tsTranscript = transcriptCommitToolContexts runId (tsTranscript resolved) }, [])
       WorkerFinished messages terminal
         | current -> finishRun runId [] messages terminal state
       WorkerGoalFinished goalEvents messages terminal
@@ -160,7 +160,7 @@ finishRun runId goalEvents messages terminal state =
         , tsRunUsesGoal = False
         , tsConversation = fromMaybe (tsConversation state) messages
         , tsTranscript = case messages of
-            Just _ -> transcriptCommitToolContexts (Just runId) (tsTranscript ended)
+            Just _ -> transcriptCommitToolContexts runId (tsTranscript ended)
             Nothing -> tsTranscript ended
         }
   in case activeTuiGoal finished of
@@ -329,22 +329,7 @@ handleSubmitPrompt rawPrompt state
           newTranscript = appendTranscript [DiNotice costNotice] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/compact" =
-      let hasEarlierTranscript = transcriptLength (tsTranscript state) > manualCompactItemLimit
-          newTranscript = if hasEarlierTranscript
-            then transcriptCommitToolContexts Nothing $ transcriptRetainLastWithNotice
-                   "Prior conversation turns compacted for context efficiency." (tsTranscript state)
-            else appendTranscript [DiNotice "Conversation history compacted."] (tsTranscript state)
-          newConversation = if hasEarlierTranscript
-            then compactTranscriptHistory (tsConversation state) (drop 1 (transcriptItems newTranscript))
-            else tsConversation state
-      in ( submitted
-              { tsTranscript = newTranscript
-              , tsConversation = newConversation
-              , tsTranscriptScrollMode = FollowTail
-              , tsSelectedToolIndex = min (tsSelectedToolIndex state) (max 0 (transcriptToolCount newTranscript - 1))
-              }
-         , []
-         )
+      (compactVisibleConversation submitted, [])
   | trimmed `elem` ["/exit", "/quit"] =
       (submitted { tsShouldQuit = True }, [ActionQuit])
   | trimmed == "/model" =
