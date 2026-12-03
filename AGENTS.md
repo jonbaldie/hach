@@ -1,5 +1,11 @@
 All development work on `jonbaldie/hach` must use the public Hach interface that users interact with; file any problems or bugs encountered in the project’s configured issue tracker (see `docs/agents/issue-tracker.md`).
 
+## Definition of Done
+
+1. Compile `exe:hach` from the revision being landed for the host OS and architecture, then install that executable on the host's normal `PATH`.
+2. From outside the checkout in a fresh shell, resolve `hach` and verify that the installed file matches the build (for example, compare SHA-256 hashes).
+3. Run a public CLI or TUI smoke test through that `hach` command. Record the revision, host platform, resolved path, and observed result before declaring the work done.
+
 ## Agent skills
 
 ### Issue tracker
