@@ -8,6 +8,7 @@ import Hach.ChatGPT.Auth (chatGPTLogin, chatGPTModels)
 import Hach.CLI
 import Hach.Env
 import Hach.GoalCommand
+import Hach.GoalTrust (GoalTrustChange(..), changeGoalTrust)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile)
 import Hach.Inference (InferenceConnection(..), InferenceInterface(..), interfaceName)
 import qualified Hach.Git as Git
@@ -38,7 +39,7 @@ import Data.Version (showVersion)
 import qualified Paths_hach as Paths
 import System.Exit (ExitCode(..), exitFailure, exitSuccess, exitWith)
 import System.IO (hSetEncoding, stderr, stdout, utf8)
-import System.IO.Error (catchIOError, isEOFError)
+import System.IO.Error (catchIOError, isEOFError, tryIOError)
 
 -- | Background tasks run in their own process groups, so nothing else would
 -- stop them when Hach exits, however it exits.
@@ -51,7 +52,11 @@ runHach = do
   case rawArgs of
     ["auth", "login", "chatgpt"] -> runAuth chatGPTLogin (const (putStrLn "Connected. Run hach auth models chatgpt to choose a model."))
     ["auth", "models", "chatgpt"] -> runAuth chatGPTModels (mapM_ TIO.putStrLn)
-    "auth" : _ -> dieAuth "Usage: hach auth {login|models} chatgpt"
+    "auth" : _ -> dieCommand "Usage: hach auth {login|models} chatgpt"
+    ["goal", "trust"] -> runGoalTrust TrustWorkspace "Saved /goal approval for "
+    ["goal", "untrust"] -> runGoalTrust UntrustWorkspace "Removed saved /goal approval for "
+    "goal" : action : _ | action `elem` ["trust", "untrust"] ->
+      dieCommand "Usage: hach goal {trust|untrust}"
     _ -> pure ()
   cwd     <- getCurrentDirectory
 
@@ -240,10 +245,17 @@ runHach = do
           exitOnHeadlessFailure result
 
 runAuth :: IO (Either T.Text a) -> (a -> IO ()) -> IO b
-runAuth action render = action >>= either dieAuth (\value -> render value >> exitSuccess)
+runAuth action render = action >>= either dieCommand (\value -> render value >> exitSuccess)
 
-dieAuth :: T.Text -> IO a
-dieAuth err = TIO.hPutStrLn stderr err >> exitFailure
+runGoalTrust :: GoalTrustChange -> String -> IO a
+runGoalTrust change message = do
+  result <- tryIOError (changeGoalTrust change)
+  case result of
+    Left err -> dieCommand ("Could not update workspace goal trust: " <> T.pack (show err))
+    Right workspace -> putStrLn (message <> show workspace) >> exitSuccess
+
+dieCommand :: T.Text -> IO a
+dieCommand err = TIO.hPutStrLn stderr err >> exitFailure
 
 data HeadlessTurn = NewGoal T.Text | UserTurn T.Text (Maybe T.Text)
 

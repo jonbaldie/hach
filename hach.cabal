@@ -30,6 +30,7 @@ library
         Hach.Types
         Hach.Core
         Hach.GoalCommand
+        Hach.GoalTrust
         Hach.Tools
         Hach.Inference
         Hach.ChatGPT.Auth

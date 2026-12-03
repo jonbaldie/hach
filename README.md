@@ -234,6 +234,8 @@ Use `/goal <condition>` when Hach should keep working until there is evidence th
 - `hach --print '/goal all tests pass'` runs the same loop. Goal notices go to stderr; stdout retains the requested text or JSON format. Use `--continue`, `--resume`, or `--session-id` to inspect, clear or continue a saved goal. Only active goals are restored; their timer, turn count and token counters restart.
 - The judge defaults to the session model, without reasoning effort. `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `CLAUDE_CODE_GOAL_PROVIDER`, and `CLAUDE_CODE_GOAL_REASONING_EFFORT` configure the judge separately. Hach supports its OpenRouter and OpenAI-compatible inference connections, not Pi's provider registry.
 
+If `/goal` asks for workspace approval, review the project configuration and run `hach goal trust` from that directory in a trusted shell. Restart Hach with your usual provider and model. Approval is saved for that directory alone. Run `hach goal untrust` there to remove it.
+
 See [goal trust and hook policy](docs/goal-trust.md) for workspaces with project configuration. Pi's background check-ins are for live subagents. Hach has no asynchronous subagent lifecycle; ordinary background shell tasks are not subagents.
 
 ### Automatic context compaction

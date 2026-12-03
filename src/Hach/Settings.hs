@@ -15,6 +15,7 @@ module Hach.Settings
   ) where
 
 import Hach.Types
+import Hach.GoalTrust (hasSavedGoalTrust)
 import Control.Applicative ((<|>))
 import Control.Exception (SomeException, try, tryJust)
 import Control.Monad (unless)
@@ -254,7 +255,9 @@ goalUnavailableWithManagedFile managedFile workspace = do
   pure $ either (Just . ("/goal could not verify settings or workspace trust: " <>) . T.pack . show) id result
   where
     hooksGate = "/goal can't run while hooks are restricted (disableAllHooks or allowManagedHooksOnly is set in settings or by policy)."
-    trustGate = "/goal is only available in trusted workspaces. Review this workspace and set HACH_GOAL_TRUST from a trusted shell (see docs/goal-trust.md)."
+    trustGate = "/goal is only available in trusted workspaces. Review this directory first. "
+      <> "From a trusted shell in this directory, run `hach goal trust`, then restart using your usual launch command. "
+      <> "Launcher decisions in HACH_GOAL_TRUST take precedence."
 
 userDisablesGoalHooks :: FilePath -> IO Bool
 userDisablesGoalHooks home = do
@@ -379,11 +382,13 @@ isGoalWorkspaceTrusted workspace home extraLocal = do
     Just value -> either (const invalidTrust) pure (Aeson.eitherDecodeStrict (TE.encodeUtf8 (T.pack value)))
   case asum (map (`Map.lookup` decisions) (ancestorDirectories workspace)) of
     Just decision -> pure decision
-    Nothing       -> not <$> orM
-      [ hasProjectConfig workspace
-      , pure (not (null extraLocal))
-      , orM [pathExists (dir </> ".agents" </> "skills") | dir <- takeWhile (/= home) ancestors]
-      ]
+    Nothing -> do
+      requiresTrust <- orM
+        [ hasProjectConfig workspace
+        , pure (not (null extraLocal))
+        , orM [pathExists (dir </> ".agents" </> "skills") | dir <- takeWhile (/= home) ancestors]
+        ]
+      if requiresTrust then hasSavedGoalTrust workspace else pure True
   where
     ancestors = ancestorDirectories workspace
     invalidTrust = ioError (userError "HACH_GOAL_TRUST must be a JSON object mapping workspace paths to booleans")
