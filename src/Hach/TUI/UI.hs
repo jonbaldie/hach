@@ -27,6 +27,7 @@ import Brick.Widgets.Border.Style
 import Brick.Widgets.Center
 import Control.Exception (handle)
 import Data.Char (ord)
+import Data.List (intersperse)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Graphics.Vty as Vty
@@ -247,20 +248,16 @@ renderTokensDisplay ctxTokens sesTokens mLimit status =
 -- | Modern, sleek status bar (Claude Code / AGY CLI style).
 renderHeader :: TuiState -> Widget Name
 renderHeader state@TuiState{..} =
-  withBorderStyle unicodeRounded $
-  border $
   hBox
     [ withAttr brandAttr (txt " ✻ agent ")
     , withAttr dimAttr (txt "│ ")
-    , withAttr dimAttr (txt "model: ")
+    , renderStatus tsStatus
+    , withAttr dimAttr (txt "  │  model: ")
     , withAttr modelAttr (txt tsModelName)
     , withAttr dimAttr (txt "  │  turn: ")
     , withAttr turnAttr (txt (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
     , withAttr dimAttr (txt "  │  ")
     , renderTokensDisplay tsContextTokens (stuTotalTokens tsDisplayedSessionTokens) (tuiModelContextLimit state) tsUsageStatus
-    , withAttr dimAttr (txt "  │  ")
-    , renderStatus tsStatus
-    , padLeft Max (withAttr dimAttr (txt "press ? for help "))
     ]
 
 renderStatus :: TuiStatus -> Widget Name
@@ -285,10 +282,8 @@ renderTranscriptPanel state@TuiState{..} =
       headerText = if isFocused
                      then " [ 💬 Transcript (Active) ] "
                      else " 💬 Transcript "
-  in borderMod $
-     withBorderStyle borderGlyph $
-     borderWithLabel (txt headerText) $
-     Widget Greedy Greedy $ do
+  in borderMod (withBorderStyle borderGlyph (hBorderWithLabel (txt headerText))) <=>
+     (Widget Greedy Greedy $ do
        ctx <- getContext
        let viewH = max 1 (ctx ^. availHeightL)
            items = if transcriptNull tsTranscript && tsStatus /= StatusThinking
@@ -297,7 +292,7 @@ renderTranscriptPanel state@TuiState{..} =
            content = cached VpTranscriptCache (vBox items)
        -- Brick drops visibility requests from cached results.
        render $ viewport VpTranscript Vertical $
-         if tsTranscriptScrollMode == FollowTail then visibleTail viewH content else content
+         if tsTranscriptScrollMode == FollowTail then visibleTail viewH content else content)
 
 visibleTail :: Int -> Widget Name -> Widget Name
 visibleTail viewH widget = Widget (hSize widget) (vSize widget) $ do
@@ -342,7 +337,7 @@ renderTranscriptItems viewH TuiState{..} =
           let selected = mSelectedItemIdx == Just itemIdx
               card = renderToolCard (isFocused && selected) tc
           in if selected && followingTool then visible card else card
-      widgets = map renderIndexed visibleSlice
+      widgets = intersperse (withAttr inactiveBorderAttr hBorder) (map renderIndexed visibleSlice)
       thinkingWidget = [renderThinkingLine | tsStatus == StatusThinking]
   in widgets ++ thinkingWidget
 
@@ -356,6 +351,8 @@ renderThinkingLine =
 
 renderUser :: Text -> Widget Name
 renderUser u =
+  tintBand (Vty.rgbColor (25 :: Int) (34 :: Int) (39 :: Int)) [userAttr, userTextAttr, userPromptAttr] $
+  withAttr userTextAttr $ padRight Max $
   padBottom (Pad 1) $
   vBox
     [ hBox
@@ -365,6 +362,10 @@ renderUser u =
     , padLeft (Pad 2) $
       withAttr userTextAttr (txtWrap u)
     ]
+
+tintBand :: Vty.Color -> [AttrName] -> Widget Name -> Widget Name
+tintBand color names = updateAttrMap $ \attrs ->
+  applyAttrMappings [(n, Vty.withBackColor (attrMapLookup n attrs) color) | n <- names] attrs
 
 renderAssistant :: Text -> Widget Name
 renderAssistant a =
@@ -402,8 +403,7 @@ renderAssistantBody content =
     renderBlock (Right (lang, codeLines)) =
       padTop (Pad 1) $
       padBottom (Pad 1) $
-      withBorderStyle unicodeRounded $
-      borderWithLabel (withAttr dimAttr (txt (if T.null lang then " code " else " " <> lang <> " "))) $
+      (withAttr dimAttr (txt (if T.null lang then " code " else " " <> lang <> " ")) <=>) $
       padLeftRight 1 $
       withAttr codeBlockAttr (vBox (map (\l -> if T.null l then txt " " else txt l) codeLines))
 
@@ -484,8 +484,7 @@ renderToolCard isSelected ToolCardData{..} =
         then padLeft (Pad 4) $
              padTop (Pad 1) $
              vBox
-               [ withBorderStyle unicodeRounded $
-                 borderWithLabel (withAttr dimAttr (txt " Arguments ")) $
+               [ (withAttr dimAttr (txt " Arguments ") <=>) $
                  padLeftRight 1 (withAttr codeBlockAttr (txtWrap tcArgs))
                , case tcLifecycle of
                    Pending ->
@@ -494,18 +493,15 @@ renderToolCard isSelected ToolCardData{..} =
                      padTop (Pad 1) (withAttr statusThinkingAttr (txt "Waiting for execution output..."))
                    Finished (ToolSuccess out) ->
                      padTop (Pad 1) $
-                     withBorderStyle unicodeRounded $
-                     borderWithLabel (withAttr toolSuccessAttr (txt " Output ")) $
+                     (withAttr toolSuccessAttr (txt " Output ") <=>) $
                      padLeftRight 1 (withAttr codeBlockAttr (txtWrap (if T.null out then "(empty output)" else out)))
                    Finished (ToolError err) ->
                      padTop (Pad 1) $
-                     withBorderStyle unicodeRounded $
-                     borderWithLabel (withAttr toolErrorAttr (txt " Error ")) $
+                     (withAttr toolErrorAttr (txt " Error ") <=>) $
                      padLeftRight 1 (withAttr toolErrorAttr (txtWrap err))
                    Denied reason ->
                      padTop (Pad 1) $
-                     withBorderStyle unicodeRounded $
-                     borderWithLabel (withAttr toolErrorAttr (txt " Denied ")) $
+                     (withAttr toolErrorAttr (txt " Denied ") <=>) $
                      padLeftRight 1 (withAttr toolErrorAttr (txtWrap reason))
                    Cancelled ->
                      padTop (Pad 1) (withAttr toolErrorAttr (txt "Tool call was cancelled."))
@@ -583,11 +579,10 @@ renderInputPanel state@TuiState{..} =
                  else placeholder
         | otherwise =
             wrappedPromptBody isFocused tsInputBuffer tsInputCaretFromEnd (promptCompletion state)
-  in borderMod $
-     withBorderStyle borderGlyph $
-     borderWithLabel (txt promptLabel) $
-     padLeftRight 1 $
-     padRight Max body
+      promptBg = Vty.rgbColor (26 :: Int) (48 :: Int) (46 :: Int)
+  in borderMod (withBorderStyle borderGlyph (hBorderWithLabel (txt promptLabel))) <=>
+     tintBand promptBg [userTextAttr, userPromptAttr, dimAttr]
+       (withAttr userTextAttr (padLeftRight 1 (padRight Max body)))
 
 wrappedPromptBody :: Bool -> Text -> Int -> Maybe Text -> Widget Name
 wrappedPromptBody focused buffer caretFromEnd mSuffix =
