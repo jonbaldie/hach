@@ -63,7 +63,7 @@ def replay(binary, phase, completed):
             env = dict(PATH=os.environ['PATH'], HOME=workspace, GHCRTS='-N2', LC_ALL='C.UTF-8')
             cmd = [binary, '--print', '--provider', 'openai-compatible', '--base-url',
                    f'http://127.0.0.1:{server.server_port}/v1', '--model', 'fixture']
-            opts = dict(cwd=workspace, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            opts = dict(cwd=workspace, env=env, encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             with subprocess.Popen(cmd + ['/goal produce a receipt'], **opts) as proc:
                 try:
                     if not waiting.wait(15):

@@ -48,7 +48,7 @@ def replay(binary, workspace):
             env = dict(PATH=os.environ['PATH'], HOME=str(workspace), GHCRTS='-N2', LC_ALL='C')
             def run(*args):
                 return subprocess.run(cmd + list(args), cwd=workspace, env=env,
-                                      capture_output=True, text=True, timeout=15)
+                                      capture_output=True, encoding='utf-8', timeout=15)
             try:
                 result = run('/goal stamp a receipt')
             finally:
