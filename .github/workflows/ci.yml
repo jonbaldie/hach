@@ -10,7 +10,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  reuse:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.lookup.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if run=$(bash scripts/verified-pr-run.sh) && [[ -n "$run" ]]; then
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+            echo "Identical tree passed both platforms in [PR CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   test:
+    needs: reuse
+    if: ${{ !cancelled() && !needs.reuse.outputs.run }}
     name: Test (${{ matrix.os }}, GHC ${{ matrix.ghc }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -22,10 +44,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: CI reuse regression
+        if: runner.os == 'Linux'
+        run: python3 scripts/test-ci-reuse.py
+
       - name: Release Homebrew publication regression
+        if: runner.os == 'Linux'
         run: python3 scripts/test-release-homebrew.py
 
+      - name: Release publication retry regression
+        if: runner.os == 'Linux'
+        run: python3 scripts/test-publish-release.py
+
       - name: Release tag validation regression
+        if: runner.os == 'Linux'
         run: python3 scripts/test-release-version.py
 
       - name: Set up Haskell
@@ -86,3 +118,16 @@ jobs:
           name: hach-linux-ci
           path: ${{ runner.temp }}/hach
           retention-days: 1
+
+      - name: Record tested tree for post-merge CI
+        id: tree
+        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        run: |
+          git rev-parse 'HEAD^{tree}' > "$RUNNER_TEMP/tested-tree"
+          echo "id=$(cat "$RUNNER_TEMP/tested-tree")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.tree.outcome == 'success'
+        with:
+          name: pr-tree-${{ steps.tree.outputs.id }}
+          path: ${{ runner.temp }}/tested-tree
+          retention-days: 7
