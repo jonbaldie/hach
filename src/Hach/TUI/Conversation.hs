@@ -10,7 +10,6 @@ module Hach.TUI.Conversation
 
 import Hach.TUI.Types
 import Hach.Types
-import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 
@@ -22,6 +21,7 @@ messagesToTranscriptItems = go
     go [] = []
     go (SystemMsg systemPrompt : rest) = TiSystem systemPrompt : go rest
     go (GoalNoticeMsg notice : rest) = TiNotice notice : go rest
+    go (GoalGuidanceMsg guidance : rest) = TiUser guidance : go rest
     go (UserMsg userText : rest) = TiUser userText : go rest
     go (AssistantMsg response calls : rest) =
       let (toolResults, following) = span isToolMessage rest
@@ -56,8 +56,8 @@ messagesToTranscriptItems = go
         TiToolCard (ToolCard callIdentifier name "" (Finished (ToolSuccess content)) False)
       _ -> error "toolMessageToCard called with a non-tool message"
 
--- | Convert transcript items back to messages for actions that deliberately
--- compact visible history. Notices do not enter model context.
+-- | Compatibility conversion for display-only callers. Live context management
+-- uses canonical messages instead: display cards may contain superseded data.
 transcriptItemsToMessages :: [TranscriptItem] -> [Message]
 transcriptItemsToMessages = go . collapseAdjacentTextItems . filter (not . isNotice)
   where
@@ -90,14 +90,20 @@ transcriptItemsToMessages = go . collapseAdjacentTextItems . filter (not . isNot
     go (TiSystem text : rest) = SystemMsg text : go rest
     go (TiNotice _ : rest) = go rest
 
--- | Keep the latest visible transcript entries and the active system prompt
--- when the user explicitly compacts the conversation.
-compactTranscriptHistory :: [Message] -> [TranscriptItem] -> [Message]
-compactTranscriptHistory currentHistory retainedTranscript =
-  let systemMessages = [message | message@SystemMsg{} <- currentHistory]
-      activeSystem = maybe [] pure (listToMaybe (reverse systemMessages))
-      visibleDialogue = filter (\case TiSystem _ -> False; _ -> True) retainedTranscript
-  in activeSystem ++ transcriptItemsToMessages visibleDialogue
+-- | Keep four recent dialogue entries for /compact. An assistant call and
+-- its results are one entry, so the boundary never cuts a tool batch in half.
+compactTranscriptHistory :: [Message] -> [Message]
+compactTranscriptHistory history = activeSystem ++ concat (reverse (take 4 (reverse entries)))
+  where
+    activeSystem = take 1 [m | m@SystemMsg{} <- reverse history]
+    entries = groups [m | m <- history, not (isSystem m)]
+    isSystem SystemMsg{} = True
+    isSystem _ = False
+    groups [] = []
+    groups (m@AssistantMsg{} : rest) =
+      let (results, next) = span (\case ToolMsg{} -> True; _ -> False) rest
+      in (m : results) : groups next
+    groups (m : rest) = [m] : groups rest
 
 cardToToolCall :: ToolCard -> ToolCall
 cardToToolCall card = ToolCall

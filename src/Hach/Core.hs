@@ -60,12 +60,13 @@ module Hach.Core
 import Hach.Compaction (compactMessages)
 import Hach.Types
 import Hach.Tools (resolveTool, resolveToolIdentity, resolvedToolCanonicalName, resolvedToolAuthority)
-import Control.Monad (forM, when)
+import Control.Monad (forM, mfilter, when)
 import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (Pair)
 import qualified Data.ByteString.Lazy as BSL
 import Data.Foldable (traverse_)
+import Data.List (dropWhileEnd)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -376,7 +377,7 @@ agentStep
   -> [Message]
   -> AgentProgram (Either (AgentResult, [Message], Double) ([Message], Double))
 agentStep cfg tools turn spent hist = do
-  (step, _) <- agentStepWithOutcomes cfg tools turn spent [] hist
+  (step, _) <- agentStepWithOutcomes cfg tools turn spent [] hist Nothing
   pure step
 
 -- | Execution facts are local to this run, parallel to the model-visible
@@ -393,23 +394,26 @@ type StepResult = Either (AgentResult, [Message], Double) ([Message], Double)
 data StepObservation
   = NoPrompt
   | PromptFailed
-  | PromptSucceeded !(Maybe TokenUsage) ![ToolCallOutcome]
+  | PromptSucceeded !(Maybe TokenUsage) ![ToolCallOutcome] ![Message]
 
 stepOutcomes :: StepObservation -> [ToolCallOutcome]
-stepOutcomes (PromptSucceeded _ outcomes) = outcomes
+stepOutcomes (PromptSucceeded _ outcomes _) = outcomes
 stepOutcomes _ = []
 
+-- When collecting goal evidence, keep the raw messages emitted by this step.
+-- Fresh tool results override their compacted copies for one model request.
 agentStepWithOutcomes
   :: AgentConfig -> [ToolDef] -> Int -> Double -> [ToolCallOutcome] -> [Message]
+  -> Maybe [Message]
   -> AgentProgram (StepResult, StepObservation)
-agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
+agentStepWithOutcomes cfg tools turn spent outcomes currentHistory freshGoalTools
   | Just limit <- nextTurnLimit cfg turn spent = do
       result <- stopForLimit limit
       pure (Left (result, currentHistory, spent), NoPrompt)
   | otherwise = do
       logEvent (EvTurnStart turn)
-      logEvent (EvPromptingLLM (length currentHistory))
-      promptLLM currentHistory tools >>= \case
+      logEvent (EvPromptingLLM (length modelHistory))
+      promptLLM modelHistory tools >>= \case
         Left err -> do
           logEvent (EvError err)
           pure (Left (AgentFailed err, currentHistory, spent), PromptFailed)
@@ -422,7 +426,8 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
             [] -> do
               -- The assistant did not call any tools; return its final message.
               let content = fromMaybe "" (respContent resp)
-                  finalHistory = compactHistory cfg usage (currentHistory ++ [AssistantMsg (respContent resp) []])
+                  additions = [AssistantMsg (respContent resp) []]
+                  finalHistory = compactHistory cfg usage (currentHistory ++ additions)
                   result
                     | outcomesBlockedByHeadlessAsks outcomes =
                         AgentFailed (headlessAskBlockedMessageForOutcomes outcomes)
@@ -431,7 +436,7 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
                 AgentCompleted answer -> logEvent (EvDone answer)
                 AgentFailed err -> logEvent (EvError err)
                 _ -> pure ()
-              pure (Left (result, finalHistory, spent'), PromptSucceeded usage [])
+              pure (Left (result, finalHistory, spent'), observed usage [] additions)
 
             calls -> do
               -- The assistant invoked one or more tools.
@@ -496,8 +501,9 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
                     pure (ToolMsg (callId call) (functionName call) (toolResultToText res), ToolInvalid)
 
               let (toolMsgs, newOutcomes) = unzip toolResults
-                  observation = PromptSucceeded usage newOutcomes
-                  updatedHistory = compactHistory cfg usage (currentHistory ++ [asstMsg] ++ toolMsgs)
+                  additions = asstMsg : toolMsgs
+                  observation = observed usage newOutcomes additions
+                  updatedHistory = compactHistory cfg usage (currentHistory ++ additions)
               logEvent (EvTurnComplete turn)
               case unproductiveRepeatedToolCall updatedHistory of
                 Just err -> do
@@ -505,14 +511,27 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
                   pure (Left (AgentFailed err, updatedHistory, spent'), observation)
                 Nothing ->
                   pure (Right (updatedHistory, spent'), observation)
+  where
+    modelHistory = case freshGoalTools of
+      Just results@(_:_) -> dropWhileEnd isToolResult currentHistory ++ results
+      _ -> currentHistory
+    isToolResult ToolMsg{} = True
+    isToolResult _ = False
+    observed usage newOutcomes additions =
+      PromptSucceeded usage newOutcomes (maybe [] (const additions) freshGoalTools)
 
 compactHistory :: AgentConfig -> Maybe TokenUsage -> [Message] -> [Message]
 compactHistory cfg usage
-  | Just limit <- cfgAutoCompactLimit cfg
-  , limit > 0
-  , Just tokens <- usage
-  , tuTotalTokens tokens >= limit = compactMessages unproductiveRepeatLimit
+  | compactionTriggered cfg usage = compactMessages unproductiveRepeatLimit
   | otherwise = id
+
+compactionLimit :: AgentConfig -> Maybe Int
+compactionLimit = mfilter (> 0) . cfgAutoCompactLimit
+
+compactionTriggered :: AgentConfig -> Maybe TokenUsage -> Bool
+compactionTriggered cfg usage = case (compactionLimit cfg, usage) of
+  (Just limit, Just tokens) -> tuTotalTokens tokens >= limit
+  _ -> False
 
 usageCostUsd :: Maybe TokenUsage -> Double
 usageCostUsd usage = fromMaybe 0 (usage >>= tuCost)
@@ -549,7 +568,7 @@ agentLoop cfg tools initialHistory =
     initialHistory (loop 1 0 [])
   where
     loop turn spent outcomes hist = do
-      (step, observation) <- agentStepWithOutcomes cfg tools turn spent outcomes hist
+      (step, observation) <- agentStepWithOutcomes cfg tools turn spent outcomes hist Nothing
       case step of
         Left done -> pure done
         Right (nextHist, spent') -> loop (turn + 1) spent' (outcomes ++ stepOutcomes observation) nextHist
@@ -596,7 +615,8 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
       gs <- refresh (initialState { gsNoProgressCount = 0 })
       logEvent (EvGoalUpdated gs)
       withPromptHooks (\err -> (AgentFailed err, initialHistory, gs, 0))
-        (\(result, _, _, _) -> result) initialHistory (loop 1 0 [] False gs)
+        (\(result, _, _, _) -> result) initialHistory $ \hist ->
+          loop 1 0 [] False gs hist (reverse hist <$ compactionLimit cfg) []
   where
     condition = gsCondition initialState
     cap = if blockCap < 0 then defaultBlockCap else blockCap
@@ -613,23 +633,35 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
       logEvent (EvGoalUpdated gs)
       pure (result, hist, gs, spent)
 
-    loop turn spent outcomes usedTools gs hist = do
-      (step, observation) <- agentStepWithOutcomes cfg tools turn spent outcomes hist
+    -- Only a goal with compaction enabled keeps an evaluator transcript.
+    -- The evaluator applies its normal transcript limits when it renders it.
+    loop turn spent outcomes usedTools gs hist evidence fresh = do
+      (step, observation) <- agentStepWithOutcomes cfg tools turn spent outcomes hist (fresh <$ evidence)
+      case observation of
+        PromptFailed -> logEvent (EvGoalCheckpoint hist)
+        _ -> pure ()
       let newOutcomes = stepOutcomes observation
           outcomes' = outcomes ++ newOutcomes
           usedTools' = usedTools || any executed newOutcomes
           progressed = if usedTools' then gs { gsNoProgressCount = 0 } else gs
+          (evidence', fresh') = case observation of
+            PromptSucceeded usage _ additions ->
+              ( (reverse additions ++) <$> evidence
+              -- The first addition is the assistant message.
+              , if compactionTriggered cfg usage then drop 1 additions else []
+              )
+            _ -> (evidence, [])
       gs' <- refresh $ case observation of
-        PromptSucceeded usage _ -> addTokens usage progressed
+        PromptSucceeded usage _ _ -> addTokens usage progressed
         _ -> progressed
       case step of
         Right (nextHist, spent') -> do
           logEvent (EvGoalUpdated gs')
-          loop (turn + 1) spent' outcomes' usedTools' gs' nextHist
+          loop (turn + 1) spent' outcomes' usedTools' gs' nextHist evidence' fresh'
         Left (result@AgentCompleted{}, finalHist, spent') ->
           case budgetLimit cfg spent' of
             Just limit -> stopForLimit limit >>= \stopped -> done stopped finalHist gs' spent'
-            Nothing -> judge turn result finalHist spent' outcomes' usedTools' gs'
+            Nothing -> judge turn result finalHist spent' outcomes' usedTools' gs' evidence'
         Left (result@(AgentFailed err), finalHist, spent')
           | PromptFailed <- observation, Just kind <- goalUnrecoverableReason err -> do
               logEvent (EvGoalCleared condition)
@@ -638,8 +670,9 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
               done result finalHist (gs' { gsStatus = GoalCleared }) spent'
         Left (result, finalHist, spent') -> done result finalHist gs' spent'
 
-    judge turn result hist spent outcomes usedTools gs = do
-      evaluation <- evaluateGoal condition hist
+    judge turn result hist spent outcomes usedTools gs evidence = do
+      logEvent (EvGoalCheckpoint hist)
+      evaluation <- evaluateGoal condition (maybe hist reverse evidence)
       let usage = case evaluation of
             GoalEvaluation _ _ u -> u
             GoalEvaluatorError _ u -> u
@@ -677,9 +710,12 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
                         <> " · " <> goalDurationText (gsElapsedSeconds active)
                         <> " · " <> goalTokensText (gsTokens active) <> " tokens): " <> reason
                         <> "\nGoal: " <> condition
+                      message = case evidence of
+                        Just _ -> GoalGuidanceMsg guidance
+                        Nothing -> UserMsg guidance
                   logEvent (EvGoalUpdated active)
                   logEvent (EvGoalMessage guidance)
-                  loop (turn + 1) spent' outcomes False active (hist ++ [UserMsg guidance])
+                  loop (turn + 1) spent' outcomes False active (hist ++ [message]) ((message :) <$> evidence) []
       where
         finish status event title gs' reason total = do
           logEvent event

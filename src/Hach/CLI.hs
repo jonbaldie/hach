@@ -428,7 +428,7 @@ parseCliArgs args = go args defaultCliOptions []
     setAutoCompact val rest opts promptWords =
       case parseAutoCompactLimit val of
         Just limit -> go rest opts { optAutoCompactLimit = Just limit } promptWords
-        Nothing -> Left "--autocompact requires a positive whole token count with an optional k or m suffix, within Int range"
+        Nothing -> Left ("--autocompact requires 1 to " ++ show (maxBound :: Int) ++ " tokens (optional k or m suffix)")
 
     -- '--version' is local-only, so a stray '--exec-timeout' does not block it.
     go [] opts _

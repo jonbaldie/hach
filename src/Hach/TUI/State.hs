@@ -337,7 +337,7 @@ handleSubmitPrompt rawPrompt state
                    { trVersion = trVersion (tsTranscript state) + 1 }
             else appendTranscript [DiNotice "Conversation history compacted."] (tsTranscript state)
           newConversation = if hasEarlierTranscript
-            then compactTranscriptHistory (tsConversation state) retainedItems
+            then compactTranscriptHistory (tsConversation state)
             else tsConversation state
       in ( state { tsTranscript         = newTranscript
                  , tsConversation       = newConversation
@@ -925,6 +925,7 @@ handleAgentEvent event state@TuiState{..}
       _            -> state { tsGoalState = Just updated }
   EvGoalUpdated{} -> state
   EvGoalMessage message -> appendNotice message state
+  EvGoalCheckpoint{} -> state
   EvGoalSettled{} -> state
   EvGoalSet{} -> state
   EvGoalEvaluated{} -> state

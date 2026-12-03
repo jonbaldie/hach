@@ -1243,7 +1243,7 @@ spec = do
         actions `shouldBe` []
         tsHistory s1 `shouldSatisfy` \h -> any (\case DiNotice msg -> "compacted" `T.isInfixOf` msg; _ -> False) h
 
-      it "compacts model history to the retained transcript while keeping one system prompt" $ do
+      it "keeps recent canonical messages and never restores superseded tool results from display cards" $ do
         let card = ToolCard "call_1" "list_dir" "{\"path\":\".\"}" (Finished (ToolSuccess "file")) False
             transcript =
               [ TiUser "old turn"
@@ -1255,17 +1255,20 @@ spec = do
             s0 = baseState
               { tsTranscript = transcriptFromList transcript
               , tsConversation =
-                  [ SystemMsg "current system"
-                  , UserMsg "hidden hook context"
-                  , AssistantMsg (Just "hidden skill context") []
+                  [ SystemMsg "old system", SystemMsg "current system"
+                  , UserMsg "old turn", AssistantMsg (Just "old response") []
+                  , UserMsg "expanded question"
+                  , AssistantMsg (Just "checking") [ToolCall "call_1" "list_dir" "{\"path\":\".\"}"]
+                  , ToolMsg "call_1" "list_dir" "canonical excerpt"
+                  , UserMsg "recent turn", AssistantMsg (Just "recent answer") []
                   ]
               , tsInputBuffer = "/compact"
               }
             (s1, _) = updateTui (EvUserKey KeyEnter) s0
         tsConversation s1 `shouldBe`
-          [ SystemMsg "current system"
+          [ SystemMsg "current system", UserMsg "expanded question"
           , AssistantMsg (Just "checking") [ToolCall "call_1" "list_dir" "{\"path\":\".\"}"]
-          , ToolMsg "call_1" "list_dir" "file"
+          , ToolMsg "call_1" "list_dir" "canonical excerpt"
           , UserMsg "recent turn"
           , AssistantMsg (Just "recent answer") []
           ]

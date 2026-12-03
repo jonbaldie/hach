@@ -463,6 +463,7 @@ runLiveGoal profile post detached algebra config goal prompt priorHistory = do
       sessionAlgebra = algebra
         { interpLog = \event -> case event of
             EvGoalMessage{} -> defer event
+            EvGoalCheckpoint history -> post (WorkerCheckpoint history)
             EvGoalSettled gs history _ -> flush >>= post . WorkerGoalResolved gs history
             EvGoalUpdated gs | gsStatus gs /= GoalActive -> pure ()
             EvGoalUpdated{} -> do
@@ -472,14 +473,7 @@ runLiveGoal profile post detached algebra config goal prompt priorHistory = do
               flush >>= mapM_ (interpLog algebra)
               interpLog algebra event
             _ -> interpLog algebra event
-        , interpPrompt = \history tools -> do
-            response <- interpPrompt algebra history tools
-            case response of
-              Left _ -> post (WorkerCheckpoint history)
-              Right _ -> pure ()
-            pure response
         , interpEvaluate = \condition history -> do
-            post (WorkerCheckpoint history)
             stopped <- atomically (readTVar detached)
             let interrupted = GoalEvaluatorError "Goal no longer active" Nothing
             if stopped then pure interrupted else do

@@ -240,6 +240,7 @@ renderEventIO verbose = \case
   EvGoalSet cond -> notice ("Goal set: " <> T.unpack cond)
   EvGoalMessage msg -> notice (T.unpack msg)
   EvGoalUpdated _ -> pure ()
+  EvGoalCheckpoint{} -> pure ()
   EvGoalSettled{} -> pure ()
   EvGoalEvaluated _ _ -> pure ()
   EvGoalAchieved _ -> pure ()
@@ -341,6 +342,7 @@ renderGoalTranscript budget messages =
     renderMessage = \case
       SystemMsg _ -> Nothing
       UserMsg text -> Just ("User: " <> text)
+      GoalGuidanceMsg guidance -> Just ("Goal evaluator: " <> guidance)
       GoalNoticeMsg notice -> Just ("Goal evaluator: " <> notice)
       AssistantMsg content calls -> Just
         ("Assistant: " <> T.intercalate "\n" (maybe [] pure content ++ map renderCall calls))

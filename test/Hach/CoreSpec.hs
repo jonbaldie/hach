@@ -160,30 +160,144 @@ spec = do
 
     it "uses main-model usage while preserving the active goal, evaluator evidence, and outcome" $ do
       let condition = "The report passes."
-          full = prompt ++ [callMsg, resultMsg output]
           env = emptyMockEnv
             { mockLLMSteps =
-                [ \_ _ -> Right (AssistantResponse (Just "Report checked.") [] (usage 149999))
+                [ readReport (usage 149999)
+                , \_ _ -> Right (AssistantResponse (Just "Report checked.") [] (usage 149999))
                 , \history _ ->
                     if resultMsg output `elem` history && any hasGoalGuidance history
                       then Right (AssistantResponse (Just "The report passed.") [] (usage 150000))
                       else Left "Evaluator usage changed model history or goal guidance was lost."
                 ]
+            , mockFiles = Map.singleton "report.txt" output
             , mockGoalEvaluations =
                 [ \_ _ -> GoalEvaluation GoalNotYetMet "State the conclusion." (usage 200000)
                 , \goal history ->
-                    if goal == condition && resultMsg excerpt `elem` history && answer `elem` history
+                    if goal == condition && resultMsg output `elem` history && answer `elem` history
                       then GoalEvaluation GoalMet "The report passed." Nothing
                       else GoalEvaluatorError "Compaction lost goal evidence." Nothing
                 ]
             }
-          hasGoalGuidance (UserMsg message) = ("\nGoal: " <> condition) `T.isSuffixOf` message
+          hasGoalGuidance (GoalGuidanceMsg message) = ("\nGoal: " <> condition) `T.isSuffixOf` message
           hasGoalGuidance _ = False
-          ((result, history, goal, _), _) = runPure env (goalLoop config [] condition 8 full)
+          ((result, history, goal, _), _) = runPure env (goalLoop config allToolDefs condition 8 prompt)
       result `shouldBe` AgentCompleted "The report passed."
       gsStatus goal `shouldBe` GoalAchieved
       gsLastReason goal `shouldBe` Just "The report passed."
+      history `shouldContain` [resultMsg excerpt]
+      history `shouldNotContain` [resultMsg output]
       history `shouldSatisfy` any (\case GoalNoticeMsg notice -> condition `T.isInfixOf` notice; _ -> False)
+
+    it "keeps the full resumed user prompt across evaluator continuations with identical guidance" $ do
+      let condition = "The report passes."
+          reason = T.replicate 3000 "x"
+          request = "Goal not yet met (turn 1 · 0s · 0 tokens): " <> reason <> "\nGoal: " <> condition
+          initial = buildSessionHistory "Rules" (Just (prompt ++ [answer])) request
+          reply tokens _ _ = Right (AssistantResponse (Just "Working.") [] tokens)
+          checkIdenticalGuidance history tools = case reverse history of
+            GoalGuidanceMsg guidance : _ | guidance == request -> reply Nothing history tools
+            UserMsg guidance : _ | guidance == request -> reply Nothing history tools
+            _ -> Left "The fixture did not produce guidance identical to the prompt."
+          env = emptyMockEnv
+            { mockLLMSteps =
+                [ reply Nothing
+                , checkIdenticalGuidance
+                , reply Nothing
+                , reply (usage 150000)
+                , \history _ ->
+                    if UserMsg request `elem` history
+                      then Right (AssistantResponse (Just "The report passed.") [] (usage 150000))
+                      else Left "The original request was shortened or removed."
+                ]
+            , mockGoalEvaluations =
+                replicate 4 (\_ _ -> GoalEvaluation GoalNotYetMet reason Nothing) ++
+                [\_ _ -> GoalEvaluation GoalMet "The report passed." Nothing]
+            }
+          ((result, history, goal, _), _) =
+            runPure env (goalLoopFrom config [] (initialGoalState condition) 8 initial)
+      result `shouldBe` AgentCompleted "The report passed."
+      gsStatus goal `shouldBe` GoalAchieved
+      [message | message@(UserMsg _) <- history] `shouldBe` [UserMsg "Check the report.", UserMsg request]
+
+    it "shows fresh results to the model and retains evicted tool evidence for later goal checks" $ do
+      let condition = "The report passes."
+          evidence = start <> T.replicate 1450 "x" <> "PASS-MARKER" <> T.replicate 1450 "x" <> end
+          detailsPath index = "details-" ++ show (index :: Int) ++ ".txt"
+          detailsCall index =
+            ToolCall (T.pack (detailsPath index)) "read_file"
+              ("{\"path\":\"" <> T.pack (detailsPath index) <> "\"}")
+          lastDetails = ToolMsg (callId (detailsCall unproductiveRepeatLimit)) "read_file"
+          readDetails tool _ _ = Right (AssistantResponse Nothing [tool] (usage 150000))
+          checkEvidence expected description index history tools =
+            if expected `elem` history then readDetails (detailsCall index) history tools else Left description
+          finalStep history _
+            | any (\case ToolMsg "read-1" _ _ -> True; _ -> False) history =
+                Left "The oldest tool batch was not evicted from the model history."
+            | lastDetails output `notElem` history =
+                Left "The final fresh tool result was already shortened."
+            | otherwise = Right (AssistantResponse (Just "Report checked.") [] (usage 149999))
+          env = emptyMockEnv
+            { mockLLMSteps =
+                [ readReport (usage 150000)
+                , checkEvidence (resultMsg evidence) "Fresh evidence was already shortened." 1
+                , checkEvidence (resultMsg excerpt) "Previously seen output was not shortened." 2
+                ] ++ map (readDetails . detailsCall) [3 .. unproductiveRepeatLimit] ++
+                [ finalStep
+                , \_ _ -> Right (AssistantResponse (Just "The report passed.") [] (usage 149999))
+                ]
+            , mockFiles = Map.fromList
+                (("report.txt", evidence) : [(detailsPath index, output) | index <- [1 .. unproductiveRepeatLimit]])
+            , mockGoalEvaluations =
+                [ \_ _ -> GoalEvaluation GoalNotYetMet "State the conclusion." Nothing
+                , \_ history ->
+                    if resultMsg evidence `elem` history
+                      then GoalEvaluation GoalMet "Found PASS-MARKER." Nothing
+                      else GoalEvaluatorError "The transcript lost PASS-MARKER." Nothing
+                ]
+            }
+          ((result, history, goal, _), endEnv) = runPure env (goalLoop config allToolDefs condition 8 prompt)
+          checkpoints = [saved | EvGoalCheckpoint saved <- mockEvents endEnv]
+      result `shouldBe` AgentCompleted "The report passed."
+      gsStatus goal `shouldBe` GoalAchieved
+      length checkpoints `shouldBe` 2
+      forM_ checkpoints $ \saved -> do
+        saved `shouldNotContain` [resultMsg evidence]
+        saved `shouldContain` [lastDetails excerpt]
+      history `shouldNotContain` [callMsg]
+      history `shouldNotContain` [resultMsg evidence]
+      history `shouldContain` [lastDetails excerpt]
+      history `shouldNotContain` [lastDetails output]
+
+    it "fills an evicted opening reply and keeps five read-only batches for the repeat guard" $ do
+      let openingConfig = config { cfgMaxTurns = Just 1 }
+          openingEnv = emptyMockEnv
+            { mockLLMSteps = [readReport Nothing]
+            , mockFiles = Map.singleton "report.txt" output
+            }
+          ((openingResult, openingHistory, _), _) = runPure openingEnv (agentLoop openingConfig allToolDefs prompt)
+          resumed = buildSessionHistory "Rules" (Just openingHistory) "Read the details."
+          repeatedCalls =
+            [ ToolCall ("repeat-" <> T.pack (show index)) "read_file" "{\"path\":\"details.txt\"}"
+            | index <- [1 .. unproductiveRepeatLimit]
+            ]
+          step tool _ _ = Right (AssistantResponse Nothing [tool] (usage 150000))
+          env = emptyMockEnv
+            { mockLLMSteps = map step repeatedCalls
+            , mockFiles = Map.singleton "details.txt" output
+            }
+          ((result, history, _), endEnv) = runPure env (agentLoop config allToolDefs resumed)
+          retainedBatch tool = [AssistantMsg Nothing [tool], ToolMsg (callId tool) "read_file" excerpt]
+          expectedHistory =
+            [ SystemMsg "Rules", UserMsg "Check the report."
+            , AssistantMsg (Just "[Earlier reply omitted by Hach]") [], UserMsg "Read the details."
+            ] ++ concatMap retainedBatch repeatedCalls
+      openingResult `shouldBe` AgentMaxTurnsReached 1
+      result `shouldSatisfy` \case
+        AgentFailed err -> "Unproductive repeated tool call: read_file" `T.isPrefixOf` err
+        _ -> False
+      length [() | EvPromptingLLM _ <- mockEvents endEnv] `shouldBe` unproductiveRepeatLimit
+      history `shouldBe` expectedHistory
+      complete history `shouldBe` (history ++ [answer])
 
   describe "agentLoop with Pure Interpreter" $ do
     it "completes immediately when model returns direct answer" $ do

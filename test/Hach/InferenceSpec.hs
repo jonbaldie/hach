@@ -213,6 +213,17 @@ spec = do
         Right r -> expectationFailure ("Expected Left for non-envelope JSON, got Right " <> show r)
 
   describe "ChatRequest serialization" $ do
+    it "keeps the source of goal guidance in sessions and sends it as a user message" $ do
+      let text = "Goal not yet met."
+          assistant = AssistantMsg (Just "Working.") []
+          history = [UserMsg text, assistant, GoalGuidanceMsg text]
+          req = ChatRequest "test-model" history [] Nothing Nothing
+      Aeson.decode (Aeson.encode history) `shouldBe` Just history
+      case Aeson.toJSON req of
+        Aeson.Object o ->
+          KeyMap.lookup "messages" o `shouldBe` Just (Aeson.toJSON [UserMsg text, assistant, UserMsg text])
+        _ -> expectationFailure "Expected Object"
+
     it "omits tools when list is empty" $ do
       let req = ChatRequest "test-model" [UserMsg "Hello"] [] Nothing Nothing
           jsonVal = Aeson.toJSON req

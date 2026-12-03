@@ -80,7 +80,7 @@ def run_checks(binary, server):
         settings.parent.mkdir()
 
         def case(label, threshold, usage, shortened, setting=None):
-            settings.write_text(json.dumps({'auto_compact_limit': setting}))
+            settings.write_text(json.dumps({} if setting is None else {'auto_compact_limit': setting}))
             # Also report just-below usage on the next turn. Adding usage across turns
             # would compact the saved history even in our negative cases.
             out, req = run('inspect the sample', [calls('first', 'second', total=usage), answer('OK', 149999)], *threshold)
@@ -104,6 +104,8 @@ def run_checks(binary, server):
         case('T+1; equals and uppercase', ['--autocompact=150K'], 150001, True)
         case('no reported usage', flag, None, False)
         case('off by default', [], 150001, False)
+        case('disabled setting', [], 150000, False, setting=0)
+        case('negative setting', [], 150000, False, setting=-1)
         case('settings only', [], 150000, True, setting=150000)
         case('flag overrides lower setting', flag, 149999, False, setting=1)
         case('flag overrides higher setting', flag, 150000, True, setting=200000)
@@ -143,6 +145,42 @@ def run_checks(binary, server):
         _, resumed = run('after goal', [answer('OK')], '--continue', *flag)
         assert '-MIDDLE-PROOF-' in matched_tools(resumed[0])['proof']
         print('PASS goal evaluator usage does not trigger compaction')
+
+        # The judge needs a different view from the next main-model request:
+        # the only evidence here is in the omitted middle of a tool result.
+        for trigger in ('tool', 'answer'):
+            _, req = run('/goal inspect evidence', [calls('receipt', total=150000 if trigger == 'tool' else 149999),
+                         answer('checked', 150000), answer('{"ok":true,"reason":"verified"}')], *flag)
+            assert '-MIDDLE-PROOF-' in json.dumps(req[2]), f'{trigger}: proof lost before judge'
+        print('PASS goal judge sees original tool evidence at either trigger point')
+
+        run('old opening', [answer('old answer')])
+        run('/goal keep checking', [answer('not yet'), answer('unreadable verdict')], '--continue', *flag, code=1)
+        actual = 'Keep this specific user requirement: ' + 'x' * 3000
+        no = [answer('working', 150000), answer('{"ok":false,"reason":"continue"}')]
+        _, req = run(actual, no * 4 + [answer('done', 150000), answer('{"ok":true,"reason":"verified"}')],
+                     '--continue', *flag)
+        _, resumed = run('next task', [answer('ok')], '--continue', *flag)
+        for msgs in [req[-2], resumed[0]]:
+            assert any(m['role'] == 'user' and m['content'] == actual for m in msgs), 'goal displaced the submitted prompt'
+        print('PASS four synthetic goal continuations cannot displace the actual user request')
+
+        run('first task', [calls('old-read', total=150000)], '--max-turns', '1', *flag, code=1)
+        _, req = run('second task', [calls(f'new-{i}', total=150000) for i in range(5)] + [answer('done')],
+                     '--continue', *flag)
+        roles = [m['role'] for m in req[-1]]
+        assert ('user', 'user') not in zip(roles, roles[1:]), 'tool eviction created adjacent user turns'
+        assert 'old-read' not in matched_tools(req[-1])
+        print('PASS interrupted tool-only turn cannot leave adjacent user messages after eviction')
+
+        run('opening', [answer('first answer')])
+        for i in range(2):
+            run(f'/goal confirm {i}', [answer('confirmed'), answer('{"ok":true,"reason":"verified"}')], '--continue', *flag)
+        for i in range(5):
+            _, req = run(f'recent {i}', [answer('OK', 150000)], '--continue', *flag)
+            roles = [m['role'] for m in req[0]]
+            assert ('user', 'user') not in zip(roles, roles[1:]), 'compacted goal notices broke role alternation'
+        print('PASS adjacent older goal notices remain valid after turn eviction')
 
 
 if __name__ == '__main__':
