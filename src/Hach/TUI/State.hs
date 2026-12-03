@@ -635,8 +635,8 @@ handleInputKey key state@TuiState{..} = case key of
     (before, after)
       | tsInputCaretFromEnd == 0 = (tsInputBuffer, "")
       | otherwise = T.splitAt (T.length tsInputBuffer - tsInputCaretFromEnd) tsInputBuffer
-    leftStep = let (base, marks) = T.spanEnd isMark before
-               in T.length marks + fromEnum (not (T.null base))
+    leftStep = let marks = T.takeWhileEnd isMark before
+               in T.length marks + fromEnum (marks /= before)
     rightStep = case T.uncons after of
       Nothing -> 0
       Just (_, rest) -> 1 + T.length (T.takeWhile isMark rest)
