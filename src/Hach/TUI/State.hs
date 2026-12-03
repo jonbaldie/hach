@@ -21,7 +21,7 @@ import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (inputSlashCompletion, parseSkillInvocations, skillName)
 import Hach.TUI.Conversation (compactTranscriptHistory)
 import Hach.TUI.Types
-import Hach.TUI.UI (formatTokens, transcriptRenderWindow)
+import Hach.TUI.UI (formatTokens, transcriptTailStart)
 import Hach.Types
   ( AgentEvent(..)
   , GoalState(..)
@@ -344,6 +344,8 @@ handleSubmitPrompt rawPrompt state
             else tsConversation state
       in ( state { tsTranscript         = newTranscript
                  , tsConversation       = newConversation
+                 , tsTranscriptScrollMode = FollowTail
+                 , tsSelectedToolIndex  = min (tsSelectedToolIndex state) (max 0 (transcriptToolCount newTranscript - 1))
                  , tsInputBuffer        = ""
                  , tsPromptHistory      = newPromptHistory
                  , tsPromptHistoryIndex = Nothing
@@ -601,6 +603,10 @@ clearGoal state = case activeTuiGoal state of
           { tsGoalState = Nothing, tsRunUsesGoal = False, tsQueuedGoal = False }
     in (cleared, [ActionDetachGoal | tsRunUsesGoal state])
 
+leaveToolFollow :: TranscriptScrollMode -> TranscriptScrollMode
+leaveToolFollow FollowSelectedTool = BrowseHistory
+leaveToolFollow mode = mode
+
 interruptRun :: TuiStatus -> TuiState -> TuiState
 interruptRun status state = state
   { tsRunState = stopRun (tsRunState state)
@@ -609,6 +615,7 @@ interruptRun status state = state
   , tsCancelRequested = True
   , tsStatus = status
   , tsFocus = FocusInput
+  , tsTranscriptScrollMode = leaveToolFollow (tsTranscriptScrollMode state)
   , tsTranscript = transcriptCancelUnresolved (tsTranscript state)
   , tsPendingAsk = Nothing
   }
@@ -708,7 +715,7 @@ handleUnaskedKey key state@TuiState{..} = case key of
   where
     changeFocus focus =
       let mode
-            | tsFocus == FocusTranscript && tsTranscriptScrollMode == FollowSelectedTool = BrowseHistory
+            | tsFocus == FocusTranscript && focus /= FocusTranscript = leaveToolFollow tsTranscriptScrollMode
             | otherwise = tsTranscriptScrollMode
       in (state { tsFocus = focus, tsTranscriptScrollMode = mode }, [])
 
@@ -851,7 +858,7 @@ resolveTranscriptScroll mViewport delta prevMode state
     browse = state { tsTranscriptScrollMode = BrowseHistory }
     follow = state { tsTranscriptScrollMode = FollowTail }
     scrollByRows = Just (ScrollByRows delta)
-    omittedPrefix = transcriptLength (tsTranscript state) > max transcriptRenderWindow (maybe 0 tvHeight mViewport)
+    omittedPrefix = transcriptTailStart (maybe 0 tvHeight mViewport) (transcriptLength (tsTranscript state)) > 0
     reachesEnd viewport = tvTop viewport + delta >= max 0 (tvContentHeight viewport - tvHeight viewport)
 
 -- | Toggle the expanded state of a tool card.
@@ -904,9 +911,9 @@ handleAgentEvent event state@TuiState{..}
 
   EvToolCall name args ->
     let (newTranscript, mIdx) = transcriptUpdateFirstPending name args tsTranscript
-        newSelected = case mIdx of
-          Just idx -> idx
-          Nothing  -> tsSelectedToolIndex
+        newSelected
+          | tsTranscriptScrollMode /= FollowSelectedTool, Just idx <- mIdx = idx
+          | otherwise = tsSelectedToolIndex
     in state
       { tsTranscript        = newTranscript
       , tsStatus            = StatusRunningTool name
@@ -921,13 +928,20 @@ handleAgentEvent event state@TuiState{..}
     let finalTranscript
           | transcriptLastAssistant tsTranscript == Just ans = tsTranscript
           | otherwise = appendTranscript [TiAssistant ans] tsTranscript
-    in state { tsTranscript = finalTranscript, tsStatus = StatusFinished, tsFocus = FocusInput, tsPendingAsk = Nothing }
+    in state
+      { tsTranscript = finalTranscript
+      , tsStatus = StatusFinished
+      , tsFocus = FocusInput
+      , tsTranscriptScrollMode = leaveToolFollow tsTranscriptScrollMode
+      , tsPendingAsk = Nothing
+      }
 
   EvError err ->
     state
       { tsTranscript = appendTranscript [TiNotice ("Error: " <> err)] tsTranscript
       , tsStatus     = StatusError err
       , tsFocus      = FocusInput
+      , tsTranscriptScrollMode = leaveToolFollow tsTranscriptScrollMode
       , tsPendingAsk = Nothing
       }
 

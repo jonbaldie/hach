@@ -447,6 +447,21 @@ spec = do
           ]
         tsSelectedToolIndex s1 `shouldBe` 0
 
+      it "keeps explicit tool selection when a later tool starts" $ do
+        let inspected = ToolCard "call-1" "read_file" "{}" (Finished (ToolSuccess "ok")) False
+            queuedCard = ToolCard "call-2" "list_dir" "{}" Pending False
+            initial = baseState
+              { tsFocus = FocusTranscript
+              , tsTranscript = transcriptFromList [TiToolCard inspected, TiToolCard queuedCard]
+              , tsSelectedToolIndex = 0
+              }
+            event = EvHarness (EvToolCall "list_dir" "{}")
+        forM_ [(FollowSelectedTool, 0), (FollowTail, 1), (BrowseHistory, 1)] $ \(mode, expectedIndex) -> do
+          let (updated, _) = updateTui event (initial { tsTranscriptScrollMode = mode })
+          tsSelectedToolIndex updated `shouldBe` expectedIndex
+          transcriptItems (tsTranscript updated) `shouldBe`
+            [TiToolCard inspected, TiToolCard (queuedCard { tcLifecycle = Running })]
+
       it "transitions Running -> Finished on EvToolResult" $ do
         let calls = [ToolCall "call-1" "read_file" "{\"path\":\"foo.hs\"}"]
             s0 = fst $ updateTui (EvHarness (EvLLMResponse (Just "Starting") calls Nothing)) baseState
@@ -724,6 +739,17 @@ spec = do
         actions `shouldBe` [ActionRunAgent "M2"]
 
     describe "Viewport Scrolling Actions" $ do
+      forM_ [ ("a completed run", EvHarness (EvDone "Finished"))
+            , ("a failed run", EvHarness (EvError "Network failed"))
+            , ("an interrupted run", EvUserKey KeyEsc)
+            ] $ \(outcome, event) ->
+        it ("clears only tool following when returning to input after " ++ outcome) $ do
+          let initial = baseState { tsFocus = FocusTranscript, tsStatus = StatusThinking }
+          forM_ [(FollowSelectedTool, BrowseHistory), (FollowTail, FollowTail), (BrowseHistory, BrowseHistory)] $ \(mode, expectedMode) -> do
+            let (updated, _) = updateTui event (initial { tsTranscriptScrollMode = mode })
+            tsFocus updated `shouldBe` FocusInput
+            tsTranscriptScrollMode updated `shouldBe` expectedMode
+
       it "handles wheel and page scrolling in either focus" $ do
         forM_ [FocusInput, FocusTranscript] $ \area -> do
           let initial = baseState { tsFocus = area }
@@ -1326,6 +1352,20 @@ spec = do
         tsInputBuffer s1 `shouldBe` ""
         actions `shouldBe` []
         tsHistory s1 `shouldSatisfy` \h -> any (\case DiNotice msg -> "compacted" `T.isInfixOf` msg; _ -> False) h
+
+      it "follows the tail and clamps tool selection to the retained cards after /compact" $ do
+        let card callId = TiToolCard (ToolCard callId "list_dir" "{}" (Finished (ToolSuccess "ok")) False)
+            initial = baseState
+              { tsTranscript = transcriptFromList
+                  [card "old", TiUser "Recent turn", card "recent-1", card "recent-2", TiAssistant "Done"]
+              , tsTranscriptScrollMode = BrowseHistory
+              , tsSelectedToolIndex = 2
+              , tsInputBuffer = "/compact"
+              }
+            (compacted, _) = updateTui (EvUserKey KeyEnter) initial
+        transcriptToolCount (tsTranscript compacted) `shouldBe` 2
+        tsSelectedToolIndex compacted `shouldBe` 1
+        tsTranscriptScrollMode compacted `shouldBe` FollowTail
 
       it "compacts model history to the retained transcript while keeping one system prompt" $ do
         let card = ToolCard "call_1" "list_dir" "{\"path\":\".\"}" (Finished (ToolSuccess "file")) False
