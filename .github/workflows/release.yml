@@ -134,15 +134,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tag="${{ github.ref_name }}"
-          version="${tag#v}"
-          cd dist
-          gh release create "$tag" \
-            --title "hach $version" \
-            --generate-notes \
-            hach_*.tar.gz checksums.txt
+          TAG: ${{ github.ref_name }}
+        run: cd dist && bash ../scripts/publish-release.sh "$TAG"
 
   tap:
     name: Publish Homebrew Formula
@@ -205,10 +198,9 @@ jobs:
             parts << ""
             if !linux_sha.to_s.strip.empty?
               parts << "  on_linux do"
-              parts << "    on_intel do"
-              parts << "      url \"https://github.com/jonbaldie/hach/releases/download/v#{version}/#{linux_archive}\""
-              parts << "      sha256 \"#{linux_sha}\""
-              parts << "    end"
+              parts << "    depends_on arch: :x86_64"
+              parts << "    url \"https://github.com/jonbaldie/hach/releases/download/v#{version}/#{linux_archive}\""
+              parts << "    sha256 \"#{linux_sha}\""
               parts << "  end"
               parts << ""
             end

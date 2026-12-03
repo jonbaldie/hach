@@ -9,7 +9,7 @@ runs=$(gh api "$repo/actions/artifacts?name=pr-tree-$tree&per_page=10" --jq \
   ".artifacts[] | select(.expired == false and .workflow_run.head_repository_id == .workflow_run.repository_id and .workflow_run.head_sha == \"$head\") | .workflow_run.id")
 for id in $runs; do
   passed=$(gh api "$repo/actions/runs/$id" --jq \
-    '.path == ".github/workflows/ci.yml" and .event == "pull_request" and .conclusion == "success"')
+     '(.path | split("@")[0]) == ".github/workflows/ci.yml" and .event == "pull_request" and .conclusion == "success"')
   if [[ "$passed" == true ]]; then
     echo "$id"
     break
