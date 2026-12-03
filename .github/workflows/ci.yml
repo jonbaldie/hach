@@ -2,134 +2,100 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  reuse:
-    if: github.event_name == 'push'
+  plan:
     runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
       pull-requests: read
     outputs:
-      run: ${{ steps.lookup.outputs.run }}
+      plan: ${{ steps.select.outputs.plan }}
+      reuse: ${{ steps.lookup.outputs.run }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - id: lookup
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if run=$(bash scripts/verified-pr-run.sh) && [[ -n "$run" ]]; then
             echo "run=$run" >> "$GITHUB_OUTPUT"
-            echo "Identical tree passed both platforms in [PR CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run)." >> "$GITHUB_STEP_SUMMARY"
+            echo "Identical tree passed full [PR CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run)." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - id: select
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          args=()
+          if [[ "$EVENT" == pull_request ]]; then args+=(--base HEAD^1); fi
+          python3 scripts/ci_plan.py "${args[@]}" | tee "$RUNNER_TEMP/ci-plan.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-plan
+          path: ${{ runner.temp }}/ci-plan.json
+          retention-days: 7
 
-  test:
-    needs: reuse
-    if: ${{ !cancelled() && !needs.reuse.outputs.run }}
-    name: Test (${{ matrix.os }}, GHC ${{ matrix.ghc }})
-    runs-on: ${{ matrix.os }}
+  lint:
+    needs: plan
+    if: ${{ !needs.plan.outputs.reuse && fromJSON(needs.plan.outputs.plan).haskell }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: haskell-actions/hlint-setup@v2
+        with:
+          version: '3.10'
+      - uses: haskell-actions/hlint-run@v2
+        with:
+          path: '["app", "src", "test", "test-integration"]'
+          fail-on: error
+
+  typecheck:
+    needs: plan
+    if: ${{ !needs.plan.outputs.reuse && fromJSON(needs.plan.outputs.plan).haskell }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/cabal
+        with:
+          component: typecheck
+      - name: Typecheck library without generating code
+        run: cabal repl lib:hach --repl-options=-fno-code --repl-options=-e '--repl-options=()'
+
+  build:
+    needs: plan
+    if: ${{ !needs.plan.outputs.reuse && fromJSON(needs.plan.outputs.plan).build }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15]
-        ghc: ["9.12.1"]
-
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: CI reuse regression
-        if: runner.os == 'Linux'
-        run: python3 scripts/test-ci-reuse.py
-
-      - name: Release Homebrew publication regression
-        if: runner.os == 'Linux'
-        run: python3 scripts/test-release-homebrew.py
-
-      - name: Release publication retry regression
-        if: runner.os == 'Linux'
-        run: python3 scripts/test-publish-release.py
-
-      - name: Release tag validation regression
-        if: runner.os == 'Linux'
-        run: python3 scripts/test-release-version.py
-
-      - name: Set up Haskell
-        uses: haskell-actions/setup@v2
+      - uses: ./.github/actions/cabal
         with:
-          ghc-version: ${{ matrix.ghc }}
-          cabal-version: "latest"
-
-      - name: Cache dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cabal/store
-            dist-newstyle
-          key: ${{ matrix.os }}-ghc-${{ matrix.ghc }}-cabal-${{ hashFiles('**/*.cabal') }}
-          restore-keys: |
-            ${{ matrix.os }}-ghc-${{ matrix.ghc }}-cabal-
-
-      - name: Build
-        run: |
-          cabal update
-          cabal build all
-
-      - name: Run Tests
-        run: cabal test hach:test:hach-test --test-show-details=always
-
-      - name: Public CLI autocompaction boundaries and resume
-        run: python3 scripts/test-autocompact.py "$(cabal list-bin exe:hach)"
-
-      - name: TUI autocompaction and manual selection with repeated tool IDs
-        run: python3 scripts/test-autocompact-tui.py "$(cabal list-bin exe:hach)"
-
-      - name: TUI approval display and selection regression
-        if: runner.os == 'Linux'
-        run: |
-          if ! command -v tmux >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y tmux
-          fi
-          python3 scripts/test-approval-tui.py "$(cabal list-bin exe:hach)"
-
-      - name: TUI keyboard guide at narrow terminal size
-        if: runner.os == 'Linux'
-        run: python3 scripts/repro-tui-scroll.py "$(cabal list-bin exe:hach)" --narrow-help
-
-      - name: Public CLI User-Agent regression
-        run: python3 scripts/repro-305.py "$(cabal list-bin exe:hach)"
-
-      - name: Public CLI permission-outcome regression
-        run: python3 scripts/repro-288.py "$(cabal list-bin exe:hach)"
-
-      - name: Public CLI interaction-permission regression
-        run: python3 scripts/repro-191.py "$(cabal list-bin exe:hach)"
-
-      - name: Public CLI goal checkpoint regressions
-        run: |
-          hach=$(cabal list-bin exe:hach)
-          python3 scripts/repro-goal-interrupt.py "$hach"
-          python3 scripts/repro-goal-save-error.py "$hach"
-
-      - name: Public CLI search-limit regression
-        run: python3 scripts/repro-301.py "$(cabal list-bin exe:hach)"
-
-      - name: Stage Linux CLI for independent verification
-        if: matrix.os == 'ubuntu-latest'
+          component: build
+      - run: cabal build exe:hach exe:hach-integration-test
+      - if: runner.os == 'Linux'
         run: |
           cp "$(cabal list-bin exe:hach)" "$RUNNER_TEMP/hach"
           cp cbits/libgrapheme/LICENSE "$RUNNER_TEMP/LICENSE-libgrapheme"
           cp cbits/libgrapheme/LICENSE-Unicode "$RUNNER_TEMP/LICENSE-Unicode"
-
       - uses: actions/upload-artifact@v4
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         with:
           name: hach-linux-ci
           path: |
@@ -139,19 +105,52 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Offline ChatGPT plan CLI acceptance
-        if: runner.os == 'Linux'
-        timeout-minutes: 8
-        run: bash scripts/test-chatgpt-plan.sh "$RUNNER_TEMP/hach"
+  scripts:
+    needs: plan
+    if: ${{ !needs.plan.outputs.reuse && fromJSON(needs.plan.outputs.plan).scripts[0] }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/ci_plan.py --run scripts
+        env:
+          CI_PLAN: ${{ needs.plan.outputs.plan }}
 
-      - name: Record tested tree for post-merge CI
-        id: tree
-        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+  test:
+    needs: plan
+    if: ${{ !needs.plan.outputs.reuse && fromJSON(needs.plan.outputs.plan).runners[0] }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.plan).runners }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/cabal
+        with:
+          component: tests
+      - name: Install tmux for the approval regression
+        if: runner.os == 'Linux' && contains(fromJSON(needs.plan.outputs.plan).cli, 'test-approval-tui.py')
+        run: |
+          if ! command -v tmux >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
+      - name: Run selected Hspec and public CLI regressions
+        env:
+          CI_PLAN: ${{ needs.plan.outputs.plan }}
+        run: python3 scripts/ci_plan.py --run "$RUNNER_OS"
+
+  tested-tree:
+    needs: [plan, lint, typecheck, build, scripts, test]
+    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.plan).full
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: tree
         run: |
           git rev-parse 'HEAD^{tree}' > "$RUNNER_TEMP/tested-tree"
           echo "id=$(cat "$RUNNER_TEMP/tested-tree")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
-        if: steps.tree.outcome == 'success'
         with:
           name: pr-tree-${{ steps.tree.outputs.id }}
           path: ${{ runner.temp }}/tested-tree

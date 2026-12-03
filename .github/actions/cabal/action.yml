@@ -1,0 +1,36 @@
+name: Set up locked Cabal build
+description: Restore the toolchain, frozen dependencies and exact component build.
+inputs:
+  component:
+    description: Build directory owner (build, tests, or typecheck)
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: ghcup
+      shell: bash
+      run: |
+        echo "root=$(ghcup whereis basedir)" >> "$GITHUB_OUTPUT"
+        echo "platform=$RUNNER_OS-$RUNNER_ARCH-$ImageOS" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: ${{ steps.ghcup.outputs.root }}/ghc/9.12.1
+        key: ghc-v1-${{ steps.ghcup.outputs.platform }}-9.12.1
+    - id: setup
+      uses: haskell-actions/setup@v2
+      with:
+        ghc-version: '9.12.1'
+        cabal-version: '3.18.1.0'
+    - id: deps
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.setup.outputs.cabal-store }}
+        key: store-v1-${{ steps.ghcup.outputs.platform }}-${{ steps.setup.outputs.ghc-version }}-${{ steps.setup.outputs.cabal-version }}-${{ hashFiles('hach.cabal', 'cabal.project*') }}
+    - if: inputs.component != 'typecheck'
+      uses: actions/cache@v4
+      with:
+        path: dist-newstyle
+        key: dist-v1-${{ steps.ghcup.outputs.platform }}-${{ steps.setup.outputs.ghc-version }}-${{ steps.setup.outputs.cabal-version }}-${{ inputs.component }}-${{ hashFiles('hach.cabal', 'cabal.project*', 'cbits/**', 'src/**', 'app/**', 'test/**', 'test-integration/**', '.github/actions/cabal/action.yml') }}
+    - if: steps.deps.outputs.cache-hit != 'true'
+      shell: bash
+      run: cabal build all --only-dependencies -j2
