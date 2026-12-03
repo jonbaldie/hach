@@ -30,10 +30,10 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Hach.ChatGPT.Auth (chatGPTToken)
 import Hach.Types
-import Hach.WireTurn (providerMessage, wireTurns)
   ( AssistantResponse(..), EffortLevel, Message(..), TokenUsage(..)
   , ToolCall(..), ToolDef(..), effortLevelName
   )
+import Hach.WireTurn (providerMessage, wireTurns)
 import Network.HTTP.Client
   ( BodyReader, HttpException, Manager, Request(..), RequestBody(..), Response
   , parseRequest, responseBody, responseHeaders, responseStatus
