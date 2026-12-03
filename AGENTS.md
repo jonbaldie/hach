@@ -6,6 +6,13 @@ All development work on `jonbaldie/hach` must use the public Hach interface that
 2. From outside the checkout in a fresh shell, resolve `hach` and verify that the installed file matches the build (for example, compare SHA-256 hashes).
 3. Run a public CLI or TUI smoke test through that `hach` command. Record the revision, host platform, resolved path, and observed result before declaring the work done.
 
+## Regression gates
+
+| Observable contract | Enforcement (same command locally and in CI) |
+| --- | --- |
+| With more than four visible cards, `/compact` rebuilds history from the last four; a `/cost` notice takes one slot. At four or fewer it leaves model history alone. | `compactVisibleConversation` uses one selection for both views. `python3 scripts/test-autocompact-tui.py "$(cabal list-bin exe:hach)"` inspects the follow-up request. |
+| Compaction may fill an evicted reply between provider turns, never inside a single provider message. | `Hach.WireTurn` supplies boundaries to both consumers. `python3 scripts/repro-goal-interrupt.py "$(cabal list-bin exe:hach)"` compares outgoing resumed messages with compaction on and off. |
+
 ## Agent skills
 
 ### Issue tracker
