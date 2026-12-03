@@ -139,6 +139,15 @@ spec = describe "Hach.Settings" $ do
         res <- loadSettingsFromFile path
         fmap (fmap setHooks) res `shouldBe` Right (Just expected)
 
+    it "keeps native hooks and deny rules beside Claude user hooks (#208)" $
+      withTemporaryWorkspace $ \workspace -> do
+        let dir = takeDirectory workspace </> "isolated-config" </> ".claude"
+        createDirectoryIfMissing True dir
+        writeFile (dir </> "settings.json") "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"exit 2\"}]}],\"Stop\":[],\"pre_tool_use\":[{\"matcher\":\"Bash\",\"handler\":{\"type\":\"command\",\"command\":\"true\"}}]},\"permission_rules\":[{\"action\":\"deny\",\"tool\":\"Write\"}]}"
+        res <- loadLayeredSettings workspace
+        fmap setHooks res `shouldBe` Right expected
+        fmap setPermissionRules res `shouldBe` Right [PermissionRule RuleDeny (Just "Write") Nothing]
+
     it "still loads the older array-of-pairs form" $
       withTemporaryDirectory $ \dir -> do
         let path = dir </> "settings.json"
