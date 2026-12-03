@@ -70,7 +70,8 @@ import Control.Concurrent.STM
   , tryTakeTMVar
   , writeTVar
   )
-import Control.Exception (SomeAsyncException(..), SomeException, finally, fromException, tryJust)
+import Control.Exception (SomeException, finally)
+import Hach.Exception (trySync)
 import Control.Monad (forM_, forever, void, when)
 import System.IO.Error (tryIOError)
 import System.Timeout (timeout)
@@ -171,12 +172,6 @@ cancelPermissionAsk gate = atomically $ do
       void (tryTakeTMVar (pgReply gate))
       putTMVar (pgReply gate) (paId ask, False)
     Nothing -> pure ()
-
-trySync :: IO a -> IO (Either SomeException a)
-trySync = tryJust $ \e ->
-  case fromException e of
-    Just (SomeAsyncException _) -> Nothing
-    Nothing -> Just e
 
 interruptWorker :: Maybe (Async ()) -> IO ()
 interruptWorker = mapM_ $ \w -> void (async (cancel w))
