@@ -3,7 +3,7 @@
 module Hach.SessionsSpec (spec) where
 
 import Hach.Core (AgentAlgebra(..))
-import Hach.Inference (openRouterConnection)
+import Hach.Inference (InferenceInterface(InterfaceChatGPT), mkInferenceConnection, openAIBaseUrl, openRouterConnection)
 import Hach.Interpreter.IO (ioAlgebra, newIOEnv)
 import Hach.Permissions (isProtectedPath)
 import Hach.Sessions
@@ -264,6 +264,19 @@ spec = describe "Hach.Sessions" $ do
         saveRunSession wsDir "sess-278-unused" connection "test-model" Nothing 0 []
         loadWorkspaceSession wsDir "sess-278-unused" `shouldReturn` Nothing
         doesDirectoryExist (wsDir </> ".agents" </> "sessions") `shouldReturn` False
+
+      it "continues with the ChatGPT provider and model before and after a failed first turn" $ do
+        Right plan <- pure (mkInferenceConnection InterfaceChatGPT openAIBaseUrl Nothing)
+        let sid = "plan"
+            expectPlan messages = do
+              Right (Just (info, saved)) <- resolveSessionLoad wsDir SessionContinue
+              (siId info, siProvider info, siModel info) `shouldBe` (sid, Just "chatgpt", "plan-model")
+              (siTurns info, siCostUsd info, saved) `shouldBe` (0, 0, messages)
+        saveWorkspaceSession wsDir (SessionInfo "older" "2020-01-01" "billed-model" 1 0.25 (Just "openrouter")) history
+        checkpointRunSession wsDir sid plan "plan-model" Nothing 0 []
+        expectPlan []
+        saveRunSession wsDir sid plan "plan-model" Nothing 0 [SystemMsg "sys", UserMsg "unanswered"]
+        expectPlan [SystemMsg "sys"]
 
       it "adds a resumed run's spend to the saved total" $ do
         saveRunSession wsDir "sess-253-resume" connection "test-model" Nothing 0.25 history

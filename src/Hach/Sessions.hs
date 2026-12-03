@@ -26,7 +26,7 @@ module Hach.Sessions
   , checkpointRunSession
   ) where
 
-import Hach.Inference (InferenceConnection(icInterface), interfaceName)
+import Hach.Inference (InferenceConnection(icInterface), InferenceInterface(InterfaceChatGPT), interfaceName)
 import Hach.Types
 import Control.Exception (Exception, SomeException, bracket, bracketOnError, catch, finally, mask_, onException, throwIO, try)
 import Control.Monad (when)
@@ -355,9 +355,8 @@ buildSessionHistory sysPrompt mPriorHistory prompt =
         Just msgs -> cleanHistoryForSession (filter (not . isSystemMsg) msgs)
   in SystemMsg sysPrompt : priorDialogue ++ [UserMsg prompt]
 
--- | Persist agent dialogue or billed spend to the workspace session directory,
--- adding the run's reported spend to the session's saved cost. Interrupted-only
--- sessions may have empty history, but must not lose their incurred spend.
+-- | Persist agent dialogue, billed spend, or a ChatGPT plan selection so a
+-- failed first request can resume with the same provider and model.
 saveRunSession, checkpointRunSession
   :: FilePath
   -> Text
@@ -377,7 +376,7 @@ checkpointRunSession workspace activeSid connection model mPrevInfo runSpendUsd 
       totalCost = maybe 0.0 siCostUsd mPrevInfo + runSpendUsd
   path <- goalPath workspace activeSid
   active <- doesFileExist path
-  when (totalTurns > 0 || totalCost /= 0 || active) $ do
+  when (icInterface connection == InterfaceChatGPT || totalTurns > 0 || totalCost /= 0 || active) $ do
     timestamp <- currentTimestampIso8601
     let sessionInfo = SessionInfo
           { siId        = activeSid
