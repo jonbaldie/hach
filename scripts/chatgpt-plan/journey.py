@@ -1,0 +1,615 @@
+#!/usr/bin/python3
+"""Run the public ChatGPT plan journey inside the network-disabled fixture image."""
+
+import base64
+from collections import deque
+from dataclasses import dataclass
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+AUTH = "auth.openai.com"
+API = "api.openai.com"
+BILLED = "openrouter.ai"
+ISSUER = f"https://{AUTH}"
+RESOURCE = f"https://{API}/v1"
+CA = Path("/etc/ssl/certs/ca-certificates.crt")
+HOME = Path("/home/hach-fixture")
+KEYRING = HOME / ".fixture-keyring"
+OPENER_PID = HOME / ".fixture-opener-pid"
+UID = GID = 10001
+CLIENT = "offline-hach-fixture-client"
+SUBJECT = "offline-hach-fixture-subject"
+MODEL = "fixture-plan-coder"
+SCOPES = "openid offline_access resource.invoke chatgpt.tokens.use.direct"
+ATTRIBUTES = ["application", "io.hach.chatgpt-plan", "record", "session-v1"]
+MODELS = ["auth", "models", "chatgpt"]
+LOGIN = ["auth", "login", "chatgpt"]
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def openssl(*args, data=None):
+    return subprocess.run(["openssl", *args], input=data, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, check=True).stdout
+
+
+def tls_context(root):
+    ca_key, tls_key, csr, cert, extensions = (
+        str(root / name) for name in ("ca.key", "tls.key", "tls.csr", "tls.pem", "tls.ext")
+    )
+    openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=Hach offline fixture CA", "-keyout", ca_key, "-out", str(CA),
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes",
+            "-subj", "/CN=Hach offline fixture", "-keyout", tls_key, "-out", csr)
+    Path(extensions).write_text(
+        "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n"
+        f"subjectAltName=DNS:{AUTH},DNS:{API},DNS:{BILLED}\n"
+    )
+    openssl("x509", "-req", "-in", csr, "-CA", str(CA), "-CAkey", ca_key,
+            "-CAcreateserial", "-extfile", extensions, "-days", "1", "-out", cert)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, tls_key)
+    return context
+
+
+def browser(url):
+    OPENER_PID.write_text(str(os.getpid()))
+    if os.environ.get("HACH_FIXTURE_CANCEL_LOGIN"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        os.kill(os.getppid(), signal.SIGINT)
+        time.sleep(60)
+        raise AssertionError("cancelled login left its browser opener running")
+    authorize = urlsplit(url)
+    check((authorize.scheme, authorize.netloc, authorize.path)
+          == ("https", AUTH, "/api/accounts/authorize"), "unexpected browser destination")
+    connection = http.client.HTTPSConnection(
+        AUTH, context=ssl.create_default_context(cafile=str(CA)), timeout=5
+    )
+    try:
+        connection.request("GET", f"{authorize.path}?{authorize.query}")
+        page = connection.getresponse()
+        check(page.status == 200, "fixture did not offer consent")
+        consent = json.loads(page.read())["consent"]
+        connection.request("POST", "/fixture/consent", urlencode({"consent": consent}),
+                           {"Content-Type": "application/x-www-form-urlencoded"})
+        result = connection.getresponse()
+        check(result.status == 302, "fixture did not accept consent")
+        callback = urlsplit(result.getheader("Location"))
+        result.read()
+    finally:
+        connection.close()
+    check(callback.scheme == "http" and callback.netloc == f"127.0.0.1:{callback.port}"
+          and callback.port and callback.path == "/auth/callback", "unexpected callback URL")
+    connection = http.client.HTTPConnection("127.0.0.1", callback.port, timeout=5)
+    try:
+        connection.request("GET", f"{callback.path}?{callback.query}")
+        landing = connection.getresponse()
+        check(landing.status == 200, "Hach rejected the loopback callback")
+        landing.read()
+    finally:
+        connection.close()
+    # xdg-open can remain attached to the browser after delivering the callback.
+    time.sleep(60)
+    raise AssertionError("completed login left its browser opener running")
+
+
+def secret_tool(args):
+    if args == ["lookup", *ATTRIBUTES]:
+        if not KEYRING.exists():
+            return 1
+        sys.stdout.buffer.write(KEYRING.read_bytes() + b"\n")
+        return 0
+    check(args == ["store", "--label=Hach ChatGPT plan", *ATTRIBUTES],
+          "unexpected credential store call")
+    data = sys.stdin.buffer.read(64 * 1024 + 1)
+    check(0 < len(data) <= 64 * 1024, "invalid credential record size")
+    os.umask(0o077)
+    with tempfile.NamedTemporaryFile(dir=HOME, delete=False) as handle:
+        handle.write(data)
+        pending = Path(handle.name)
+    pending.replace(KEYRING)
+    return 0
+
+
+@dataclass
+class Consent:
+    redirect: str
+    state: str
+    nonce: str
+    challenge: str
+    ticket: str
+
+
+class Plan:
+    def __init__(self, root):
+        self.key = str(root / "identity.key")
+        openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                "-out", self.key)
+        modulus = openssl("rsa", "-in", self.key, "-noout", "-modulus").decode().strip()
+        self.jwk = {"kty": "RSA", "kid": "fixture", "alg": "RS256", "use": "sig",
+                    "n": b64(bytes.fromhex(modulus.split("=")[1])), "e": "AQAB"}
+        self.credentials = set()
+        self.consent = None
+        self.authorization = None
+        self.registered = False
+        self.access = self.refresh = None
+        self.refresh_count = 0
+        self.consent_count = 0
+        self.catalog_count = 0
+        self.replies = deque()
+        self.failures = []
+        self.lifetime = 3600
+        self.issued = 0.0
+        self.scope = SCOPES
+        self.reject_refresh = False
+        self.error_canary = self.credential("upstream-error")
+        self.billed = {service: self.credential(service) for service in ("openai", "openrouter")}
+
+    def credential(self, label):
+        value = f"fake-{label}-{secrets.token_hex(16)}"
+        self.credentials.add(value)
+        return value
+
+    def has_credential(self, data):
+        return any(token.encode() in data for token in self.credentials)
+
+    def consent_page(self, query):
+        client = CLIENT if self.registered else "dynamic_agent_client"
+        check(query["client_id"] == client, "dynamic client was not registered or reused")
+        check(query["resource"] == RESOURCE and query["response_type"] == "code",
+              "unexpected authorization resource or grant")
+        check(set(SCOPES.split()) <= set(query["scope"].split()), "missing requested plan scope")
+        check(query["ext_agent_host_id"].startswith("urn:uuid:"),
+              "missing synthetic browser host identity")
+        check(query["code_challenge_method"] == "S256" and len(query["code_challenge"]) == 43,
+              "browser used an unexpected PKCE challenge")
+        check(len(query["state"]) >= 32 and len(query["nonce"]) >= 32, "missing state or nonce")
+        self.credentials.update((query["state"], query["nonce"]))
+        redirect = urlsplit(query["redirect_uri"])
+        check(redirect.scheme == "http" and redirect.netloc == f"127.0.0.1:{redirect.port}"
+              and redirect.port and redirect.path == "/auth/callback" and not redirect.query,
+              "browser did not use Hach's loopback redirect")
+        self.consent = Consent(query["redirect_uri"], query["state"], query["nonce"],
+                               query["code_challenge"], self.credential("consent"))
+        return {"consent": self.consent.ticket}
+
+    def approve(self, form):
+        pending = self.consent
+        check(pending is not None and form["consent"] == pending.ticket,
+              "unexpected simulated browser consent")
+        self.consent = None
+        self.consent_count += 1
+        code = self.credential("authorization-code")
+        self.authorization = (code, pending)
+        return pending.redirect + "?" + urlencode({
+            "code": code, "state": pending.state, "iss": ISSUER, "client_id": CLIENT,
+        })
+
+    def tokens(self, form):
+        check(form["client_id"] == CLIENT and form["resource"] == RESOURCE,
+              "token exchange used a different client or resource")
+        nonce = None
+        if form["grant_type"] == "authorization_code":
+            check(self.authorization is not None, "authorization code was reused")
+            code, pending = self.authorization
+            self.authorization = None
+            check(form["code"] == code and form["redirect_uri"] == pending.redirect,
+                  "token exchange did not match the approved browser callback")
+            check(b64(hashlib.sha256(form["code_verifier"].encode()).digest()) == pending.challenge,
+                  "token exchange PKCE verifier did not match consent")
+            self.credentials.add(form["code_verifier"])
+            self.registered = True
+            nonce = pending.nonce
+        else:
+            check(form["grant_type"] == "refresh_token" and self.refresh is not None
+                  and form["refresh_token"] == self.refresh, "unexpected refresh grant")
+            self.refresh_count += 1
+            if self.reject_refresh:
+                self.refresh = None
+                return 400, {"error": "invalid_grant", "error_description": self.error_canary}
+        now = int(time.time())
+        claims = {"iss": ISSUER, "aud": CLIENT, "sub": SUBJECT, "iat": now, "exp": now + 120}
+        if nonce is not None:
+            claims["nonce"] = nonce
+        header = {"alg": "RS256", "kid": "fixture"}
+        signed = ".".join(b64(json.dumps(part).encode()) for part in (header, claims))
+        signature = openssl("dgst", "-sha256", "-sign", self.key, data=signed.encode())
+        token = f"{signed}.{b64(signature)}"
+        self.credentials.add(token)
+        self.access, self.refresh = self.credential("access"), self.credential("refresh")
+        self.issued = time.monotonic()
+        return 200, {"access_token": self.access, "refresh_token": self.refresh,
+                     "token_type": "Bearer", "expires_in": self.lifetime,
+                     "scope": self.scope, "id_token": token}
+
+    def plan_authorization(self, authorization):
+        check(self.access is not None and authorization == f"Bearer {self.access}",
+              "plan request omitted the current plan access token or used a billed key")
+
+    def models(self):
+        self.catalog_count += 1
+        return {"models": [
+            {"slug": MODEL, "display_name": "Fixture plan coder", "visibility": "list"},
+            {"slug": "fixture-hidden", "display_name": "Hidden", "visibility": "hide"},
+        ]}
+
+    def respond(self, request):
+        check(bool(self.replies), "unexpected Responses request or retry")
+        check(request.get("model") == MODEL, "Responses used a model outside the selected plan")
+        check(request.get("stream") is True and request.get("store") is False,
+              "Responses did not request an unstored stream")
+        check(not self.has_credential(json.dumps(request).encode()),
+              "a fixture credential escaped into the Responses body")
+        reply = self.replies.popleft()
+        return reply(request)
+
+
+class Endpoint(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.dispatch()
+
+    def do_POST(self):
+        self.dispatch()
+
+    def dispatch(self):
+        try:
+            self.route()
+        except (AssertionError, KeyError, ValueError, TypeError) as error:
+            detail = str(error) if isinstance(error, AssertionError) else type(error).__name__
+            self.server.plan.failures.append(detail)
+            self.payload(500, {"error": "fixture request rejected"})
+
+    def route(self):
+        plan = self.server.plan
+        url = urlsplit(self.path)
+        host = self.headers.get("Host", "").removesuffix(":443")
+        method, path = self.command, url.path
+        check(host in (AUTH, API), "request reached a billed or unexpected host")
+        if host == AUTH:
+            check(self.headers.get("Authorization") is None, "plan bearer leaked to sign-in host")
+            if (method, path) == ("GET", "/.well-known/openid-configuration"):
+                self.payload(200, {"issuer": ISSUER, "jwks_uri": f"{ISSUER}/fixture/jwks"})
+                return
+            if (method, path) == ("GET", "/fixture/jwks"):
+                self.payload(200, {"keys": [plan.jwk]})
+                return
+            if (method, path) == ("GET", "/api/accounts/authorize"):
+                self.payload(200, plan.consent_page(self.fields(url.query)))
+                return
+            if (method, path) == ("POST", "/fixture/consent"):
+                self.payload(302, {}, location=plan.approve(self.fields(self.body().decode())))
+                return
+            if (method, path) == ("POST", "/api/accounts/oauth/token"):
+                self.payload(*plan.tokens(self.fields(self.body().decode())))
+                return
+        if host == API:
+            plan.plan_authorization(self.headers.get("Authorization"))
+            if (method, path) == ("GET", "/v1/models"):
+                self.payload(200, plan.models())
+                return
+            if (method, path) == ("POST", "/v1/responses"):
+                status, response = plan.respond(json.loads(self.body()))
+                self.payload(status, response, stream=status == 200)
+                return
+        check(False, "request reached a billed or unexpected endpoint")
+
+    def body(self):
+        return self.rfile.read(int(self.headers["Content-Length"]))
+
+    @staticmethod
+    def fields(query):
+        values = parse_qs(query, strict_parsing=True)
+        check(all(len(items) == 1 for items in values.values()), "duplicate OAuth field")
+        return {key: items[0] for key, items in values.items()}
+
+    def payload(self, status, value, *, stream=False, location=None):
+        data = json.dumps(value).encode()
+        if stream:
+            data = b"event: response.completed\ndata: " + data + b"\n\n"
+        self.send_response(status)
+        self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        if location:
+            self.send_header("Location", location)
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def completed(*items):
+    return 200, {"type": "response.completed", "response": {
+        "status": "completed", "output": items,
+        "usage": {"input_tokens": 8, "output_tokens": 3, "total_tokens": 11},
+    }}
+
+
+def answer(text):
+    return completed({"type": "message", "role": "assistant",
+                      "content": [{"type": "output_text", "text": text}]})
+
+
+def tool(request, call_id, name, **args):
+    offered = {entry["name"] for namespace in request.get("tools", [])
+               if namespace["type"] == "namespace" and namespace["name"] == "hach"
+               for entry in namespace["tools"] if entry["type"] == "function"}
+    check(name in offered, f"CLI did not offer {name} to the plan")
+    return completed({"type": "function_call", "id": f"fc_{call_id}", "call_id": call_id,
+                      "namespace": "hach", "name": name, "arguments": json.dumps(args)})
+
+
+def result_for(request, call_id):
+    matches = [item["output"] for item in request["input"]
+               if item.get("type") == "function_call_output" and item.get("call_id") == call_id]
+    check(len(matches) == 1, f"missing or duplicated tool result for {call_id}")
+    return matches[0]
+
+
+def exercise(plan, workspace, bin_dir):
+    env = {
+        "HOME": str(HOME), "PATH": f"{bin_dir}:/usr/bin:/bin", "LANG": "C.UTF-8",
+        "GHCRTS": "-N2", "SSL_CERT_FILE": str(CA), "SYSTEM_CERTIFICATE_PATH": str(CA),
+        "HACH_PROVIDER": "openrouter", "OPENROUTER_MODEL": "fixture-billed-router",
+        "OPENAI_MODEL": "fixture-billed-openai", "OPENAI_BASE_URL": RESOURCE,
+        "OPENROUTER_API_KEY": plan.billed["openrouter"], "OPENAI_API_KEY": plan.billed["openai"],
+        "HACH_GOAL_TRUST": json.dumps({str(workspace.resolve()): True}),
+        "CLAUDE_CODE_GOAL_PROVIDER": "openrouter",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "fixture-billed-evaluator",
+        "CLAUDE_CODE_GOAL_REASONING_EFFORT": "high",
+    }
+    hach = ["hach"]
+    print_json = ["-p", "--output-format", "json", "--max-turns", "5",
+                  "--permission-mode", "acceptEdits"]
+    select = ["--provider", "chatgpt", "--model", MODEL]
+
+    def clean(data, label):
+        check(not plan.has_credential(data),
+              f"{label}: a fixture credential escaped the credential backend")
+
+    def run(label, *args, exit_code=0, replies=()):
+        plan.replies.extend(replies)
+        process = subprocess.run(args, cwd=workspace, env=env, user=UID, group=GID,
+                                 extra_groups=(), stdin=subprocess.DEVNULL, capture_output=True,
+                                 timeout=35)
+        clean(process.stdout + process.stderr, label)
+        stdout = process.stdout.decode().strip()
+        stderr = process.stderr.decode().strip()
+        diagnostic = (stderr or stdout)[-400:]
+        check(not plan.failures, f"{label}: {'; '.join(plan.failures)}")
+        check(not plan.replies,
+              f"{label}: missing {len(plan.replies)} Responses request(s). {diagnostic}")
+        expected_codes = exit_code if isinstance(exit_code, tuple) else (exit_code,)
+        check(process.returncode in expected_codes,
+              f"{label}: exit {process.returncode}, expected {exit_code}. {diagnostic}")
+        return stdout, stderr
+
+    def output(label, args, *, expected=None, error=None, replies=()):
+        stdout, _ = run(label, *hach, *args, exit_code=int(error is not None), replies=replies)
+        try:
+            value = json.loads(stdout)
+        except ValueError:
+            raise AssertionError(f"{label}: CLI did not return JSON") from None
+        if error:
+            check(error.casefold() in value.get("error", "").casefold(),
+                  f"{label}: missing expected diagnostic {error!r}")
+        else:
+            check(all(value.get(key) == val for key, val in expected.items()),
+                  f"{label}: unexpected CLI result")
+        print(f"PASS {label}", flush=True)
+
+    entry, _ = run("staged CLI", "sh", "-c", "command -v hach && hach --version")
+    resolved, version = entry.splitlines()
+    digest = hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
+    check(Path(resolved) == bin_dir / "hach" and
+          digest == hashlib.sha256(Path("/input/hach").read_bytes()).hexdigest(),
+          "the CLI on PATH differs from the staged Linux binary")
+    print(f"{version} on {platform.system()}/{platform.machine()} at {resolved}, SHA-256 {digest}")
+
+    def check_opener_reaped():
+        pid = int(OPENER_PID.read_text())
+        check(not Path(f"/proc/{pid}").exists(), "Hach left its browser opener behind")
+        OPENER_PID.unlink()
+
+    run("cancelled browser sign-in", "env", "HACH_FIXTURE_CANCEL_LOGIN=1", *hach, *LOGIN,
+        exit_code=(-signal.SIGINT, 128 + signal.SIGINT))
+    check_opener_reaped()
+    login, _ = run("blocking browser sign-in", *hach, *LOGIN)
+    check_opener_reaped()
+    check("connected" in login.casefold() and plan.consent_count == 1, "sign-in did not finish")
+    catalog, _ = run("model discovery", *hach, *MODELS)
+    check(catalog.splitlines() == [MODEL], "CLI did not list the offered plan model")
+    print("PASS browser sign-in and model discovery", flush=True)
+    output("model selection rejects an unlisted model", [
+        "--provider", "chatgpt", "--model", "fixture-hidden", *print_json, "Say hello.",
+    ], error="model not available")
+
+    path = f"notes-{secrets.token_hex(6)}.txt"
+    contents = f"fixture file contents {secrets.token_hex(24)}"
+    (workspace / path).write_text(contents)
+    read_prompt = f"Read {path}."
+    follow_prompt = "Recall what you read, then try to write the marker."
+    read_ack, deny_ack, goal_ack = "Read receipt recorded.", "Write denied.", "Goal receipt given."
+
+    reasoning = {"type": "reasoning", "id": "rs_read", "summary": [],
+                 "encrypted_content": secrets.token_hex(32)}
+
+    def read_request(request):
+        check(any(item.get("role") == "user" and item.get("content") == read_prompt
+                  for item in request["input"]), "read prompt did not reach Responses")
+        check(contents not in json.dumps(request), "random contents leaked before the read")
+        check("reasoning.encrypted_content" in request.get("include", []),
+              "stateless tool round did not request its encrypted reasoning")
+        status, event = tool(request, "call_read", "read_file", path=path)
+        event["response"]["output"] = [reasoning, *event["response"]["output"]]
+        return status, event
+
+    def read_result(request):
+        check(reasoning in request["input"], "tool round lost its encrypted reasoning")
+        check(result_for(request, "call_read") == contents,
+              "upstream did not receive the contents read by Hach")
+        return answer(read_ack)
+
+    def follow_up(request):
+        turns = {(item["role"], item.get("content")) for item in request["input"] if "role" in item}
+        check({("assistant", read_ack), ("user", follow_prompt)} <= turns,
+              "continued session lost its prior answer or follow-up prompt")
+        return tool(request, "call_deny", "write_file", path="denied.txt", content="unexpected")
+
+    def denied(request):
+        check("denied by permission rule" in result_for(request, "call_deny").casefold(),
+              "upstream did not receive Hach's permission denial")
+        check(not (workspace / "denied.txt").exists(), "denied tool changed the workspace")
+        return answer(deny_ack)
+
+    def evaluate(request):
+        check(not request.get("tools") and "tool_choice" not in request,
+              "goal evaluator exposed tools")
+        check(request.get("reasoning", {}).get("effort") == "high",
+              "goal evaluator did not apply reasoning effort")
+        check(any(item.get("role") == "user" and goal_ack in item.get("content", "")
+                  for item in request["input"]), "goal evaluator did not receive transcript evidence")
+        return answer(json.dumps({"ok": True, "reason": goal_ack}))
+
+    output("read tool and correlated result", [*select, *print_json, read_prompt],
+           expected={"answer": read_ack}, replies=(read_request, read_result))
+    output("rejected model override preserves the saved selection", [
+        "--continue", "--model", "fixture-hidden", *print_json, "Say hello.",
+    ], error="model not available")
+    output("follow-up and denied write", ["--continue", *print_json, follow_prompt],
+           expected={"answer": deny_ack}, replies=(follow_up, denied))
+    output("goal evaluator uses plan with billed overrides", [
+        "--continue", *print_json, "/goal Return the final receipt.",
+    ], expected={"answer": goal_ack, "goal_status": "achieved"},
+           replies=(lambda _: answer(goal_ack), evaluate))
+
+    for label, status, code, message in [
+        ("Responses quota", 429, "subscription_sharing_usage_limit_exceeded", "sharing quota"),
+        ("Responses scope", 403, "chatpass_v2_scope_not_authorized", "lacks permission"),
+        ("Responses unauthorized", 401, "invalid_token", "sign in"),
+    ]:
+        def fail(_):
+            return status, {"error": {"code": code, "message": plan.error_canary}}
+
+        output(label, [*select, *print_json, "Report the plan error."],
+               error=message, replies=(fail,))
+
+    plan.lifetime = 1
+    run("short-lived sign-in", *hach, *LOGIN)
+    time.sleep(max(0, plan.issued + 1.2 - time.monotonic()))
+    plan.lifetime = 3600
+    old_access = plan.access
+    before = plan.refresh_count
+    for _ in range(2):
+        catalog, _ = run("models after expired access", *hach, *MODELS)
+        check(catalog.splitlines() == [MODEL], "rotated credentials could not list models")
+    check(plan.access != old_access and plan.refresh_count == before + 1,
+          "CLI did not reuse the credential rotated after expiry")
+    print("PASS expired access refreshes and persists rotation", flush=True)
+
+    plan.lifetime = 1
+    run("sign-in before invalid refresh", *hach, *LOGIN)
+    time.sleep(max(0, plan.issued + 1.2 - time.monotonic()))
+    plan.reject_refresh = True
+    before, catalogs = plan.refresh_count, plan.catalog_count
+    for _ in range(2):
+        _, diagnostic = run("expired refresh rejected", *hach, *MODELS, exit_code=1)
+        check("sign in" in diagnostic.casefold(), "refresh rejection omitted sign-in guidance")
+    check(plan.refresh_count == before + 1 and plan.catalog_count == catalogs,
+          "CLI retried an invalidated grant or reached models without a usable token")
+    print("PASS expired refresh requires sign-in", flush=True)
+
+    plan.lifetime = 3600
+    plan.scope = SCOPES.removesuffix(" chatgpt.tokens.use.direct")
+    _, diagnostic = run("missing scope grant", *hach, *LOGIN, exit_code=1)
+    check("permissions" in diagnostic.casefold(), "token scope rejection omitted guidance")
+    _, diagnostic = run("models after rejected scope", *hach, *MODELS, exit_code=1)
+    check("sign in" in diagnostic.casefold() and plan.catalog_count == catalogs,
+          "CLI used a token grant with missing scope")
+    print("PASS sign-in rejects a token grant with missing scope", flush=True)
+
+    for root in (HOME, workspace):
+        for file in root.rglob("*"):
+            if file != KEYRING and file.is_file() and not file.is_symlink():
+                clean(file.read_bytes(), "Hach home or workspace")
+    check(KEYRING.is_file() and KEYRING.stat().st_mode & 0o077 == 0,
+          "fixture credential store was not private")
+    print("PASS no billed requests or fixture credential leaks", flush=True)
+
+
+def main():
+    check(platform.system() == "Linux" and os.geteuid() == 0 and Path("/input/hach").is_file(),
+          "use scripts/test-chatgpt-plan.sh with a staged Linux hach")
+    check({entry.name for entry in Path("/sys/class/net").iterdir()} == {"lo"},
+          "fixture container has a non-loopback network interface")
+    for host in (AUTH, API, BILLED):
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
+        check(addresses == {"127.0.0.1"}, "fixture hostname is not loopback-only")
+
+    with tempfile.TemporaryDirectory(prefix="hach-plan-") as directory:
+        root = Path(directory)
+        root.chmod(0o711)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        binary = bin_dir / "hach"
+        shutil.copyfile("/input/hach", binary)
+        binary.chmod(0o755)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        settings = workspace / ".claude"
+        settings.mkdir()
+        (settings / "settings.json").write_text(json.dumps({
+            "permission_rules": [{"action": "deny", "tool": "write_file"}],
+        }))
+        os.chown(workspace, UID, GID)
+        plan = Plan(root)
+        context = tls_context(root)
+        with ThreadingHTTPServer(("127.0.0.1", 443), Endpoint) as server:
+            server.plan = plan
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                exercise(plan, workspace, bin_dir)
+            finally:
+                server.shutdown()
+                thread.join()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        name = Path(sys.argv[0]).name
+        if name == "xdg-open":
+            sys.exit(browser(sys.argv[1]))
+        if name == "secret-tool":
+            sys.exit(secret_tool(sys.argv[1:]))
+        sys.exit(main())
+    except (AssertionError, OSError, subprocess.SubprocessError) as error:
+        print(f"ChatGPT plan fixture failed: {error}", file=sys.stderr)
+        sys.exit(1)

@@ -333,13 +333,16 @@ handleSubmitPrompt rawPrompt state
   | trimmed `elem` ["/exit", "/quit"] =
       (submitted { tsShouldQuit = True }, [ActionQuit])
   | trimmed == "/model" =
-      let newTranscript = appendTranscript [DiNotice ("Current model: " <> tsModelName state)] (tsTranscript state)
+      let catalog = maybe "" (\models -> "\nChatGPT plan models: " <> T.intercalate ", " models) (tsPlanModels state)
+          newTranscript = appendTranscript [DiNotice ("Current model: " <> tsModelName state <> catalog)] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | T.isPrefixOf "/model " trimmed =
       let mName = T.strip (T.drop 7 trimmed)
-          (newModel, notice) = if T.null mName
-            then (tsModelName state, "Usage: /model <model_name>")
-            else (mName, "Model switched to: " <> mName)
+          (newModel, notice)
+            | T.null mName = (tsModelName state, "Usage: /model <model_name>")
+            | Just models <- tsPlanModels state, mName `notElem` models =
+                (tsModelName state, "Model not available for this ChatGPT plan. Use /model to list models.")
+            | otherwise = (mName, "Model switched to: " <> mName)
           newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
       in ( submitted
               { tsTranscript = newTranscript

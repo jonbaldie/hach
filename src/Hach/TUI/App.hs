@@ -36,7 +36,7 @@ import Hach.Core
 import Hach.CLI (renderRunOutcome)
 import Hach.Env (loadProfilePrompt)
 import Hach.Git (getGitDiff)
-import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels, sendInteractiveInference)
+import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels)
 import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
@@ -195,7 +195,7 @@ tuiAlgebra chan = liveAlgebra (pure True) (writeBChan chan . EvHarness)
 
 liveAlgebra :: IO Bool -> (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
 liveAlgebra goalAttached emit env = (ioAlgebraWithLog forward env)
-  { interpPrompt = \msgs tools -> sendInteractiveInference (onRetry msgs) (ioManager env) (ioConnection env)
+  { interpPrompt = \msgs tools -> sessionInference (Just (onRetry msgs)) env
       (chatRequestFor env msgs tools (Just "auto")) }
   where
     onRetry msgs = do
@@ -322,8 +322,8 @@ buildTuiSystemPrompt :: FilePath -> Maybe Text -> IO Text
 buildTuiSystemPrompt workspace extra = fst <$> loadProfilePrompt StandardTools workspace extra
 
 -- | Run the full modern TUI application.
-runTui :: IOEnv -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> IO ()
-runTui ioEnv initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme activeSid mLoadedSession = do
+runTui :: IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> IO ()
+runTui ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme activeSid mLoadedSession = do
   eventChan <- newBChan 100
   workerVar <- newTVarIO Nothing
   activeWorkspace <- currentIOWorkspace ioEnv
@@ -352,13 +352,17 @@ runTui ioEnv initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendProm
         , tsProjectInstructions = instructions
         , tsCostPolicy = connectionCostPolicy (ioConnection ioEnv)
         , tsModelLimits = modelLimits
+        , tsPlanModels = planModels
         }
       restoredState = case mRestoredCondition of
         Nothing -> baseState
         Just condition -> (appendNotice ("Goal restored: " <> condition) baseState)
           { tsGoalState = Just (goalStateAt now (initialGoalState condition)) }
-      (startingState, initialActions) = initialTuiLaunch initialPrompt restoredState
-      saveWith writer state = writer activeWorkspace activeSid (ioModel ioEnv) (fmap fst mLoadedSession)
+      readyState = case planModels of
+        Nothing -> restoredState
+        Just _ -> appendNotice "Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage" restoredState
+      (startingState, initialActions) = initialTuiLaunch initialPrompt readyState
+      saveWith writer state = writer activeWorkspace activeSid (ioConnection ioEnv) (tsModelName state) (fmap fst mLoadedSession)
         (tsIncurredSpendUsd state) (tsConversation state)
       runtime = TuiRuntime eventChan workerVar ioEnv sysPrompt mMaxBudgetUsd mAutoCompactLimit
         (saveSessionGoal activeWorkspace activeSid) (saveWith checkpointRunSession)

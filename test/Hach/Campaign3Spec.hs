@@ -232,7 +232,7 @@ spec = do
       forAll genNonEmptyTxt $ \model ->
       forAll (choose (0, 50) :: Gen Int) $ \turns ->
       forAll (elements [0, 0.25, 1, 2.5, 10] :: Gen Double) $ \cost ->
-        let info = SessionInfo sid created model turns cost
+        let info = SessionInfo sid created model turns cost (Just "chatgpt")
         in Aeson.decode (Aeson.encode info) === Just info
 
     it "Settings with empty collections round-trip" $

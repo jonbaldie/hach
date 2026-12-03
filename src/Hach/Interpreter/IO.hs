@@ -21,9 +21,11 @@ module Hach.Interpreter.IO
   , evaluatorSystemPrompt
   , parseGoalEvaluation
   , chatRequestFor
+  , sessionInference
   ) where
 
 import Hach.Core
+import Hach.ChatGPT.Responses (ResponsesReplay, sendChatGPTResponsesWithReplay)
 import Hach.Env (EnvConfig(envConnection), InferenceFlags(..), inferenceEnvNames, noInferenceFlags, resolveInferenceConfig)
 import qualified Hach.Git as Git
 import Hach.Hooks (executeHooks)
@@ -91,6 +93,7 @@ data PermissionRuntime = PermissionRuntime
 -- | Runtime environment for executing an agent harness in real IO.
 data IOEnv = IOEnv
   { ioManager          :: !Manager
+  , ioPlanReplay       :: !(IORef (Maybe ResponsesReplay))
   , ioConnection       :: !InferenceConnection
   , ioModel            :: !Text
   , ioWorkspace        :: !FilePath
@@ -115,12 +118,14 @@ newIOEnvWithPermissions
   :: IOEnvPermissions -> InferenceConnection -> Text -> FilePath -> Bool -> IO IOEnv
 newIOEnvWithPermissions perms conn model workspace verbose = do
   mgr <- newInferenceManager
+  replay <- newIORef Nothing
   modeRef <- newIORef (iopInitialMode perms)
   modeBeforePlanRef <- newIORef Nothing
   wsRef <- newIORef workspace
   wtRef <- newIORef Nothing
   pure IOEnv
     { ioManager          = mgr
+    , ioPlanReplay       = replay
     , ioConnection       = conn
     , ioModel            = model
     , ioWorkspace        = workspace
@@ -439,6 +444,8 @@ nonBlankEnv name = fmap nonBlank (lookupEnv name)
       if T.null text then Nothing else Just text
 
 evaluatorTarget :: IOEnv -> Maybe Text -> Maybe Text -> IO (InferenceConnection, Text, Int)
+evaluatorTarget env _ _ | icInterface (ioConnection env) == InterfaceChatGPT =
+  pure (ioConnection env, ioModel env, 200000)
 evaluatorTarget env modelOverride provider =
   case traverse (parseInferenceInterface . providerName) provider of
     Left _ -> select session Nothing
@@ -466,7 +473,7 @@ evaluatorTarget env modelOverride provider =
             -- cancelled lookup never goes on to issue a completion request.
             (Nothing, Just _) -> withAsync (fetchOpenRouterModels (ioManager env) conn) wait
             _ -> pure cached
-        InterfaceOpenAICompatible -> pure Nothing
+        _ -> pure Nothing
       let target model = (conn, model, case limits >>= Map.lookup model of
             Just n | n > 0 -> min n (maxBound `div` 2)
             _ -> 200000)
@@ -481,6 +488,18 @@ evaluatorTarget env modelOverride provider =
     findCachedModel name ids = find (== name) ids <|> find ((== needle) . T.toLower) ids
       <|> find (T.isInfixOf needle . T.toLower) ids
       where needle = T.toLower name
+
+-- The goal evaluator has its own transcript and never replaces the tool loop's replay state.
+sessionInference :: Maybe (IO Bool) -> IOEnv -> ChatRequest -> IO (Either Text AssistantResponse)
+sessionInference retry IOEnv{..} req@ChatRequest{..}
+  | icInterface ioConnection == InterfaceChatGPT = do
+      prior <- readIORef ioPlanReplay
+      result <- sendChatGPTResponsesWithReplay prior ioManager reqModel reqMessages reqTools reqToolChoice reqEffort
+      case result of
+        Right (answer, next) -> writeIORef ioPlanReplay (Just next) >> pure (Right answer)
+        Left (err, _) -> pure (Left err)
+  | Just notice <- retry = sendInteractiveInference notice ioManager ioConnection req
+  | otherwise = sendInference ioManager ioConnection req
 
 -- | Concrete IO algebra interpreting agent instructions against the configured inference endpoint and OS.
 ioAlgebra :: IOEnv -> AgentAlgebra IO
@@ -502,7 +521,7 @@ ioAlgebraWithLog :: (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
 ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
   { interpPrompt = \msgs tools -> do
       let req = chatRequestFor env msgs tools (Just "auto")
-      sendInference ioManager ioConnection req
+      sessionInference Nothing env req
 
   , interpTool = \call -> do
       case resolveToolIdentity (functionName call) of

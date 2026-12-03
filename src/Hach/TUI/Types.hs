@@ -502,6 +502,7 @@ data TuiState = TuiState
     -- ^ How @/cost@ treats cost the endpoint did not report. Non-secret; set
     -- from the connection at launch, not guessed from the model name.
   , tsModelLimits        :: !(Map Text Int)
+  , tsPlanModels         :: !(Maybe [Text])
     -- ^ Model metadata context limits.
   } deriving (Show, Eq)
 
@@ -566,6 +567,7 @@ initialTuiState model maxTurns = TuiState
   , tsProjectInstructions = Nothing
   , tsCostPolicy         = CostReportedOnly
   , tsModelLimits        = Map.empty
+  , tsPlanModels         = Nothing
   }
 
 promptCompletion :: TuiState -> Maybe Text
