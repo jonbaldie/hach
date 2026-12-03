@@ -83,6 +83,7 @@ data AgentF next
   | ExecuteTool !ToolCall (ToolResult -> next)
   | LogEvent !AgentEvent next
   | EvaluateGoal !Text ![Message] (GoalEvaluation -> next)
+  | GoalStillAttached (Bool -> next)
   | MonotonicTime (Double -> next)
   | CheckPermission !Text !Text (Maybe PermissionDenial -> next)
   | RunHook !HookEvent !Text (HookResult -> next)
@@ -265,6 +266,7 @@ data AgentAlgebra m = AgentAlgebra
   , interpTool             :: ToolCall -> m ToolResult
   , interpLog              :: AgentEvent -> m ()
   , interpEvaluate         :: Text -> [Message] -> m GoalEvaluation
+  , interpGoalAttached     :: m Bool
   , interpMonotonicTime    :: m Double
   , interpCheckPermission  :: Text -> Text -> m (Maybe PermissionDenial)
   , interpRunHook          :: HookEvent -> Text -> m HookResult
@@ -304,6 +306,7 @@ foldAgentProgram alg = \case
     EvaluateGoal cond msgs k -> do
       eval <- interpEvaluate alg cond msgs
       foldAgentProgram alg (k eval)
+    GoalStillAttached k -> interpGoalAttached alg >>= foldAgentProgram alg . k
     MonotonicTime k -> interpMonotonicTime alg >>= foldAgentProgram alg . k
     CheckPermission tool args k -> do
       decision <- interpCheckPermission alg tool args
@@ -391,6 +394,7 @@ type StepResult = Either (AgentResult, [Message], Double) ([Message], Double)
 
 data StepObservation
   = NoPrompt
+  | DetachedFollowup
   | PromptFailed
   | PromptSucceeded !(Maybe TokenUsage) ![ToolCallOutcome]
 
@@ -401,14 +405,22 @@ stepOutcomes _ = []
 agentStepWithOutcomes
   :: AgentConfig -> [ToolDef] -> Int -> Double -> [ToolCallOutcome] -> [Message]
   -> AgentProgram (StepResult, StepObservation)
-agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
+agentStepWithOutcomes = agentStepWhen id
+
+-- The automatic follow-up claims ownership immediately before dispatch, after
+-- the last event that can block on a TUI checkpoint or notification.
+agentStepWhen
+  :: (AgentProgram (StepResult, StepObservation) -> AgentProgram (StepResult, StepObservation))
+  -> AgentConfig -> [ToolDef] -> Int -> Double -> [ToolCallOutcome] -> [Message]
+  -> AgentProgram (StepResult, StepObservation)
+agentStepWhen permit cfg tools turn spent outcomes currentHistory
   | Just limit <- nextTurnLimit cfg turn spent = do
       result <- stopForLimit limit
       pure (Left (result, currentHistory, spent), NoPrompt)
   | otherwise = do
       logEvent (EvTurnStart turn)
       logEvent (EvPromptingLLM (length currentHistory))
-      promptLLM currentHistory tools >>= \case
+      permit $ promptLLM currentHistory tools >>= \case
         Left err -> do
           logEvent (EvError err)
           pure (Left (AgentFailed err, currentHistory, spent), PromptFailed)
@@ -600,12 +612,16 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
     executed _ = False
 
     done result hist gs spent = do
-      when (gsStatus gs /= GoalActive) (logEvent (EvGoalSettled gs hist spent))
+      when (gsStatus gs /= GoalActive) (logEvent (EvGoalCheckpoint gs hist spent))
       logEvent (EvGoalUpdated gs)
       pure (result, hist, gs, spent)
 
     loop turn spent outcomes usedTools gs hist = do
-      (step, observation) <- agentStepWithOutcomes cfg tools turn spent outcomes hist
+      logEvent (EvGoalCheckpoint gs hist spent)
+      runStep id turn spent outcomes usedTools gs hist
+
+    runStep permit turn spent outcomes usedTools gs hist = do
+      (step, observation) <- agentStepWhen permit cfg tools turn spent outcomes hist
       let newOutcomes = stepOutcomes observation
           outcomes' = outcomes ++ newOutcomes
           usedTools' = usedTools || any executed newOutcomes
@@ -617,6 +633,9 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
         Right (nextHist, spent') -> do
           logEvent (EvGoalUpdated gs')
           loop (turn + 1) spent' outcomes' usedTools' gs' nextHist
+        Left (result, completed, spent') | DetachedFollowup <- observation -> do
+          logEvent (EvGoalCheckpoint gs' completed spent')
+          done result completed gs' spent'
         Left (result@AgentCompleted{}, finalHist, spent') ->
           case budgetLimit cfg spent' of
             Just limit -> stopForLimit limit >>= \stopped -> done stopped finalHist gs' spent'
@@ -630,6 +649,7 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
         Left (result, finalHist, spent') -> done result finalHist gs' spent'
 
     judge turn result hist spent outcomes usedTools gs = do
+      logEvent (EvGoalCheckpoint gs hist spent)
       evaluation <- evaluateGoal condition hist
       let usage = case evaluation of
             GoalEvaluation _ _ u -> u
@@ -668,9 +688,19 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
                         <> " · " <> goalDurationText (gsElapsedSeconds active)
                         <> " · " <> goalTokensText (gsTokens active) <> " tokens): " <> reason
                         <> "\nGoal: " <> condition
+                      nextHist = hist ++ [GoalNoticeMsg guidance]
+                      permit start = do
+                        attached <- Free (GoalStillAttached Pure)
+                        let detached = pure (Left (result, hist, spent'), DetachedFollowup)
+                        if not attached then detached else start >>= \case
+                          failed@(_, PromptFailed) -> do
+                            stillAttached <- Free (GoalStillAttached Pure)
+                            if stillAttached then pure failed else detached
+                          completed -> pure completed
+                  logEvent (EvGoalCheckpoint active nextHist spent')
                   logEvent (EvGoalUpdated active)
                   logEvent (EvGoalMessage guidance)
-                  loop (turn + 1) spent' outcomes False active (hist ++ [UserMsg guidance])
+                  runStep permit (turn + 1) spent' outcomes False active nextHist
       where
         finish status event title gs' reason total = do
           logEvent event

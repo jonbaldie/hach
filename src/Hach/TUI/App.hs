@@ -18,6 +18,7 @@ module Hach.TUI.App
   , isTranscriptAppendingEvent
   , runGoalWorker
   , runGoalWorkerWithHistory
+  , runLiveGoal
   , goalAgentConfig
   , runEnvForModel
   , initialTuiLaunch
@@ -39,7 +40,7 @@ import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels, sendInteract
 import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
-import Hach.Sessions (buildSessionHistory, loadSessionGoal, saveRunSession, saveSessionGoal)
+import Hach.Sessions (buildSessionHistory, checkpointRunSession, loadSessionGoal, saveRunSession, saveSessionGoal)
 import Hach.Settings (goalUnavailable)
 import Hach.TUI.Conversation
   ( cancelledToolCallPlaceholder
@@ -71,6 +72,7 @@ import Control.Concurrent.STM
   )
 import Control.Exception (SomeAsyncException(..), SomeException, finally, fromException, tryJust)
 import Control.Monad (forM_, forever, void, when)
+import System.IO.Error (tryIOError)
 import System.Timeout (timeout)
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
@@ -193,14 +195,19 @@ awaitPermissionAsk gate usec = do
 -- | Pipe live events to Brick. The worker sends terminal events after the
 -- final canonical conversation has reached the reducer.
 tuiAlgebra :: BChan TuiEvent -> IOEnv -> AgentAlgebra IO
-tuiAlgebra chan = liveAlgebra (writeBChan chan . EvHarness)
+tuiAlgebra chan = liveAlgebra (pure True) (writeBChan chan . EvHarness)
 
-liveAlgebra :: (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
-liveAlgebra emit env = (ioAlgebraWithLog forward env)
-  { interpPrompt = \msgs tools -> sendInteractiveInference onRetry (ioManager env) (ioConnection env)
+liveAlgebra :: IO Bool -> (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
+liveAlgebra goalAttached emit env = (ioAlgebraWithLog forward env)
+  { interpPrompt = \msgs tools -> sendInteractiveInference (onRetry msgs) (ioManager env) (ioConnection env)
       (chatRequestFor env msgs tools (Just "auto")) }
   where
-    onRetry = emit (EvInferenceRetry "OpenRouter connection interrupted; retrying once…") >> threadDelay 1000000
+    onRetry msgs = do
+      emit (EvInferenceRetry "OpenRouter connection interrupted; retrying once…")
+      threadDelay 1000000
+      case reverse msgs of
+        GoalNoticeMsg{} : _ -> goalAttached
+        _ -> pure True
     forward = \case
       EvDone{}  -> pure ()
       EvError{} -> pure ()
@@ -222,6 +229,7 @@ data TuiWorker = TuiWorker
   { workerThread :: !(Async ())
   , workerPermission :: !PermissionGate
   , workerGoalDetached :: !(TVar Bool)
+  , workerCheckpointSaved :: !(TMVar (Either IOError ()))
   }
 
 data TuiRuntime = TuiRuntime
@@ -345,10 +353,10 @@ runTui ioEnv initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeSi
         Just condition -> (appendNotice ("Goal restored: " <> condition) baseState)
           { tsGoalState = Just (goalStateAt now (initialGoalState condition)) }
       (startingState, initialActions) = initialTuiLaunch initialPrompt restoredState
-      save state = saveRunSession activeWorkspace activeSid (ioModel ioEnv) (fmap fst mLoadedSession)
+      saveWith writer state = writer activeWorkspace activeSid (ioModel ioEnv) (fmap fst mLoadedSession)
         (tsIncurredSpendUsd state) (tsConversation state)
       runtime = TuiRuntime eventChan workerVar ioEnv sysPrompt mMaxBudgetUsd
-        (saveSessionGoal activeWorkspace activeSid) save
+        (saveSessionGoal activeWorkspace activeSid) (saveWith checkpointRunSession)
 
       app :: App TuiState TuiEvent Name
       app = App
@@ -372,7 +380,7 @@ runTui ioEnv initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeSi
   finalState <- withAsync (forever (threadDelay 1000000 >> writeBChan eventChan EvGoalTick)) $ \_ ->
     customMain initialVty buildVty (Just eventChan) app startingState
       `finally` (takeWorker runtime >>= mapM_ (cancel . workerThread))
-  save finalState
+  saveWith saveRunSession finalState
 
 -- | Collapse a run of same-role text items with one intercalate so the
 -- copy is linear in the total text rather than quadratic in the run length.
@@ -434,11 +442,18 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
     takeWorker runtime >>= interruptWorker . fmap workerThread
     gate <- newPermissionGate
     detached <- newTVarIO False
-    let post = writeBChan rtEvents . EvWorker runId
+    saved <- newEmptyTMVarIO
+    let post event = do
+          writeBChan rtEvents (EvWorker runId event)
+          case event of
+            WorkerCheckpoint{} -> do
+              result <- atomically (takeTMVar saved)
+              either (ioError . userError . ("Goal checkpoint failed: " <>) . show) pure result
+            _ -> pure ()
         emit = post . WorkerAgent
         runEnv = (runEnvForModel (tsModelName state) rtEnv)
           { ioResolveAsk = resolveAskWithGate gate emit }
-        algebra = liveAlgebra emit runEnv
+        algebra = liveAlgebra (not <$> atomically (readTVar detached)) emit runEnv
         config = goalAgentConfig runEnv rtSystemPrompt (tsMaxTurns state) rtBudget
         priorHistory = tsConversation state
         finish history event = post (WorkerFinished history event)
@@ -455,22 +470,27 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
             Left err -> finish Nothing (EvError (T.pack (show err)))
             Right finalPrompt -> case goal of
               Nothing -> runAgentWorker (ioToolProfile runEnv) algebra config finalPrompt priorHistory (finish . Just)
-              Just gs -> runLiveGoal (ioToolProfile runEnv) post detached algebra config gs finalPrompt priorHistory
-    atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached))
+              Just gs -> do
+                cap <- goalBlockCap
+                runLiveGoal (ioToolProfile runEnv) post detached algebra config cap gs finalPrompt priorHistory
+    atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached saved))
 
 runLiveGoal
   :: ToolProfile -> (WorkerEvent -> IO ()) -> TVar Bool -> AgentAlgebra IO -> AgentConfig
-  -> GoalState -> Text -> [Message] -> IO ()
-runLiveGoal profile post detached algebra config goal prompt priorHistory = do
+  -> Int -> GoalState -> Text -> [Message] -> IO ()
+runLiveGoal profile post detached algebra config cap goal prompt priorHistory = do
   -- Release notices with the continuation, the resolved verdict, or the final idle state.
   notices <- newIORef []
   let defer event = modifyIORef' notices (event :)
       flush = atomicModifyIORef' notices (\events -> ([], reverse events))
       stopEvaluation = atomically (readTVar detached >>= check)
       sessionAlgebra = algebra
-        { interpLog = \event -> case event of
+        { interpGoalAttached = not <$> atomically (readTVar detached)
+        , interpLog = \event -> case event of
             EvGoalMessage{} -> defer event
-            EvGoalSettled gs history _ -> flush >>= post . WorkerGoalResolved gs history
+            EvGoalCheckpoint gs history _
+              | gsStatus gs == GoalActive -> post (WorkerCheckpoint history)
+              | otherwise -> flush >>= post . WorkerGoalResolved gs history
             EvGoalUpdated gs | gsStatus gs /= GoalActive -> pure ()
             EvGoalUpdated{} -> do
               pending <- readIORef notices
@@ -479,21 +499,14 @@ runLiveGoal profile post detached algebra config goal prompt priorHistory = do
               flush >>= mapM_ (interpLog algebra)
               interpLog algebra event
             _ -> interpLog algebra event
-        , interpPrompt = \history tools -> do
-            response <- interpPrompt algebra history tools
-            case response of
-              Left _ -> post (WorkerCheckpoint history)
-              Right _ -> pure ()
-            pure response
         , interpEvaluate = \condition history -> do
-            post (WorkerCheckpoint history)
             stopped <- atomically (readTVar detached)
             let interrupted = GoalEvaluatorError "Goal no longer active" Nothing
             if stopped then pure interrupted else do
               result <- race stopEvaluation (interpEvaluate algebra condition history)
               pure (either (const interrupted) id result)
         }
-  runGoalFrom profile sessionAlgebra config goal prompt priorHistory $ \history event -> do
+  runGoalFrom profile sessionAlgebra config cap goal prompt priorHistory $ \history event -> do
     pending <- flush
     post (WorkerGoalFinished pending history event)
 
@@ -557,29 +570,32 @@ runGoalWorkerWithHistory
   -> [Message]
   -> ([Message] -> AgentEvent -> IO ())
   -> IO ()
-runGoalWorkerWithHistory profile algebra agentConfig condition priorHistory emit =
-  runGoalFrom profile algebra agentConfig (initialGoalState condition) (goalKickoff condition) priorHistory $ \history event ->
+runGoalWorkerWithHistory profile algebra agentConfig condition priorHistory emit = do
+  cap <- goalBlockCap
+  runGoalFrom profile algebra agentConfig cap (initialGoalState condition) (goalKickoff condition) priorHistory $ \history event ->
     emit (fromMaybe priorHistory history) event
 
 runGoalFrom
   :: ToolProfile
   -> AgentAlgebra IO
   -> AgentConfig
+  -> Int
   -> GoalState
   -> Text
   -> [Message]
   -> (Maybe [Message] -> AgentEvent -> IO ())
   -> IO ()
-runGoalFrom profile algebra config goal prompt priorHistory emit = do
+runGoalFrom profile algebra config cap goal prompt priorHistory emit = do
   let sysPrompt = fromMaybe "" (cfgSystemPrompt config)
       initHistory = buildSessionHistory sysPrompt (Just priorHistory) prompt
-  res <- trySync $ do
-    cap <- goalBlockCap
+  res <- trySync $
     foldAgentProgram algebra (goalLoopFrom config (toolsForProfile profile) goal cap initHistory)
   case res of
     Left ex -> emit Nothing (EvError (T.pack (show ex)))
-    Right (result, finalHistory, finalGoal, _) ->
-      emit (Just finalHistory) (runOutcomeEvent (runOutcome result (Just finalGoal)))
+    Right (result, finalHistory, finalGoal, _) -> do
+      attached <- interpGoalAttached algebra
+      let outcome = runOutcome result (if attached then Just finalGoal else Nothing)
+      emit (Just finalHistory) (runOutcomeEvent outcome)
 
 -- | Map a run result to a terminal TUI event. Goal verdicts are separate notices.
 runOutcomeEvent :: RunOutcome -> AgentEvent
@@ -628,3 +644,9 @@ handleBrickEvent runtime = \case
           now <- liftIO getMonotonicTime
           pure (updateTui event prev { tsGoalState = Just (goalStateAt now goal) })
       applyTransition runtime prev next actions
+      case event of
+        EvWorker runId WorkerCheckpoint{} | tsRunState next == RunActive runId -> liftIO $ do
+          result <- tryIOError (rtSaveSession runtime next)
+          worker <- atomically (readTVar (rtWorker runtime))
+          forM_ worker $ \w -> atomically (putTMVar (workerCheckpointSaved w) result)
+        _ -> pure ()
