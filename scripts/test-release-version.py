@@ -44,7 +44,7 @@ class ReleaseVersionTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_bad_tags_fail(self):
-        for tag in ("v0.1.18", "v0.1.17.1", "main", "0.1.17", "v0.1.17-rc1"):
+        for tag in ("v0.1.18", "v0.1.17.1", "main", "0.1.17", "v0.1.17-rc1", "v0.1.17.0.0"):
             with self.subTest(tag=tag):
                 result = self.check(tag)
                 self.assertNotEqual(result.returncode, 0)
