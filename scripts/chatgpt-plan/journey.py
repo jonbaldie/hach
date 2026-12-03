@@ -13,6 +13,7 @@ from pathlib import Path
 import platform
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -30,6 +31,7 @@ RESOURCE = f"https://{API}/v1"
 CA = Path("/etc/ssl/certs/ca-certificates.crt")
 HOME = Path("/home/hach-fixture")
 KEYRING = HOME / ".fixture-keyring"
+OPENER_PID = HOME / ".fixture-opener-pid"
 UID = GID = 10001
 CLIENT = "offline-hach-fixture-client"
 SUBJECT = "offline-hach-fixture-subject"
@@ -76,6 +78,12 @@ def tls_context(root):
 
 
 def browser(url):
+    OPENER_PID.write_text(str(os.getpid()))
+    if os.environ.get("HACH_FIXTURE_CANCEL_LOGIN"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        os.kill(os.getppid(), signal.SIGINT)
+        time.sleep(60)
+        raise AssertionError("cancelled login left its browser opener running")
     authorize = urlsplit(url)
     check((authorize.scheme, authorize.netloc, authorize.path)
           == ("https", AUTH, "/api/accounts/authorize"), "unexpected browser destination")
@@ -97,9 +105,6 @@ def browser(url):
         connection.close()
     check(callback.scheme == "http" and callback.netloc == f"127.0.0.1:{callback.port}"
           and callback.port and callback.path == "/auth/callback", "unexpected callback URL")
-    # Hach starts reading the callback after the browser opener exits.
-    if os.fork():
-        return 0
     connection = http.client.HTTPConnection("127.0.0.1", callback.port, timeout=5)
     try:
         connection.request("GET", f"{callback.path}?{callback.query}")
@@ -108,7 +113,9 @@ def browser(url):
         landing.read()
     finally:
         connection.close()
-    return 0
+    # xdg-open can remain attached to the browser after delivering the callback.
+    time.sleep(60)
+    raise AssertionError("completed login left its browser opener running")
 
 
 def secret_tool(args):
@@ -397,7 +404,8 @@ def exercise(plan, workspace, bin_dir):
         check(not plan.failures, f"{label}: {'; '.join(plan.failures)}")
         check(not plan.replies,
               f"{label}: missing {len(plan.replies)} Responses request(s). {diagnostic}")
-        check(process.returncode == exit_code,
+        expected_codes = exit_code if isinstance(exit_code, tuple) else (exit_code,)
+        check(process.returncode in expected_codes,
               f"{label}: exit {process.returncode}, expected {exit_code}. {diagnostic}")
         return stdout, stderr
 
@@ -423,7 +431,16 @@ def exercise(plan, workspace, bin_dir):
           "the CLI on PATH differs from the staged Linux binary")
     print(f"{version} on {platform.system()}/{platform.machine()} at {resolved}, SHA-256 {digest}")
 
-    login, _ = run("browser sign-in", *hach, *LOGIN)
+    def check_opener_reaped():
+        pid = int(OPENER_PID.read_text())
+        check(not Path(f"/proc/{pid}").exists(), "Hach left its browser opener behind")
+        OPENER_PID.unlink()
+
+    run("cancelled browser sign-in", "env", "HACH_FIXTURE_CANCEL_LOGIN=1", *hach, *LOGIN,
+        exit_code=(-signal.SIGINT, 128 + signal.SIGINT))
+    check_opener_reaped()
+    login, _ = run("blocking browser sign-in", *hach, *LOGIN)
+    check_opener_reaped()
     check("connected" in login.casefold() and plan.consent_count == 1, "sign-in did not finish")
     catalog, _ = run("model discovery", *hach, *MODELS)
     check(catalog.splitlines() == [MODEL], "CLI did not list the offered plan model")

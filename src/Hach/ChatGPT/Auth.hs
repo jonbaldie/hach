@@ -4,8 +4,10 @@ module Hach.ChatGPT.Auth
   , chatGPTToken
   ) where
 
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (wait, waitEither, withAsync)
 import Control.Exception (IOException, bracket, mask, try)
-import Control.Monad (unless, when)
+import Control.Monad (unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), except, runExceptT, throwE)
 import Crypto.Random (getRandomBytes)
@@ -35,7 +37,9 @@ import Numeric (showHex)
 import System.Exit (ExitCode(..))
 import System.Info (os)
 import System.IO (hPutStrLn, stderr)
-import System.Process (StdStream(NoStream), proc, std_err, std_in, std_out, waitForProcess, withCreateProcess)
+import System.Posix.Signals (sigKILL, signalProcess)
+import System.Process (ProcessHandle, StdStream(NoStream), createProcess, getPid, getProcessExitCode,
+                       proc, std_err, std_in, std_out, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 
 data CredentialRecord = CredentialRecord
@@ -322,21 +326,40 @@ browserCallback record state nonce verifier = ExceptT $ do
                ] ++ [("agent_name_hint", "Hach") | savedClient == Nothing]
                  ++ [("prompt", "consent") | needsConsent]))
       hPutStrLn stderr "Complete ChatGPT sign-in in your browser."
-      opened <- openBrowser url
-      if not opened
-        then pure (Left "Hach could not open your browser for ChatGPT sign-in.")
-        else do
-          callback <- timeout 180000000 (awaitCallback listener host state savedClient)
-          pure (fmap (redirect,) (fromMaybe (Left "ChatGPT sign-in timed out. Start ChatGPT sign-in again.") callback))
+      callback <- timeout 180000000 $
+        withAsync (awaitCallback listener host state savedClient) $ \received ->
+          withAsync (openBrowser url) $ \opener -> waitEither received opener >>= \case
+            Left result -> pure result
+            Right True -> wait received
+            Right False -> pure (Left "Hach could not open your browser for ChatGPT sign-in.")
+      pure (fmap (redirect,) (fromMaybe (Left "ChatGPT sign-in timed out. Start ChatGPT sign-in again.") callback))
   pure (either (const (Left "Hach could not start or reach the local ChatGPT sign-in listener.")) id result)
 
 openBrowser :: ByteString -> IO Bool
 openBrowser url = do
   let command = if os == "darwin" then "/usr/bin/open" else "/usr/bin/xdg-open"
   let process = (proc command [B8.unpack url]) { std_in = NoStream, std_out = NoStream, std_err = NoStream }
-  result <- try @IOException $ timeout 15000000 $
-    withCreateProcess process $ \_ _ _ processHandle -> waitForProcess processHandle
-  pure (either (const False) (== Just ExitSuccess) result)
+      start = do
+        (_, _, _, child) <- createProcess process
+        pure child
+  result <- try @IOException (bracket start stopOpener observeExit)
+  pure (result == Right ExitSuccess)
+
+-- A blocking waitForProcess can delay cancellation until the browser closes.
+observeExit :: ProcessHandle -> IO ExitCode
+observeExit child = getProcessExitCode child >>= \case
+  Just status -> pure status
+  Nothing -> threadDelay 50000 >> observeExit child
+
+stopOpener :: ProcessHandle -> IO ()
+stopOpener child = do
+  terminateProcess child
+  exited <- timeout 500000 (observeExit child)
+  case exited of
+    Just _ -> pure ()
+    Nothing -> do
+      getPid child >>= mapM_ (signalProcess sigKILL)
+      void (waitForProcess child)
 
 awaitCallback :: Socket.Socket -> ByteString -> ByteString -> Maybe Text -> IO (Either Text AuthorizationCode)
 awaitCallback listener host state expectedClient = do
