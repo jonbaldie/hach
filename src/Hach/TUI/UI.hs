@@ -27,7 +27,8 @@ import Brick.Widgets.Border.Style
 import Brick.Widgets.Center
 import Control.Exception (handle)
 import Data.Char (ord)
-import Data.List (intersperse)
+import Data.List (find, intersperse)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Graphics.Vty as Vty
@@ -40,6 +41,7 @@ data Name
   = VpTranscript
   | VpTranscriptCache
   | VpInput
+  | VpHelp
   | VpApproval !Int
   deriving (Show, Eq, Ord)
 
@@ -218,8 +220,8 @@ formatCompactLimit n
   | otherwise = T.pack (show n)
 
 -- | Render context and session token consumption widget with saturation warning styling.
-renderTokensDisplay :: Int -> Int -> Maybe Int -> UsageStatus -> Widget Name
-renderTokensDisplay ctxTokens sesTokens mLimit status =
+renderTokensDisplay :: Int -> Int -> Int -> Int -> Maybe Int -> UsageStatus -> Widget Name
+renderTokensDisplay contextWidth sessionWidth ctxTokens sesTokens mLimit status =
   let (pctPart, limitPart, attr) = case mLimit of
         Just limit | limit > 0 ->
           let pct = contextSaturationPercent ctxTokens limit
@@ -232,38 +234,64 @@ renderTokensDisplay ctxTokens sesTokens mLimit status =
         _ -> ("", "/?", tokenAttr)
       missingTag = case status of
         UsageMissing  -> " [?]"
-        UsageVerified -> ""
-      ctxText = "ctx: " <> formatCompactLimit ctxTokens <> limitPart <> pctPart <> missingTag
+        UsageVerified -> "    "
+      ctxText = "ctx: " <> formatCompactLimit ctxTokens <> limitPart <> pctPart
       sesText = "ses: " <> formatCompactLimit sesTokens
   in hBox
-       [ withAttr attr (txt ctxText)
+       [ withAttr attr (fixedHeaderField (contextWidth - displayWidth missingTag) ctxText <+> txt missingTag)
        , withAttr dimAttr (txt " │ ")
-       , withAttr tokenAttr (txt sesText)
+       , withAttr tokenAttr (fixedHeaderField sessionWidth sesText)
        ]
+
+fixedHeaderField :: Int -> Text -> Widget Name
+fixedHeaderField width value =
+  let label = elideDisplay width value
+  in padRight (Pad (width - displayWidth label)) (txt label)
 
 -- | Modern, sleek status bar (Claude Code / AGY CLI style).
 renderHeader :: TuiState -> Widget Name
-renderHeader state@TuiState{..} =
-  hBox
-    [ withAttr brandAttr (txt " ✻ agent ")
-    , withAttr dimAttr (txt "│ ")
-    , renderStatus tsStatus
-    , withAttr dimAttr (txt "  │  model: ")
-    , withAttr modelAttr (txt tsModelName)
-    , withAttr dimAttr (txt "  │  turn: ")
-    , withAttr turnAttr (txt (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
-    , withAttr dimAttr (txt "  │  ")
-    , renderTokensDisplay tsContextTokens (stuTotalTokens tsDisplayedSessionTokens) (tuiModelContextLimit state) tsUsageStatus
-    ]
+renderHeader state@TuiState{..} = Widget Greedy Fixed $ do
+  ctx <- getContext
+  let width = ctx ^. availWidthL
+      prefix = " ✻ agent │ "
+      gap = " │ "
+      modelLabel = "model: "
+      turnLabel = "turn: "
+      turnWidth = 8
+      contextWidth = 29
+      sessionWidth = 14
+      metricsWidth = displayWidth turnLabel + turnWidth + contextWidth + sessionWidth + 2 * displayWidth gap
+      statusWidth = 24
+      modelStart = displayWidth prefix + statusWidth + displayWidth gap + displayWidth modelLabel
+      name = T.unwords (T.words tsModelName)
+      modelName = if T.null name then "unknown" else name
+      inline = modelStart + displayWidth modelName + displayWidth gap + metricsWidth <= width
+      (statusAttr, statusText) = renderStatus tsStatus
+      status = withAttr statusAttr (fixedHeaderField statusWidth statusText)
+      identity = withAttr brandAttr (txt " ✻ agent ") <+> withAttr dimAttr (txt "│ ")
+      divider = withAttr dimAttr (txt gap)
+      model = withAttr modelAttr (txt (elideDisplay (width - modelStart) modelName))
+      top = identity <+> status <+> divider <+> withAttr dimAttr (txt modelLabel) <+> model
+      metrics = withAttr dimAttr (txt turnLabel)
+                <+> withAttr turnAttr (fixedHeaderField turnWidth (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
+                <+> divider
+                <+> renderTokensDisplay contextWidth sessionWidth tsContextTokens (stuTotalTokens tsDisplayedSessionTokens)
+                      (tuiModelContextLimit state) tsUsageStatus
+  render $ if width < metricsWidth + 1
+           then identity <+> withAttr statusAttr (txt (elideDisplay (width - displayWidth prefix) statusText))
+           else if inline then top <+> divider <+> metrics
+           else top <=> padLeft (Pad 1) metrics
 
-renderStatus :: TuiStatus -> Widget Name
+renderStatus :: TuiStatus -> (AttrName, Text)
 renderStatus = \case
-  StatusIdle                   -> withAttr statusIdleAttr (txt "● idle")
-  StatusThinking               -> withAttr statusThinkingAttr (txt "● thinking...")
-  StatusRunningTool t          -> withAttr statusRunningAttr (txt ("● running " <> t <> "..."))
-  StatusAwaitingPermission t   -> withAttr statusThinkingAttr (txt ("● approve " <> t <> "?"))
-  StatusFinished               -> withAttr statusIdleAttr (txt "✔ ready")
-  StatusError err              -> withAttr statusErrorAttr (txt ("✖ error: " <> T.take 25 err))
+  StatusIdle                 -> (statusIdleAttr, "● idle")
+  StatusThinking             -> (statusThinkingAttr, "● thinking...")
+  StatusRunningTool t        -> (statusRunningAttr, "● running " <> singleLine t <> "...")
+  StatusAwaitingPermission t -> (statusThinkingAttr, "● approve " <> singleLine t <> "?")
+  StatusFinished             -> (statusIdleAttr, "✔ ready")
+  StatusError err            -> (statusErrorAttr, "✖ error: " <> singleLine err)
+  where
+    singleLine = T.unwords . T.words
 
 --------------------------------------------------------------------------------
 -- Transcript Panel (Claude Code Style Unified Stream)
@@ -522,6 +550,17 @@ displayColWidth c = max 0 (Vty.safeWcwidth c)
 displayWidth :: Text -> Int
 displayWidth = T.foldl' (\n c -> n + displayColWidth c) 0
 
+elideDisplay :: Int -> Text -> Text
+elideDisplay width text
+  | width <= 0 = ""
+  | displayWidth text <= width = text
+  | otherwise = T.unfoldr next (width - 1, text) <> "…"
+  where
+    next (remaining, rest) = do
+      (c, cs) <- T.uncons rest
+      let cols = displayColWidth c
+      if cols <= remaining then Just (c, (remaining - cols, cs)) else Nothing
+
 -- | Wrap at display-column width, breaking mid-token when a word is longer
 -- than the line. Combining characters stay attached to the preceding mark;
 -- a character wider than the line sits on its own row rather than being split.
@@ -569,7 +608,7 @@ renderInputPanel state@TuiState{..} =
         | T.null tsInputBuffer =
             let placeholder =
                   withAttr userPromptAttr (txt promptPrefixText)
-                    <+> withAttr dimAttr (txt "Type a task prompt and press Enter...")
+                    <+> withAttr dimAttr (txt "Type a task prompt…")
             in if isFocused
                  then showCursor VpInput (Location (promptPrefixCols, 0)) placeholder
                  else placeholder
@@ -628,27 +667,26 @@ wrappedCaret width = go 0
 -- Footer & Help
 --------------------------------------------------------------------------------
 
--- | Quiet, minimalist shortcut bar.
 renderFooter :: Maybe GoalState -> Widget Name
-renderFooter goal =
-  hCenter $
-  hBox
-    [ maybe emptyWidget badge goal
-    , withAttr shortcutKeyAttr (txt "⇥ tab")
-    , withAttr dimAttr (txt " complete/focus  •  ")
-    , withAttr shortcutKeyAttr (txt "↵ enter")
-    , withAttr dimAttr (txt " send  •  ")
-    , withAttr shortcutKeyAttr (txt "esc")
-    , withAttr dimAttr (txt " cancel  •  ")
-    , withAttr shortcutKeyAttr (txt "c")
-    , withAttr dimAttr (txt " clear  •  ")
-    , withAttr shortcutKeyAttr (txt "?")
-    , withAttr dimAttr (txt " help  •  ")
-    , withAttr shortcutKeyAttr (txt "^q")
-    , withAttr dimAttr (txt " quit")
-    ]
-  where
-    badge gs = withAttr brandAttr (txt ("◎ goal " <> goalDurationText (gsElapsedSeconds gs) <> "  •  "))
+renderFooter goal = Widget Greedy Fixed $ do
+  ctx <- getContext
+  let width = ctx ^. availWidthL
+      separator = " • "
+      badge = maybe "" (("◎ goal " <>) . goalDurationText . gsElapsedSeconds) goal
+      help = ("F1", "help")
+      quit = ("^Q", "quit")
+      compact = [("↵", "send"), help, quit]
+      full = [("Tab", "complete/focus"), ("Enter", "send"), ("Esc", "cancel"), ("c", "clear"), help, quit]
+      fits parts = displayWidth (T.intercalate separator parts) <= width
+      labels = map (\(key, desc) -> key <> " " <> desc)
+      choices = [full, compact, [help, quit]]
+      withBadge = find (fits . (badge :) . labels) choices
+      (badgeWidget, shortcuts) = case withBadge of
+        Just first | not (T.null badge) -> ([withAttr brandAttr (txt badge)], first)
+        _ -> ([], fromMaybe [help] (find (fits . labels) choices))
+      shortcutWidget (key, desc) = withAttr shortcutKeyAttr (txt key) <+> withAttr dimAttr (txt (" " <> desc))
+  render $ hCenter $ hBox $ intersperse (withAttr dimAttr (txt separator)) $
+    badgeWidget ++ map shortcutWidget shortcuts
 
 -- Keep the transcript's compact task target, but show what approval will run.
 formatApprovalTarget :: Text -> Text -> Text
@@ -702,7 +740,7 @@ helpSections =
       , ("Mouse wheel", "Scroll transcript when started with --mouse")
       , ("Tab (in input)", "Accept a /skill autocomplete suggestion, else switch focus")
       , ("Ctrl+Q", "Quit the application immediately")
-      , ("Esc / Ctrl+C", "Cancel running agent turn or dismiss help")
+      , ("Esc / Ctrl+C", "Cancel running turn (Esc closes help first)")
       , ("? / F1", "Toggle this help overlay")
       ]
     )
@@ -750,16 +788,18 @@ wrapWords width text
 -- | One help entry: the key in a fixed column, the description
 -- wrapped to the remaining width with continuation lines aligned
 -- under the first description line.
-helpEntry :: Int -> Text -> Text -> Widget Name
-helpEntry width key desc =
-  let descW = max 1 (width - helpKeyWidth)
-      chunks = wrapWords descW desc
-      keyWidget = withAttr shortcutKeyAttr (txt (key <> T.replicate (helpKeyWidth - displayWidth key) " "))
-      rows (c : cs) =
-        hBox [keyWidget, withAttr dimAttr (txt c)]
-          : map (\ch -> padLeft (Pad helpKeyWidth) (withAttr dimAttr (txt ch))) cs
-      rows [] = [hBox [keyWidget, withAttr dimAttr (txt " ")]]
-  in vBox (rows chunks)
+helpEntry :: Int -> Text -> Text -> [Widget Name]
+helpEntry width key desc
+  | width < 42 =
+      map (withAttr shortcutKeyAttr . txt) (wrapWords width key) ++
+      map (padLeft (Pad 1) . withAttr dimAttr . txt) (wrapWords (max 1 (width - 1)) desc)
+  | otherwise = rows (wrapWords (width - helpKeyWidth) desc)
+  where
+    keyWidget = withAttr shortcutKeyAttr (txt (key <> T.replicate (helpKeyWidth - displayWidth key) " "))
+    rows (c : cs) =
+      hBox [keyWidget, withAttr dimAttr (txt c)]
+        : map (\ch -> padLeft (Pad helpKeyWidth) (withAttr dimAttr (txt ch))) cs
+    rows [] = [keyWidget]
 
 -- | Help dialog overlay. 'centerLayer', not 'center': 'center' fills
 -- the surrounding area with spaces, blanking the base layout
@@ -768,21 +808,19 @@ helpEntry width key desc =
 helpOverlay :: Widget Name
 helpOverlay = Widget Greedy Greedy $ do
   ctx <- getContext
-  let contentW = max 20 (ctx ^. availWidthL - 6)
-      entryW = max 1 (contentW - 2)
+  let contentW = max 1 (min 78 (ctx ^. availWidthL - 2))
+      entryW = max 1 (contentW - 4)
       section (title, entries) =
-        vBox
-          [ withAttr brandAttr (txt title)
-          , padLeft (Pad 2) $ vBox (map (uncurry (helpEntry entryW)) entries)
-          ]
-      body = vBox $ go (map section helpSections)
-        where
-          go [] = []
-          go [s] = [s]
-          go (s : ss) = s : txt " " : go ss
+        withAttr brandAttr (txt title) :
+        map (padLeft (Pad 2)) (concatMap (uncurry (helpEntry entryW)) entries)
+      rows = concat (intersperse [txt " "] (map section helpSections))
+      bodyHeight = max 1 (ctx ^. availHeightL - 3)
   render $ centerLayer $
     withBorderStyle unicodeBold $
     withAttr activeBorderAttr $
     borderWithLabel (withAttr brandAttr (txt " ✻ Agent Keyboard Guide ")) $
-    padAll 2 $
-    body
+    hLimit contentW $ padLeftRight 1 $
+    vBox
+      [ vLimit (min bodyHeight (length rows)) $ viewport VpHelp Vertical (vBox rows)
+      , withAttr dimAttr (txt (if length rows > bodyHeight then "↑/↓ scroll · Esc close" else "Esc close"))
+      ]

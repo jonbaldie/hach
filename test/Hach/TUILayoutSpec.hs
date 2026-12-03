@@ -5,12 +5,13 @@ module Hach.TUILayoutSpec (spec) where
 
 import Hach.TUI.Types
 import Hach.TUI.UI (drawUI, installWideGlyphWidths, tuiAttrMap, wideGlyphs)
-import Hach.Types (ToolResult(..))
+import Hach.Types (GoalState(..), SessionTokenUsage(..), ToolResult(..), initialGoalState, initialSessionTokenUsage)
 import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text.Encoding as TE
 import qualified Brick.Main as M
 import Data.List (nub, sort)
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import qualified Data.Text.Lazy as TL
 import qualified Data.Vector as V
@@ -112,6 +113,54 @@ spec = do
       rows `shouldSatisfy` any (T.isInfixOf "scroll command")
 
   describe "session header" $ do
+    it "elides a long wide-character model ID before hiding telemetry" $ do
+      let state = initialTuiState ("fixture/" <> T.replicate 60 "東京") Nothing
+          header = take 2 (renderStateRows state (120, 24))
+      mapM_ (\label -> header `shouldSatisfy` any (T.isInfixOf label)) ["fixture/東京", "…", "turn:", "ctx:", "ses:"]
+
+    it "preserves metadata positions when status and usage change" $ do
+      let positions rows = mapM (location rows) ["model:", "turn:", "ctx:", "ses:"]
+          location rows label = case [(row, T.length prefix) | (row, line) <- zip [0 :: Int ..] rows,
+                                let (prefix, rest) = T.breakOn label line, not (T.null rest)] of
+            first : _ -> Just first
+            [] -> Nothing
+      mapM_ (\name -> do
+        let start = (initialTuiState name (Just 100)) { tsModelLimits = Map.singleton name 128000 }
+            running status = start
+              { tsStatus = status, tsUsageStatus = UsageMissing, tsCurrentTurn = 40, tsContextTokens = 123100
+              , tsDisplayedSessionTokens = initialSessionTokenUsage { stuTotalTokens = 2100000 }
+              }
+            renderHeader state = take 2 (renderStateRows state (120, 24))
+            idle = positions (renderHeader start)
+        idle `shouldSatisfy` maybe False (const True)
+        mapM_ (\status -> positions (renderHeader (running status)) `shouldBe` idle)
+          [StatusThinking, StatusRunningTool "WebFetch", StatusFinished])
+        ["fixture", T.replicate 100 "x"]
+
+    it "keeps the model and populated telemetry readable at 80 columns" $ do
+      let state = (initialTuiState "fixture" Nothing)
+            { tsModelLimits = Map.singleton "fixture" 128000
+            , tsContextTokens = 12300
+            , tsDisplayedSessionTokens = initialSessionTokenUsage { stuTotalTokens = 235100 }
+            , tsUsageStatus = UsageMissing
+            }
+          header = take 2 (renderStateRows state (80, 24))
+      mapM_ (\label -> header `shouldSatisfy` any (T.isInfixOf label))
+        ["model: fixture", "turn:", "ctx: 12.3k/128k", "[?]", "ses: 235.1k"]
+
+    it "keeps a readable model when widening through the inline layout threshold" $ do
+      let name = "provider/fixture"
+          state = (initialTuiState name (Just 100))
+            { tsModelLimits = Map.singleton name 128000
+            , tsCurrentTurn = 40, tsContextTokens = 123100, tsUsageStatus = UsageMissing
+            , tsDisplayedSessionTokens = initialSessionTokenUsage { stuTotalTokens = 2100000 }
+            }
+      mapM_ (\cols -> do
+        let header = take 2 (renderStateRows state (cols, 24))
+        mapM_ (\label -> header `shouldSatisfy` any (T.isInfixOf label))
+          ["model: provider/fixture", "turn: 40/100", "ctx: 123.1k/128k (96%)", "[?]", "ses: 2.1M"])
+        [107..135]
+
     it "keeps status visible before optional metadata on narrow screens" $ do
       let state = (sampleState Nothing) { tsStatus = StatusFinished }
       mapM_ (\cols -> head (renderStateRows state (cols, 14)) `shouldSatisfy` T.isInfixOf "✔ ready") [30, 40, 90]
@@ -155,6 +204,24 @@ spec = do
         ["Approval required", "model:", "Prompt"]
 
   describe "small terminals" $ do
+    it "keeps complete help and quit hints at 36 columns" $ do
+      let footer = last (renderStateRows (initialTuiState "fixture" Nothing) (36, 12))
+      mapM_ (\label -> footer `shouldSatisfy` T.isInfixOf label) ["F1 help", "^Q quit"]
+
+    it "keeps the active goal timer beside help and quit at 36 columns" $ do
+      let goal = (initialGoalState "finish") { gsElapsedSeconds = 70 }
+          state = (initialTuiState "fixture" Nothing) { tsGoalState = Just goal }
+          footer = last (renderStateRows state (36, 12))
+      mapM_ (\label -> footer `shouldSatisfy` T.isInfixOf label) ["goal 1m 10s", "F1 help", "^Q quit"]
+
+    it "does not drop the Send hint on widening from 47 to 48 columns" $ do
+      let goal = (initialGoalState "finish") { gsElapsedSeconds = 610 }
+          state = (initialTuiState "fixture" Nothing) { tsGoalState = Just goal }
+      mapM_ (\cols -> do
+        let footer = last (renderStateRows state (cols, 12))
+        mapM_ (\label -> footer `shouldSatisfy` T.isInfixOf label) ["goal 10m 10s", "↵ send", "F1 help", "^Q quit"])
+        [47, 48]
+
     it "keeps the prompt input visible at 14 rows" $ do
       let rows = renderStateRows (sampleState (Just 10)) (80, 14)
       rows `shouldSatisfy` any (T.isInfixOf "Type a task prompt")
@@ -169,7 +236,7 @@ spec = do
                         (renderRows (Just 10) (259, 54) ++ renderRows Nothing (259, 54)))
           -- every glyph the UI is allowed to draw, all of them one column
           -- wide apart from those declared in 'wideGlyphs'
-          known = wideGlyphs ++ " —•↵⇄⇥⎿│─┌┐└┘"
+          known = wideGlyphs ++ " —…·•↵⇄⇥⎿│─┌┐└┘"
                              ++ "━┃┏┓┗┛╭╮╯╰"
                              ++ "▸◌●⚙✓✔✖✦✻❯∞"
           stray = sort [c | c <- chars, c > '\x7F', c `notElem` known]

@@ -45,7 +45,7 @@ import Hach.Types
 import Control.Applicative ((<|>))
 import Data.Char (isAlphaNum)
 import qualified Data.Foldable as Foldable
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, maybeToList)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import Text.Printf (printf)
@@ -473,10 +473,10 @@ handleUserKey key state@TuiState{..} =
           (state { tsShouldQuit = True }, [ActionQuit])
 
     KeyEsc
+      | tsShowHelp && not (isJust tsPendingAsk) ->
+          (state { tsShowHelp = False }, [])
       | isBusy tsStatus ->
           (interruptRun (StatusError "Turn cancelled by user.") state, [ActionCancelAgent])
-      | tsShowHelp ->
-          (state { tsShowHelp = False }, [])
       | otherwise ->
           (state, [])
 
@@ -484,24 +484,25 @@ handleUserKey key state@TuiState{..} =
       case tsPendingAsk of
         Just prompt -> handlePermissionKey other prompt state
         Nothing
-          -- The help guide is modal, like the permission prompt:
-          -- only its dismiss keys act while it is open, so typing
-          -- and submitting behind it cannot happen unseen. Ctrl+Q,
-          -- Ctrl+C and Esc are handled above and still work.
           | tsShowHelp -> case other of
               KeyF1 -> (state { tsShowHelp = False }, [])
               KeyChar '?' -> (state { tsShowHelp = False }, [])
-              _ -> (state, [])
+              _ -> (state, map ActionScrollHelp (maybeToList (overlayScrollDelta other)))
           | otherwise -> handleUnaskedKey other state
+
+overlayScrollDelta :: UserKey -> Maybe Int
+overlayScrollDelta = \case
+  KeyUp         -> Just (-1)
+  KeyDown       -> Just 1
+  KeyPageUp     -> Just (-5)
+  KeyPageDown   -> Just 5
+  KeyScrollUp   -> Just (-3)
+  KeyScrollDown -> Just 3
+  _             -> Nothing
 
 handlePermissionKey :: UserKey -> PermissionPrompt -> TuiState -> (TuiState, [TuiAction])
 handlePermissionKey key prompt state = case key of
-  KeyUp       -> scroll (-1)
-  KeyDown     -> scroll 1
-  KeyPageUp   -> scroll (-5)
-  KeyPageDown -> scroll 5
-  KeyScrollUp -> scroll (-3)
-  KeyScrollDown -> scroll 3
+  _ | Just delta <- overlayScrollDelta key -> (state, [ActionScrollPermission (ppId prompt) delta])
   KeyChar 'y' -> approve
   KeyChar 'Y' -> approve
   KeyEnter    -> approve
@@ -509,7 +510,6 @@ handlePermissionKey key prompt state = case key of
   KeyChar 'N' -> deny
   _           -> (state, [])
   where
-    scroll delta = (state, [ActionScrollPermission (ppId prompt) delta])
     approve =
       ( state { tsPendingAsk = Nothing, tsStatus = StatusRunningTool (ppTool prompt) }
       , [ActionRespondPermission (ppId prompt) True]
