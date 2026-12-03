@@ -100,6 +100,8 @@ hach "Inspect the src directory and list all modules"
 
 `hach --slimline` advertises and accepts just one model tool, `bash`, which runs `/bin/bash -c` in the workspace under the usual command permissions and hooks. This is a smaller tool menu, not a shell sandbox. Instead of embedding project instructions in the first request, Hach asks the model to read and follow the first existing `AGENTS.md`, `AGENT.md`, or `CLAUDE.md` using Bash. It needs command permission to do so. `--append-system-prompt` still adds your text verbatim. The small prefix excludes that text, the task, conversation history, and tool output. Omit `--slimline` for the standard toolset and inline guidelines.
 
+Drag to select transcript text, then use your terminal's copy shortcut. Use Page Up and Page Down to scroll the transcript. If you prefer wheel or trackpad scrolling, start Hach with `hach --mouse`. That mode takes over mouse input, so plain drag no longer selects text.
+
 To run without the terminal user interface, add the --no-tui flag:
 
 ```bash
