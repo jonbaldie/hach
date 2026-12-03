@@ -578,9 +578,9 @@ spec = do
         transcriptItems (tsTranscript s8) `shouldBe`
           [ TiUser "Read config"
           , TiAssistant "Reading config file"
-          , TiToolCard (ToolCard "c1" "read_file" "config.json" (Finished (ToolSuccess "{\"port\":8080}")) False)
+          , TiToolCard ((ToolCard "c1" "read_file" "config.json" (Finished (ToolSuccess "{\"port\":8080}")) False) { tcPendingRun = Just 1 })
           , TiAssistant "Now starting server"
-          , TiToolCard (ToolCard "c2" "run_command" "serve" (Finished (ToolSuccess "Server started")) False)
+          , TiToolCard ((ToolCard "c2" "run_command" "serve" (Finished (ToolSuccess "Server started")) False) { tcPendingRun = Just 1 })
           , TiAssistant "All operations complete."
           ]
 
@@ -1631,7 +1631,7 @@ spec = do
           ]
         result <- readIORef resultRef
         result `shouldBe` Just
-          ( [ SystemMsg "current system"
+          ( Just [ SystemMsg "current system"
             , UserMsg "hook context"
             , AssistantMsg (Just "skill context") []
             , UserMsg "list files"
@@ -1643,10 +1643,28 @@ spec = do
           , EvDone "answer"
           )
 
+      it "does not commit display-only tool cards if the worker throws after tool execution" $ do
+        env <- newIOEnv "test" "test-model" "." False
+        events <- newIORef []
+        result <- newIORef Nothing
+        let call = ToolCall "reused" "read_file" "{\"path\":\"report.txt\"}"
+            algebra = (ioAlgebra env)
+              { interpPrompt = \_ _ -> pure (Right (AssistantResponse Nothing [call] Nothing))
+              , interpCheckPermission = \_ _ -> pure Nothing
+              , interpTool = \_ -> pure (ToolSuccess "already visible")
+              , interpLog = \event -> modifyIORef' events (event :)
+              , interpRunHook = \event _ -> if event == HookPostToolUse then ioError (userError "hook failed") else pure defaultHookResult
+              }
+        runAgentWorker StandardTools algebra (goalAgentConfig env "system" Nothing Nothing) "read" []
+          (\history terminal -> writeIORef result (Just (history, terminal)))
+        seen <- readIORef events
+        seen `shouldContain` [EvToolResult "read_file" (ToolSuccess "already visible")]
+        readIORef result `shouldReturn` Just (Nothing, EvError "user error (hook failed)")
+
       it "saves a completed run's billed cost once (Issues #253, #275)" $
         Fixture.withInferenceFixture [Fixture.completionWith "answer" (Just (Fixture.usage 10 5 (Just 0.25)))] $ \fx -> do
           final <- runThroughTui fx $ \algebra config emit ->
-            runAgentWorker StandardTools algebra config "task" [] emit
+            runAgentWorker StandardTools algebra config "task" [] (emit . maybe [] id)
           tsIncurredSpendUsd final `shouldBe` 0.25
           stuTotalCost (tsDisplayedSessionTokens final) `shouldBe` Just 0.25
 

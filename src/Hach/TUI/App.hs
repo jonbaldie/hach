@@ -452,7 +452,7 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
           case prepared of
             Left err -> finish Nothing (EvError (T.pack (show err)))
             Right finalPrompt -> case goal of
-              Nothing -> runAgentWorker (ioToolProfile runEnv) algebra config finalPrompt priorHistory (finish . Just)
+              Nothing -> runAgentWorker (ioToolProfile runEnv) algebra config finalPrompt priorHistory finish
               Just gs -> runLiveGoal (ioToolProfile runEnv) post detached algebra config gs finalPrompt priorHistory
     atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached))
 
@@ -509,15 +509,15 @@ emitRunEnd eventChan history event = do
   writeBChan eventChan (EvConversation history)
   writeBChan eventChan (EvHarness event)
 
--- | Run a normal agent turn from the canonical conversation and return the
--- run's final history before emitting its terminal event.
+-- | Only a completed fold can supply new canonical history. After an exception
+-- the TUI keeps its previous checkpoint, not the worker's speculative display.
 runAgentWorker
   :: ToolProfile
   -> AgentAlgebra IO
   -> AgentConfig
   -> Text
   -> [Message]
-  -> ([Message] -> AgentEvent -> IO ())
+  -> (Maybe [Message] -> AgentEvent -> IO ())
   -> IO ()
 runAgentWorker profile algebra agentConfig prompt priorHistory emit = do
   let sysPrompt = fromMaybe "" (cfgSystemPrompt agentConfig)
@@ -525,9 +525,9 @@ runAgentWorker profile algebra agentConfig prompt priorHistory emit = do
   res <- trySync (foldAgentProgram algebra (agentLoop agentConfig (toolsForProfile profile) initHistory))
   case res of
     Left (ex :: SomeException) ->
-      emit initHistory (EvError (T.pack (show ex)))
+      emit Nothing (EvError (T.pack (show ex)))
     Right (result, finalHistory, _spent) ->
-      emit finalHistory (runOutcomeEvent (runOutcome result Nothing))
+      emit (Just finalHistory) (runOutcomeEvent (runOutcome result Nothing))
 
 -- | Execute a goal-directed agent run using the given algebra and emit events.
 runGoalWorker
