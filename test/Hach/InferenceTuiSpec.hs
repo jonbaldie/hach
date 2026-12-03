@@ -47,6 +47,32 @@ spec = describe "TUI on a pseudo-terminal" $ do
             crBody req `shouldNotSatisfy` BC.isInfixOf "do-not-inline-this-marker") [normal, goal]
           field ["tools"] evaluator `shouldBe` Nothing
 
+  it "continues an OpenRouter tool turn after a connection drops without another prompt" $
+    withSandbox $ \ws -> withInferenceFixture
+      [ Reply 200 [] "{\"data\":[]}"
+      , toolCallCompletion [toolCall "ls" "list_dir" (object ["path" .= ("." :: Text)])] Nothing
+      , Hangup
+      , completion "recovered-answer"
+      ] $ \fx -> withTui ws [("OPENROUTER_API_KEY", "fixture")]
+        ["--provider", "openrouter", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+          submit tui "look around"
+          awaitScreen tui "completion or terminal failure" (\s -> any (`isInfixOf` s) ["recovered-answer", "request failed"])
+          rendered <- screenText tui
+          rendered `shouldSatisfy` ("retrying once" `isInfixOf`)
+          rendered `shouldSatisfy` ("recovered-answer" `isInfixOf`)
+          [_, _, interrupted, resumed] <- fixtureRequests fx
+          crBody resumed `shouldBe` crBody interrupted
+
+  it "stops after a second dropped OpenRouter connection" $
+    withSandbox $ \ws -> withInferenceFixture [Reply 200 [] "{}", Hangup, Hangup] $ \fx ->
+      withTui ws [("OPENROUTER_API_KEY", "fixture")]
+        ["--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+          submit tui "look around"
+          awaitText tui "retrying once"
+          awaitText tui "NoResponseDataReceived"
+          [_, firstRequest, lastRequest] <- fixtureRequests fx
+          crBody lastRequest `shouldBe` crBody firstRequest
+
   it "shows a persisted TodoWrite checklist after restart through /tasks (#222)" $
     withSandbox $ \ws -> do
       withInferenceFixture
