@@ -5,12 +5,13 @@ module Hach.TUILayoutSpec (spec) where
 
 import Hach.TUI.Types
 import Hach.TUI.UI (drawUI, installWideGlyphWidths, tuiAttrMap, wideGlyphs)
-import Hach.Types (ToolResult(..), initialGoalState)
+import Hach.Types (GoalState(..), SessionTokenUsage(..), ToolResult(..), initialGoalState, initialSessionTokenUsage)
 import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text.Encoding as TE
 import qualified Brick.Main as M
 import Data.List (nub, sort)
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import qualified Data.Text.Lazy as TL
 import qualified Data.Vector as V
@@ -121,7 +122,7 @@ spec = do
       let renderHeader status usage = T.takeWhile (/= '\n') $ T.unlines $ renderStateRows
             ((sampleState Nothing) { tsModelName = T.replicate 100 "x", tsStatus = status, tsUsageStatus = usage })
             (120, 24)
-          positions header = mapM (columnOf header) ["model:", "turn:", "ctx:"]
+          positions header = mapM (columnOf header) ["model:", "turn:", "ctx:", "ses:"]
           columnOf header label = case T.breakOn label header of
             (prefix, rest) | not (T.null rest) -> Just (T.length prefix)
             _ -> Nothing
@@ -130,10 +131,16 @@ spec = do
       mapM_ (\status -> positions (renderHeader status UsageMissing) `shouldBe` idle)
         [StatusThinking, StatusRunningTool "WebFetch", StatusFinished]
 
-    it "keeps the ordinary model and usage readable at 80 columns" $ do
-      let rows = renderStateRows (initialTuiState "fixture" Nothing) (80, 24)
-          header = T.takeWhile (/= '\n') (T.unlines rows)
-      mapM_ (\label -> header `shouldSatisfy` T.isInfixOf label) ["model: fixture", "turn:", "ctx:", "ses:"]
+    it "keeps the model and populated telemetry readable at 80 columns" $ do
+      let state = (initialTuiState "fixture" Nothing)
+            { tsModelLimits = Map.singleton "fixture" 128000
+            , tsContextTokens = 12300
+            , tsDisplayedSessionTokens = initialSessionTokenUsage { stuTotalTokens = 235100 }
+            , tsUsageStatus = UsageMissing
+            }
+          header = take 2 (renderStateRows state (80, 24))
+      mapM_ (\label -> header `shouldSatisfy` any (T.isInfixOf label))
+        ["model: fixture", "turn:", "ctx: 12.3k/128k", "[?]", "ses: 235.1k"]
 
     it "keeps status visible before optional metadata on narrow screens" $ do
       let state = (sampleState Nothing) { tsStatus = StatusFinished }
@@ -183,9 +190,10 @@ spec = do
       mapM_ (\label -> footer `shouldSatisfy` T.isInfixOf label) ["F1 help", "^Q quit"]
 
     it "keeps the active goal timer beside help and quit at 36 columns" $ do
-      let state = (initialTuiState "fixture" Nothing) { tsGoalState = Just (initialGoalState "finish") }
+      let goal = (initialGoalState "finish") { gsElapsedSeconds = 70 }
+          state = (initialTuiState "fixture" Nothing) { tsGoalState = Just goal }
           footer = last (renderStateRows state (36, 12))
-      mapM_ (\label -> footer `shouldSatisfy` T.isInfixOf label) ["goal 0s", "F1 help", "^Q quit"]
+      mapM_ (\label -> footer `shouldSatisfy` T.isInfixOf label) ["goal 1m 10s", "F1 help", "^Q quit"]
 
     it "keeps the prompt input visible at 14 rows" $ do
       let rows = renderStateRows (sampleState (Just 10)) (80, 14)
@@ -201,7 +209,7 @@ spec = do
                         (renderRows (Just 10) (259, 54) ++ renderRows Nothing (259, 54)))
           -- every glyph the UI is allowed to draw, all of them one column
           -- wide apart from those declared in 'wideGlyphs'
-          known = wideGlyphs ++ " —•↵⇄⇥⎿│─┌┐└┘"
+          known = wideGlyphs ++ " —…·•↵⇄⇥⎿│─┌┐└┘"
                              ++ "━┃┏┓┗┛╭╮╯╰"
                              ++ "▸◌●⚙✓✔✖✦✻❯∞"
           stray = sort [c | c <- chars, c > '\x7F', c `notElem` known]

@@ -234,7 +234,7 @@ renderTokensDisplay ctxTokens sesTokens mLimit status =
         _ -> ("", "/?", tokenAttr)
       missingTag = case status of
         UsageMissing  -> " [?]"
-        UsageVerified -> ""
+        UsageVerified -> "    "
       ctxText = "ctx: " <> formatCompactLimit ctxTokens <> limitPart <> pctPart <> missingTag
       sesText = "ses: " <> formatCompactLimit sesTokens
   in hBox
@@ -250,39 +250,28 @@ renderHeader state@TuiState{..} = Widget Greedy Fixed $ do
   let width = ctx ^. availWidthL
       prefix = " ✻ agent │ "
       statusOnly = width < 64
-      roomy = width >= 90
-      statusWidth
-        | statusOnly = width - displayWidth prefix
-        | roomy = 24
-        | otherwise = 14
+      roomy = width >= 108
+      statusWidth = if statusOnly then width - displayWidth prefix else 24
       (statusAttr, statusText) = renderStatus tsStatus
       label = elideDisplay statusWidth statusText
       status = withAttr statusAttr (txt label)
-      separator = if roomy then "  │  " else " │ "
-      metadataLabel = withAttr dimAttr . txt . (separator <>)
-      usagePad = case tsUsageStatus of
-        UsageMissing -> 0
-        UsageVerified -> displayWidth " [?]"
-      metadata =
-        [ metadataLabel "model: "
-        , Widget Greedy Fixed $ do
-            modelCtx <- getContext
-            let name = T.unwords (T.words tsModelName)
-            render $ withAttr modelAttr $ txt $
-              elideDisplay (modelCtx ^. availWidthL) (if T.null name then "unknown" else name)
-        , metadataLabel "turn: "
-        , withAttr turnAttr (txt (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
-        , metadataLabel ""
-        , padRight (Pad usagePad) $
-            renderTokensDisplay tsContextTokens (stuTotalTokens tsDisplayedSessionTokens) (tuiModelContextLimit state) tsUsageStatus
-        ]
-  if statusOnly
-    then render $ withAttr brandAttr (txt " ✻ agent ") <+> withAttr dimAttr (txt "│ ") <+> status
-    else render $ hBox $
-      [ withAttr brandAttr (txt " ✻ agent ")
-      , withAttr dimAttr (txt "│ ")
-      , padRight (Pad (statusWidth - displayWidth label)) status
-      ] ++ metadata
+      identity = withAttr brandAttr (txt " ✻ agent ") <+> withAttr dimAttr (txt "│ ")
+      divider = withAttr dimAttr (txt "  │  ")
+      model = Widget Greedy Fixed $ do
+        modelCtx <- getContext
+        let name = T.unwords (T.words tsModelName)
+        render $ withAttr modelAttr $ txt $
+          elideDisplay (modelCtx ^. availWidthL) (if T.null name then "unknown" else name)
+      top = identity <+> padRight (Pad (statusWidth - displayWidth label)) status
+            <+> divider <+> withAttr dimAttr (txt "model: ") <+> model
+      metrics = withAttr dimAttr (txt "turn: ")
+                <+> withAttr turnAttr (txt (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
+                <+> divider
+                <+> renderTokensDisplay tsContextTokens (stuTotalTokens tsDisplayedSessionTokens)
+                      (tuiModelContextLimit state) tsUsageStatus
+  render $ if statusOnly then identity <+> status
+           else if roomy then top <+> divider <+> metrics
+           else top <=> padLeft (Pad 1) metrics
 
 renderStatus :: TuiStatus -> (AttrName, Text)
 renderStatus = \case
@@ -673,7 +662,7 @@ renderFooter :: Maybe GoalState -> Widget Name
 renderFooter goal = Widget Greedy Fixed $ do
   ctx <- getContext
   let width = ctx ^. availWidthL
-      separator = "  •  "
+      separator = if width < 48 then " · " else "  •  "
       badge = maybe "" (("◎ goal " <>) . goalDurationText . gsElapsedSeconds) goal
       help = ("F1", "help")
       quit = ("^Q", "quit")
@@ -681,7 +670,7 @@ renderFooter goal = Widget Greedy Fixed $ do
       full = [("Tab", "complete/focus"), ("Enter", "send"), ("Esc", "cancel"), ("c", "clear"), help, quit]
       fits parts = displayWidth (T.intercalate separator parts) <= width
       labels = map (\(key, desc) -> key <> " " <> desc)
-      choices = [full, compact, [help, quit], [help]]
+      choices = [full, compact, [help, quit]]
       withBadge = find (fits . (badge :) . labels) choices
       (badgeWidget, shortcuts) = case withBadge of
         Just first | not (T.null badge) -> ([withAttr brandAttr (txt badge)], first)
