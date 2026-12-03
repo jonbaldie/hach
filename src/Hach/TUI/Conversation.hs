@@ -4,7 +4,7 @@
 module Hach.TUI.Conversation
   ( messagesToTranscriptItems
   , transcriptItemsToMessages
-  , compactTranscriptHistory
+  , compactVisibleConversation
   , cancelledToolCallPlaceholder
   ) where
 
@@ -90,14 +90,19 @@ transcriptItemsToMessages = go . collapseAdjacentTextItems . filter (not . isNot
     go (TiSystem text : rest) = SystemMsg text : go rest
     go (TiNotice _ : rest) = go rest
 
--- | Manual /compact selects visible cards, including ones with no committed
--- message after Esc. The canonical history supplies the active system prompt.
-compactTranscriptHistory :: [Message] -> [TranscriptItem] -> [Message]
-compactTranscriptHistory history visible = activeSystem ++ selected
+-- | Update both views from the very same card occurrences, even after Escape.
+compactVisibleConversation :: TuiState -> TuiState
+compactVisibleConversation state = state
+  { tsTranscript = display
+  , tsConversation = maybe history rebuild selected
+  , tsTranscriptScrollMode = FollowTail
+  , tsSelectedToolIndex = min (tsSelectedToolIndex state) (max 0 (transcriptToolCount display - 1))
+  }
   where
-    newest = reverse history
-    activeSystem = take 1 [m | m@SystemMsg{} <- newest]
-    selected = transcriptItemsToMessages [item | item <- visible, not (isSystem item)]
+    (display, selected) = selectManualTranscript (tsTranscript state)
+    history = tsConversation state
+    activeSystem = take 1 [m | m@SystemMsg{} <- reverse history]
+    rebuild visible = activeSystem ++ transcriptItemsToMessages (filter (not . isSystem) visible)
     isSystem TiSystem{} = True
     isSystem _ = False
 

@@ -27,8 +27,7 @@ module Hach.TUI.Types
   , transcriptLastAssistant
   , appendTranscript
   , transcriptSlice
-  , manualCompactItemLimit
-  , transcriptRetainLastWithNotice
+  , selectManualTranscript
   , transcriptToggleTool
   , transcriptUpdateFirstPending
   , transcriptUpdateFirstRunning
@@ -294,24 +293,30 @@ transcriptSlice start end Transcript{..}
 manualCompactItemLimit :: Int
 manualCompactItemLimit = 4
 
--- | Keep the tail of the display with a leading notice. Hidden in-flight
--- tools keep their place in the execution queues.
-transcriptRetainLastWithNotice :: Text -> Transcript -> Transcript
-transcriptRetainLastWithNotice notice tr@Transcript{..} =
-  let dropped = max 0 (transcriptLength tr - manualCompactItemLimit)
-      kept = transcriptFromList (TiNotice notice : toList (Seq.drop dropped trItems))
+-- | Select once, including notices in the count. Nothing means the model
+-- history is unchanged. Hidden tools keep their slots in the execution queues.
+selectManualTranscript :: Transcript -> (Transcript, Maybe [TranscriptItem])
+selectManualTranscript tr | transcriptLength tr <= manualCompactItemLimit =
+  (appendTranscript [TiNotice "Conversation history compacted."] tr, Nothing)
+selectManualTranscript tr@Transcript{..} =
+  let dropped = transcriptLength tr - manualCompactItemLimit
+      selected = map commit (toList (Seq.drop dropped trItems))
+      commit (TiToolCard card) = TiToolCard card { tcPendingRun = Nothing }
+      commit item = item
+      notice = TiNotice "Prior conversation turns compacted for context efficiency."
+      kept = transcriptFromList (notice : selected)
       droppedTools = transcriptToolCount tr - transcriptToolCount kept
       rebaseItem itemIdx =
         if itemIdx < dropped then Nothing else Just (itemIdx - dropped + 1)
       rebasePending (itemIdx, cardIdx) = do
         newItemIdx <- rebaseItem itemIdx
         pure (newItemIdx, cardIdx - droppedTools)
-  in kept
+  in (kept
        { trPendingTools = fmap (>>= rebasePending) trPendingTools
        , trRunningTools = fmap (>>= rebaseItem) trRunningTools
        , trLastFinished = trLastFinished >>= rebaseItem
        , trVersion = trVersion + 1
-       }
+       }, Just selected)
 
 -- | Update a tool card at a known transcript-item index in O(log N).
 adjustToolCardAt :: Int -> (ToolCard -> ToolCard) -> Seq TranscriptItem -> Seq TranscriptItem
@@ -390,10 +395,9 @@ transcriptCompactToolContexts run = updateManualCards $ \card ->
        Nothing -> card
      else card
 
--- Nothing means the user explicitly selected the visible cards with /compact.
-transcriptCommitToolContexts :: Maybe Int -> Transcript -> Transcript
+transcriptCommitToolContexts :: Int -> Transcript -> Transcript
 transcriptCommitToolContexts run = updateManualCards $ \card ->
-  if run == Nothing || tcPendingRun card == run then card { tcPendingRun = Nothing } else card
+  if tcPendingRun card == Just run then card { tcPendingRun = Nothing } else card
 
 updateManualCards :: (ToolCard -> ToolCard) -> Transcript -> Transcript
 updateManualCards update tr@Transcript{..} =

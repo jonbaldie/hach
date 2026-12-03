@@ -30,6 +30,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Hach.ChatGPT.Auth (chatGPTToken)
 import Hach.Types
+import Hach.WireTurn (providerMessage, wireTurns)
   ( AssistantResponse(..), EffortLevel, Message(..), TokenUsage(..)
   , ToolCall(..), ToolDef(..), effortLevelName
   )
@@ -151,9 +152,7 @@ requestValue model input tools choice effort = object $
       ]
 
 historyItems :: [Message] -> [Value]
-historyItems (GoalNoticeMsg note : UserMsg prompt : rest) =
-  messageItem "user" (note <> "\n\n" <> prompt) : historyItems rest
-historyItems (msg : rest) = toItems msg ++ historyItems rest
+historyItems = concatMap (toItems . providerMessage) . wireTurns
   where
     toItems (SystemMsg content) = [messageItem "developer" content]
     toItems (UserMsg content) = [messageItem "user" content]
@@ -174,7 +173,6 @@ historyItems (msg : rest) = toItems msg ++ historyItems rest
       , "namespace" .= toolNamespace
       , "arguments" .= callArgsRaw call
       ]
-historyItems [] = []
 
 messageItem :: Text -> Text -> Value
 messageItem role content = object ["role" .= role, "content" .= content]

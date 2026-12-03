@@ -58,6 +58,7 @@ library
         Hach.Clipboard
     other-modules:
         Hach.Compaction
+        Hach.WireTurn
         Hach.Exception
         Hach.TUI.Conversation
         Hach.ChatGPT.Store
