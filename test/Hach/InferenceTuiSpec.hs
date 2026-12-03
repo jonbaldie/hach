@@ -9,7 +9,7 @@ module Hach.InferenceTuiSpec (spec) where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync)
 import Control.Exception (SomeException, bracket, try)
-import Control.Monad (unless, void)
+import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -19,15 +19,25 @@ import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
+import GHC.Conc (atomically, newTVarIO, writeTVar)
+import System.Exit (ExitCode(..))
 import System.IO (Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering, BufferMode (..))
 import System.Posix.IO (fdToHandle)
+import System.Posix.Signals (sigKILL, signalProcess)
 import System.Posix.Terminal (openPseudoTerminal)
 import System.Process
 import System.Timeout (timeout)
 import Test.Hspec
 
 import Control.Concurrent.MVar (newEmptyMVar, putMVar)
+import Hach.Core (AgentAlgebra(..))
 import Hach.InferenceFixture
+import Hach.Interpreter.IO (ioAlgebra, newIOEnv)
+import Hach.Sessions (defaultSessionsDir, listSessions)
+import Hach.TUI.App (goalAgentConfig, runLiveGoal)
+import Hach.TUI.State (activateGoal, updateTui)
+import Hach.TUI.Types (RunState(..), TuiAction(..), TuiEvent(..), TuiStatus(..), WorkerEvent(..), activeTuiGoal, initialTuiState, tsConversation, tsRunState, tsStatus)
+import Hach.Types (AgentEvent(..), AssistantResponse(..), GoalEvaluation(..), GoalVerdict(..), HookEvent(..), Message(..), ToolProfile(..), defaultHookResult, initialGoalState, siCostUsd)
 
 spec :: Spec
 spec = describe "TUI on a pseudo-terminal" $ do
@@ -62,6 +72,24 @@ spec = describe "TUI on a pseudo-terminal" $ do
           rendered `shouldSatisfy` ("recovered-answer" `isInfixOf`)
           [_, _, interrupted, resumed] <- fixtureRequests fx
           crBody resumed `shouldBe` crBody interrupted
+
+  it "does not retry a disconnected automatic follow-up after /goal clear" $
+    withSandbox $ \ws -> withInferenceFixture
+      [Reply 200 [] "{}", completion "first receipt", completion "{\"ok\":false,\"reason\":\"missing stamp\"}", Hangup, completion "independent reply"] $ \fx ->
+      withTui ws (("OPENROUTER_API_KEY", "fixture") : trustedGoalEnv "2")
+        ["--provider", "openrouter", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+          submit tui "/goal stamp receipt"
+          awaitText tui "retrying once"
+          sendKeys tui "\t"
+          submit tui "/goal clear"
+          awaitText tui "Goal cleared: stamp receipt"
+          awaitScreen tui "ready after clear" $ \s -> case T.breakOn "Goal cleared: stamp receipt" (T.pack s) of
+            (_, suffix) -> "ready" `T.isInfixOf` suffix
+          submit tui "independent inquiry"
+          awaitText tui "independent reply"
+          [_, kickoff, _, interrupted, fresh] <- fixtureRequests fx
+          lastUserPrompt interrupted `shouldSatisfy` maybe False ("missing stamp" `T.isInfixOf`)
+          contents fresh `shouldBe` contents kickoff ++ ["first receipt", "independent inquiry"]
 
   it "stops after a second dropped OpenRouter connection" $
     withSandbox $ \ws -> withInferenceFixture [Reply 200 [] "{}", Hangup, Hangup] $ \fx ->
@@ -271,6 +299,79 @@ spec = describe "TUI on a pseudo-terminal" $ do
             awaitText tui "No goal set. Usage: /goal <condition>"
             length <$> fixtureRequests fx `shouldReturn` 4
 
+  it "resumes with the completed answer and evaluator guidance and exact spend after SIGKILL during the not-met follow-up" $
+    withSandbox $ \ws -> do
+      let billed cost text = completionWith text (Just (usage 4 2 (Just cost)))
+          spend = map siCostUsd <$> listSessions (defaultSessionsDir ws)
+          user text = object ["role" .= ("user" :: Text), "content" .= (text :: Text)]
+          answer = object ["role" .= ("assistant" :: Text), "content" .= ("TUI receipt H-504" :: Text)]
+      withInferenceFixture
+        [ billed 0.125 "TUI receipt H-504"
+        , billed 0.25 "{\"ok\":false,\"reason\":\"missing original date\"}"
+        , Stall
+        , billed 0.5 "dated"
+        , billed 1 "{\"ok\":true,\"reason\":\"date recorded\"}"
+        ] $ \fx -> do
+          withTuiEnding KillTui ws (trustedGoalEnv "2") (goalArgs fx) $ \tui -> do
+            submit tui "/goal date receipt"
+            awaitRequestCount fx 3 `shouldReturn` True
+          spend `shouldReturn` [0.375]
+          withTui ws goalEnv (goalArgs fx ++ ["--continue"]) $ \tui -> do
+            submit tui "/goal"
+            awaitText tui "Goal active: date receipt (not yet evaluated)"
+            submit tui "check date"
+            awaitText tui "Evaluator: date recorded"
+          [kickoff, _, pending, resumed, _] <- fixtureRequests fx
+          Just guidance <- pure (lastUserPrompt pending)
+          guidance `shouldSatisfy` T.isSuffixOf " tokens): missing original date\nGoal: date receipt"
+          messages pending `shouldBe` messages kickoff ++ [answer, user guidance]
+          messages resumed `shouldBe` messages kickoff ++ [answer, user (guidance <> "\n\ncheck date")]
+          spend `shouldReturn` [1.875]
+
+  forM_ [False, True] $ \late -> it ("does not prompt again after /goal clear at " ++
+      if late then "the last pre-dispatch event" else "the not-met checkpoint") $
+    withSandbox $ \ws -> do
+      env <- newIOEnv "test" "tui-model" ws False
+      detached <- newTVarIO False
+      prompts <- newIORef []
+      hooks <- newIORef []
+      let condition = "date receipt"
+          (running, _) = activateGoal 0 condition (initialTuiState "tui-model" Nothing)
+      state <- newIORef running
+      let dispatch event = modifyIORef' state (fst . updateTui (EvWorker 1 event))
+          clear = do
+            (cleared, actions) <- updateTui (EvSubmit "/goal clear") <$> readIORef state
+            writeIORef state cleared
+            actions `shouldBe` [ActionDetachGoal]
+            atomically (writeTVar detached True)
+          post event = case event of
+            WorkerCheckpoint history | not late, GoalNoticeMsg{} : _ <- reverse history -> do
+              clear
+              dispatch event
+              tsConversation <$> readIORef state `shouldReturn` init history
+            _ -> dispatch event
+          algebra = (ioAlgebra env)
+            { interpPrompt = \history _ -> do
+                modifyIORef' prompts (history :)
+                pure (Right (AssistantResponse (Just "original answer") [] Nothing))
+            , interpEvaluate = \_ _ -> pure (GoalEvaluation GoalNotYetMet "missing date" Nothing)
+            , interpRunHook = \event _ -> modifyIORef' hooks (event :) >> pure defaultHookResult
+            , interpLog = \event -> do
+                case event of
+                  EvPromptingLLM n -> when (late && n > 2) clear
+                  _ -> pure ()
+                dispatch (WorkerAgent event)
+            }
+      runLiveGoal StandardTools post detached algebra (goalAgentConfig env "sys" (Just 2) Nothing)
+        2 (initialGoalState condition) "original task" []
+      readIORef prompts `shouldReturn` [[SystemMsg "sys", UserMsg "original task"]]
+      readIORef hooks `shouldReturn` [HookStop, HookUserPromptSubmit]
+      finished <- readIORef state
+      activeTuiGoal finished `shouldBe` Nothing
+      tsStatus finished `shouldBe` StatusFinished
+      tsRunState finished `shouldBe` RunIdle 1
+      tsConversation finished `shouldBe` [SystemMsg "sys", UserMsg "original task", AssistantMsg (Just "original answer") []]
+
   it "keeps a paused goal available for status and clear even when activation becomes restricted" $
     withSandbox $ \ws ->
       withInferenceFixture
@@ -390,7 +491,12 @@ data Tui = Tui
 -- its output into a buffer until the scope ends, then quit it (killing it if
 -- it does not exit promptly).
 withTui :: FilePath -> [(String, String)] -> [String] -> (Tui -> IO a) -> IO a
-withTui ws extraEnv args action = do
+withTui = withTuiEnding QuitTui
+
+data TuiEnding = QuitTui | KillTui
+
+withTuiEnding :: TuiEnding -> FilePath -> [(String, String)] -> [String] -> (Tui -> IO a) -> IO a
+withTuiEnding ending ws extraEnv args action = do
   executable <- hachExecutable
   environment <- sandboxEnvironment ws (("TERM", "xterm-256color") : extraEnv)
   (master, slave) <- openPseudoTerminal
@@ -416,9 +522,15 @@ withTui ws extraEnv args action = do
       let tui = Tui masterH buffer
       awaitText tui "tui-model"
       result <- action tui
-      sendKeys tui "\DC1"  -- Ctrl+Q
-      exited <- timeout 10000000 (awaitExit ph)
-      unless (isJust exited) (expectationFailure "hach did not exit after Ctrl+Q")
+      case ending of
+        QuitTui -> do
+          sendKeys tui "\DC1"  -- Ctrl+Q
+          exited <- timeout 10000000 (awaitExit ph)
+          unless (isJust exited) (expectationFailure "hach did not exit after Ctrl+Q")
+        KillTui -> do
+          Just pid <- getPid ph
+          signalProcess sigKILL pid
+          timeout 10000000 (awaitExit ph) `shouldReturn` Just (ExitFailure (negate (fromIntegral sigKILL)))
       pure result
   where
     stop masterH (_, _, _, ph) = do

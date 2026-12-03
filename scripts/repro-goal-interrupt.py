@@ -1,0 +1,120 @@
+"""Resume headless Hach after SIGINT at three pending goal inference boundaries."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+RECEIPT = "Signed receipt 741-K"
+GUIDANCE = "Still need receipt date"
+TOOL = "read-receipt"
+READ = {"role": "assistant", "content": None, "tool_calls": [{
+    "id": TOOL, "type": "function",
+    "function": {"name": "read_file", "arguments": '{"path":"note"}'},
+}]}
+
+
+def replay(binary, phase, completed):
+    waiting = threading.Event()
+    release = threading.Event()
+    requests = []
+    stall_index = len(completed)
+    replies = [*completed, 'discarded', 'Done', '{"ok":true,"reason":"receipt checked"}']
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            index = len(requests)
+            requests.append(request)
+            if index >= len(replies):
+                self.send_error(400, 'unexpected request')
+                return
+            if index == stall_index:
+                waiting.set()
+                release.wait(30)
+            reply = replies[index]
+            msg = {"role": "assistant", "content": reply} if isinstance(reply, str) else reply
+            finish = 'tool_calls' if 'tool_calls' in msg else 'stop'
+            body = json.dumps({"choices": [{"message": msg, "finish_reason": finish}],
+                               "usage": {"prompt_tokens": 4, "completion_tokens": 2,
+                                         "total_tokens": 6, "cost": 0.125}}).encode()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *_):
+            pass
+
+    with tempfile.TemporaryDirectory() as workspace, ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        Path(workspace, 'note').write_text(RECEIPT)
+        listener = threading.Thread(target=server.serve_forever, daemon=True)
+        listener.start()
+        try:
+            env = dict(PATH=os.environ['PATH'], HOME=workspace, GHCRTS='-N2', LC_ALL='C.UTF-8')
+            cmd = [binary, '--print', '--provider', 'openai-compatible', '--base-url',
+                   f'http://127.0.0.1:{server.server_port}/v1', '--model', 'fixture']
+            opts = dict(cwd=workspace, env=env, encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with subprocess.Popen(cmd + ['/goal produce a receipt'], **opts) as proc:
+                try:
+                    if not waiting.wait(15):
+                        raise RuntimeError(f'no pending request: {phase}')
+                    pending = requests[stall_index]
+                    assert bool(pending.get('tools')) == (phase != 'judge')
+                    assert RECEIPT in json.dumps(pending['messages'])
+                    proc.send_signal(signal.SIGINT)
+                    proc.communicate(timeout=8)
+                    assert proc.returncode != 0
+                finally:
+                    release.set()
+                    if proc.poll() is None:
+                        proc.kill()
+            status = subprocess.run(cmd + ['--continue', '/goal'], **opts, timeout=10, check=True)
+            assert 'Goal active: produce a receipt' in status.stdout and len(requests) == stall_index + 1
+            # The fixture bills only completed calls. Check the same saved session
+            # before and after resume, so repeated snapshots cannot hide double billing.
+            meta, = Path(workspace).rglob('*.meta.json')
+            assert json.loads(meta.read_bytes())['cost_usd'] == len(completed) * 0.125
+            resumed = subprocess.run(cmd + ['--continue', 'confirm the receipt'], **opts, timeout=15, check=True)
+            assert 'Goal achieved' in resumed.stderr and len(requests) == len(replies)
+            history = requests[-2]['messages']
+            if phase == 'judge':
+                kept = sum(m.get('role') == 'assistant' and m.get('content') == RECEIPT for m in history) == 1
+                print(f'judge saw receipt: yes; restored goal: yes; resumed agent has receipt: {kept}')
+                assert kept, 'resuming after interrupt discarded the completed agent answer'
+            # The pending agent saw a canonical transcript; the pending judge saw its rendering.
+            expected = (requests[0]['messages'][1:] + [{'role': 'assistant', 'content': RECEIPT}]
+                        if phase == 'judge' else pending['messages'][1:])
+            final_prompt = 'confirm the receipt'
+            if phase == 'after not-met':
+                # Adjacent guidance and user input share a provider user message.
+                assert expected[-1]['role'] == 'user' and GUIDANCE in expected[-1]['content']
+                final_prompt = expected[-1]['content'] + '\n\n' + final_prompt
+                expected = expected[:-1]
+            assert history[1:-1] == expected, (phase, history[1:-1], expected)
+            assert history[-1] == {'role': 'user', 'content': final_prompt}
+            assert RECEIPT in json.dumps(requests[-1]['messages']) and not requests[-1].get('tools')
+            assert json.loads(meta.read_bytes())['cost_usd'] == (len(completed) + 2) * 0.125
+            print(f'{phase}: resumed with exact transcript and no duplicated evidence or spend')
+        finally:
+            release.set()
+            server.shutdown()
+            listener.join()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('hach', type=Path)
+    binary = parser.parse_args().hach.resolve()
+    replay(binary, 'judge', [RECEIPT])
+    replay(binary, 'after tool', [READ])
+    replay(binary, 'after not-met', [RECEIPT, json.dumps({'ok': False, 'reason': GUIDANCE})])

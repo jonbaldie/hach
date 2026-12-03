@@ -9,7 +9,7 @@ import Hach.Sessions
 import Hach.Types
 import Hach.TUI.State (updateTui)
 import Hach.TUI.Types
-import Control.Exception (SomeException, try)
+import Control.Exception (AsyncException(UserInterrupt), SomeException, throw, try)
 import Data.Text (Text)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, removeDirectoryRecursive)
 import System.FilePath ((</>))
@@ -78,6 +78,15 @@ spec = describe "Hach.Sessions" $ do
           siId loadedInfo `shouldBe` "test-session-123"
           siModel loadedInfo `shouldBe` "~anthropic/claude-opus-latest"
           loadedHistory `shouldBe` history
+
+    it "propagates UserInterrupt during transcript encoding without publishing new spend" $ do
+      let previous = SessionInfo "interrupted" "2026-09-06T12:00:00Z" "model-a" 1 0.25
+          history = [UserMsg "first", AssistantMsg (Just "saved") []]
+          interrupted = history ++ [AssistantMsg (Just (throw UserInterrupt)) []]
+      saveSession testDir previous history
+      saveSession testDir (previous { siTurns = 2, siCostUsd = 0.75 }) interrupted
+        `shouldThrow` (== UserInterrupt)
+      loadSession testDir (siId previous) `shouldReturn` Just (previous, history)
 
     it "lists recorded sessions ordered by recency" $ do
       let s1 = SessionInfo "s1" "2026-09-06T10:00:00Z" "model-a" 1 0.01
