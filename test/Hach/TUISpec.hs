@@ -228,20 +228,15 @@ spec = do
                 rows = renderTestRows st region
             in (rows, T.unlines rows)
           promptState prompt = baseState { tsInputBuffer = prompt, tsFocus = FocusInput }
-          packedInput rows =
-            T.filter (not . isSpace) $ T.concat
-              [ T.filter (/= '┃') r
-              | r <- rows
-              , T.any (== '┃') r
-              , T.all (`notElem` ("┏┗" :: String)) r
-              ]
+          inputRows = takeWhile (not . T.isInfixOf "⇥ tab") . drop 1 . dropWhile (not . T.isInfixOf "Prompt (Active)")
+          packedInput = T.filter (not . isSpace) . T.concat . inputRows
           dumpScreen :: Int -> T.Text -> [T.Text] -> T.Text -> String
           dumpScreen cols prompt rows screen = unlines
             [ "cols=" <> show cols
             , "promptChars=" <> show (T.length prompt)
             , "packedInput=" <> T.unpack (packedInput rows)
             , "inputRows:"
-            , T.unpack (T.unlines [r | r <- rows, T.any (== '┃') r])
+            , T.unpack (T.unlines (inputRows rows))
             , "full screen:"
             , T.unpack screen
             ]
@@ -306,10 +301,10 @@ spec = do
         packedInput endRows `shouldSatisfy` T.isSuffixOf (tailMarker <> "!")
 
       it "opens a continuation row for the caret when the last row is exactly full" $ do
-        let fullRow = T.replicate 17 "你"
+        let fullRow = T.replicate 18 "你"
             (rows, screen) = screenFor 40 (promptState fullRow)
         case dropWhile (not . T.isInfixOf fullRow) rows of
-          _ : next : _ -> next `shouldBe` ("┃" <> T.replicate 38 " " <> "┃")
+          _ : next : _ -> next `shouldBe` T.replicate 40 " "
           _ -> expectationFailure (T.unpack screen)
 
       it "keeps the typing position visible after backspacing across a wrap boundary" $ do

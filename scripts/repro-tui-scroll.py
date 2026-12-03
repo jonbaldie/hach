@@ -136,7 +136,7 @@ class Pane:
         lines = text.splitlines()
         transcript = next((i for i, line in enumerate(lines) if "💬 Transcript" in line), None)
         prompt = next((i for i, line in enumerate(lines) if "❯ Prompt" in line), None)
-        self.transcript = lines[transcript + 1:prompt - 1] if transcript is not None and prompt is not None else []
+        self.transcript = lines[transcript + 1:prompt] if transcript is not None and prompt is not None else []
         self.prompt = lines[prompt + 1:-1] if prompt is not None else []
         self.prompt_row = prompt
 
@@ -396,7 +396,7 @@ class Suite:
             marker = self.seed(terminal, "LAYOUT ANSWER")
             terminal.type("wrap this draft " * 24 + "DRAFT-END")
             pane = terminal.wait(lambda p: any("DRAFT-END" in row for row in p.prompt), "the full draft to render")
-            wrapped = sum(bool(row.strip(" ┃│❯")) for row in pane.prompt if row.startswith(("┃", "│")))
+            wrapped = sum(bool(row.strip()) for row in pane.prompt)
             self.check("typing a draft with at least four wrapped rows keeps the latest lines visible",
                        wrapped >= 4 and pane.bottom(marker), pane)
 

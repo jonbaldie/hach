@@ -1,12 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Layout regression tests for the TUI border alignment.
---
--- These render the real widget tree headlessly and re-measure each row the way
--- a terminal does, rather than the way vty does. The two only agree once
--- 'installWideGlyphWidths' has taught vty the true width of the UI's
--- double-width glyphs; without it the panel borders drift one column right on
--- every row containing 💬, ⚡ or ⏺.
+-- | Render the real widget tree and measure rows in terminal columns.
 module Hach.TUILayoutSpec (spec) where
 
 import Hach.TUI.Types
@@ -76,13 +70,6 @@ borderColumns = reverse . snd . T.foldl' step (0, [])
       let acc' = if c `elem` borderGlyphs then col : acc else acc
       in (col + terminalWidth c, acc')
 
--- | The panel band: the rows carrying the single-column panel verticals.
--- In a single column layout, every row with panel borders places them at [0, cols - 1].
-panelBand :: [T.Text] -> [[Int]]
-panelBand rows =
-  let cols = map borderColumns rows
-  in [c | c <- cols, length c == 2]
-
 spec :: Spec
 spec = do
   describe "installWideGlyphWidths" $ do
@@ -124,26 +111,15 @@ spec = do
       rows `shouldSatisfy` any (T.isInfixOf "approve")
       rows `shouldSatisfy` any (T.isInfixOf "scroll command")
 
-  describe "panel borders" $ do
-    it "land in identical terminal columns on every row of the panel band" $ do
-      let region@(cols, _) = (259, 54)
-          band = panelBand (renderRows (Just 10) region)
-      band `shouldSatisfy` (not . null)
-      nub band `shouldBe` [[0, cols - 1]]
-      -- and nothing is pushed off the right-hand edge
-      concatMap (take 1 . reverse) band `shouldSatisfy` all (< cols)
-
-    it "stays aligned at other terminal widths" $
-      mapM_ (\cols -> do
-        let band = panelBand (renderRows (Just 10) (cols, 40))
-        (cols, nub band) `shouldBe` (cols, [[0, cols - 1]]))
-        [80, 100, 120, 160, 200, 259]
-
-    it "stays aligned with an unlimited turn count" $
-      mapM_ (\cols -> do
-        let band = panelBand (renderRows Nothing (cols, 40))
-        (cols, nub band) `shouldBe` (cols, [[0, cols - 1]]))
-        [80, 120, 259]
+  describe "full-width transcript bands" $ do
+    mapM_ (\cols -> it ("draws edge-to-edge rules without side walls at " <> show cols <> " columns") $ do
+      let rows = renderRows Nothing (cols, 40)
+      rows `shouldContain` [T.replicate cols "─"]
+      rows `shouldSatisfy` any (T.isInfixOf "hello")
+      mapM_ (\row -> do
+        sum (map terminalWidth (T.unpack row)) `shouldBe` cols
+        borderColumns row `shouldSatisfy` all (`notElem` [0, cols - 1])) rows)
+      [40, 80, 120, 259]
 
   describe "help overlay" $ do
     it "leaves the base layout visible around the box" $ do
