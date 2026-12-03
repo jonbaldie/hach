@@ -36,7 +36,7 @@ import Hach.Core
 import Hach.CLI (renderRunOutcome)
 import Hach.Env (loadProfilePrompt)
 import Hach.Git (getGitDiff)
-import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels)
+import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels, sendInteractiveInference)
 import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
@@ -194,10 +194,15 @@ tuiAlgebra :: BChan TuiEvent -> IOEnv -> AgentAlgebra IO
 tuiAlgebra chan = liveAlgebra (writeBChan chan . EvHarness)
 
 liveAlgebra :: (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
-liveAlgebra emit = ioAlgebraWithLog $ \case
-  EvDone{}  -> pure ()
-  EvError{} -> pure ()
-  event     -> emit event
+liveAlgebra emit env = (ioAlgebraWithLog forward env)
+  { interpPrompt = \msgs tools -> sendInteractiveInference onRetry (ioManager env) (ioConnection env)
+      (chatRequestFor env msgs tools (Just "auto")) }
+  where
+    onRetry = emit (EvInferenceRetry "OpenRouter connection interrupted; retrying once…") >> threadDelay 1000000
+    forward = \case
+      EvDone{}  -> pure ()
+      EvError{} -> pure ()
+      event     -> emit event
 
 -- | Compute starting state and initial actions from an optional CLI prompt.
 initialTuiLaunch :: Maybe Text -> TuiState -> (TuiState, [TuiAction])

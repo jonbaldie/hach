@@ -732,6 +732,7 @@ isTranscriptAppendingEvent = \case
   EvSessionSaved{}         -> True
   EvNotificationSent{}     -> True
   EvGoalMessage{}          -> True
+  EvInferenceRetry{}       -> True
   _                        -> False
 
 -- | Key handling inside the input text area.
@@ -926,6 +927,7 @@ handleAgentEvent event state@TuiState{..}
       GoalAchieved -> state { tsGoalState = Just updated, tsLastAchievedGoal = Just updated }
       _            -> state { tsGoalState = Just updated }
   EvGoalUpdated{} -> state
+  EvInferenceRetry message -> appendNotice message state
   EvGoalMessage message -> appendNotice message state
   EvGoalCheckpoint{} -> state
   EvGoalSet{} -> state
