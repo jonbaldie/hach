@@ -1,9 +1,11 @@
 module Hach.Compaction (compactMessages, clipToolResult, toolResultExcerpt) where
 
+import Data.Foldable (toList)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Hach.Types (Message(..))
+import Hach.WireTurn (providerMessage, sessionMessages, wireTurns)
 
 -- | The caller supplies the tool window required by the repeat detector.
 compactMessages :: Int -> [Message] -> [Message]
@@ -39,21 +41,14 @@ splitTurns (request : rest) =
 -- An evicted batch can leave its turn without an assistant reply. A goal
 -- notice directly before a prompt shares the prompt's wire user message.
 fillMissingReplies :: [Message] -> [Message]
-fillMissingReplies = go False
+fillMissingReplies = go False . wireTurns
   where
     go _ [] = []
-    go waiting (guidance@GoalGuidanceMsg{} : request@UserMsg{} : rest) =
-      withReply waiting (guidance : request : go True rest)
-    go waiting (notice@GoalNoticeMsg{} : request : rest)
-      | startsTurn request = withReply waiting (notice : request : go True rest)
-    go waiting (message : rest)
-      | startsTurn message = withReply waiting (message : go True rest)
-      | GoalNoticeMsg{} <- message = withReply waiting (message : go True rest)
-      | AssistantMsg{} <- message = message : go False rest
-      | otherwise = message : go waiting rest
-
-    withReply waiting rest =
-      [AssistantMsg (Just "[Earlier reply omitted by Hach]") [] | waiting] ++ rest
+    go waiting (turn : rest) = case providerMessage turn of
+      UserMsg{} -> [AssistantMsg (Just "[Earlier reply omitted by Hach]") [] | waiting] ++ carry True
+      AssistantMsg{} -> carry False
+      _ -> carry waiting
+      where carry next = toList (sessionMessages turn) ++ go next rest
 
 startsBatch :: Message -> Bool
 startsBatch (AssistantMsg _ (_:_)) = True

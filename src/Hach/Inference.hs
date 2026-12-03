@@ -44,6 +44,7 @@ module Hach.Inference
 
 import Hach.Types
 import Hach.Version (userAgent)
+import Hach.WireTurn (providerMessage, wireTurns)
 import Control.Applicative ((<|>))
 import Control.Exception
   ( IOException, SomeAsyncException, SomeException, displayException, fromException
@@ -381,18 +382,7 @@ encodeChatRequestWithMaxTokens :: InferenceInterface -> Maybe Int -> ChatRequest
 encodeChatRequestWithMaxTokens iface maxTokens ChatRequest{..} =
   object (base ++ toolsPart ++ effortPart ++ [maxTokensField .= n | Just n <- [maxTokens]])
   where
-    base = [ "model" .= reqModel, "messages" .= wireMessages reqMessages ]
-    -- Goal entries use the provider's user role without session metadata.
-    wireMessages (GoalGuidanceMsg guidance : UserMsg prompt : rest) =
-      UserMsg (guidance <> "\n\n" <> prompt) : wireMessages rest
-    wireMessages (GoalNoticeMsg note : UserMsg prompt : rest) =
-      UserMsg (note <> "\n\n" <> prompt) : wireMessages rest
-    wireMessages (GoalNoticeMsg note : GoalGuidanceMsg guidance : rest) =
-      UserMsg (note <> "\n\n" <> guidance) : wireMessages rest
-    wireMessages (GoalNoticeMsg note : rest) = UserMsg note : wireMessages rest
-    wireMessages (GoalGuidanceMsg guidance : rest) = UserMsg guidance : wireMessages rest
-    wireMessages (msg : rest) = msg : wireMessages rest
-    wireMessages [] = []
+    base = [ "model" .= reqModel, "messages" .= map providerMessage (wireTurns reqMessages) ]
     toolsPart
       | null reqTools = []
       | otherwise =

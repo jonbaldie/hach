@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import tempfile
@@ -18,6 +19,16 @@ READ = {"role": "assistant", "content": None, "tool_calls": [{
     "id": TOOL, "type": "function",
     "function": {"name": "read_file", "arguments": '{"path":"note"}'},
 }]}
+
+
+def without_clock(message):
+    if message['role'] != 'user':
+        return message
+    # Only the generated elapsed-time field can vary between these two runs.
+    text = re.sub(r'^(Goal not yet met \(turn [0-9]+ · |Goal achieved \()'
+                  r'(?:[0-9]+s|[0-9]+m [0-9]+s|[0-9]+h [0-9]+m)(?= · )',
+                  r'\1<elapsed>', message['content'])
+    return {**message, 'content': text}
 
 
 def replay(binary, phase, completed, compact=False):
@@ -106,13 +117,17 @@ def replay(binary, phase, completed, compact=False):
             assert history[-1] == {'role': 'user', 'content': final_prompt}
             assert RECEIPT in json.dumps(requests[-1]['messages']) and not requests[-1].get('tools')
             assert json.loads(meta.read_bytes())['cost_usd'] == (len(completed) + 2) * 0.125
-            if compact and phase == 'after not-met':
+            print(f'{phase}: resumed with exact transcript and no duplicated evidence or spend; compaction={compact}')
+            if phase == 'after not-met':
                 replies.append('verified')
                 subprocess.run(cmd + ['--continue', 'next task'], **opts, timeout=15, check=True)
                 carried = requests[-1]['messages']
-                assert {'role': 'user', 'content': final_prompt} in carried, carried
-                assert not any(m.get('content') == '[Earlier reply omitted by Hach]' for m in carried)
-            print(f'{phase}: resumed with exact transcript and no duplicated evidence or spend; compaction={compact}')
+                if not compact:
+                    assert {'role': 'user', 'content': final_prompt} in carried, carried
+                    assert not any(m.get('content') == '[Earlier reply omitted by Hach]' for m in carried)
+                # Ignore the workspace-dependent system prompt. No tool batches or
+                # long messages were evicted here: all other wire data must match.
+                return [without_clock(msg) for msg in carried[1:]]
         finally:
             release.set()
             server.shutdown()
@@ -125,5 +140,8 @@ if __name__ == '__main__':
     binary = parser.parse_args().hach.resolve()
     replay(binary, 'judge', [RECEIPT])
     replay(binary, 'after tool', [READ])
-    for compact in (False, True):
-        replay(binary, 'after not-met', [RECEIPT, json.dumps({'ok': False, 'reason': GUIDANCE})], compact)
+    completed = [RECEIPT, json.dumps({'ok': False, 'reason': GUIDANCE})]
+    ordinary = replay(binary, 'after not-met', completed)
+    pressured = replay(binary, 'after not-met', completed, compact=True)
+    assert ordinary == pressured, ('resumed wire turns changed under pressure', ordinary, pressured)
+    print('PASS resumed wire roles and content match except elapsed time, with and without compaction')
