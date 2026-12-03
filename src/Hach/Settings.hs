@@ -19,7 +19,9 @@ import Hach.GoalTrust (hasSavedGoalTrust)
 import Control.Applicative ((<|>))
 import Control.Exception (SomeException, try, tryJust)
 import Control.Monad (unless)
-import Data.Bifunctor (bimap)
+import Data.Bifunctor (first)
+import qualified Data.Aeson.KeyMap as KM
+import qualified Data.Aeson.Key as Key
 import Data.Aeson
   ( FromJSON(..), ToJSON(..), (.:?), (.!=), object, (.=), withObject
   )
@@ -41,6 +43,7 @@ import System.Directory (canonicalizePath, doesDirectoryExist, doesFileExist, ge
 import System.Environment (lookupEnv)
 import System.FilePath ((</>), takeDirectory, takeExtension, takeFileName)
 import System.Info (os)
+import System.IO (hPutStrLn, stderr)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (fileOwner, getFileStatus, getSymbolicLinkStatus, isRegularFile)
 import System.Posix.User (getEffectiveUserID)
@@ -178,17 +181,49 @@ renderSettingsError SettingsError{..} =
 -- file that is present but unreadable or undecodable is an error, never a
 -- silent fallback to 'defaultSettings'.
 loadSettingsFromFile :: FilePath -> IO (Either SettingsError (Maybe Settings))
-loadSettingsFromFile path = do
+loadSettingsFromFile = loadSettingsWith (\v -> (v, []))
+
+loadSettingsWith :: (Aeson.Value -> (Aeson.Value, [Text])) -> FilePath -> IO (Either SettingsError (Maybe Settings))
+loadSettingsWith prepare path = do
   exists <- doesFileExist path
   if not exists
     then pure (Right Nothing)
     else do
       res <- try (BS.readFile path) :: IO (Either SomeException BS.ByteString)
-      pure $ case res of
-        Left err    -> Left (failure (show err))
-        Right bytes -> bimap failure Just (Aeson.eitherDecodeStrict bytes)
+      case res of
+        Left err -> pure (Left (failure (show err)))
+        Right bytes -> case Aeson.eitherDecodeStrict bytes of
+          Left err -> pure (Left (failure err))
+          Right raw -> do
+            let (value, skipped) = prepare raw
+            unless (null skipped) $ hPutStrLn stderr $
+              "Warning: Hach does not run Claude Code hooks (" <> T.unpack (T.intercalate ", " skipped)
+              <> ") in " <> path <> ". Use native hooks and permission_rules for Hach policy."
+            pure (Just <$> first failure (parseEither parseJSON value))
   where
     failure = SettingsError path
+
+-- Claude's hook commands use a different input and decision protocol. Never
+-- dispatch them as Hach commands, even when both events have the same meaning.
+stripClaudeUserHooks :: Aeson.Value -> (Aeson.Value, [Text])
+stripClaudeUserHooks (Aeson.Object settings)
+  | Just (Aeson.Object hooks) <- KM.lookup "hooks" settings =
+      let skipped = [key | key <- events, Just (Aeson.Array groups) <- [KM.lookup key hooks], all claudeGroup groups]
+          native = foldr KM.delete hooks skipped
+      in (Aeson.Object (KM.insert "hooks" (Aeson.Object native) settings), map Key.toText skipped)
+  where
+    -- Event keys from the SchemaStore claude-code-settings schema.
+    events = [ "ConfigChange", "CwdChanged", "DirectoryAdded", "Elicitation", "ElicitationResult"
+             , "FileChanged", "InstructionsLoaded", "MessageDisplay", "Notification", "PermissionDenied"
+             , "PermissionRequest", "PostCompact", "PostToolBatch", "PostToolUse", "PostToolUseFailure"
+             , "PreCompact", "PreToolUse", "SessionEnd", "SessionStart", "Setup", "Stop", "StopFailure"
+             , "SubagentStart", "SubagentStop", "TaskCompleted", "TaskCreated", "TeammateIdle"
+             , "UserPromptExpansion", "UserPromptSubmit", "WorktreeCreate", "WorktreeRemove" ]
+    claudeGroup (Aeson.Object group) = not (KM.member "handler" group) && case KM.lookup "hooks" group of
+      Just (Aeson.Array _) -> True
+      _ -> False
+    claudeGroup _ = False
+stripClaudeUserHooks value = (value, [])
 
 -- | Discover and load layered settings:
 -- 1. User layer (~/.claude/settings.json or ~/.agents/settings.json)
@@ -200,18 +235,23 @@ loadLayeredSettings :: FilePath -> IO (Either SettingsError Settings)
 loadLayeredSettings workspace = do
   home <- getHomeDirectory
   userBase <- userSettingsBase home
-  layers <- traverse loadFirst
-    (settingsCandidates userBase "settings.json" : projectSettingsCandidates workspace)
-
-  pure (foldl mergeSettings defaultSettings <$> sequence layers)
+  sameBase <- (==) <$> canonicalizePath userBase <*> canonicalizePath workspace
+  let userCandidates = settingsCandidates userBase "settings.json"
+      loadUser p | takeFileName (takeDirectory p) == ".claude" = loadSettingsWith stripClaudeUserHooks p
+                 | otherwise = loadSettingsFromFile p
+      projectLayers | sameBase = [settingsCandidates workspace "settings.local.json"]
+                    | otherwise = projectSettingsCandidates workspace
+  user <- loadFirst loadUser userCandidates
+  project <- traverse (loadFirst loadSettingsFromFile) projectLayers
+  pure (foldl mergeSettings defaultSettings <$> sequence (user : project))
   where
-    loadFirst [] = pure (Right defaultSettings)
-    loadFirst (p : ps) = do
-      res <- loadSettingsFromFile p
+    loadFirst _ [] = pure (Right defaultSettings)
+    loadFirst load (p : ps) = do
+      res <- load p
       case res of
         Left err       -> pure (Left err)
         Right (Just s) -> pure (Right s)
-        Right Nothing  -> loadFirst ps
+        Right Nothing  -> loadFirst load ps
 
 userSettingsBase :: FilePath -> IO FilePath
 userSettingsBase home = maybe home id <$> lookupEnv "CLAUDE_CONFIG_DIR"
