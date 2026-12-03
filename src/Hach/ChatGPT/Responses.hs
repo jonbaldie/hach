@@ -156,6 +156,7 @@ historyItems (msg : rest) = toItems msg ++ historyItems rest
   where
     toItems (SystemMsg content) = [messageItem "developer" content]
     toItems (UserMsg content) = [messageItem "user" content]
+    toItems (GoalGuidanceMsg content) = [messageItem "user" content]
     toItems (GoalNoticeMsg content) = [messageItem "user" content]
     toItems (AssistantMsg content calls) =
       [messageItem "assistant" t | Just t <- [content], not (T.null t)] ++ map functionCall calls

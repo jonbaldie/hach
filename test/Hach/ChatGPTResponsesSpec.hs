@@ -20,6 +20,7 @@ spec = describe "ChatGPT plan Responses transport" $ do
     let parameters = Aeson.object ["type" Aeson..= ("object" :: T.Text)]
         request = encodeResponsesRequest "gpt-example"
           [ SystemMsg "Work locally"
+          , GoalGuidanceMsg "Keep checking"
           , GoalNoticeMsg "Check the goal"
           , UserMsg "Read the notes"
           , AssistantMsg (Just "I will check.") [ToolCall "call_42" "read_file" "{}"]
@@ -30,6 +31,7 @@ spec = describe "ChatGPT plan Responses transport" $ do
     Just request `shouldBe` Aeson.decode (mconcat
       [ "{\"model\":\"gpt-example\",\"store\":false,\"stream\":true,"
       , "\"input\":[{\"role\":\"developer\",\"content\":\"Work locally\"},"
+      , "{\"role\":\"user\",\"content\":\"Keep checking\"},"
       , "{\"role\":\"user\",\"content\":\"Check the goal\\n\\nRead the notes\"},"
       , "{\"role\":\"assistant\",\"content\":\"I will check.\"},"
       , "{\"type\":\"function_call\",\"namespace\":\"hach\",\"name\":\"read_file\","
