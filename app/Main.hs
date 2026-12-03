@@ -136,9 +136,10 @@ runHach = do
 
   planModels <- if icInterface envConnection /= InterfaceChatGPT then pure Nothing else do
     -- Discovery can fail before either the headless loop or the TUI gets to save.
-    checkpointRunSession activeWorkspace activeSid envConnection envModel mPrevInfo 0
-      (fromMaybe [] mLoadedHistory) `catchIOError` \err ->
-        failConfiguration ("Could not save ChatGPT session before model discovery: " <> show err)
+    when ((mPrevInfo >>= siProvider) /= Just "chatgpt") $
+      checkpointRunSession activeWorkspace activeSid envConnection envModel mPrevInfo 0
+        (fromMaybe [] mLoadedHistory) `catchIOError` \err ->
+          failConfiguration ("Could not save ChatGPT session before model discovery: " <> show err)
     available <- chatGPTModels >>= either (failConfiguration . T.unpack) pure
     when (envModel `notElem` available) $
       failConfiguration "Model not available for this ChatGPT plan. Run hach auth models chatgpt."

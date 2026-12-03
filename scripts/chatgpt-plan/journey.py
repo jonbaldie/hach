@@ -498,6 +498,9 @@ def exercise(plan, workspace, bin_dir):
 
     output("read tool and correlated result", [*select, *print_json, read_prompt],
            expected={"answer": read_ack}, replies=(read_request, read_result))
+    output("rejected model override preserves the saved selection", [
+        "--continue", "--model", "fixture-hidden", *print_json, "Say hello.",
+    ], error="model not available")
     output("follow-up and denied write", ["--continue", *print_json, follow_prompt],
            expected={"answer": deny_ack}, replies=(follow_up, denied))
     output("goal evaluator uses plan with billed overrides", [
