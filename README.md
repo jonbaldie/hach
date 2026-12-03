@@ -130,6 +130,8 @@ To list every command-line option, run `hach --help`.
 
 ## Configuration
 
+When Hach reads `~/.claude/settings.json`, it warns and skips recognized Claude Code hook groups such as `PreToolUse`, `Stop`, and `SessionStart`. Their commands use a different protocol and never run in Hach. Use snake_case Hach hooks and `permission_rules` for Hach policy; Claude Code's `permissions.deny` is not a Hach rule. Hach still rejects unknown events, invalid native settings, and Claude hook syntax in project files or `.agents/settings.json`.
+
 Hach uses one inference provider per run:
 
 - `chatgpt` uses your eligible ChatGPT subscription through OpenAI's Responses API. Hach runs the tools.

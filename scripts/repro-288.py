@@ -45,7 +45,7 @@ def call(name, args):
 
 
 def run_case(binary, label, *, word="ok", batched=True, allow=True,
-             mode="default", write=True, command=True, advice=None, hooks=None, deny=False):
+             mode="default", write=True, command=True, advice=None, hooks=None, deny=False, claude_user=False):
     with tempfile.TemporaryDirectory(prefix="hach-288-", dir=os.environ.get("TMPDIR")) as tmp:
         root = Path(tmp)
         (root / ".claude").mkdir()
@@ -55,6 +55,12 @@ def run_case(binary, label, *, word="ok", batched=True, allow=True,
         settings = {"permission_rules": rules}
         if hooks:
             settings["hooks"] = hooks
+        workspace = root
+        if claude_user:
+            workspace = root / "workspace"
+            workspace.mkdir()
+            foreign = [{"hooks": [{"type": "command", "command": "touch unexpected-hook; exit 2"}]}]
+            settings["hooks"] = {"PreToolUse": foreign, "Notification": [], "SessionStart": foreign}
         (root / ".claude/settings.json").write_text(json.dumps(settings))
         server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
         server.batched = batched
@@ -68,25 +74,28 @@ def run_case(binary, label, *, word="ok", batched=True, allow=True,
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         env = {k: v for k, v in os.environ.items() if k not in ["OPENAI_API_KEY", "OPENROUTER_API_KEY"]}
-        env.update(GHCRTS="-N2", HOME=tmp)
+        env.update(GHCRTS="-N2", HOME=tmp, CLAUDE_CONFIG_DIR=tmp)
         try:
             result = subprocess.run([
                 binary, "-p", "--output-format", "json", "--provider", "openai-compatible",
                 "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",
                 "--permission-mode", mode, "--max-turns", "4",
                 "Perform the requested tools in order, then say DONE."
-            ], cwd=tmp, env=env, capture_output=True, text=True, timeout=30)
+            ], cwd=workspace, env=env, capture_output=True, text=True, timeout=30)
         finally:
             server.shutdown()
             server.server_close()
             thread.join()
-        marker = (root / "marker.txt").read_text().strip() if (root / "marker.txt").exists() else None
+        if claude_user:
+            assert "does not run Claude Code hooks (Notification, PreToolUse, SessionStart)" in result.stderr, result.stderr
+            assert not list(root.rglob("unexpected-hook")), "foreign command ran"
+        marker = (workspace / "marker.txt").read_text().strip() if (workspace / "marker.txt").exists() else None
         print(f"{label}: exit={result.returncode}, marker={marker!r}, stdout={result.stdout.strip()}")
         try:
             output = json.loads(result.stdout)
             if advice is None:
                 assert result.returncode == 0 and output == {"answer": "DONE"}
-                assert marker == word, "allowed command did not independently create the marker"
+                assert marker == (None if deny else word), "command marker disagrees with policy"
             else:
                 assert result.returncode == 1
                 assert output["error"].startswith("Task blocked:")
@@ -94,7 +103,7 @@ def run_case(binary, label, *, word="ok", batched=True, allow=True,
                 if advice == "dontAsk":
                     assert "acceptEdits" not in output["error"]
                 assert marker is None, "denied/blocked command actually ran"
-            assert not (root / "notes.txt").exists(), "headless write denial was bypassed"
+            assert not (workspace / "notes.txt").exists(), "headless write denial was bypassed"
         except (AssertionError, KeyError, ValueError) as error:
             raise AssertionError(f"{label}: {error}\nstderr: {result.stderr}") from error
 
@@ -112,6 +121,8 @@ def main():
     run_case(binary, "command denied by rule", deny=True, advice="acceptEdits")
     hook = {"pre_tool_use": [{"handler": {"type": "command", "command": "echo 'arbitrary hook refusal'; exit 2"}, "matcher": "run_command"}]}
     run_case(binary, "command blocked by hook", hooks=hook, advice="acceptEdits")
+    run_case(binary, "Claude user hook does not run", claude_user=True, write=False, mode="dontAsk")
+    run_case(binary, "deny survives Claude user hook", claude_user=True, write=False, mode="dontAsk", deny=True)
     print("All public CLI permission-outcome regressions passed.")
 
 

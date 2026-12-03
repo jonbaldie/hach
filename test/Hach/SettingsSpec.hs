@@ -143,10 +143,26 @@ spec = describe "Hach.Settings" $ do
       withTemporaryWorkspace $ \workspace -> do
         let dir = takeDirectory workspace </> "isolated-config" </> ".claude"
         createDirectoryIfMissing True dir
-        writeFile (dir </> "settings.json") "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"exit 2\"}]}],\"Stop\":[],\"pre_tool_use\":[{\"matcher\":\"Bash\",\"handler\":{\"type\":\"command\",\"command\":\"true\"}}]},\"permission_rules\":[{\"action\":\"deny\",\"tool\":\"Write\"}]}"
+        writeFile (dir </> "settings.json") "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"exit 2\"}]}],\"Stop\":[],\"pre_tool_use\":[{\"matcher\":\"Bash\",\"handler\":{\"type\":\"command\",\"command\":\"true\"}}]},\"permission_rules\":[{\"action\":\"deny\",\"tool\":\"write_file\"}]}"
         res <- loadLayeredSettings workspace
         fmap setHooks res `shouldBe` Right expected
-        fmap setPermissionRules res `shouldBe` Right [PermissionRule RuleDeny (Just "Write") Nothing]
+        fmap setPermissionRules res `shouldBe` Right [PermissionRule RuleDeny (Just "write_file") Nothing]
+        loadLayeredSettings (takeDirectory dir) `shouldReturn` res
+
+    forM_ [("bad native rule", "\"permission_rules\":7", "permission_rules"),
+           ("unknown event", "\"hooks\":{\"PreToolUs\":[]}", "Unknown hook event"),
+           ("native handler in Claude event", "\"hooks\":{\"Stop\":[{\"handler\":{}}]}", "Unknown hook event")] $ \(label, field, err) ->
+      it ("rejects " <> label <> " in user settings") $ withTemporaryWorkspace $ \workspace -> do
+        let path = takeDirectory workspace </> "isolated-config" </> ".claude" </> "settings.json"
+        writeConfig path ("{" <> field <> "}")
+        res <- loadLayeredSettings workspace
+        either seMessage (const "") res `shouldContain` err
+
+    forM_ [".agents/settings.json", ".claude/settings.json", ".claude/settings.local.json"] $ \file ->
+      it ("still rejects Claude groups in project " <> file) $ withTemporaryWorkspace $ \workspace -> do
+        writeConfig (workspace </> file) "{\"hooks\":{\"Notification\":[]}}"
+        res <- loadLayeredSettings workspace
+        either seMessage (const "") res `shouldContain` "Unknown hook event: Notification"
 
     it "still loads the older array-of-pairs form" $
       withTemporaryDirectory $ \dir -> do
