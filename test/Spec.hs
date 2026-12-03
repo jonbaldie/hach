@@ -2,6 +2,8 @@
 
 module Main (main) where
 
+import System.Environment (lookupEnv)
+import System.Exit (die)
 import Test.Hspec
 import qualified Hach.ChatGPTAuthSpec as ChatGPTAuthSpec
 import qualified Hach.ChatGPTResponsesSpec as ChatGPTResponsesSpec
@@ -37,36 +39,49 @@ import qualified Hach.CLISpec as CLISpec
 import qualified Hach.TypesSpec as TypesSpec
 
 main :: IO ()
-main = hspec $ do
-  describe "Hach.Env" EnvSpec.spec
-  describe "Hach.Core" CoreSpec.spec
-  describe "Hach.Tools" ToolsSpec.spec
-  describe "ChatGPT authentication" ChatGPTAuthSpec.spec
-  describe "ChatGPT Responses" ChatGPTResponsesSpec.spec
-  describe "Hach.Inference" InferenceSpec.spec
-  describe "Hach.Inference (executable acceptance)" InferenceCliSpec.spec
-  describe "Hach.Inference (TUI acceptance)" InferenceTuiSpec.spec
-  describe "Hach.TUI (Pure Reducer Seam)" TUISpec.spec
-  describe "Hach.TUI (Layout / Border Alignment)" TUILayoutSpec.spec
-  describe "Hach.Property (CGPT & Fuzzing)" PropertySpec.spec
-  describe "Hach.Regression (high-level laws)" RegressionSpec.spec
-  describe "Hach.GoalFuzz (CGPT /goal campaign)" GoalFuzzSpec.spec
-  describe "Hach.Campaign (CGPT coverage-guided campaign)" CampaignSpec.spec
-  describe "Hach.Campaign2 (CGPT wave-2 containment & identity)" Campaign2Spec.spec
-  describe "Hach.Campaign3 (CGPT wave-3 cost, completion, TUI)" Campaign3Spec.spec
-  describe "Hach.PerfFuzz (performance-feedback campaign)" PerfFuzzSpec.spec
-  describe "Hach.Skills" SkillsSpec.spec
-  describe "Hach.Permissions" PermissionsSpec.spec
-  describe "Hach.Settings" SettingsSpec.spec
-  describe "Hach.Sessions" SessionsSpec.spec
-  describe "Hach.Hooks" HooksSpec.spec
-  describe "Hach.Subagents" SubagentsSpec.spec
-  describe "Hach.MCP" MCPSpec.spec
-  describe "Hach.Memory" MemorySpec.spec
-  describe "Hach.Git" GitSpec.spec
-  describe "Hach.Tasks" TasksSpec.spec
-  describe "Hach.Notifications" NotificationsSpec.spec
-  describe "Hach.Interpreter.IO" InterpreterIOSpec.spec
-  describe "Hach working directories (--add-dir)" WorkingDirsSpec.spec
-  describe "Hach CLI" CLISpec.spec
-  describe "Hach.Types" TypesSpec.spec
+main = do
+  selection <- fmap words <$> lookupEnv "HACH_CI_SPECS"
+  selected <- case selection of
+    Nothing -> pure specs
+    Just [] -> die "HACH_CI_SPECS is empty. Unset it to run all specs."
+    Just names
+      | null unknown -> pure [entry | entry@(name, _) <- specs, name `elem` names]
+      | otherwise -> die ("Unknown HACH_CI_SPECS modules: " <> unwords unknown)
+      where unknown = filter (`notElem` map fst specs) names
+  hspec $ mapM_ snd selected
+
+specs :: [(String, Spec)]
+specs =
+  [ ("Hach.EnvSpec", describe "Hach.Env" EnvSpec.spec)
+  , ("Hach.CoreSpec", describe "Hach.Core" CoreSpec.spec)
+  , ("Hach.ToolsSpec", describe "Hach.Tools" ToolsSpec.spec)
+  , ("Hach.ChatGPTAuthSpec", describe "ChatGPT authentication" ChatGPTAuthSpec.spec)
+  , ("Hach.ChatGPTResponsesSpec", describe "ChatGPT Responses" ChatGPTResponsesSpec.spec)
+  , ("Hach.InferenceSpec", describe "Hach.Inference" InferenceSpec.spec)
+  , ("Hach.InferenceCliSpec", describe "Hach.Inference (executable acceptance)" InferenceCliSpec.spec)
+  , ("Hach.InferenceTuiSpec", describe "Hach.Inference (TUI acceptance)" InferenceTuiSpec.spec)
+  , ("Hach.TUISpec", describe "Hach.TUI (Pure Reducer Seam)" TUISpec.spec)
+  , ("Hach.TUILayoutSpec", describe "Hach.TUI (Layout / Border Alignment)" TUILayoutSpec.spec)
+  , ("Hach.PropertySpec", describe "Hach.Property (CGPT & Fuzzing)" PropertySpec.spec)
+  , ("Hach.RegressionSpec", describe "Hach.Regression (high-level laws)" RegressionSpec.spec)
+  , ("Hach.GoalFuzzSpec", describe "Hach.GoalFuzz (CGPT /goal campaign)" GoalFuzzSpec.spec)
+  , ("Hach.CampaignSpec", describe "Hach.Campaign (CGPT coverage-guided campaign)" CampaignSpec.spec)
+  , ("Hach.Campaign2Spec", describe "Hach.Campaign2 (CGPT wave-2 containment & identity)" Campaign2Spec.spec)
+  , ("Hach.Campaign3Spec", describe "Hach.Campaign3 (CGPT wave-3 cost, completion, TUI)" Campaign3Spec.spec)
+  , ("Hach.PerfFuzzSpec", describe "Hach.PerfFuzz (performance-feedback campaign)" PerfFuzzSpec.spec)
+  , ("Hach.SkillsSpec", describe "Hach.Skills" SkillsSpec.spec)
+  , ("Hach.PermissionsSpec", describe "Hach.Permissions" PermissionsSpec.spec)
+  , ("Hach.SettingsSpec", describe "Hach.Settings" SettingsSpec.spec)
+  , ("Hach.SessionsSpec", describe "Hach.Sessions" SessionsSpec.spec)
+  , ("Hach.HooksSpec", describe "Hach.Hooks" HooksSpec.spec)
+  , ("Hach.SubagentsSpec", describe "Hach.Subagents" SubagentsSpec.spec)
+  , ("Hach.MCPSpec", describe "Hach.MCP" MCPSpec.spec)
+  , ("Hach.MemorySpec", describe "Hach.Memory" MemorySpec.spec)
+  , ("Hach.GitSpec", describe "Hach.Git" GitSpec.spec)
+  , ("Hach.TasksSpec", describe "Hach.Tasks" TasksSpec.spec)
+  , ("Hach.NotificationsSpec", describe "Hach.Notifications" NotificationsSpec.spec)
+  , ("Hach.InterpreterIOSpec", describe "Hach.Interpreter.IO" InterpreterIOSpec.spec)
+  , ("Hach.WorkingDirsSpec", describe "Hach working directories (--add-dir)" WorkingDirsSpec.spec)
+  , ("Hach.CLISpec", describe "Hach CLI" CLISpec.spec)
+  , ("Hach.TypesSpec", describe "Hach.Types" TypesSpec.spec)
+  ]
