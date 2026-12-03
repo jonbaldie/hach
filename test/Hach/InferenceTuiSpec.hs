@@ -73,6 +73,21 @@ spec = describe "TUI on a pseudo-terminal" $ do
           [_, _, interrupted, resumed] <- fixtureRequests fx
           crBody resumed `shouldBe` crBody interrupted
 
+  it "does not retry a disconnected automatic follow-up after /goal clear" $
+    withSandbox $ \ws -> withInferenceFixture
+      [Reply 200 [] "{}", completion "first receipt", completion "{\"ok\":false,\"reason\":\"missing stamp\"}", Hangup, completion "stale replay"] $ \fx ->
+      withTui ws (("OPENROUTER_API_KEY", "fixture") : trustedGoalEnv "2")
+        ["--provider", "openrouter", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+          submit tui "/goal stamp receipt"
+          awaitText tui "retrying once"
+          sendKeys tui "\t"
+          submit tui "/goal clear"
+          awaitText tui "Goal cleared: stamp receipt"
+          replay <- timeout 3000000 (awaitRequestCount fx 5)
+          replay `shouldNotBe` Just True
+          [_, _, _, interrupted] <- fixtureRequests fx
+          lastUserPrompt interrupted `shouldSatisfy` maybe False ("missing stamp" `T.isInfixOf`)
+
   it "stops after a second dropped OpenRouter connection" $
     withSandbox $ \ws -> withInferenceFixture [Reply 200 [] "{}", Hangup, Hangup] $ \fx ->
       withTui ws [("OPENROUTER_API_KEY", "fixture")]
