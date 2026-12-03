@@ -326,8 +326,8 @@ buildTuiSystemPrompt :: FilePath -> Maybe Text -> IO Text
 buildTuiSystemPrompt workspace extra = fst <$> loadProfilePrompt StandardTools workspace extra
 
 -- | Run the full modern TUI application.
-runTui :: IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> IO ()
-runTui ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme activeSid mLoadedSession = do
+runTui :: Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> IO ()
+runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme activeSid mLoadedSession = do
   eventChan <- newBChan 100
   workerVar <- newTVarIO Nothing
   activeWorkspace <- currentIOWorkspace ioEnv
@@ -386,8 +386,7 @@ runTui ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit 
 
   let buildVty = do
         vty <- VtyCross.mkVty Vty.defaultConfig
-        let output = Vty.outputIface vty
-        Vty.setMode output Vty.Mouse True
+        when mouseEnabled $ Vty.setMode (Vty.outputIface vty) Vty.Mouse True
         pure vty
   initialVty <- buildVty
   finalState <- withAsync (forever (threadDelay 1000000 >> writeBChan eventChan EvGoalTick)) $ \_ ->

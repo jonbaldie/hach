@@ -174,7 +174,7 @@ runHach = do
       autoCompactLimit = resolveAutoCompactLimit optAutoCompactLimit envSettings
 
   case headlessTurn of
-    Nothing -> runTui ioEnv planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) activeSid mLoadedSession
+    Nothing -> runTui optMouse ioEnv planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) activeSid mLoadedSession
     Just turn -> do
       currentWorkspace <- currentIOWorkspace ioEnv
       when (headlessEmitsBanners opts) $ do

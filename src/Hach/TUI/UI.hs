@@ -695,7 +695,7 @@ helpSections :: [(Text, [(Text, Text)])]
 helpSections =
   [ ( "Navigation & Global:"
     , [ ("Tab / Shift+Tab", "Switch focus (Input ⇄ Transcript)")
-      , ("Mouse wheel", "Scroll transcript without changing focus")
+      , ("Mouse wheel", "Scroll transcript when started with --mouse")
       , ("Tab (in input)", "Accept a /skill autocomplete suggestion, else switch focus")
       , ("Ctrl+Q", "Quit the application immediately")
       , ("Esc / Ctrl+C", "Cancel running agent turn or dismiss help")

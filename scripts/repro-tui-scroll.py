@@ -337,7 +337,7 @@ class Suite:
         self.check(f"/status stays visible after wheel-down {where} the bottom", returned and pane.bottom(STATUS), pane)
 
     def manual(self, terminal):
-        with terminal.open():
+        with terminal.open("--mouse"):
             self.seed(terminal, "MANUAL SEED")
             initial, fetch, answer = Gate(), Gate(), Gate()
             prompt = "Observe output while scrolled up"
@@ -367,7 +367,7 @@ class Suite:
             self.status_after_wheel(terminal, "MANUAL ANSWER 32", from_above=True)
 
     def already_at_bottom(self, terminal):
-        with terminal.open():
+        with terminal.open("--mouse"):
             self.seed(terminal, "PINNED SEED")
             gate = Gate()
             self.submit(terminal, "Finish while pinned", Turn(lines("PINNED ANSWER"), answer_gate=gate))
@@ -419,7 +419,7 @@ class Suite:
                        pane.bottom(marker) and not pane.shows(TOOL), pane)
 
     def boundary(self, terminal):
-        with terminal.open():
+        with terminal.open("--mouse"):
             for n in range(1, 56):
                 marker = f"BOUNDARY ANSWER {n:02d}"
                 self.submit(terminal, f"BOUNDARY PROMPT {n:02d}", Turn(marker))
