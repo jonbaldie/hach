@@ -5,7 +5,7 @@ module Hach.TUILayoutSpec (spec) where
 
 import Hach.TUI.Types
 import Hach.TUI.UI (drawUI, installWideGlyphWidths, tuiAttrMap, wideGlyphs)
-import Hach.Types (ToolResult(..))
+import Hach.Types (ToolResult(..), initialGoalState)
 import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text.Encoding as TE
@@ -118,10 +118,22 @@ spec = do
       mapM_ (\label -> header `shouldSatisfy` T.isInfixOf label) ["fixture/東京", "…", "turn:", "ctx:", "ses:"]
 
     it "preserves metadata columns when run status changes" $ do
-      let header status = head (renderStateRows ((sampleState Nothing) { tsStatus = status }) (120, 24))
-          positions status = [T.length (fst (T.breakOn label (header status))) | label <- ["model:", "turn:", "ctx:"]]
-      mapM_ (\status -> positions status `shouldBe` positions StatusIdle)
+      let renderHeader status usage = T.takeWhile (/= '\n') $ T.unlines $ renderStateRows
+            ((sampleState Nothing) { tsModelName = T.replicate 100 "x", tsStatus = status, tsUsageStatus = usage })
+            (120, 24)
+          positions header = mapM (columnOf header) ["model:", "turn:", "ctx:"]
+          columnOf header label = case T.breakOn label header of
+            (prefix, rest) | not (T.null rest) -> Just (T.length prefix)
+            _ -> Nothing
+          idle = positions (renderHeader StatusIdle UsageVerified)
+      idle `shouldSatisfy` maybe False (const True)
+      mapM_ (\status -> positions (renderHeader status UsageMissing) `shouldBe` idle)
         [StatusThinking, StatusRunningTool "WebFetch", StatusFinished]
+
+    it "keeps the ordinary model and usage readable at 80 columns" $ do
+      let rows = renderStateRows (initialTuiState "fixture" Nothing) (80, 24)
+          header = T.takeWhile (/= '\n') (T.unlines rows)
+      mapM_ (\label -> header `shouldSatisfy` T.isInfixOf label) ["model: fixture", "turn:", "ctx:", "ses:"]
 
     it "keeps status visible before optional metadata on narrow screens" $ do
       let state = (sampleState Nothing) { tsStatus = StatusFinished }
@@ -169,6 +181,11 @@ spec = do
     it "keeps complete help and quit hints at 36 columns" $ do
       let footer = last (renderStateRows (initialTuiState "fixture" Nothing) (36, 12))
       mapM_ (\label -> footer `shouldSatisfy` T.isInfixOf label) ["F1 help", "^Q quit"]
+
+    it "keeps the active goal timer beside help and quit at 36 columns" $ do
+      let state = (initialTuiState "fixture" Nothing) { tsGoalState = Just (initialGoalState "finish") }
+          footer = last (renderStateRows state (36, 12))
+      mapM_ (\label -> footer `shouldSatisfy` T.isInfixOf label) ["goal 0s", "F1 help", "^Q quit"]
 
     it "keeps the prompt input visible at 14 rows" $ do
       let rows = renderStateRows (sampleState (Just 10)) (80, 14)

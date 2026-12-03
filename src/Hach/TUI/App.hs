@@ -649,7 +649,10 @@ applyTransition runtime prev next actions = do
 handleBrickEvent :: TuiRuntime -> BrickEvent Name TuiEvent -> EventM Name TuiState ()
 handleBrickEvent runtime = \case
   AppEvent event -> dispatch event
-  VtyEvent (Vty.EvResize _ _) -> invalidateCacheEntry VpTranscriptCache
+  VtyEvent (Vty.EvResize _ _) -> do
+    invalidateCacheEntry VpTranscriptCache
+    state <- get
+    when (tsShowHelp state) (vScrollToBeginning (viewportScroll VpHelp))
   event -> mapM_ (dispatch . EvUserKey) (brickToUserKey event)
   where
     dispatch event = do

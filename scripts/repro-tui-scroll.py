@@ -422,7 +422,8 @@ class Suite:
         with terminal.open():
             terminal.type("draft stays put")
             terminal.tmux("resize-window", "-x", "36", "-y", "12")
-            pane = terminal.wait(lambda p: p.prompt_row == 9, "the prompt at its resized row")
+            pane = terminal.wait(lambda p: len(p.text.splitlines()) == 12 and any("draft stays put" in row for row in p.prompt),
+                                 "the draft in the resized terminal")
             self.check("the narrow footer advertises F1 and Ctrl+Q",
                        "F1 help" in pane.text and "^Q quit" in pane.text, pane)
             terminal.key("F1")
@@ -434,11 +435,31 @@ class Suite:
             self.check("PageDown reaches the last shortcut with dismissal still visible",
                        "Esc close" in pane.text, pane)
             terminal.key("Escape")
-            terminal.wait(lambda p: KEYBOARD_GUIDE not in p.text and "draft stays put" in p.text,
+            terminal.wait(lambda p: KEYBOARD_GUIDE not in p.text and any("draft stays put" in row for row in p.prompt),
                           "Escape to return to the unchanged draft")
             terminal.key("F1")
             pane = terminal.wait(lambda p: KEYBOARD_GUIDE in p.text, "the guide to reopen")
             self.check("reopening the guide resets scroll", "Navigation & Global" in pane.text, pane)
+            terminal.key(*(["PageDown"] * 10))
+            terminal.wait(lambda p: "Quit application" in p.text, "the last shortcut again")
+            terminal.tmux("resize-window", "-x", "80", "-y", "12")
+            terminal.wait(lambda p: KEYBOARD_GUIDE in p.text and "Navigation & Global" in p.text,
+                          "the reflowed guide to reset scroll after widening")
+            print("PASS widening the terminal keeps guide entries visible", flush=True)
+            terminal.key("Escape")
+            terminal.wait(lambda p: KEYBOARD_GUIDE not in p.text, "the guide to close before submit")
+            gate = Gate()
+            self.server.turns["draft stays put"] = Turn("Finished after help", answer_gate=gate)
+            terminal.key("Enter")
+            terminal.at_gate(gate, lambda p: THINKING in p.text, "the held inference request")
+            terminal.key("F1")
+            terminal.wait(lambda p: KEYBOARD_GUIDE in p.text, "help during a running turn")
+            terminal.key("Escape")
+            terminal.wait(lambda p: KEYBOARD_GUIDE not in p.text and THINKING in p.text,
+                          "Escape to dismiss help without cancelling the turn")
+            gate.released.set()
+            terminal.wait(lambda p: READY in p.text and p.shows("Finished after help"), "the original turn to finish")
+            print("PASS Escape dismisses help without cancelling a turn", flush=True)
 
     def boundary(self, terminal):
         with terminal.open("--mouse"):

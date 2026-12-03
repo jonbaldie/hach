@@ -27,7 +27,8 @@ import Brick.Widgets.Border.Style
 import Brick.Widgets.Center
 import Control.Exception (handle)
 import Data.Char (ord)
-import Data.List (intersperse)
+import Data.List (find, intersperse)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Graphics.Vty as Vty
@@ -244,27 +245,44 @@ renderTokensDisplay ctxTokens sesTokens mLimit status =
 
 -- | Modern, sleek status bar (Claude Code / AGY CLI style).
 renderHeader :: TuiState -> Widget Name
-renderHeader state@TuiState{..} =
-  hBox
-    [ withAttr brandAttr (txt " ✻ agent ")
-    , withAttr dimAttr (txt "│ ")
-    , padRight (Pad (statusWidth - displayWidth statusLabel)) (withAttr statusAttr (txt statusLabel))
-    , withAttr dimAttr (txt "  │  model: ")
-    , Widget Greedy Fixed $ do
-        ctx <- getContext
-        let name = T.unwords (T.words tsModelName)
-        render $ withAttr modelAttr $ txt $
-          elideDisplay (ctx ^. availWidthL) (if T.null name then "unknown" else name)
-    , withAttr dimAttr (txt "  │  turn: ")
-    , withAttr turnAttr (txt (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
-    , withAttr dimAttr (txt "  │  ")
-    , renderTokensDisplay tsContextTokens (stuTotalTokens tsDisplayedSessionTokens) (tuiModelContextLimit state) tsUsageStatus
-    ]
-
-  where
-    statusWidth = 24
-    (statusAttr, statusText) = renderStatus tsStatus
-    statusLabel = elideDisplay statusWidth statusText
+renderHeader state@TuiState{..} = Widget Greedy Fixed $ do
+  ctx <- getContext
+  let width = ctx ^. availWidthL
+      prefix = " ✻ agent │ "
+      statusOnly = width < 64
+      roomy = width >= 90
+      statusWidth
+        | statusOnly = width - displayWidth prefix
+        | roomy = 24
+        | otherwise = 14
+      (statusAttr, statusText) = renderStatus tsStatus
+      label = elideDisplay statusWidth statusText
+      status = withAttr statusAttr (txt label)
+      separator = if roomy then "  │  " else " │ "
+      metadataLabel = withAttr dimAttr . txt . (separator <>)
+      usagePad = case tsUsageStatus of
+        UsageMissing -> 0
+        UsageVerified -> displayWidth " [?]"
+      metadata =
+        [ metadataLabel "model: "
+        , Widget Greedy Fixed $ do
+            modelCtx <- getContext
+            let name = T.unwords (T.words tsModelName)
+            render $ withAttr modelAttr $ txt $
+              elideDisplay (modelCtx ^. availWidthL) (if T.null name then "unknown" else name)
+        , metadataLabel "turn: "
+        , withAttr turnAttr (txt (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
+        , metadataLabel ""
+        , padRight (Pad usagePad) $
+            renderTokensDisplay tsContextTokens (stuTotalTokens tsDisplayedSessionTokens) (tuiModelContextLimit state) tsUsageStatus
+        ]
+  if statusOnly
+    then render $ withAttr brandAttr (txt " ✻ agent ") <+> withAttr dimAttr (txt "│ ") <+> status
+    else render $ hBox $
+      [ withAttr brandAttr (txt " ✻ agent ")
+      , withAttr dimAttr (txt "│ ")
+      , padRight (Pad (statusWidth - displayWidth label)) status
+      ] ++ metadata
 
 renderStatus :: TuiStatus -> (AttrName, Text)
 renderStatus = \case
@@ -592,7 +610,7 @@ renderInputPanel state@TuiState{..} =
         | T.null tsInputBuffer =
             let placeholder =
                   withAttr userPromptAttr (txt promptPrefixText)
-                    <+> withAttr dimAttr (txt "Type a task prompt and press Enter...")
+                    <+> withAttr dimAttr (txt "Type a task prompt…")
             in if isFocused
                  then showCursor VpInput (Location (promptPrefixCols, 0)) placeholder
                  else placeholder
@@ -663,10 +681,11 @@ renderFooter goal = Widget Greedy Fixed $ do
       full = [("Tab", "complete/focus"), ("Enter", "send"), ("Esc", "cancel"), ("c", "clear"), help, quit]
       fits parts = displayWidth (T.intercalate separator parts) <= width
       labels = map (\(key, desc) -> key <> " " <> desc)
-      shortcuts = case filter (fits . labels) [full, compact, [help, quit]] of
-        first : _ -> first
-        [] -> [help]
-      badgeWidget = [withAttr brandAttr (txt badge) | not (T.null badge), fits (badge : labels shortcuts)]
+      choices = [full, compact, [help, quit], [help]]
+      withBadge = find (fits . (badge :) . labels) choices
+      (badgeWidget, shortcuts) = case withBadge of
+        Just first | not (T.null badge) -> ([withAttr brandAttr (txt badge)], first)
+        _ -> ([], fromMaybe [help] (find (fits . labels) choices))
       shortcutWidget (key, desc) = withAttr shortcutKeyAttr (txt key) <+> withAttr dimAttr (txt (" " <> desc))
   render $ hCenter $ hBox $ intersperse (withAttr dimAttr (txt separator)) $
     badgeWidget ++ map shortcutWidget shortcuts
@@ -715,7 +734,7 @@ helpSections =
       , ("Mouse wheel", "Scroll transcript when started with --mouse")
       , ("Tab (in input)", "Accept a /skill autocomplete suggestion, else switch focus")
       , ("Ctrl+Q", "Quit the application immediately")
-      , ("Esc / Ctrl+C", "Cancel running agent turn or dismiss help")
+      , ("Esc / Ctrl+C", "Cancel running turn (Esc closes help first)")
       , ("? / F1", "Toggle this help overlay")
       ]
     )

@@ -471,10 +471,10 @@ handleUserKey key state@TuiState{..} =
           (state { tsShouldQuit = True }, [ActionQuit])
 
     KeyEsc
+      | tsShowHelp && not (isJust tsPendingAsk) ->
+          (state { tsShowHelp = False }, [])
       | isBusy tsStatus ->
           (interruptRun (StatusError "Turn cancelled by user.") state, [ActionCancelAgent])
-      | tsShowHelp ->
-          (state { tsShowHelp = False }, [])
       | otherwise ->
           (state, [])
 
