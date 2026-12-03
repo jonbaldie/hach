@@ -24,7 +24,7 @@ import Hach.TUI.UI (formatTokens)
 import Hach.Types
   ( AgentEvent(..)
   , GoalState(..)
-  , Message
+  , Message(..)
   , GoalStatus(..)
   , SessionTokenUsage(..)
   , TokenUsage(..)
@@ -123,6 +123,8 @@ updateTui event state = case event of
         let billed = recordBilledUsage agentEv state
         in (if current then applyWorkerEvent agentEv billed else billed, [])
       WorkerCheckpoint messages
+        | current, not (tsRunUsesGoal state), GoalNoticeMsg{} : _ <- reverse messages ->
+            (state, [])  -- Keep the preceding answer, not the detached worker's proposed prompt.
         | current -> (state { tsConversation = messages }, [])
       WorkerGoalResolved goal history goalEvents
         | current && tsRunUsesGoal state ->
@@ -927,7 +929,7 @@ handleAgentEvent event state@TuiState{..}
   EvGoalUpdated{} -> state
   EvInferenceRetry message -> appendNotice message state
   EvGoalMessage message -> appendNotice message state
-  EvGoalSettled{} -> state
+  EvGoalCheckpoint{} -> state
   EvGoalSet{} -> state
   EvGoalEvaluated{} -> state
   EvGoalEvaluationUsage{} -> state
