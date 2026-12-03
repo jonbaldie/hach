@@ -99,6 +99,19 @@ spec = do
           (result, _) = runPure env (agentLoop config allToolDefs prompt)
       result `shouldBe` (AgentCompleted "Report checked.", nextExchange ++ [answer], 0)
 
+    it "projects the same post-hook result to the TUI card that supplies the stored excerpt" $ do
+      let hookNote = "\n[Additional Context]: hook receipt"
+          env = emptyMockEnv
+            { mockFiles = Map.singleton "report.txt" output
+            , mockHooks = \event _ -> if event == HookPostToolUse
+                then defaultHookResult { hrAdditionalContext = Just "hook receipt" } else defaultHookResult
+            , mockLLMSteps = [readReport (usage 150000), \_ _ -> Right (AssistantResponse (Just "Report checked.") [] Nothing)]
+            }
+          ((_, history, _), endEnv) = runPure env (agentLoop config allToolDefs prompt)
+      mockEvents endEnv `shouldContain` [EvToolResult "read_file" (ToolSuccess (output <> hookNote))]
+      [text | ToolMsg _ _ text <- history] `shouldBe`
+        [start <> "\n[Middle of tool result omitted by Hach]\n" <> T.takeEnd 1024 (output <> hookNote)]
+
     it "leaves history intact below the threshold even when session usage crosses it, and when disabled" $ do
       let full = prompt ++ [callMsg, resultMsg output]
           run cfg tokens = fst $ runPure

@@ -476,13 +476,16 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory freshGoalTool
                                 pure (ToolMsg (callId effectiveCall) (functionName effectiveCall) reason, ToolPermissionDenied denial)
                               Nothing -> do
                                 res <- executeTool effectiveCall
-                                logEvent (EvToolResult (functionName effectiveCall) res)
                                 postHook <- runHook HookPostToolUse (functionName effectiveCall <> " " <> toolResultToText res)
-                                let baseOutput = toolResultToText res
-                                    finalOutput = case hrAdditionalContext postHook of
-                                      Just extra -> baseOutput <> "\n[Additional Context]: " <> extra
-                                      Nothing    -> baseOutput
-                                pure (ToolMsg (callId effectiveCall) (functionName effectiveCall) finalOutput, ToolExecuted (resolvedToolAuthority tool))
+                                let result = case hrAdditionalContext postHook of
+                                      Nothing -> res
+                                      Just extra ->
+                                        let note = "\n[Additional Context]: " <> extra
+                                        in case res of
+                                          ToolSuccess text -> ToolSuccess (text <> note)
+                                          ToolError text -> ToolError (text <> note)
+                                logEvent (EvToolResult (functionName effectiveCall) result)
+                                pure (ToolMsg (callId effectiveCall) (functionName effectiveCall) (toolResultToText result), ToolExecuted (resolvedToolAuthority tool))
                           Just (Left err) -> do
                             let res = ToolError err
                             logEvent (EvToolResult (functionName effectiveCall) res)
