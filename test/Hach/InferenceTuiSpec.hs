@@ -42,6 +42,15 @@ import Hach.Types (AgentEvent(..), AssistantResponse(..), GoalEvaluation(..), Go
 
 spec :: Spec
 spec = describe "TUI on a pseudo-terminal" $ do
+  it "leaves mouse reporting off unless the user requests wheel scrolling (#367)" $
+    withSandbox $ \ws -> do
+      let args = ["--provider", "openai-compatible", "--base-url", "http://127.0.0.1:1/v1", "--model", "tui-model"]
+          dragReporting = BS.isInfixOf "\ESC[?1002h"
+      withTui ws [] args $ \tui ->
+        readIORef (tuiOutput tui) >>= (`shouldNotSatisfy` dragReporting)
+      withTui ws [] ("--mouse" : args) $ \tui ->
+        readIORef (tuiOutput tui) >>= (`shouldSatisfy` dragReporting)
+
   it "uses the slimline prefix and sole bash schema in both normal and goal turns" $
     withSandbox $ \ws -> withInferenceFixture
       [completion "ordinary answer", completion "goal answer", completion "{\"ok\":true,\"reason\":\"observed\"}"] $ \fx -> do
