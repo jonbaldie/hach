@@ -418,6 +418,49 @@ class Suite:
             self.check("Tab from Prompt to Transcript preserves the bottom after a tool turn",
                        pane.bottom(marker) and not pane.shows(TOOL), pane)
 
+    def narrow_help(self, terminal):
+        with terminal.open():
+            terminal.type("draft stays put")
+            terminal.tmux("resize-window", "-x", "36", "-y", "12")
+            pane = terminal.wait(lambda p: len(p.text.splitlines()) == 12 and any("draft stays put" in row for row in p.prompt),
+                                 "the draft in the resized terminal")
+            self.check("the narrow footer advertises F1 and Ctrl+Q",
+                       "F1 help" in pane.text and "^Q quit" in pane.text, pane)
+            terminal.key("F1")
+            pane = terminal.wait(lambda p: KEYBOARD_GUIDE in p.text, "the narrow guide")
+            self.check("the guide starts at the first section and shows how to scroll",
+                       "Navigation & Global" in pane.text and "Esc close" in pane.text, pane)
+            terminal.key(*(["PageDown"] * 10))
+            pane = terminal.wait(lambda p: "Quit application" in p.text, "the last shortcut")
+            self.check("PageDown reaches the last shortcut with dismissal still visible",
+                       "Esc close" in pane.text, pane)
+            terminal.key("Escape")
+            terminal.wait(lambda p: KEYBOARD_GUIDE not in p.text and any("draft stays put" in row for row in p.prompt),
+                          "Escape to return to the unchanged draft")
+            terminal.key("F1")
+            pane = terminal.wait(lambda p: KEYBOARD_GUIDE in p.text, "the guide to reopen")
+            self.check("reopening the guide resets scroll", "Navigation & Global" in pane.text, pane)
+            terminal.key(*(["PageDown"] * 10))
+            terminal.wait(lambda p: "Quit application" in p.text, "the last shortcut again")
+            terminal.tmux("resize-window", "-x", "80", "-y", "12")
+            terminal.wait(lambda p: KEYBOARD_GUIDE in p.text and "Navigation & Global" in p.text,
+                          "the reflowed guide to reset scroll after widening")
+            print("PASS widening the terminal keeps guide entries visible", flush=True)
+            terminal.key("Escape")
+            terminal.wait(lambda p: KEYBOARD_GUIDE not in p.text, "the guide to close before submit")
+            gate = Gate()
+            self.server.turns["draft stays put"] = Turn("Finished after help", answer_gate=gate)
+            terminal.key("Enter")
+            terminal.at_gate(gate, lambda p: THINKING in p.text, "the held inference request")
+            terminal.key("F1")
+            terminal.wait(lambda p: KEYBOARD_GUIDE in p.text, "help during a running turn")
+            terminal.key("Escape")
+            terminal.wait(lambda p: KEYBOARD_GUIDE not in p.text and THINKING in p.text,
+                          "Escape to dismiss help without cancelling the turn")
+            gate.released.set()
+            terminal.wait(lambda p: READY in p.text and p.shows("Finished after help"), "the original turn to finish")
+            print("PASS Escape dismisses help without cancelling a turn", flush=True)
+
     def boundary(self, terminal):
         with terminal.open("--mouse"):
             for n in range(1, 56):
@@ -445,6 +488,7 @@ class Suite:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hach", type=Path, metavar="PATH_TO_HACH")
+    parser.add_argument("--narrow-help", action="store_true", help="run just the narrow keyboard guide story")
     args = parser.parse_args()
     binary = args.hach.resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -453,13 +497,16 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="hach-scroll-") as tmp, fixture() as server:
             suite = Suite(str(binary), server, Path(tmp))
-            for name, story in (
+            stories = (
                 ("new-prompt", suite.new_prompt), ("active", suite.active),
                 ("manual", suite.manual), ("pinned", suite.already_at_bottom),
                 ("continue", suite.resume), ("layout", suite.layout),
                 ("tab", suite.tab), ("boundary", suite.boundary),
-            ):
-                suite.run(name, story)
+                ("narrow-help", suite.narrow_help),
+            )
+            for name, story in stories:
+                if not args.narrow_help or name == "narrow-help":
+                    suite.run(name, story)
             return int(suite.failed)
     except OSError as error:
         print(f"FAIL fixture setup — {error}\n(transcript pane unavailable)")

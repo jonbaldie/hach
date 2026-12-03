@@ -242,7 +242,8 @@ spec = do
                 rows = renderTestRows st region
             in (rows, T.unlines rows)
           promptState prompt = baseState { tsInputBuffer = prompt, tsFocus = FocusInput }
-          inputRows = takeWhile (not . T.isInfixOf "⇥ tab") . drop 1 . dropWhile (not . T.isInfixOf "Prompt (Active)")
+          inputRows = drop 1 . dropWhile (not . T.isInfixOf "Prompt (Active)") . dropEnd 1
+          dropEnd n rows = take (length rows - n) rows
           packedInput = T.filter (not . isSpace) . T.concat . inputRows
           dumpScreen :: Int -> T.Text -> [T.Text] -> T.Text -> String
           dumpScreen cols prompt rows screen = unlines

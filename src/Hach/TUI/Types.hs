@@ -646,6 +646,7 @@ data TuiAction
   | ActionQuit
   | ActionScrollTranscript !Int
   | ActionScrollPermission !Int !Int
+  | ActionScrollHelp !Int
   | ActionSetPermissionMode !PermissionMode
   | ActionRespondPermission !Int !Bool
   deriving (Show, Eq)
@@ -686,5 +687,5 @@ builtinCommands =
 pattern ActionScrollHistory :: Int -> TuiAction
 pattern ActionScrollHistory delta = ActionScrollTranscript delta
 
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionSetPermissionMode, ActionRespondPermission #-}
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionSetPermissionMode, ActionRespondPermission #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission #-}

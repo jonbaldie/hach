@@ -90,6 +90,10 @@ jobs:
       - name: TUI autocompaction and manual selection with repeated tool IDs
         run: python3 scripts/test-autocompact-tui.py "$(cabal list-bin exe:hach)"
 
+      - name: TUI keyboard guide at narrow terminal size
+        if: runner.os == 'Linux'
+        run: python3 scripts/repro-tui-scroll.py "$(cabal list-bin exe:hach)" --narrow-help
+
       - name: Public CLI User-Agent regression
         run: python3 scripts/repro-305.py "$(cabal list-bin exe:hach)"
 
