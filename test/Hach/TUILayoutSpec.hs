@@ -112,6 +112,17 @@ spec = do
       rows `shouldSatisfy` any (T.isInfixOf "scroll command")
 
   describe "session header" $ do
+    it "elides a long wide-character model ID before hiding telemetry" $ do
+      let state = initialTuiState ("fixture/" <> T.replicate 60 "東京") Nothing
+          header = head (renderStateRows state (120, 24))
+      mapM_ (\label -> header `shouldSatisfy` T.isInfixOf label) ["fixture/東京", "…", "turn:", "ctx:", "ses:"]
+
+    it "preserves metadata columns when run status changes" $ do
+      let header status = head (renderStateRows ((sampleState Nothing) { tsStatus = status }) (120, 24))
+          positions status = [T.length (fst (T.breakOn label (header status))) | label <- ["model:", "turn:", "ctx:"]]
+      mapM_ (\status -> positions status `shouldBe` positions StatusIdle)
+        [StatusThinking, StatusRunningTool "WebFetch", StatusFinished]
+
     it "keeps status visible before optional metadata on narrow screens" $ do
       let state = (sampleState Nothing) { tsStatus = StatusFinished }
       mapM_ (\cols -> head (renderStateRows state (cols, 14)) `shouldSatisfy` T.isInfixOf "✔ ready") [30, 40, 90]
@@ -155,6 +166,10 @@ spec = do
         ["Approval required", "model:", "Prompt"]
 
   describe "small terminals" $ do
+    it "keeps complete help and quit hints at 36 columns" $ do
+      let footer = last (renderStateRows (initialTuiState "fixture" Nothing) (36, 12))
+      mapM_ (\label -> footer `shouldSatisfy` T.isInfixOf label) ["F1 help", "^Q quit"]
+
     it "keeps the prompt input visible at 14 rows" $ do
       let rows = renderStateRows (sampleState (Just 10)) (80, 14)
       rows `shouldSatisfy` any (T.isInfixOf "Type a task prompt")
