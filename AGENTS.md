@@ -11,6 +11,7 @@ All development work on `jonbaldie/hach` must use the public Hach interface that
 | Observable contract | Enforcement (same command locally and in CI) |
 | --- | --- |
 | `/compact` sends the tool pairs from the last four visible cards; a `/cost` notice takes one slot. | `compactVisibleConversation` uses one selection for both views. `python3 scripts/test-autocompact-tui.py "$(cabal list-bin exe:hach)"` inspects the follow-up request. |
+| Compaction may fill an evicted reply between provider turns, never inside a single provider message. | `Hach.WireTurn` supplies boundaries to both consumers. `python3 scripts/repro-goal-interrupt.py "$(cabal list-bin exe:hach)"` compares outgoing resumed messages with compaction on and off. |
 
 ## Agent skills
 

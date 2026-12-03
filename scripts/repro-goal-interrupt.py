@@ -106,13 +106,17 @@ def replay(binary, phase, completed, compact=False):
             assert history[-1] == {'role': 'user', 'content': final_prompt}
             assert RECEIPT in json.dumps(requests[-1]['messages']) and not requests[-1].get('tools')
             assert json.loads(meta.read_bytes())['cost_usd'] == (len(completed) + 2) * 0.125
-            if compact and phase == 'after not-met':
+            print(f'{phase}: resumed with exact transcript and no duplicated evidence or spend; compaction={compact}')
+            if phase == 'after not-met':
                 replies.append('verified')
                 subprocess.run(cmd + ['--continue', 'next task'], **opts, timeout=15, check=True)
                 carried = requests[-1]['messages']
-                assert {'role': 'user', 'content': final_prompt} in carried, carried
-                assert not any(m.get('content') == '[Earlier reply omitted by Hach]' for m in carried)
-            print(f'{phase}: resumed with exact transcript and no duplicated evidence or spend; compaction={compact}')
+                if not compact:
+                    assert {'role': 'user', 'content': final_prompt} in carried, carried
+                    assert not any(m.get('content') == '[Earlier reply omitted by Hach]' for m in carried)
+                # Ignore the workspace-dependent system prompt. No tool batches or
+                # long messages were evicted here: all other wire data must match.
+                return carried[1:]
         finally:
             release.set()
             server.shutdown()
@@ -125,5 +129,8 @@ if __name__ == '__main__':
     binary = parser.parse_args().hach.resolve()
     replay(binary, 'judge', [RECEIPT])
     replay(binary, 'after tool', [READ])
-    for compact in (False, True):
-        replay(binary, 'after not-met', [RECEIPT, json.dumps({'ok': False, 'reason': GUIDANCE})], compact)
+    completed = [RECEIPT, json.dumps({'ok': False, 'reason': GUIDANCE})]
+    ordinary = replay(binary, 'after not-met', completed)
+    pressured = replay(binary, 'after not-met', completed, compact=True)
+    assert ordinary == pressured, ('resumed wire turns changed under pressure', ordinary, pressured)
+    print('PASS resumed wire roles and content identical with and without compaction')
