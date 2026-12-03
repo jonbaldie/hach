@@ -36,7 +36,7 @@ import System.Environment (getArgs)
 import Data.Version (showVersion)
 import qualified Paths_hach as Paths
 import System.Exit (ExitCode(..), exitFailure, exitSuccess, exitWith)
-import System.IO (stderr)
+import System.IO (hSetEncoding, stderr, stdout, utf8)
 import System.IO.Error (catchIOError, isEOFError)
 
 -- | Background tasks run in their own process groups, so nothing else would
@@ -57,6 +57,7 @@ runHach = do
     Right parsed -> pure parsed
 
   let intent = startupIntent opts
+  when (intent == IntentHeadless) $ mapM_ (`hSetEncoding` utf8) [stdout, stderr]
   case intent of
     IntentHelp -> do
       putStr cliHelpText

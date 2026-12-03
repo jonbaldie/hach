@@ -45,7 +45,7 @@ def replay(binary, workspace):
         try:
             cmd = [binary, '--print', '--provider', 'openai-compatible', '--base-url',
                    f'http://127.0.0.1:{server.server_port}/v1', '--model', 'fixture']
-            env = dict(PATH=os.environ['PATH'], HOME=str(workspace), GHCRTS='-N2')
+            env = dict(PATH=os.environ['PATH'], HOME=str(workspace), GHCRTS='-N2', LC_ALL='C')
             def run(*args):
                 return subprocess.run(cmd + list(args), cwd=workspace, env=env,
                                       capture_output=True, text=True, timeout=15)
@@ -59,7 +59,9 @@ def replay(binary, workspace):
             assert len(calls) == 2 and result.returncode != 0
             assert 'Goal achieved' not in result.stderr and 'permission denied' in (result.stderr + result.stdout).lower()
             status = run('--continue', '/goal')
-            assert status.returncode == 0 and 'Goal active: stamp a receipt' in status.stdout and len(calls) == 2
+            assert status.returncode == 0 and 'Goal active: stamp a receipt' in status.stdout and len(calls) == 2, (
+                status.returncode, status.stdout, status.stderr)
+            assert ' · 0 tokens' in status.stdout
             resumed = run('--continue', 'check stamp')
             assert resumed.returncode == 0 and len(calls) == 4
             assert sum(m.get('content') == receipt for m in calls[2]['messages']) == 1

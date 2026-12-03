@@ -27,6 +27,10 @@ Make only the test session directory and its files read-only while the first jud
 
 `python3 scripts/repro-goal-save-error.py "$(cabal list-bin exe:hach)"` now sees **two requests, not four**, a nonzero exit, and no achievement. Restoring write access and running `--continue` retrieves the previous goal and receipt. The fixture needs an unprivileged user. Staging both files before publication avoids truncating the previous transcript on an ordinary write failure; it is not a multi-file power-loss guarantee.
 
+## Counterexample: Linux status depended on the shell locale ([#342](https://github.com/jonbaldie/hach/issues/342))
+
+The Linux checkpoint replay stopped at the status assertion even though the write failure had correctly stopped inference. Against the same saved ASCII condition, the Linux `47d0455` executable exited 0 under `LC_ALL=C.UTF-8` but exited 1 under `LC_ALL=C`, printing only the beginning of the status. GHC could not encode Hach's own `·` separator on stdout. Headless output now uses UTF-8; the replay explicitly selects the C locale and checks the complete token field.
+
 ## Other negative journeys
 
 - A 2,000-astral-character condition (4,000 UTF-16 units) was accepted. A malformed judge reply left it active. Appending one ASCII character to the condition was rejected before inference and left the original condition intact.
