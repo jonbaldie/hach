@@ -145,6 +145,8 @@ The two providers use separate variables. Hach does not fall back from one provi
 | Model | `--model`, `OPENROUTER_MODEL`, line 2 of `.env`, `model` in settings | `--model`, `OPENAI_MODEL`, `model` in settings |
 | API root | `--base-url`, else `https://openrouter.ai/api/v1` | `--base-url`, `OPENAI_BASE_URL`, `llm_base_url` in settings, else `https://api.openai.com/v1` |
 
+In the TUI, if an OpenRouter chat connection drops or times out, Hach shows a notice and retries the pending request once. Completed tools do not run again. You can cancel while waiting. If the first request reached OpenRouter, the provider may bill both attempts. HTTP errors, goal evaluations, and headless requests are not retried this way.
+
 Hach passes the model identifier to the API exactly as you give it. OpenRouter mode ignores `OPENAI_BASE_URL` and `llm_base_url`, so only an explicit `--base-url` changes where an OpenRouter key is sent.
 
 ### OpenRouter

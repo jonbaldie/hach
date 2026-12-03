@@ -195,6 +195,7 @@ pureAlgebra = AgentAlgebra
       modifyEnv $ \env -> env { mockEvents = mockEvents env ++ [ev] }
 
   , interpMonotonicTime = pure 0
+  , interpGoalAttached = pure True
   , interpEvaluate = \cond msgs -> do
       env <- getEnv
       let (mUsage, restUsages) = case mockGoalEvaluationUsages env of

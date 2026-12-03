@@ -238,9 +238,10 @@ renderEventIO verbose = \case
     notice ("\n[Agent Error]: " <> T.unpack err)
 
   EvGoalSet cond -> notice ("Goal set: " <> T.unpack cond)
+  EvInferenceRetry msg -> notice (T.unpack msg)
   EvGoalMessage msg -> notice (T.unpack msg)
   EvGoalUpdated _ -> pure ()
-  EvGoalSettled{} -> pure ()
+  EvGoalCheckpoint{} -> pure ()
   EvGoalEvaluated _ _ -> pure ()
   EvGoalAchieved _ -> pure ()
   EvGoalFailed _ _ -> pure ()
@@ -545,6 +546,7 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
   , interpLog = logger
 
   , interpEvaluate = evaluateGoalIO env
+  , interpGoalAttached = pure True
   , interpMonotonicTime = getMonotonicTime
 
   , interpCheckPermission = \tool args -> do
