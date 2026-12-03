@@ -11,7 +11,8 @@ module Hach.TUI.Types
 
     -- * Screen Elements
   , ToolLifecycle(..)
-  , ToolCard(..)
+  , ToolCard(ToolCardData, ToolCard, tcId, tcName, tcArgs, tcLifecycle, tcExpanded, tcContext, tcPendingRun)
+  , toolCardModelOutput
   , PermissionPrompt(..)
   , TranscriptItem(..)
   , Transcript(..)
@@ -26,11 +27,15 @@ module Hach.TUI.Types
   , transcriptLastAssistant
   , appendTranscript
   , transcriptSlice
-  , transcriptRetainLast
+  , manualCompactItemLimit
+  , transcriptRetainLastWithNotice
   , transcriptToggleTool
   , transcriptUpdateFirstPending
   , transcriptUpdateFirstRunning
-  , transcriptDenyFirstMatching
+  , transcriptAttachPostToolContext
+  , transcriptCompactToolContexts
+  , transcriptCommitToolContexts
+  , transcriptDenyRunning
   , transcriptCancelUnresolved
   , pattern DiUser
   , pattern DiAssistant
@@ -67,9 +72,11 @@ module Hach.TUI.Types
   , builtinCommands
   ) where
 
+import Hach.Compaction (toolResultExcerpt)
 import Hach.Inference (CostPolicy(..))
 import Hach.Skills (SkillCatalog, inputSlashCompletion)
-import Hach.Types (AgentEvent, GoalState(..), GoalStatus(..), Message, PermissionMode (..), SessionTokenUsage, TokenUsage, ToolResult, initialSessionTokenUsage, modelContextLimit)
+import Hach.Types (AgentEvent, GoalState(..), GoalStatus(..), Message, PermissionMode (..), SessionTokenUsage, TokenUsage, ToolResult, initialSessionTokenUsage, modelContextLimit, toolResultToText)
+import Control.Applicative ((<|>))
 import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -134,13 +141,28 @@ data PermissionPrompt = PermissionPrompt
   } deriving (Show, Eq)
 
 -- | Tool card record carried in the transcript.
-data ToolCard = ToolCard
+data ToolCard = ToolCardData
   { tcId        :: !Text
   , tcName      :: !Text
   , tcArgs      :: !Text
   , tcLifecycle :: !ToolLifecycle
   , tcExpanded  :: !Bool
+  , tcContext   :: !(Maybe Text)  -- ^ Model payload when it differs from the display copy.
+  , tcPendingRun :: !(Maybe Int)  -- ^ A worker must commit this occurrence before a later run can compact it.
   } deriving (Show, Eq)
+
+pattern ToolCard :: Text -> Text -> Text -> ToolLifecycle -> Bool -> ToolCard
+pattern ToolCard cid name args lifecycle expanded <- ToolCardData cid name args lifecycle expanded _ _
+  where ToolCard cid name args lifecycle expanded = ToolCardData cid name args lifecycle expanded Nothing Nothing
+
+{-# COMPLETE ToolCard #-}
+
+-- | The model payload for a tool that has resolved.
+toolCardModelOutput :: ToolCard -> Maybe Text
+toolCardModelOutput ToolCardData{..} = tcContext <|> case tcLifecycle of
+  Finished result -> Just (toolResultToText result)
+  Denied reason -> Just reason
+  _ -> Nothing
 
 -- | Screen element representing a single chronological entry in the transcript.
 data TranscriptItem
@@ -177,8 +199,9 @@ pattern DiToolCard tc = TiToolCard tc
 data Transcript = Transcript
   { trItems         :: !(Seq TranscriptItem)
   , trToolPositions :: !(Seq Int)
-  , trPendingTools  :: !(Seq (Int, Int))
-  , trRunningTools  :: !(Seq (Int, Int))
+  , trPendingTools  :: !(Seq (Maybe (Int, Int)))  -- ^ Item and card indices, or a hidden occurrence.
+  , trRunningTools  :: !(Seq (Maybe Int))         -- ^ Item index, or a hidden occurrence.
+  , trLastFinished  :: !(Maybe Int)  -- ^ Transcript position awaiting optional post-tool context.
   , trVersion       :: !Int
   } deriving (Show)
 
@@ -187,7 +210,7 @@ instance Eq Transcript where
 
 -- | An empty transcript.
 emptyTranscript :: Transcript
-emptyTranscript = Transcript Seq.empty Seq.empty Seq.empty Seq.empty 0
+emptyTranscript = Transcript Seq.empty Seq.empty Seq.empty Seq.empty Nothing 0
 
 -- | O(1) check whether the transcript has no items.
 transcriptNull :: Transcript -> Bool
@@ -244,8 +267,8 @@ appendTranscript items tr0 =
             let cardIdx = Seq.length (trToolPositions tr)
                 pos'    = trToolPositions tr |> itemIdx
                 (pend', run') = case tcLifecycle tc of
-                  Pending -> (trPendingTools tr |> (itemIdx, cardIdx), trRunningTools tr)
-                  Running -> (trPendingTools tr, trRunningTools tr |> (itemIdx, cardIdx))
+                  Pending -> (trPendingTools tr |> Just (itemIdx, cardIdx), trRunningTools tr)
+                  Running -> (trPendingTools tr, trRunningTools tr |> Just itemIdx)
                   _       -> (trPendingTools tr, trRunningTools tr)
             in tr
                  { trItems         = items'
@@ -267,14 +290,28 @@ transcriptSlice start end Transcript{..}
           slice = Seq.take (e - s) (Seq.drop s trItems)
       in zip [s ..] (toList slice)
 
--- | Retain only the last @k@ items, rebuilding the tool-card indices over them.
-transcriptRetainLast :: Int -> Transcript -> Transcript
-transcriptRetainLast k tr@Transcript{..}
-  | k <= 0 = emptyTranscript { trVersion = trVersion + 1 }
-  | Seq.length trItems <= k = tr
-  | otherwise =
-      let kept = Seq.drop (Seq.length trItems - k) trItems
-      in (transcriptFromList (toList kept)) { trVersion = trVersion + 1 }
+-- | Manual compaction counts all chronological display items, including notices.
+manualCompactItemLimit :: Int
+manualCompactItemLimit = 4
+
+-- | Keep the tail of the display with a leading notice. Hidden in-flight
+-- tools keep their place in the execution queues.
+transcriptRetainLastWithNotice :: Text -> Transcript -> Transcript
+transcriptRetainLastWithNotice notice tr@Transcript{..} =
+  let dropped = max 0 (transcriptLength tr - manualCompactItemLimit)
+      kept = transcriptFromList (TiNotice notice : toList (Seq.drop dropped trItems))
+      droppedTools = transcriptToolCount tr - transcriptToolCount kept
+      rebaseItem itemIdx =
+        if itemIdx < dropped then Nothing else Just (itemIdx - dropped + 1)
+      rebasePending (itemIdx, cardIdx) = do
+        newItemIdx <- rebaseItem itemIdx
+        pure (newItemIdx, cardIdx - droppedTools)
+  in kept
+       { trPendingTools = fmap (>>= rebasePending) trPendingTools
+       , trRunningTools = fmap (>>= rebaseItem) trRunningTools
+       , trLastFinished = trLastFinished >>= rebaseItem
+       , trVersion = trVersion + 1
+       }
 
 -- | Update a tool card at a known transcript-item index in O(log N).
 adjustToolCardAt :: Int -> (ToolCard -> ToolCard) -> Seq TranscriptItem -> Seq TranscriptItem
@@ -295,95 +332,106 @@ transcriptToggleTool cardIdx tr@Transcript{..} =
 
 -- | O(log N) transition of the first 'Pending' tool card to 'Running'.
 transcriptUpdateFirstPending :: Text -> Text -> Transcript -> (Transcript, Maybe Int)
-transcriptUpdateFirstPending name args tr = go (trPendingTools tr)
+transcriptUpdateFirstPending name args original = go (trPendingTools tr)
   where
+    tr = original { trLastFinished = Nothing }
     go q = case Seq.viewl q of
       EmptyL -> (tr { trPendingTools = Seq.empty }, Nothing)
-      (itemIdx, cardIdx) :< rest ->
-        case Seq.lookup itemIdx (trItems tr) of
-          Just (TiToolCard tc) | tcLifecycle tc == Pending ->
+      Nothing :< rest -> (start rest Nothing, Nothing)
+      Just (itemIdx, cardIdx) :< rest
+        | Just (TiToolCard tc) <- Seq.lookup itemIdx (trItems tr), tcLifecycle tc == Pending ->
             let items' = adjustToolCardAt itemIdx
                   (\c -> c { tcName = name, tcArgs = args, tcLifecycle = Running })
                   (trItems tr)
-                tr' = tr
-                  { trItems        = items'
-                  , trPendingTools = rest
-                  , trRunningTools = trRunningTools tr |> (itemIdx, cardIdx)
-                  , trVersion      = trVersion tr + 1
-                  }
+                tr' = (start rest (Just itemIdx)) { trItems = items', trVersion = trVersion tr + 1 }
             in (tr', Just cardIdx)
-          _ -> go rest
+        | otherwise -> go rest
+    start rest slot = tr
+      { trPendingTools = rest
+      , trRunningTools = trRunningTools tr |> slot
+      }
 
 -- | O(log N) transition of the first 'Running' tool card to 'Finished'.
 transcriptUpdateFirstRunning :: ToolResult -> Transcript -> Transcript
-transcriptUpdateFirstRunning res tr = go (trRunningTools tr)
+transcriptUpdateFirstRunning res original = go (trRunningTools tr)
   where
+    tr = original { trLastFinished = Nothing }
     go q = case Seq.viewl q of
       EmptyL -> tr { trRunningTools = Seq.empty }
-      (itemIdx, _) :< rest ->
-        case Seq.lookup itemIdx (trItems tr) of
-          Just (TiToolCard tc) | tcLifecycle tc == Running ->
+      Nothing :< rest -> tr { trRunningTools = rest }
+      Just itemIdx :< rest
+        | Just (TiToolCard tc) <- Seq.lookup itemIdx (trItems tr), tcLifecycle tc == Running ->
             let items' = adjustToolCardAt itemIdx
                   (\c -> c { tcLifecycle = Finished res })
                   (trItems tr)
             in tr
                  { trItems        = items'
                  , trRunningTools = rest
+                 , trLastFinished = Just itemIdx
                  , trVersion      = trVersion tr + 1
                  }
-          _ -> go rest
+        | otherwise -> go rest
 
--- | Transition the earliest unresolved ('Pending' or 'Running') tool card
--- matching @tool@ to 'Denied', scanning only unresolved queues.
-transcriptDenyFirstMatching :: Text -> Text -> Transcript -> Transcript
-transcriptDenyFirstMatching tool reason tr =
-  let matchesUnresolved (itemIdx, _) = case Seq.lookup itemIdx (trItems tr) of
-        Just (TiToolCard tc) ->
-          (tcLifecycle tc == Pending || tcLifecycle tc == Running) && tcName tc == tool
-        _ -> False
-      findFirst q = case Seq.viewl q of
-        EmptyL -> Nothing
-        x :< rest
-          | matchesUnresolved x -> Just (fst x, rest)
-          | otherwise -> fmap (fmap (x Seq.<|)) (findFirst rest)
-      firstPend = findFirst (trPendingTools tr)
-      firstRun  = findFirst (trRunningTools tr)
-      chosen = case (firstRun, firstPend) of
-        (Just (ri, rRest), Just (pi', pRest))
-          | ri <= pi' -> Just (ri, True, rRest)
-          | otherwise -> Just (pi', False, pRest)
-        (Just (ri, rRest), Nothing)  -> Just (ri, True, rRest)
-        (Nothing, Just (pi', pRest)) -> Just (pi', False, pRest)
-        (Nothing, Nothing)           -> Nothing
-  in case chosen of
-       Nothing -> tr
-       Just (itemIdx, fromRun, restQueue) ->
-         let items' = adjustToolCardAt itemIdx
-               (\c -> c { tcLifecycle = Denied reason })
-               (trItems tr)
-         in tr
-              { trItems        = items'
-              , trPendingTools = if fromRun then trPendingTools tr else restQueue
-              , trRunningTools = if fromRun then restQueue else trRunningTools tr
-              , trVersion      = trVersion tr + 1
-              }
+-- | Record the payload of the just-finished occurrence.
+transcriptAttachPostToolContext :: Text -> Transcript -> Transcript
+transcriptAttachPostToolContext context tr@Transcript{..} = case trLastFinished of
+  Nothing -> tr
+  Just itemIdx -> tr
+    { trItems = adjustToolCardAt itemIdx (\card -> card { tcContext = Just context }) trItems
+    , trLastFinished = Nothing
+    }
+
+-- | Only cards in the current manual compaction window can be retained later.
+transcriptCompactToolContexts :: Maybe Int -> Transcript -> Transcript
+transcriptCompactToolContexts run = updateManualCards $ \card ->
+  if (tcPendingRun card == Nothing || tcPendingRun card == run)
+     then case toolCardModelOutput card >>= toolResultExcerpt of
+       Just excerpt -> card { tcContext = Just excerpt }
+       Nothing -> card
+     else card
+
+-- Nothing means the user explicitly selected the visible cards with /compact.
+transcriptCommitToolContexts :: Maybe Int -> Transcript -> Transcript
+transcriptCommitToolContexts run = updateManualCards $ \card ->
+  if run == Nothing || tcPendingRun card == run then card { tcPendingRun = Nothing } else card
+
+updateManualCards :: (ToolCard -> ToolCard) -> Transcript -> Transcript
+updateManualCards update tr@Transcript{..} =
+  let end = transcriptLength tr
+      apply items (idx, TiToolCard _) = adjustToolCardAt idx update items
+      apply items _ = items
+  in tr { trItems = foldl' apply trItems (transcriptSlice (end - manualCompactItemLimit) end tr) }
+
+-- | A running tool can be denied under a different name from its card
+-- when the permission check uses the canonical name of an alias.
+transcriptDenyRunning :: Text -> Transcript -> Transcript
+transcriptDenyRunning reason tr@Transcript{..} = case Seq.viewl trRunningTools of
+  EmptyL -> tr
+  Nothing :< rest -> tr { trRunningTools = rest }
+  Just itemIdx :< rest -> tr
+    { trItems = adjustToolCardAt itemIdx (\c -> c { tcLifecycle = Denied reason }) trItems
+    , trRunningTools = rest
+    , trVersion = trVersion + 1
+    }
 
 -- | Mark every unresolved ('Pending' or 'Running') tool card as 'Cancelled'
 -- in O(U log N) time where U is the number of unresolved cards.
 transcriptCancelUnresolved :: Transcript -> Transcript
 transcriptCancelUnresolved tr@Transcript{..}
-  | Seq.null trPendingTools && Seq.null trRunningTools = tr
+  | Seq.null trPendingTools && Seq.null trRunningTools = tr { trLastFinished = Nothing }
   | otherwise =
-      let cancelAt items (itemIdx, _) = case Seq.lookup itemIdx items of
+      let cancelAt items Nothing = items
+          cancelAt items (Just itemIdx) = case Seq.lookup itemIdx items of
             Just (TiToolCard tc) | tcLifecycle tc `elem` [Pending, Running] ->
               adjustToolCardAt itemIdx (\c -> c { tcLifecycle = Cancelled }) items
             _ -> items
-          items1 = foldl' cancelAt trItems trPendingTools
+          items1 = foldl' (\items slot -> cancelAt items (fst <$> slot)) trItems trPendingTools
           items2 = foldl' cancelAt items1 trRunningTools
       in tr
            { trItems        = items2
            , trPendingTools = Seq.empty
            , trRunningTools = Seq.empty
+           , trLastFinished = Nothing
            , trVersion      = trVersion + 1
            }
 

@@ -57,6 +57,8 @@ library
         Hach.Notifications
         Hach.Clipboard
     other-modules:
+        Hach.Compaction
+        Hach.Exception
         Hach.TUI.Conversation
         Hach.ChatGPT.Store
         Hach.Version

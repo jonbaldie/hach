@@ -155,6 +155,7 @@ runScenario s =
         , cfgSystemPrompt = Just "You are a fuzz target."
         , cfgMaxTurns     = Just (sMaxTurns s)
         , cfgMaxBudgetUsd = Nothing
+        , cfgAutoCompactLimit = Nothing
         }
       -- Infinite step/eval lists: the generated prefix followed by defaults,
       -- so the loop is well-defined no matter how many turns it takes.
@@ -296,7 +297,7 @@ spec = modifyMaxSuccess (const 1000) $ do
       forAll (choose (9, 20)) $ \limit ->
         let step _ _ = Right (AssistantResponse (Just "done.") [] Nothing)
             env = emptyMockEnv { mockLLMSteps = repeat step }
-            cfg = AgentConfig "m" (Just "sys") (Just limit) Nothing
+            cfg = AgentConfig "m" (Just "sys") (Just limit) Nothing Nothing
             ((result, _, gs, _), _) = runPure env (goalLoop cfg [] "c" 0 [UserMsg "c"])
         in result == AgentMaxTurnsReached limit && gsStatus gs == GoalActive
 

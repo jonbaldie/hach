@@ -169,7 +169,8 @@ import Hach.Version (userAgent)
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Concurrent.Async (wait, withAsync)
-import Control.Exception (IOException, SomeAsyncException(..), SomeException, fromException, onException, try, tryJust)
+import Control.Exception (IOException, SomeException, onException, try)
+import Hach.Exception (trySync)
 import Data.Aeson
   ( FromJSON(..), (.:), (.:?), (.!=), object, (.=)
   )
@@ -1246,12 +1247,6 @@ executeReplaceFileContent ws (ReplaceFileContentArgs path oldContent newContent)
                                 case writeRes of
                                   Left ex -> pure $ ToolError ("Write error: " <> T.pack (show ex))
                                   Right () -> pure $ ToolSuccess ("Successfully replaced content in " <> T.pack path <> ".")
-
-trySync :: IO a -> IO (Either SomeException a)
-trySync = tryJust $ \e ->
-  case fromException e of
-    Just (SomeAsyncException _) -> Nothing
-    Nothing -> Just e
 
 -- | Run a shell command in the workspace, killing its whole process group
 -- (the shell plus anything it backgrounded) if it times out or is interrupted.

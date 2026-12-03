@@ -11,7 +11,7 @@ module Hach.Hooks
 import Hach.Types
 import Hach.Tools (toolNameSpellings)
 import Control.Concurrent.Async (async)
-import Control.Exception (SomeException, try)
+import Hach.Exception (trySync)
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString.Lazy as BSL
 import Data.Map.Strict (Map)
@@ -63,7 +63,7 @@ runHookHandler root payload HookHandler{..} = case hhType of
   HookCommand cmd -> do
     let inputStr = T.unpack (TE.decodeUtf8 (BSL.toStrict (Aeson.encode payload)))
         procSpec = (shell (T.unpack cmd)) { cwd = Just root }
-    res <- try (readCreateProcessWithExitCode procSpec inputStr) :: IO (Either SomeException (ExitCode, String, String))
+    res <- trySync (readCreateProcessWithExitCode procSpec inputStr)
     case res of
       Left ex -> pure defaultHookResult { hrError = Just ("Hook execution failed: " <> T.pack (show ex)) }
       Right (ExitSuccess, out, _) -> pure (parseHookOutput 0 (T.pack out))
@@ -77,7 +77,7 @@ runHookHandler root payload HookHandler{..} = case hhType of
   -- The payload is POSTed as JSON. A 2xx body may carry the same JSON a
   -- command hook prints on exit 2; any other status is a non-blocking error.
   HookHttp url -> do
-    res <- try (postHookPayload url payload) :: IO (Either SomeException (Response BSL.ByteString))
+    res <- trySync (postHookPayload url payload)
     pure $ case res of
       Left ex -> defaultHookResult { hrError = Just ("HTTP hook " <> url <> " failed: " <> T.pack (show ex)) }
       Right resp

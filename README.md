@@ -236,6 +236,23 @@ Use `/goal <condition>` when Hach should keep working until there is evidence th
 
 See [goal trust and hook policy](docs/goal-trust.md) for workspaces with project configuration. Pi's background check-ins are for live subagents. Hach has no asynchronous subagent lifecycle; ordinary background shell tasks are not subagents.
 
+### Automatic context compaction
+
+Run `hach --autocompact 150k` to shorten conversation history when a model response reaches 150,000 context tokens. This works in the TUI, with `--slimline`, and in headless runs. The flag accepts ASCII decimal digits with an optional case-insensitive `k` (1,000) or `m` (1,000,000) suffix. The value must be positive and fit a signed machine integer.
+
+The flag overrides `auto_compact_limit`, a positive integer token count in `settings.json`. Compaction is off when the flag is absent and the setting is absent or non-positive.
+
+After each successful main-model response and its tool batch, Hach compares that response's reported total tokens (prompt plus completion) with the threshold. Missing usage skips the check. Session totals and goal evaluator usage do not trigger compaction.
+
+At or above the threshold, Hach applies these rules in transcript order, preserving each retained message's role.
+
+- Every system message and goal notice stays in full, wherever it appears.
+- Across the whole conversation, Hach keeps the five most recent assistant messages that called tools, with all their calls and results. It omits earlier tool batches, including their assistant commentary. For each retained result longer than 4,096 characters, it keeps the first and last 1,024 characters with an omission marker between them. Call arguments and result IDs stay intact. If removing a reply would leave consecutive requests, Hach inserts a short assistant message marking the omission.
+- A turn begins with a user prompt or with goal evaluator guidance and runs until the next such message. Hach keeps the opening turn, the three most recent turns, the turn that began with the latest user prompt, and any turn containing a retained tool batch. It omits requests and replies from other turns.
+- The latest user prompt and the current turn's text stay in full, including the final answer. In retained earlier turns, Hach shortens other user, guidance, or assistant text longer than 2,048 characters to its first and last 512 characters with an omission marker between them. The same text rule applies to messages before the first turn. If there are no turns, Hach treats those messages as current.
+
+Later requests and resumed sessions use the shortened history. During an active goal run, the next model request sees fresh tool results in full. Each goal check uses the raw tool results from that run, subject to the evaluator's transcript limits. The saved history uses the compacted results. The live TUI shows the original tool output. Manual `/compact` selects the last four display cards, including interrupted turns. Each retained tool card supplies its own model context, including completed `PostToolUse` context and any shortening applied to that occurrence by automatic compaction. Compaction makes no extra model requests. The threshold triggers compaction after a response, so both the first request and later requests using compacted history can exceed it.
+
 ### Spending limits
 
 `--max-budget-usd` (or `max_budget_usd` in settings) is a best-effort limit, not a hard cap:

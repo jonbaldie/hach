@@ -11,7 +11,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy.Char8 as LBS
 import Data.Aeson (object, (.=))
-import Data.Either (isRight)
+import Data.Either (isLeft, isRight)
 import Data.List (intercalate, isPrefixOf, isSuffixOf)
 import System.Directory
   ( createDirectory
@@ -39,6 +39,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Test.Hspec
+import Test.QuickCheck (choose, elements, forAll)
 
 spec :: Spec
 spec = do
@@ -1198,6 +1199,39 @@ cliModuleSpec = do
         forM_ ["--exec-timeout SECONDS", "default 60", show maxExecTimeoutSeconds] $ \needle ->
           cliHelpText `shouldContain` needle
 
+    describe "--autocompact" $ do
+      let getLimit = fmap optAutoCompactLimit . parseCliArgs
+          largest = maxBound :: Int
+          accepted base suffix factor =
+            getLimit ["--autocompact=" <> show base <> suffix] `shouldBe` Right (Just (base * factor))
+
+      it "accepts plain counts and unit suffixes in both flag forms" $ do
+        getLimit [] `shouldBe` Right Nothing
+        getLimit ["--autocompact", "150k"] `shouldBe` Right (Just 150000)
+        getLimit ["--autocompact=2M", "--autocompact", "00042"] `shouldBe` Right (Just 42)
+
+      it "accepts the largest count for each multiplier and rejects the next count" $ do
+        forM_ [("", 1), ("k", 1000), ("m", 1000000)] $ \(suffix, factor) -> do
+          let base = largest `quot` factor
+          accepted base suffix factor
+          let overflow = show (toInteger base + 1) <> suffix
+          getLimit ["--autocompact", overflow] `shouldSatisfy` isLeft
+
+      it "rejects missing values and anything outside the ASCII count syntax" $ do
+        getLimit ["--autocompact"] `shouldSatisfy` isLeft
+        forM_ ["", "0", "0M", "k", "+1", "-1", "1.5k", "0x10", "1_000", "1km", "1kb",
+               " 1", "1 ", "1\n", "1k\t", "\x0661", "\xFF11k", "--print", replicate 200000 '9'] $ \val -> do
+          getLimit ["--autocompact", val] `shouldSatisfy` isLeft
+          getLimit ["--autocompact=" <> val] `shouldSatisfy` isLeft
+
+      it "handles a long run of leading zeroes" $
+        getLimit ["--autocompact", replicate 200000 '0' <> "1K"] `shouldBe` Right (Just 1000)
+
+      it "scales any in-range positive base exactly" $
+        forAll (elements [("", 1), ("k", 1000), ("K", 1000), ("m", 1000000), ("M", 1000000)]) $ \(suffix, factor) ->
+          forAll (choose (1, largest `quot` factor)) $ \base ->
+            getLimit ["--autocompact", show base <> suffix] == Right (Just (base * factor))
+
     it "fails on unknown flag" $ do
       case parseCliArgs ["--some-bogus-flag"] of
         Left err -> err `shouldContain` "Unknown flag"
@@ -1243,7 +1277,7 @@ cliModuleSpec = do
     let everyAcceptedFlag =
           [ "-h", "--help", "-v", "--version", "-m", "--model", "--no-tui", "--slimline"
           , "-p", "--print", "--output-format", "-c", "--continue"
-          , "-r", "--resume", "--session-id", "--max-turns", "--max-budget-usd"
+          , "-r", "--resume", "--session-id", "--max-turns", "--max-budget-usd", "--autocompact"
           , "--append-system-prompt", "--add-dir", "-w", "--worktree"
           , "--init", "--exec", "--exec-timeout", "--permission-mode"
           , "--dangerously-skip-permissions", "--provider", "--base-url", "--"

@@ -70,7 +70,8 @@ import Control.Concurrent.STM
   , tryTakeTMVar
   , writeTVar
   )
-import Control.Exception (SomeAsyncException(..), SomeException, finally, fromException, tryJust)
+import Control.Exception (SomeException, finally)
+import Hach.Exception (trySync)
 import Control.Monad (forM_, forever, void, when)
 import System.IO.Error (tryIOError)
 import System.Timeout (timeout)
@@ -176,12 +177,6 @@ cancelPermissionAsk gate = atomically $ do
       putTMVar (pgReply gate) (paId ask, False)
     Nothing -> pure ()
 
-trySync :: IO a -> IO (Either SomeException a)
-trySync = tryJust $ \e ->
-  case fromException e of
-    Just (SomeAsyncException _) -> Nothing
-    Nothing -> Just e
-
 interruptWorker :: Maybe (Async ()) -> IO ()
 interruptWorker = mapM_ $ \w -> void (async (cancel w))
 
@@ -207,7 +202,7 @@ liveAlgebra goalAttached emit env = (ioAlgebraWithLog forward env)
       emit (EvInferenceRetry "OpenRouter connection interrupted; retrying once…")
       threadDelay 1000000
       case reverse msgs of
-        GoalNoticeMsg{} : _ -> goalAttached
+        GoalGuidanceMsg{} : _ -> goalAttached
         _ -> pure True
     forward = \case
       EvDone{}  -> pure ()
@@ -239,6 +234,7 @@ data TuiRuntime = TuiRuntime
   , rtEnv :: !IOEnv
   , rtSystemPrompt :: !Text
   , rtBudget :: !(Maybe Double)
+  , rtAutoCompactLimit :: !(Maybe Int)
   , rtSaveGoal :: !(Maybe Text -> IO ())
   , rtSaveSession :: !(TuiState -> IO ())
   }
@@ -326,8 +322,8 @@ buildTuiSystemPrompt :: FilePath -> Maybe Text -> IO Text
 buildTuiSystemPrompt workspace extra = fst <$> loadProfilePrompt StandardTools workspace extra
 
 -- | Run the full modern TUI application.
-runTui :: IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> IO ()
-runTui ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeSid mLoadedSession = do
+runTui :: IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> IO ()
+runTui ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme activeSid mLoadedSession = do
   eventChan <- newBChan 100
   workerVar <- newTVarIO Nothing
   activeWorkspace <- currentIOWorkspace ioEnv
@@ -368,7 +364,7 @@ runTui ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mThe
       (startingState, initialActions) = initialTuiLaunch initialPrompt readyState
       saveWith writer state = writer activeWorkspace activeSid (ioConnection ioEnv) (tsModelName state) (fmap fst mLoadedSession)
         (tsIncurredSpendUsd state) (tsConversation state)
-      runtime = TuiRuntime eventChan workerVar ioEnv sysPrompt mMaxBudgetUsd
+      runtime = TuiRuntime eventChan workerVar ioEnv sysPrompt mMaxBudgetUsd mAutoCompactLimit
         (saveSessionGoal activeWorkspace activeSid) (saveWith checkpointRunSession)
 
       app :: App TuiState TuiEvent Name
@@ -467,7 +463,8 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
         runEnv = (runEnvForModel (tsModelName state) rtEnv)
           { ioResolveAsk = resolveAskWithGate gate emit }
         algebra = liveAlgebra (not <$> atomically (readTVar detached)) emit runEnv
-        config = goalAgentConfig runEnv rtSystemPrompt (tsMaxTurns state) rtBudget
+        config = (goalAgentConfig runEnv rtSystemPrompt (tsMaxTurns state) rtBudget)
+          { cfgAutoCompactLimit = rtAutoCompactLimit }
         priorHistory = tsConversation state
         finish history event = post (WorkerFinished history event)
     worker <- async $ do
@@ -482,7 +479,7 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
           case prepared of
             Left err -> finish Nothing (EvError (T.pack (show err)))
             Right finalPrompt -> case goal of
-              Nothing -> runAgentWorker (ioToolProfile runEnv) algebra config finalPrompt priorHistory (finish . Just)
+              Nothing -> runAgentWorker (ioToolProfile runEnv) algebra config finalPrompt priorHistory finish
               Just gs -> do
                 cap <- goalBlockCap
                 runLiveGoal (ioToolProfile runEnv) post detached algebra config cap gs finalPrompt priorHistory
@@ -532,6 +529,7 @@ goalAgentConfig ioEnv sysPrompt mMaxTurns mMaxBudgetUsd = AgentConfig
   , cfgSystemPrompt = Just sysPrompt
   , cfgMaxTurns     = mMaxTurns
   , cfgMaxBudgetUsd = mMaxBudgetUsd
+  , cfgAutoCompactLimit = Nothing
   }
 
 -- | Post a finished run to the TUI: its final history, then its terminal
@@ -542,15 +540,15 @@ emitRunEnd eventChan history event = do
   writeBChan eventChan (EvConversation history)
   writeBChan eventChan (EvHarness event)
 
--- | Run a normal agent turn from the canonical conversation and return the
--- run's final history before emitting its terminal event.
+-- | Only a completed fold can supply new canonical history. After an exception
+-- the TUI keeps its previous checkpoint, not the worker's speculative display.
 runAgentWorker
   :: ToolProfile
   -> AgentAlgebra IO
   -> AgentConfig
   -> Text
   -> [Message]
-  -> ([Message] -> AgentEvent -> IO ())
+  -> (Maybe [Message] -> AgentEvent -> IO ())
   -> IO ()
 runAgentWorker profile algebra agentConfig prompt priorHistory emit = do
   let sysPrompt = fromMaybe "" (cfgSystemPrompt agentConfig)
@@ -558,9 +556,9 @@ runAgentWorker profile algebra agentConfig prompt priorHistory emit = do
   res <- trySync (foldAgentProgram algebra (agentLoop agentConfig (toolsForProfile profile) initHistory))
   case res of
     Left (ex :: SomeException) ->
-      emit initHistory (EvError (T.pack (show ex)))
+      emit Nothing (EvError (T.pack (show ex)))
     Right (result, finalHistory, _spent) ->
-      emit finalHistory (runOutcomeEvent (runOutcome result Nothing))
+      emit (Just finalHistory) (runOutcomeEvent (runOutcome result Nothing))
 
 -- | Execute a goal-directed agent run using the given algebra and emit events.
 runGoalWorker
@@ -654,10 +652,18 @@ handleBrickEvent runtime = \case
         (_, Just goal) -> do
           now <- liftIO getMonotonicTime
           pure (updateTui event prev { tsGoalState = Just (goalStateAt now goal) })
-      applyTransition runtime prev next actions
       case event of
-        EvWorker runId WorkerCheckpoint{} | tsRunState next == RunActive runId -> liftIO $ do
-          result <- tryIOError (rtSaveSession runtime next)
-          worker <- atomically (readTVar (rtWorker runtime))
-          forM_ worker $ \w -> atomically (putTMVar (workerCheckpointSaved w) result)
-        _ -> pure ()
+        EvWorker runId WorkerCheckpoint{} | tsRunState next == RunActive runId -> do
+          result <- liftIO (tryIOError (rtSaveSession runtime next))
+          case result of
+            Right () -> applyTransition runtime prev next actions
+            Left _ -> pure ()  -- The worker reports the failure; keep the acknowledged state.
+          liftIO $ do
+            worker <- atomically (readTVar (rtWorker runtime))
+            forM_ worker $ \w -> atomically (putTMVar (workerCheckpointSaved w) result)
+        _ | ActionDetachGoal `elem` actions, tsConversation prev /= tsConversation next -> do
+              saved <- liftIO (tryIOError (rtSaveSession runtime next))
+              case saved of
+                Right () -> applyTransition runtime prev next actions
+                Left err -> applyTransition runtime prev (appendNotice ("Goal checkpoint failed: " <> T.pack (show err)) prev) []
+          | otherwise -> applyTransition runtime prev next actions

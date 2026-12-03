@@ -20,6 +20,7 @@ import Data.Maybe (isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Conc (atomically, newTVarIO, writeTVar)
+import System.Directory (renameDirectory, removeFile)
 import System.Exit (ExitCode(..))
 import System.IO (Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering, BufferMode (..))
 import System.Posix.IO (fdToHandle)
@@ -332,6 +333,63 @@ spec = describe "TUI on a pseudo-terminal" $ do
           messages resumed `shouldBe` messages kickoff ++ [answer, user (guidance <> "\n\ncheck date")]
           spend `shouldReturn` [1.875]
 
+  forM_ [[], ["--autocompact", "6"]] $ \args -> do
+    it ("retires a stalled follow-up when clearing and quitting: " ++ show args) $
+      withSandbox $ \ws -> withInferenceFixture
+        [ completion "first receipt", completion "{\"ok\":false,\"reason\":\"missing stamp\"}", Stall, completion "independent reply" ] $ \fx -> do
+          withTui ws (trustedGoalEnv "2") (goalArgs fx ++ args) $ \tui -> do
+            submit tui "/goal stamp receipt"
+            awaitRequestCount fx 3 `shouldReturn` True
+            sendKeys tui "\t"
+            submit tui "/goal clear"
+            awaitText tui "Goal cleared: stamp receipt"
+          withTui ws goalEnv (goalArgs fx ++ args ++ ["--continue"]) $ \tui -> do
+            submit tui "independent inquiry"
+            awaitText tui "independent reply"
+          [kickoff, _, pending, resumed] <- fixtureRequests fx
+          lastUserPrompt pending `shouldSatisfy` maybe False ("missing stamp" `T.isInfixOf`)
+          contents resumed `shouldBe` contents kickoff ++ ["first receipt", "independent inquiry"]
+
+    it ("preserves the prior verdict when clearing a new goal before its first checkpoint: " ++ show args) $
+      withSandbox $ \ws -> withInferenceFixture
+        [completion "first receipt", completion "{\"ok\":true,\"reason\":\"stamp verified\"}", completion "independent reply"] $ \fx -> do
+          withTui ws goalEnv (goalArgs fx ++ args) $ \tui -> do
+            submit tui "/goal stamp receipt"
+            awaitText tui "Evaluator: stamp verified"
+          withInferenceFixture [Stall] $ \hook -> do
+            writeWorkspaceFile ws ".agents/settings.json" ("{\"hooks\":{\"user_prompt_submit\":[{\"handler\":{\"type\":\"http\",\"url\":\"" <> fixtureBaseUrl hook <> "\"}}]}}")
+            withTui ws goalEnv (goalArgs fx ++ args ++ ["--continue"]) $ \tui -> do
+              submit tui "/goal second task"
+              awaitRequestCount hook 1 `shouldReturn` True
+              sendKeys tui "\t"
+              submit tui "/goal clear"
+              awaitText tui "Goal cleared: second task"
+          writeWorkspaceFile ws ".agents/settings.json" "{}"
+          withTui ws goalEnv (goalArgs fx ++ args ++ ["--continue"]) $ \tui -> do
+            submit tui "independent inquiry"
+            awaitText tui "independent reply"
+          [_, _, resumed] <- fixtureRequests fx
+          lastUserPrompt resumed `shouldSatisfy` maybe False ("Evaluator: stamp verified\n\nindependent inquiry" `T.isSuffixOf`)
+
+    it ("does not publish a failed guidance checkpoint to a new TUI turn: " ++ show args) $
+      withSandbox $ \ws -> do
+        release <- newEmptyMVar
+        withInferenceFixture [completion "first receipt", After release (completion "{\"ok\":false,\"reason\":\"missing stamp\"}"),
+            completion "second receipt", completion "{\"ok\":true,\"reason\":\"verified now\"}"] $ \fx ->
+          withTui ws (trustedGoalEnv "2") (goalArgs fx ++ args) $ \tui -> do
+            submit tui "/goal stamp receipt"
+            awaitRequestCount fx 2 `shouldReturn` True
+            let dir = defaultSessionsDir ws
+                saved = dir ++ ".saved"
+            bracket (renameDirectory dir saved >> writeFile dir "not a directory")
+              (\_ -> removeFile dir >> renameDirectory saved dir) $ \_ -> do
+                putMVar release ()
+                awaitText tui "Goal checkpoint failed"
+            submit tui "independent inquiry"
+            awaitText tui "Evaluator: verified now"
+            [kickoff, _, fresh, _] <- fixtureRequests fx
+            contents fresh `shouldBe` contents kickoff ++ ["first receipt", "independent inquiry"]
+
   forM_ [False, True] $ \late -> it ("does not prompt again after /goal clear at " ++
       if late then "the last pre-dispatch event" else "the not-met checkpoint") $
     withSandbox $ \ws -> do
@@ -349,7 +407,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
             actions `shouldBe` [ActionDetachGoal]
             atomically (writeTVar detached True)
           post event = case event of
-            WorkerCheckpoint history | not late, GoalNoticeMsg{} : _ <- reverse history -> do
+            WorkerCheckpoint history | not late, GoalGuidanceMsg{} : _ <- reverse history -> do
               clear
               dispatch event
               tsConversation <$> readIORef state `shouldReturn` init history

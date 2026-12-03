@@ -9,6 +9,7 @@ module Hach.Env
   , parseLineTwoModel
   , resolvePermissionMode
   , resolveMaxBudgetUsd
+  , resolveAutoCompactLimit
   , resolveWorkingDirs
   , resolveEffortLevel
   , InferenceFlags(..)
@@ -90,6 +91,11 @@ resolveMaxBudgetUsd
   -> Maybe Double
 resolveMaxBudgetUsd mFlag settings =
   mFlag <|> (setMaxBudgetUsd settings >>= finiteNonNegativeUsd)
+
+resolveAutoCompactLimit :: Maybe Int -> Settings -> Maybe Int
+resolveAutoCompactLimit mFlag settings = do
+  limit <- mFlag <|> setAutoCompactLimit settings
+  if limit > 0 then Just limit else Nothing
 
 finiteNonNegativeUsd :: Double -> Maybe Double
 finiteNonNegativeUsd d

@@ -230,6 +230,9 @@ renderEventIO verbose = \case
           putStrLn ("[Tool " <> T.unpack name <> " Error]")
           TIO.putStrLn ("  " <> err)
 
+  EvPostToolContext{} -> pure ()
+  EvContextCompacted -> pure ()
+
   EvTurnComplete n ->
     when verbose $ putStrLn ("--- Completed Turn " <> show n <> " ---")
 
@@ -347,6 +350,7 @@ renderGoalTranscript budget messages =
     renderMessage = \case
       SystemMsg _ -> Nothing
       UserMsg text -> Just ("User: " <> text)
+      GoalGuidanceMsg guidance -> Just ("Goal evaluator: " <> guidance)
       GoalNoticeMsg notice -> Just ("Goal evaluator: " <> notice)
       AssistantMsg content calls -> Just
         ("Assistant: " <> T.intercalate "\n" (maybe [] pure content ++ map renderCall calls))

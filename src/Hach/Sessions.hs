@@ -164,6 +164,7 @@ formatHistoryForCompaction = T.unlines . map msgText
     msgText = \case
       SystemMsg c        -> "[System Instructions]: " <> c
       UserMsg c          -> "[User]: " <> c
+      GoalGuidanceMsg c  -> "[Goal evaluator]: " <> c
       GoalNoticeMsg c    -> "[Goal evaluator]: " <> c
       AssistantMsg mc tc ->
         let mainTxt = case mc of
@@ -317,8 +318,8 @@ isSystemMsg _             = False
 dropTrailingUnansweredUser :: [Message] -> [Message]
 dropTrailingUnansweredUser = reverse . dropWhile isUserMsg . reverse
   where
-    isUserMsg (UserMsg _) = True
-    isUserMsg _           = False
+    isUserMsg UserMsg{} = True
+    isUserMsg _ = False
 
 isToolMsg :: Message -> Bool
 isToolMsg ToolMsg{} = True
