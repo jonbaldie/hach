@@ -119,6 +119,11 @@ jobs:
           path: ${{ runner.temp }}/hach
           retention-days: 1
 
+      - name: Offline ChatGPT plan CLI acceptance
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        run: bash scripts/test-chatgpt-plan.sh "$RUNNER_TEMP/hach"
+
       - name: Record tested tree for post-merge CI
         id: tree
         if: github.event_name == 'pull_request' && runner.os == 'Linux'

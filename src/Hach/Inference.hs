@@ -44,6 +44,7 @@ module Hach.Inference
 
 import Hach.Types
 import Hach.Version (userAgent)
+import Hach.ChatGPT.Responses (encodeResponsesRequest, sendChatGPTResponses)
 import Hach.WireTurn (providerMessage, wireTurns)
 import Control.Applicative ((<|>))
 import Control.Exception
@@ -99,15 +100,18 @@ import Text.Read (readMaybe)
 data InferenceInterface
   = InterfaceOpenRouter
   | InterfaceOpenAICompatible
+  | InterfaceChatGPT
   deriving (Show, Eq, Enum, Bounded)
 
 -- | Canonical configuration name, as accepted by @--provider@.
 interfaceName :: InferenceInterface -> Text
+interfaceName InterfaceChatGPT          = "chatgpt"
 interfaceName InterfaceOpenRouter       = "openrouter"
 interfaceName InterfaceOpenAICompatible = "openai-compatible"
 
 -- | Human-readable name used in diagnostics.
 interfaceLabel :: InferenceInterface -> Text
+interfaceLabel InterfaceChatGPT          = "ChatGPT plan"
 interfaceLabel InterfaceOpenRouter       = "OpenRouter"
 interfaceLabel InterfaceOpenAICompatible = "OpenAI-compatible API"
 
@@ -121,7 +125,7 @@ parseInferenceInterface raw =
       | T.null (T.strip raw) -> Left ("provider is blank. " <> supported)
       | otherwise -> Left ("unknown provider " <> show (T.strip raw) <> ". " <> supported)
   where
-    supported = "Supported providers: openrouter, openai-compatible."
+    supported = "Supported providers: openrouter, openai-compatible, chatgpt."
 
 -- | Everything the transport needs to reach one endpoint. The key is never
 -- shown.
@@ -148,6 +152,9 @@ openAIBaseUrl = "https://api.openai.com/v1"
 -- before any request can be made.
 mkInferenceConnection
   :: InferenceInterface -> Text -> Maybe Text -> Either String InferenceConnection
+mkInferenceConnection InterfaceChatGPT baseUrl key
+  | baseUrl == openAIBaseUrl && key == Nothing = Right (InferenceConnection InterfaceChatGPT (openAIBaseUrl <> "/responses") Nothing)
+  | otherwise = Left "The ChatGPT plan uses its own sign-in and a fixed OpenAI endpoint."
 mkInferenceConnection iface baseUrl mKey =
   InferenceConnection iface
     <$> chatCompletionsEndpoint baseUrl
@@ -379,6 +386,8 @@ encodeChatRequest :: InferenceInterface -> ChatRequest -> Value
 encodeChatRequest iface = encodeChatRequestWithMaxTokens iface Nothing
 
 encodeChatRequestWithMaxTokens :: InferenceInterface -> Maybe Int -> ChatRequest -> Value
+encodeChatRequestWithMaxTokens InterfaceChatGPT _ ChatRequest{..} =
+  encodeResponsesRequest reqModel reqMessages reqTools reqToolChoice reqEffort
 encodeChatRequestWithMaxTokens iface maxTokens ChatRequest{..} =
   object (base ++ toolsPart ++ effortPart ++ [maxTokensField .= n | Just n <- [maxTokens]])
   where
@@ -392,10 +401,10 @@ encodeChatRequestWithMaxTokens iface maxTokens ChatRequest{..} =
     effortPart = case (iface, reqEffort) of
       (_, Nothing) -> []
       (InterfaceOpenRouter, Just effort) -> [ "reasoning" .= object ["effort" .= effort] ]
-      (InterfaceOpenAICompatible, Just effort) -> [ "reasoning_effort" .= effort ]
+      (_, Just effort) -> [ "reasoning_effort" .= effort ]
     maxTokensField = case iface of
       InterfaceOpenRouter -> "max_tokens"
-      InterfaceOpenAICompatible -> "max_completion_tokens"
+      _ -> "max_completion_tokens"
 
 --------------------------------------------------------------------------------
 -- Responses
@@ -446,7 +455,7 @@ parseCompletion iface body =
         let resp = msg { respUsage = mUsage }
         in case iface of
              InterfaceOpenRouter -> Right resp
-             InterfaceOpenAICompatible -> usableCompletion resp refusal finish
+             _ -> usableCompletion resp refusal finish
       Right (CompletionEnvelope [] _) ->
         Left (interfaceLabel iface <> " returned empty choices array.")
       Left envelopeErr -> case iface of
@@ -470,6 +479,7 @@ parseCompletion iface body =
           Left (interfaceLabel iface <> " returned a completion with no text or tool calls.")
 
 apiErrorPrefix :: InferenceInterface -> Text
+apiErrorPrefix InterfaceChatGPT          = "ChatGPT plan error"
 apiErrorPrefix InterfaceOpenRouter       = "OpenRouter API error"
 apiErrorPrefix InterfaceOpenAICompatible = "OpenAI-compatible API error"
 
@@ -536,7 +546,7 @@ sendInteractiveInference onRetry mgr conn req =
   where
     retryNotice = case icInterface conn of
       InterfaceOpenRouter -> Just onRetry
-      InterfaceOpenAICompatible -> Nothing
+      _ -> Nothing
 
 -- | Bound the output and retain reported usage even if the reply is unusable.
 sendInferenceWithMaxTokens
@@ -547,6 +557,8 @@ sendInferenceWithMaxTokens = sendInferenceRequest Nothing . Just
 sendInferenceRequest
   :: Maybe (IO Bool) -> Maybe Int -> Manager -> InferenceConnection -> ChatRequest
   -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
+sendInferenceRequest _ _ mgr InferenceConnection{icInterface = InterfaceChatGPT} ChatRequest{..} =
+  sendChatGPTResponses mgr reqModel reqMessages reqTools reqToolChoice reqEffort
 sendInferenceRequest onRetry maxTokens mgr InferenceConnection{..} chatReq = do
   initReq <- parseRequest (T.unpack icEndpoint)
   let req = initReq
@@ -585,7 +597,7 @@ sendInferenceRequest onRetry maxTokens mgr InferenceConnection{..} chatReq = do
         [ ("HTTP-Referer", "https://github.com/jonbaldie/agent")
         , ("X-Title", "Haskell Agentic Coding Harness")
         ]
-      InterfaceOpenAICompatible -> []
+      _ -> []
 
     safe = sanitizeWith icApiKey
     label = interfaceLabel icInterface

@@ -3,6 +3,8 @@
 module Main (main) where
 
 import Test.Hspec
+import qualified Hach.ChatGPTAuthSpec as ChatGPTAuthSpec
+import qualified Hach.ChatGPTResponsesSpec as ChatGPTResponsesSpec
 import qualified Hach.CoreSpec as CoreSpec
 import qualified Hach.EnvSpec as EnvSpec
 import qualified Hach.InferenceSpec as InferenceSpec
@@ -39,6 +41,8 @@ main = hspec $ do
   describe "Hach.Env" EnvSpec.spec
   describe "Hach.Core" CoreSpec.spec
   describe "Hach.Tools" ToolsSpec.spec
+  describe "ChatGPT authentication" ChatGPTAuthSpec.spec
+  describe "ChatGPT Responses" ChatGPTResponsesSpec.spec
   describe "Hach.Inference" InferenceSpec.spec
   describe "Hach.Inference (executable acceptance)" InferenceCliSpec.spec
   describe "Hach.Inference (TUI acceptance)" InferenceTuiSpec.spec

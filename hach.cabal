@@ -32,6 +32,9 @@ library
         Hach.GoalCommand
         Hach.Tools
         Hach.Inference
+        Hach.ChatGPT.Auth
+        Hach.ChatGPT.Responses
+        Hach.ChatGPT.Protocol
         Hach.Interpreter.IO
         Hach.Interpreter.Pure
         Hach.Env
@@ -58,6 +61,7 @@ library
         Hach.WireTurn
         Hach.Exception
         Hach.TUI.Conversation
+        Hach.ChatGPT.Store
         Hach.Version
         Paths_hach
     autogen-modules:  Paths_hach
@@ -70,6 +74,11 @@ library
         http-client,
         http-client-tls,
         http-types,
+        network,
+        base64-bytestring,
+        crypton,
+        ram,
+        transformers,
         directory,
         filepath,
         process,
@@ -84,6 +93,9 @@ library
         stm,
         time,
         unix
+
+    if os(osx)
+        frameworks: Security, CoreFoundation
 
 executable hach
     import:           common-options
@@ -128,6 +140,8 @@ test-suite hach-test
     hs-source-dirs:   test
     other-modules:
         Hach.CoreSpec
+        Hach.ChatGPTAuthSpec
+        Hach.ChatGPTResponsesSpec
         Hach.ToolsSpec
         Hach.EnvSpec
         Hach.InferenceSpec
@@ -167,6 +181,8 @@ test-suite hach-test
         bytestring,
         containers,
         aeson,
+        crypton,
+        base64-bytestring,
         hspec >= 2.10,
         brick >= 2.0,
         vty >= 6.0,

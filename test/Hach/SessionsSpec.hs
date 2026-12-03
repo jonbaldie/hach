@@ -3,6 +3,7 @@
 module Hach.SessionsSpec (spec) where
 
 import Hach.Core (AgentAlgebra(..))
+import Hach.Inference (InferenceInterface(InterfaceChatGPT), mkInferenceConnection, openAIBaseUrl, openRouterConnection)
 import Hach.Interpreter.IO (ioAlgebra, newIOEnv)
 import Hach.Permissions (isProtectedPath)
 import Hach.Sessions
@@ -20,6 +21,7 @@ import Control.Monad (when)
 spec :: Spec
 spec = describe "Hach.Sessions" $ do
   let testDir = "dist-newstyle/test-sessions"
+      connection = openRouterConnection "fixture-key"
   around_ (\action -> do
     exists <- doesDirectoryExist testDir
     when exists (removeDirectoryRecursive testDir)
@@ -31,7 +33,7 @@ spec = describe "Hach.Sessions" $ do
     it "uses protected .agents directory instead of .agent for session persistence in ioAlgebra" $ do
       env <- newIOEnv "dummy-key" "test-model" testDir False
       let alg = ioAlgebra env
-          sInfo = SessionInfo "session-prot-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01
+          sInfo = SessionInfo "session-prot-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01 Nothing
       _ <- interpSaveSession alg sInfo
       let agentsDir = testDir </> ".agents" </> "sessions"
           agentDir  = testDir </> ".agent" </> "sessions"
@@ -48,7 +50,7 @@ spec = describe "Hach.Sessions" $ do
 
     it "keeps the interpreter alive when session persistence fails" $ do
       let blockedWorkspace = testDir </> "blocked-workspace"
-          sInfo = SessionInfo "session-unwritable-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01
+          sInfo = SessionInfo "session-unwritable-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01 Nothing
       writeFile blockedWorkspace "blocked"
       env <- newIOEnv "dummy-key" "test-model" blockedWorkspace False
       result <- try (interpSaveSession (ioAlgebra env) sInfo) :: IO (Either SomeException Text)
@@ -64,6 +66,7 @@ spec = describe "Hach.Sessions" $ do
             , siModel = "~anthropic/claude-opus-latest"
             , siTurns = 2
             , siCostUsd = 0.05
+            , siProvider = Just "chatgpt"
             }
           history =
             [ SystemMsg "You are an assistant."
@@ -77,10 +80,11 @@ spec = describe "Hach.Sessions" $ do
         Just (loadedInfo, loadedHistory) -> do
           siId loadedInfo `shouldBe` "test-session-123"
           siModel loadedInfo `shouldBe` "~anthropic/claude-opus-latest"
+          siProvider loadedInfo `shouldBe` Just "chatgpt"
           loadedHistory `shouldBe` history
 
     it "propagates UserInterrupt during transcript encoding without publishing new spend" $ do
-      let previous = SessionInfo "interrupted" "2026-09-06T12:00:00Z" "model-a" 1 0.25
+      let previous = SessionInfo "interrupted" "2026-09-06T12:00:00Z" "model-a" 1 0.25 Nothing
           history = [UserMsg "first", AssistantMsg (Just "saved") []]
           interrupted = history ++ [AssistantMsg (Just (throw UserInterrupt)) []]
       saveSession testDir previous history
@@ -89,8 +93,8 @@ spec = describe "Hach.Sessions" $ do
       loadSession testDir (siId previous) `shouldReturn` Just (previous, history)
 
     it "lists recorded sessions ordered by recency" $ do
-      let s1 = SessionInfo "s1" "2026-09-06T10:00:00Z" "model-a" 1 0.01
-          s2 = SessionInfo "s2" "2026-09-06T11:00:00Z" "model-a" 2 0.02
+      let s1 = SessionInfo "s1" "2026-09-06T10:00:00Z" "model-a" 1 0.01 Nothing
+          s2 = SessionInfo "s2" "2026-09-06T11:00:00Z" "model-a" 2 0.02 Nothing
       saveSession testDir s1 [UserMsg "First"]
       saveSession testDir s2 [UserMsg "Second"]
       latestId <- getLatestSessionId testDir
@@ -130,7 +134,7 @@ spec = describe "Hach.Sessions" $ do
         res `shouldBe` Left "No stored session found for session ID: ghost"
 
       it "saves and loads workspace sessions end-to-end" $ do
-        let sInfo = SessionInfo "ws-sess-1" "2026-09-18T10:00:00Z" "model-x" 1 0.01
+        let sInfo = SessionInfo "ws-sess-1" "2026-09-18T10:00:00Z" "model-x" 1 0.01 Nothing
             msgs = [UserMsg "First question", AssistantMsg (Just "First answer") []]
         saveWorkspaceSession wsDir sInfo msgs
         latestId <- getLatestWorkspaceSessionId wsDir
@@ -182,7 +186,7 @@ spec = describe "Hach.Sessions" $ do
               , AssistantMsg (Just "I'll read it.") [call]
               , ToolMsg "call_abc" "read_file" "hello"
               ]
-        saveRunSession wsDir "sess-164-tools" "test-model" Nothing 0 history
+        saveRunSession wsDir "sess-164-tools" connection "test-model" Nothing 0 history
         mLoaded <- loadWorkspaceSession wsDir "sess-164-tools"
         case mLoaded of
           Nothing -> expectationFailure "Expected saved session"
@@ -198,7 +202,7 @@ spec = describe "Hach.Sessions" $ do
               , UserMsg "Use the read_file tool to read README.md"
               , AssistantMsg (Just "I'll read it.") [danglingCall]
               ]
-        saveRunSession wsDir "sess-164-dangling" "test-model" Nothing 0 history
+        saveRunSession wsDir "sess-164-dangling" connection "test-model" Nothing 0 history
         mLoaded <- loadWorkspaceSession wsDir "sess-164-dangling"
         case mLoaded of
           Nothing -> expectationFailure "Expected saved session"
@@ -217,7 +221,7 @@ spec = describe "Hach.Sessions" $ do
           history = [SystemMsg "sys", UserMsg "Reply OK", AssistantMsg (Just "OK") []]
 
       it "records the run's reported spend for a new session" $ do
-        saveRunSession wsDir "sess-253-new" "test-model" Nothing 0.25 history
+        saveRunSession wsDir "sess-253-new" connection "test-model" Nothing 0.25 history
         fmap (siCostUsd . fst) <$> loadWorkspaceSession wsDir "sess-253-new"
           `shouldReturn` Just 0.25
 
@@ -230,7 +234,7 @@ spec = describe "Hach.Sessions" $ do
             sid = "sess-278-interrupted"
         tsConversation interrupted `shouldBe` []
         tsIncurredSpendUsd interrupted `shouldBe` 0.75
-        saveRunSession wsDir sid "test-model" Nothing
+        saveRunSession wsDir sid connection "test-model" Nothing
           (tsIncurredSpendUsd interrupted) (tsConversation interrupted)
         loaded <- resolveSessionLoad wsDir (SessionSpecific sid)
         case loaded of
@@ -245,27 +249,40 @@ spec = describe "Hach.Sessions" $ do
             -- its history must retain the loaded cost without counting it twice.
             let (cleared, _) = updateTui (EvSubmit "/clear")
                   ((initialTuiState "test-model" Nothing) { tsConversation = messages })
-            saveRunSession wsDir sid "test-model" (Just info)
+            saveRunSession wsDir sid connection "test-model" (Just info)
               (tsIncurredSpendUsd cleared) (tsConversation cleared)
             unchanged <- loadWorkspaceSession wsDir sid
             fmap (\(i, ms) -> (siId i, siTurns i, siCostUsd i, ms)) unchanged
               `shouldBe` Just (sid, 0, 0.75, [])
-            saveRunSession wsDir sid "test-model" (Just info) 0.25 []
+            saveRunSession wsDir sid connection "test-model" (Just info) 0.25 []
             reloaded <- loadWorkspaceSession wsDir sid
             fmap (\(i, ms) -> (siTurns i, siCostUsd i, ms)) reloaded
               `shouldBe` Just (0, 1.0, [])
           _ -> expectationFailure ("Expected saved zero-turn session, got " <> show loaded)
 
       it "does not create an unused zero-spend session (Issue #278)" $ do
-        saveRunSession wsDir "sess-278-unused" "test-model" Nothing 0 []
+        saveRunSession wsDir "sess-278-unused" connection "test-model" Nothing 0 []
         loadWorkspaceSession wsDir "sess-278-unused" `shouldReturn` Nothing
         doesDirectoryExist (wsDir </> ".agents" </> "sessions") `shouldReturn` False
 
+      it "continues with the ChatGPT provider and model before and after a failed first turn" $ do
+        Right plan <- pure (mkInferenceConnection InterfaceChatGPT openAIBaseUrl Nothing)
+        let sid = "plan"
+            expectPlan messages = do
+              Right (Just (info, saved)) <- resolveSessionLoad wsDir SessionContinue
+              (siId info, siProvider info, siModel info) `shouldBe` (sid, Just "chatgpt", "plan-model")
+              (siTurns info, siCostUsd info, saved) `shouldBe` (0, 0, messages)
+        saveWorkspaceSession wsDir (SessionInfo "older" "2020-01-01" "billed-model" 1 0.25 (Just "openrouter")) history
+        checkpointRunSession wsDir sid plan "plan-model" Nothing 0 []
+        expectPlan []
+        saveRunSession wsDir sid plan "plan-model" Nothing 0 [SystemMsg "sys", UserMsg "unanswered"]
+        expectPlan [SystemMsg "sys"]
+
       it "adds a resumed run's spend to the saved total" $ do
-        saveRunSession wsDir "sess-253-resume" "test-model" Nothing 0.25 history
+        saveRunSession wsDir "sess-253-resume" connection "test-model" Nothing 0.25 history
         mFirst <- loadWorkspaceSession wsDir "sess-253-resume"
         let resumedHistory = history ++ [UserMsg "Again", AssistantMsg (Just "OK") []]
-        saveRunSession wsDir "sess-253-resume" "test-model" (fmap fst mFirst) 0.5 resumedHistory
+        saveRunSession wsDir "sess-253-resume" connection "test-model" (fmap fst mFirst) 0.5 resumedHistory
         fmap (siCostUsd . fst) <$> loadWorkspaceSession wsDir "sess-253-resume"
           `shouldReturn` Just 0.75
 
