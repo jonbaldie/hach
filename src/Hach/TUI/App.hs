@@ -213,6 +213,7 @@ data TuiWorker = TuiWorker
   { workerThread :: !(Async ())
   , workerPermission :: !PermissionGate
   , workerGoalDetached :: !(TVar Bool)
+  , workerCheckpointSaved :: !(TMVar ())
   }
 
 data TuiRuntime = TuiRuntime
@@ -425,7 +426,12 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
     takeWorker runtime >>= interruptWorker . fmap workerThread
     gate <- newPermissionGate
     detached <- newTVarIO False
-    let post = writeBChan rtEvents . EvWorker runId
+    saved <- newEmptyTMVarIO
+    let post event = do
+          writeBChan rtEvents (EvWorker runId event)
+          case event of
+            WorkerCheckpoint{} -> atomically (takeTMVar saved)
+            _ -> pure ()
         emit = post . WorkerAgent
         runEnv = (runEnvForModel (tsModelName state) rtEnv)
           { ioResolveAsk = resolveAskWithGate gate emit }
@@ -447,7 +453,7 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
             Right finalPrompt -> case goal of
               Nothing -> runAgentWorker (ioToolProfile runEnv) algebra config finalPrompt priorHistory (finish . Just)
               Just gs -> runLiveGoal (ioToolProfile runEnv) post detached algebra config gs finalPrompt priorHistory
-    atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached))
+    atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached saved))
 
 runLiveGoal
   :: ToolProfile -> (WorkerEvent -> IO ()) -> TVar Bool -> AgentAlgebra IO -> AgentConfig
@@ -461,7 +467,9 @@ runLiveGoal profile post detached algebra config goal prompt priorHistory = do
       sessionAlgebra = algebra
         { interpLog = \event -> case event of
             EvGoalMessage{} -> defer event
-            EvGoalSettled gs history _ -> flush >>= post . WorkerGoalResolved gs history
+            EvGoalCheckpoint gs history _
+              | gsStatus gs == GoalActive -> post (WorkerCheckpoint history)
+              | otherwise -> flush >>= post . WorkerGoalResolved gs history
             EvGoalUpdated gs | gsStatus gs /= GoalActive -> pure ()
             EvGoalUpdated{} -> do
               pending <- readIORef notices
@@ -470,14 +478,7 @@ runLiveGoal profile post detached algebra config goal prompt priorHistory = do
               flush >>= mapM_ (interpLog algebra)
               interpLog algebra event
             _ -> interpLog algebra event
-        , interpPrompt = \history tools -> do
-            response <- interpPrompt algebra history tools
-            case response of
-              Left _ -> post (WorkerCheckpoint history)
-              Right _ -> pure ()
-            pure response
         , interpEvaluate = \condition history -> do
-            post (WorkerCheckpoint history)
             stopped <- atomically (readTVar detached)
             let interrupted = GoalEvaluatorError "Goal no longer active" Nothing
             if stopped then pure interrupted else do
@@ -619,3 +620,9 @@ handleBrickEvent runtime = \case
           now <- liftIO getMonotonicTime
           pure (updateTui event prev { tsGoalState = Just (goalStateAt now goal) })
       applyTransition runtime prev next actions
+      case event of
+        EvWorker runId WorkerCheckpoint{} | tsRunState next == RunActive runId -> liftIO $ do
+          rtSaveSession runtime next
+          worker <- atomically (readTVar (rtWorker runtime))
+          forM_ worker $ \w -> atomically (putTMVar (workerCheckpointSaved w) ())
+        _ -> pure ()

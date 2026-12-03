@@ -179,9 +179,9 @@ runHach = do
           cap <- goalBlockCap
           let algebra = ioAlgebra ioEnv
               checkpoint ev = case ev of
-                EvGoalSettled _ history spent -> do
+                EvGoalCheckpoint goal history spent -> do
                   save spent history
-                  saveSessionGoal currentWorkspace activeSid Nothing
+                  when (gsStatus goal /= GoalActive) (saveSessionGoal currentWorkspace activeSid Nothing)
                 _ -> interpLog algebra ev
           (result, finalHistory, goalState, spentUsd) <-
             foldAgentProgram algebra { interpLog = checkpoint } (run cap initialHistory)

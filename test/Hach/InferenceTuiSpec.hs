@@ -245,6 +245,28 @@ spec = describe "TUI on a pseudo-terminal" $ do
             awaitText tui "No goal set. Usage: /goal <condition>"
             length <$> fixtureRequests fx `shouldReturn` 4
 
+  it "resumes with the completed answer and evaluator guidance after interrupting a not-met follow-up" $
+    withSandbox $ \ws ->
+      withInferenceFixture
+        [ completion "TUI receipt H-504"
+        , completion "{\"ok\":false,\"reason\":\"missing original date\"}"
+        , Stall
+        , completion "dated"
+        , completion "{\"ok\":true,\"reason\":\"date recorded\"}"
+        ] $ \fx -> do
+          withTui ws (trustedGoalEnv "2") (goalArgs fx) $ \tui -> do
+            submit tui "/goal date receipt"
+            awaitRequestCount fx 3 `shouldReturn` True
+            sendKeys tui "\ESC"
+            awaitText tui "cancelled"
+          withTui ws goalEnv (goalArgs fx ++ ["--continue"]) $ \tui -> do
+            awaitText tui "Goal restored: date receipt"
+            submit tui "check date"
+            awaitText tui "Evaluator: date recorded"
+          [_, _, pending, resumed, _] <- fixtureRequests fx
+          contents resumed `shouldContain` ["TUI receipt H-504"]
+          lastUserPrompt resumed `shouldBe` ((<> "\n\ncheck date") <$> lastUserPrompt pending)
+
   it "keeps a paused goal available for status and clear even when activation becomes restricted" $
     withSandbox $ \ws ->
       withInferenceFixture

@@ -80,6 +80,10 @@ def replay(binary, phase, completed):
                         proc.kill()
             status = subprocess.run(cmd + ['--continue', '/goal'], **opts, timeout=10, check=True)
             assert 'Goal active: produce a receipt' in status.stdout and len(requests) == stall_index + 1
+            # The fixture bills only completed calls. Check the same saved session
+            # before and after resume, so repeated snapshots cannot hide double billing.
+            meta, = Path(workspace).rglob('*.meta.json')
+            assert json.loads(meta.read_bytes())['cost_usd'] == len(completed) * 0.125
             resumed = subprocess.run(cmd + ['--continue', 'confirm the receipt'], **opts, timeout=15, check=True)
             assert 'Goal achieved' in resumed.stderr and len(requests) == len(replies)
             history = requests[-2]['messages']
@@ -90,10 +94,17 @@ def replay(binary, phase, completed):
             # The pending agent saw a canonical transcript; the pending judge saw its rendering.
             expected = (requests[0]['messages'][1:] + [{'role': 'assistant', 'content': RECEIPT}]
                         if phase == 'judge' else pending['messages'][1:])
+            final_prompt = 'confirm the receipt'
+            if phase == 'after not-met':
+                # Adjacent guidance and user input share a provider user message.
+                assert expected[-1]['role'] == 'user' and GUIDANCE in expected[-1]['content']
+                final_prompt = expected[-1]['content'] + '\n\n' + final_prompt
+                expected = expected[:-1]
             assert history[1:-1] == expected, (phase, history[1:-1], expected)
-            assert history[-1]['content'] == 'confirm the receipt'
+            assert history[-1] == {'role': 'user', 'content': final_prompt}
             assert RECEIPT in json.dumps(requests[-1]['messages']) and not requests[-1].get('tools')
-            print(f'{phase}: resumed with exact transcript and no duplicated evidence')
+            assert json.loads(meta.read_bytes())['cost_usd'] == (len(completed) + 2) * 0.125
+            print(f'{phase}: resumed with exact transcript and no duplicated evidence or spend')
         finally:
             release.set()
             server.shutdown()

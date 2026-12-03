@@ -240,7 +240,7 @@ renderEventIO verbose = \case
   EvGoalSet cond -> notice ("Goal set: " <> T.unpack cond)
   EvGoalMessage msg -> notice (T.unpack msg)
   EvGoalUpdated _ -> pure ()
-  EvGoalSettled{} -> pure ()
+  EvGoalCheckpoint{} -> pure ()
   EvGoalEvaluated _ _ -> pure ()
   EvGoalAchieved _ -> pure ()
   EvGoalFailed _ _ -> pure ()

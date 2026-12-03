@@ -600,11 +600,12 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
     executed _ = False
 
     done result hist gs spent = do
-      when (gsStatus gs /= GoalActive) (logEvent (EvGoalSettled gs hist spent))
+      when (gsStatus gs /= GoalActive) (logEvent (EvGoalCheckpoint gs hist spent))
       logEvent (EvGoalUpdated gs)
       pure (result, hist, gs, spent)
 
     loop turn spent outcomes usedTools gs hist = do
+      logEvent (EvGoalCheckpoint gs hist spent)
       (step, observation) <- agentStepWithOutcomes cfg tools turn spent outcomes hist
       let newOutcomes = stepOutcomes observation
           outcomes' = outcomes ++ newOutcomes
@@ -630,6 +631,7 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
         Left (result, finalHist, spent') -> done result finalHist gs' spent'
 
     judge turn result hist spent outcomes usedTools gs = do
+      logEvent (EvGoalCheckpoint gs hist spent)
       evaluation <- evaluateGoal condition hist
       let usage = case evaluation of
             GoalEvaluation _ _ u -> u
@@ -670,7 +672,7 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
                         <> "\nGoal: " <> condition
                   logEvent (EvGoalUpdated active)
                   logEvent (EvGoalMessage guidance)
-                  loop (turn + 1) spent' outcomes False active (hist ++ [UserMsg guidance])
+                  loop (turn + 1) spent' outcomes False active (hist ++ [GoalNoticeMsg guidance])
       where
         finish status event title gs' reason total = do
           logEvent event

@@ -925,7 +925,7 @@ handleAgentEvent event state@TuiState{..}
       _            -> state { tsGoalState = Just updated }
   EvGoalUpdated{} -> state
   EvGoalMessage message -> appendNotice message state
-  EvGoalSettled{} -> state
+  EvGoalCheckpoint{} -> state
   EvGoalSet{} -> state
   EvGoalEvaluated{} -> state
   EvGoalEvaluationUsage{} -> state
