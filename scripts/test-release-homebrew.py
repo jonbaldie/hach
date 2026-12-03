@@ -41,6 +41,7 @@ class ReleaseHomebrewTest(unittest.TestCase):
         remote = self.root / 'remote'
         before = git(remote, 'rev-parse', 'main')
         formula = git(remote, 'show', 'main:Formula/hach.rb')
+        self.assertIn('on_linux do\n    depends_on arch: :x86_64', formula)
         for digest, archive in (line.split() for line in self.manifest.read_text().splitlines()):
             self.assertIn(f'/v1.2.3/{archive}"', formula)
             self.assertIn(f'sha256 "{digest}"', formula)
