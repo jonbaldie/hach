@@ -708,6 +708,14 @@ failureSpec = describe "failures" $ do
         shouldNotLeak secretKey result
         shouldNotLeak (take 12 secretKey) result
 
+  it "still prints the ordinary JSON answer if its best-effort session save fails" $
+    withSandbox $ \ws -> withInferenceFixture [completion "paid answer"] $ \fx -> do
+      writeWorkspaceFile ws ".agents/sessions" "not a directory"
+      result <- runWith ws [] (compatible fx <> ["--output-format", "json", "hi"])
+      hrExit result `shouldBe` ExitSuccess
+      Aeson.decodeStrict (BC.pack (hrStdout result)) `shouldBe` Just (object ["answer" .= ("paid answer" :: Text)])
+      hrStderr result `shouldSatisfy` isInfixOf "Session save error"
+
   it "emits valid inference-error JSON in JSON print mode" $
     withSandbox $ \ws -> withInferenceFixture
       [replyJson 401 (object ["error" .= object ["message" .= ("bad " <> secret :: Text)]])] $ \fx -> do

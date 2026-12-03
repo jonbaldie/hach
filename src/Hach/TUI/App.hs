@@ -40,7 +40,7 @@ import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels)
 import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
-import Hach.Sessions (buildSessionHistory, loadSessionGoal, saveRunSession, saveSessionGoal)
+import Hach.Sessions (buildSessionHistory, checkpointRunSession, loadSessionGoal, saveRunSession, saveSessionGoal)
 import Hach.Settings (goalUnavailable)
 import Hach.TUI.Conversation
   ( cancelledToolCallPlaceholder
@@ -339,10 +339,10 @@ runTui ioEnv initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeSi
         Just condition -> (appendNotice ("Goal restored: " <> condition) baseState)
           { tsGoalState = Just (goalStateAt now (initialGoalState condition)) }
       (startingState, initialActions) = initialTuiLaunch initialPrompt restoredState
-      save state = saveRunSession activeWorkspace activeSid (ioModel ioEnv) (fmap fst mLoadedSession)
+      saveWith writer state = writer activeWorkspace activeSid (ioModel ioEnv) (fmap fst mLoadedSession)
         (tsIncurredSpendUsd state) (tsConversation state)
       runtime = TuiRuntime eventChan workerVar ioEnv sysPrompt mMaxBudgetUsd
-        (saveSessionGoal activeWorkspace activeSid) save
+        (saveSessionGoal activeWorkspace activeSid) (saveWith checkpointRunSession)
 
       app :: App TuiState TuiEvent Name
       app = App
@@ -366,7 +366,7 @@ runTui ioEnv initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeSi
   finalState <- withAsync (forever (threadDelay 1000000 >> writeBChan eventChan EvGoalTick)) $ \_ ->
     customMain initialVty buildVty (Just eventChan) app startingState
       `finally` (takeWorker runtime >>= mapM_ (cancel . workerThread))
-  save finalState
+  saveWith saveRunSession finalState
 
 -- | Collapse a run of same-role text items with one intercalate so the
 -- copy is linear in the total text rather than quadratic in the run length.

@@ -23,6 +23,7 @@ module Hach.Sessions
   , resolveSessionLoad
   , buildSessionHistory
   , saveRunSession
+  , checkpointRunSession
   ) where
 
 import Hach.Types
@@ -355,7 +356,7 @@ buildSessionHistory sysPrompt mPriorHistory prompt =
 -- | Persist agent dialogue or billed spend to the workspace session directory,
 -- adding the run's reported spend to the session's saved cost. Interrupted-only
 -- sessions may have empty history, but must not lose their incurred spend.
-saveRunSession
+saveRunSession, checkpointRunSession
   :: FilePath
   -> Text
   -> Text
@@ -363,7 +364,11 @@ saveRunSession
   -> Double          -- ^ reported spend of this run, in USD
   -> [Message]
   -> IO ()
-saveRunSession workspace activeSid model mPrevInfo runSpendUsd finalHistory = do
+saveRunSession workspace sid model previous spend history =
+  checkpointRunSession workspace sid model previous spend history `catchIOError` \err ->
+    hPutStrLn stderr ("Session save error: " <> show err)
+
+checkpointRunSession workspace activeSid model mPrevInfo runSpendUsd finalHistory = do
   let cleanHistory = cleanHistoryForSession finalHistory
       totalTurns = length [() | AssistantMsg _ _ <- cleanHistory]
       totalCost = maybe 0.0 siCostUsd mPrevInfo + runSpendUsd

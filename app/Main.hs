@@ -13,6 +13,7 @@ import qualified Hach.Git as Git
 import Hach.Interpreter.IO
 import Hach.Sessions
   ( buildSessionHistory
+  , checkpointRunSession
   , generateSessionId
   , loadSessionGoal
   , saveSessionGoal
@@ -166,7 +167,7 @@ runHach = do
           initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
           goalCheckpoint action = action `catchIOError` \err ->
             failConfiguration ("Goal checkpoint failed: " <> show err)
-          save spent history = goalCheckpoint (saveRunSession currentWorkspace activeSid envModel mPrevInfo spent history)
+          save spent history = goalCheckpoint (checkpointRunSession currentWorkspace activeSid envModel mPrevInfo spent history)
           saveGoal condition = goalCheckpoint (saveSessionGoal currentWorkspace activeSid condition)
 
       let goalRun = case turn of

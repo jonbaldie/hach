@@ -394,6 +394,7 @@ type StepResult = Either (AgentResult, [Message], Double) ([Message], Double)
 
 data StepObservation
   = NoPrompt
+  | DetachedFollowup
   | PromptFailed
   | PromptSucceeded !(Maybe TokenUsage) ![ToolCallOutcome]
 
@@ -404,14 +405,22 @@ stepOutcomes _ = []
 agentStepWithOutcomes
   :: AgentConfig -> [ToolDef] -> Int -> Double -> [ToolCallOutcome] -> [Message]
   -> AgentProgram (StepResult, StepObservation)
-agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
+agentStepWithOutcomes = agentStepWhen id
+
+-- The automatic follow-up claims ownership immediately before dispatch, after
+-- the last event that can block on a TUI checkpoint or notification.
+agentStepWhen
+  :: (AgentProgram (StepResult, StepObservation) -> AgentProgram (StepResult, StepObservation))
+  -> AgentConfig -> [ToolDef] -> Int -> Double -> [ToolCallOutcome] -> [Message]
+  -> AgentProgram (StepResult, StepObservation)
+agentStepWhen permit cfg tools turn spent outcomes currentHistory
   | Just limit <- nextTurnLimit cfg turn spent = do
       result <- stopForLimit limit
       pure (Left (result, currentHistory, spent), NoPrompt)
   | otherwise = do
       logEvent (EvTurnStart turn)
       logEvent (EvPromptingLLM (length currentHistory))
-      promptLLM currentHistory tools >>= \case
+      permit $ promptLLM currentHistory tools >>= \case
         Left err -> do
           logEvent (EvError err)
           pure (Left (AgentFailed err, currentHistory, spent), PromptFailed)
@@ -609,10 +618,10 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
 
     loop turn spent outcomes usedTools gs hist = do
       logEvent (EvGoalCheckpoint gs hist spent)
-      runStep turn spent outcomes usedTools gs hist
+      runStep id turn spent outcomes usedTools gs hist
 
-    runStep turn spent outcomes usedTools gs hist = do
-      (step, observation) <- agentStepWithOutcomes cfg tools turn spent outcomes hist
+    runStep permit turn spent outcomes usedTools gs hist = do
+      (step, observation) <- agentStepWhen permit cfg tools turn spent outcomes hist
       let newOutcomes = stepOutcomes observation
           outcomes' = outcomes ++ newOutcomes
           usedTools' = usedTools || any executed newOutcomes
@@ -624,6 +633,9 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
         Right (nextHist, spent') -> do
           logEvent (EvGoalUpdated gs')
           loop (turn + 1) spent' outcomes' usedTools' gs' nextHist
+        Left (result, completed, spent') | DetachedFollowup <- observation -> do
+          logEvent (EvGoalCheckpoint gs' completed spent')
+          done result completed gs' spent'
         Left (result@AgentCompleted{}, finalHist, spent') ->
           case budgetLimit cfg spent' of
             Just limit -> stopForLimit limit >>= \stopped -> done stopped finalHist gs' spent'
@@ -677,16 +689,13 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
                         <> " · " <> goalTokensText (gsTokens active) <> " tokens): " <> reason
                         <> "\nGoal: " <> condition
                       nextHist = hist ++ [GoalNoticeMsg guidance]
+                      permit start = do
+                        attached <- Free (GoalStillAttached Pure)
+                        if attached then start else pure (Left (result, hist, spent'), DetachedFollowup)
                   logEvent (EvGoalCheckpoint active nextHist spent')
-                  attached <- Free (GoalStillAttached Pure)
-                  if attached then do
-                    logEvent (EvGoalUpdated active)
-                    logEvent (EvGoalMessage guidance)
-                    runStep (turn + 1) spent' outcomes False active nextHist
-                  else do
-                    -- Keep the answer, not the abandoned goal's proposed prompt.
-                    logEvent (EvGoalCheckpoint active hist spent')
-                    done result hist active spent'
+                  logEvent (EvGoalUpdated active)
+                  logEvent (EvGoalMessage guidance)
+                  runStep permit (turn + 1) spent' outcomes False active nextHist
       where
         finish status event title gs' reason total = do
           logEvent event

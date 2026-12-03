@@ -9,7 +9,7 @@ module Hach.InferenceTuiSpec (spec) where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync)
 import Control.Exception (SomeException, bracket, try)
-import Control.Monad (unless, void)
+import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value (..), object, toJSON, (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -37,7 +37,7 @@ import Hach.Sessions (defaultSessionsDir, listSessions)
 import Hach.TUI.App (goalAgentConfig, runLiveGoal)
 import Hach.TUI.State (activateGoal, updateTui)
 import Hach.TUI.Types (RunState(..), TuiAction(..), TuiEvent(..), TuiStatus(..), WorkerEvent(..), activeTuiGoal, initialTuiState, tsConversation, tsRunState, tsStatus)
-import Hach.Types (AssistantResponse(..), GoalEvaluation(..), GoalVerdict(..), HookEvent(..), Message(..), ToolProfile(..), defaultHookResult, initialGoalState, siCostUsd)
+import Hach.Types (AgentEvent(..), AssistantResponse(..), GoalEvaluation(..), GoalVerdict(..), HookEvent(..), Message(..), ToolProfile(..), defaultHookResult, initialGoalState, siCostUsd)
 
 spec :: Spec
 spec = describe "TUI on a pseudo-terminal" $ do
@@ -284,7 +284,8 @@ spec = describe "TUI on a pseudo-terminal" $ do
           messages resumed `shouldBe` messages kickoff ++ [answer, user (guidance <> "\n\ncheck date")]
           spend `shouldReturn` [1.875]
 
-  it "does not prompt again when /goal clear detaches at the not-met checkpoint" $
+  forM_ [False, True] $ \late -> it ("does not prompt again after /goal clear at " ++
+      if late then "the last pre-dispatch event" else "the not-met checkpoint") $
     withSandbox $ \ws -> do
       env <- newIOEnv "test" "tui-model" ws False
       detached <- newTVarIO False
@@ -294,12 +295,14 @@ spec = describe "TUI on a pseudo-terminal" $ do
           (running, _) = activateGoal 0 condition (initialTuiState "tui-model" Nothing)
       state <- newIORef running
       let dispatch event = modifyIORef' state (fst . updateTui (EvWorker 1 event))
+          clear = do
+            (cleared, actions) <- updateTui (EvSubmit "/goal clear") <$> readIORef state
+            writeIORef state cleared
+            actions `shouldBe` [ActionDetachGoal]
+            atomically (writeTVar detached True)
           post event = case event of
-            WorkerCheckpoint history | GoalNoticeMsg{} : _ <- reverse history -> do
-              (cleared, actions) <- updateTui (EvSubmit "/goal clear") <$> readIORef state
-              writeIORef state cleared
-              actions `shouldBe` [ActionDetachGoal]
-              atomically (writeTVar detached True)
+            WorkerCheckpoint history | not late, GoalNoticeMsg{} : _ <- reverse history -> do
+              clear
               dispatch event
               tsConversation <$> readIORef state `shouldReturn` init history
             _ -> dispatch event
@@ -309,7 +312,11 @@ spec = describe "TUI on a pseudo-terminal" $ do
                 pure (Right (AssistantResponse (Just "original answer") [] Nothing))
             , interpEvaluate = \_ _ -> pure (GoalEvaluation GoalNotYetMet "missing date" Nothing)
             , interpRunHook = \event _ -> modifyIORef' hooks (event :) >> pure defaultHookResult
-            , interpLog = dispatch . WorkerAgent
+            , interpLog = \event -> do
+                case event of
+                  EvPromptingLLM n -> when (late && n > 2) clear
+                  _ -> pure ()
+                dispatch (WorkerAgent event)
             }
       runLiveGoal StandardTools post detached algebra (goalAgentConfig env "sys" (Just 2) Nothing)
         2 (initialGoalState condition) "original task" []
