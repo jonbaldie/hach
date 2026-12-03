@@ -249,7 +249,11 @@ renderHeader state@TuiState{..} =
     , withAttr dimAttr (txt "│ ")
     , renderStatus tsStatus
     , withAttr dimAttr (txt "  │  model: ")
-    , withAttr modelAttr (txt tsModelName)
+    , Widget Greedy Fixed $ do
+        ctx <- getContext
+        let name = T.unwords (T.words tsModelName)
+        render $ withAttr modelAttr $ txt $
+          elideDisplay (ctx ^. availWidthL) (if T.null name then "unknown" else name)
     , withAttr dimAttr (txt "  │  turn: ")
     , withAttr turnAttr (txt (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
     , withAttr dimAttr (txt "  │  ")
@@ -521,6 +525,17 @@ displayColWidth c = max 0 (Vty.safeWcwidth c)
 -- | Terminal columns occupied by a string.
 displayWidth :: Text -> Int
 displayWidth = T.foldl' (\n c -> n + displayColWidth c) 0
+
+elideDisplay :: Int -> Text -> Text
+elideDisplay width text
+  | width <= 0 = ""
+  | displayWidth text <= width = text
+  | otherwise = T.unfoldr next (width - 1, text) <> "…"
+  where
+    next (remaining, rest) = do
+      (c, cs) <- T.uncons rest
+      let cols = displayColWidth c
+      if cols <= remaining then Just (c, (remaining - cols, cs)) else Nothing
 
 -- | Wrap at display-column width, breaking mid-token when a word is longer
 -- than the line. Combining characters stay attached to the preceding mark;
