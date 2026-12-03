@@ -21,6 +21,12 @@ Headless saved at activation and normal completion but not between requests. The
 
 **Replays:** `python3 scripts/repro-goal-interrupt.py "$(cabal list-bin exe:hach)"` and the `InferenceTuiSpec` example “resumes with the completed answer and evaluator guidance”. These checkpoints do not make the session a transaction across process death *during* a filesystem write, or across concurrent writers.
 
+## Counterexample: inference outlived a failed save ([#337](https://github.com/jonbaldie/hach/issues/337))
+
+Make only the test session directory and its files read-only while the first judge is pending, then return a not-met verdict. The first checkpoint implementation (`6044a67`) logged the write failure but made two more inference requests and announced achievement. The failure exit alone hid the bug. The writer had caught the error and returned success to the loop.
+
+`python3 scripts/repro-goal-save-error.py "$(cabal list-bin exe:hach)"` now sees **two requests, not four**, a nonzero exit, and no achievement. Restoring write access and running `--continue` retrieves the previous goal and receipt. The fixture needs an unprivileged user. Staging both files before publication avoids truncating the previous transcript on an ordinary write failure; it is not a multi-file power-loss guarantee.
+
 ## Other negative journeys
 
 - A 2,000-astral-character condition (4,000 UTF-16 units) was accepted. A malformed judge reply left it active. Appending one ASCII character to the condition was rejected before inference and left the original condition intact.
