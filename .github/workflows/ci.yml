@@ -112,17 +112,17 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cp "$(cabal list-bin exe:hach)" "$RUNNER_TEMP/hach"
 
-      - name: Offline ChatGPT plan CLI acceptance
-        if: runner.os == 'Linux'
-        timeout-minutes: 8
-        run: bash scripts/test-chatgpt-plan.sh "$RUNNER_TEMP/hach"
-
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'ubuntu-latest'
         with:
           name: hach-linux-ci
           path: ${{ runner.temp }}/hach
           retention-days: 1
+
+      - name: Offline ChatGPT plan CLI acceptance
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        run: bash scripts/test-chatgpt-plan.sh "$RUNNER_TEMP/hach"
 
       - name: Record tested tree for post-merge CI
         id: tree
