@@ -82,6 +82,7 @@ import qualified Data.Text as T
 import GHC.Clock (getMonotonicTime)
 import qualified Graphics.Vty as Vty
 import qualified Graphics.Vty.CrossPlatform as VtyCross
+import Lens.Micro ((^.))
 
 -- | Convert Vty events to abstracted 'UserKey's.
 vtyToUserKey :: Vty.Event -> Maybe UserKey
@@ -259,8 +260,8 @@ checkGoalAvailability env = do
     _ -> pure blocked
 
 -- | Execute one side-effecting action requested by the pure reducer.
-runTuiAction :: TuiRuntime -> TuiAction -> EventM Name TuiState ()
-runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} = \case
+runTuiAction :: TuiRuntime -> TranscriptScrollMode -> TuiAction -> EventM Name TuiState ()
+runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
   ActionInitializeProject -> do
     result <- liftIO (initializeProjectWorkspace ioEnv)
     modify (applyProjectInitializationResult result)
@@ -298,16 +299,24 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} = \case
           rtSaveGoal runtime (Just condition)
           rtSaveSession runtime newState
         put newState
-        forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime)
-  ActionScrollTranscript delta ->
-    vScrollBy (viewportScroll VpTranscript) delta
+        forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime prevMode)
+  ActionScrollTranscript delta -> do
+    mViewport <- lookupViewport VpTranscript
+    let geometry vp = TranscriptViewport (vp ^. vpTop) (snd (vp ^. vpSize)) (snd (vp ^. vpContentSize))
+        scroller = viewportScroll VpTranscript
+    (state, effect) <- resolveTranscriptScroll (geometry <$> mViewport) delta prevMode <$> get
+    put state
+    case effect of
+      Just (ScrollByRows rows) -> vScrollBy scroller rows
+      Just (ScrollFromEnd rows) -> vScrollToEnd scroller >> vScrollBy scroller rows
+      Just ScrollToEnd -> vScrollToEnd scroller
+      Nothing -> pure ()
   ActionScrollPermission askId delta ->
     vScrollBy (viewportScroll (VpApproval askId)) delta
   where
     startWorker expand prompt = do
       currentState <- get
       liftIO (triggerAgentRun runtime currentState expand prompt)
-      vScrollToEnd (viewportScroll VpTranscript)
 
 -- | Build the active system prompt for the TUI given workspace and optional custom appended prompt.
 buildTuiSystemPrompt :: FilePath -> Maybe Text -> IO Text
@@ -615,17 +624,15 @@ applyTransition runtime prev next actions = do
   when (oldGoal /= newGoal || interrupted) $
     liftIO (rtSaveGoal runtime newGoal)
   put next
-  forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime)
+  forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime (tsTranscriptScrollMode prev))
   final <- get
   let transcriptChanged = trVersion (tsTranscript final) /= trVersion (tsTranscript prev)
       changed = transcriptChanged
              || tsFocus final /= tsFocus prev
              || tsSelectedToolIndex final /= tsSelectedToolIndex prev
-             || tsTranscriptManualScroll final /= tsTranscriptManualScroll prev
+             || tsTranscriptScrollMode final /= tsTranscriptScrollMode prev
              || tsStatus final /= tsStatus prev
   when changed (invalidateCacheEntry VpTranscriptCache)
-  when ((transcriptChanged || tsFocus prev /= FocusInput) && tsFocus final == FocusInput && not (tsTranscriptManualScroll final)) $
-    vScrollToEnd (viewportScroll VpTranscript)
 
 -- | Handle Brick UI events.
 handleBrickEvent :: TuiRuntime -> BrickEvent Name TuiEvent -> EventM Name TuiState ()

@@ -451,6 +451,21 @@ spec = do
           ]
         tsSelectedToolIndex s1 `shouldBe` 0
 
+      it "keeps explicit tool selection when a later tool starts" $ do
+        let inspected = ToolCard "call-1" "read_file" "{}" (Finished (ToolSuccess "ok")) False
+            queuedCard = ToolCard "call-2" "list_dir" "{}" Pending False
+            initial = baseState
+              { tsFocus = FocusTranscript
+              , tsTranscript = transcriptFromList [TiToolCard inspected, TiToolCard queuedCard]
+              , tsSelectedToolIndex = 0
+              }
+            event = EvHarness (EvToolCall "list_dir" "{}")
+        forM_ [(FollowSelectedTool, 0), (FollowTail, 1), (BrowseHistory, 1)] $ \(mode, expectedIndex) -> do
+          let (updated, _) = updateTui event (initial { tsTranscriptScrollMode = mode })
+          tsSelectedToolIndex updated `shouldBe` expectedIndex
+          transcriptItems (tsTranscript updated) `shouldBe`
+            [TiToolCard inspected, TiToolCard (queuedCard { tcLifecycle = Running })]
+
       it "transitions Running -> Finished on EvToolResult" $ do
         let calls = [ToolCall "call-1" "read_file" "{\"path\":\"foo.hs\"}"]
             s0 = fst $ updateTui (EvHarness (EvLLMResponse (Just "Starting") calls Nothing)) baseState
@@ -729,19 +744,29 @@ spec = do
         actions `shouldBe` [ActionRunAgent "M2"]
 
     describe "Viewport Scrolling Actions" $ do
-      it "scrolls transcript on KeyPageUp and KeyPageDown even when focused in FocusInput" $ do
-        let sInput = baseState { tsFocus = FocusInput }
-            (_, actionsUp) = updateTui (EvUserKey KeyPageUp) sInput
-            (_, actionsDown) = updateTui (EvUserKey KeyPageDown) sInput
-        actionsUp `shouldBe` [ActionScrollTranscript (-5)]
-        actionsDown `shouldBe` [ActionScrollTranscript 5]
+      forM_ [ ("a completed run", EvHarness (EvDone "Finished"))
+            , ("a failed run", EvHarness (EvError "Network failed"))
+            , ("an interrupted run", EvUserKey KeyEsc)
+            ] $ \(outcome, event) ->
+        it ("clears only tool following when returning to input after " ++ outcome) $ do
+          let initial = baseState { tsFocus = FocusTranscript, tsStatus = StatusThinking }
+          forM_ [(FollowSelectedTool, BrowseHistory), (FollowTail, FollowTail), (BrowseHistory, BrowseHistory)] $ \(mode, expectedMode) -> do
+            let (updated, _) = updateTui event (initial { tsTranscriptScrollMode = mode })
+            tsFocus updated `shouldBe` FocusInput
+            tsTranscriptScrollMode updated `shouldBe` expectedMode
 
-      it "scrolls transcript on mouse wheel KeyScrollUp and KeyScrollDown in FocusInput" $ do
-        let sInput = baseState { tsFocus = FocusInput }
-            (_, actionsUp) = updateTui (EvUserKey KeyScrollUp) sInput
-            (_, actionsDown) = updateTui (EvUserKey KeyScrollDown) sInput
-        actionsUp `shouldBe` [ActionScrollTranscript (-2)]
-        actionsDown `shouldBe` [ActionScrollTranscript 2]
+      it "handles wheel and page scrolling in either focus" $ do
+        forM_ [FocusInput, FocusTranscript] $ \area -> do
+          let initial = baseState { tsFocus = area }
+          forM_ [(KeyPageUp, -5), (KeyScrollUp, -2)] $ \(key, delta) -> do
+            let (scrolled, actions) = updateTui (EvUserKey key) initial
+            tsTranscriptScrollMode scrolled `shouldBe` BrowseHistory
+            actions `shouldBe` [ActionScrollTranscript delta]
+          forM_ [(KeyPageDown, 5), (KeyScrollDown, 2)] $ \(key, delta) -> do
+            forM_ [FollowTail, BrowseHistory, FollowSelectedTool] $ \mode -> do
+              let (scrolled, actions) = updateTui (EvUserKey key) (initial { tsTranscriptScrollMode = mode })
+              tsTranscriptScrollMode scrolled `shouldBe` (if mode == FollowTail then FollowTail else BrowseHistory)
+              actions `shouldBe` [ActionScrollTranscript delta]
 
       it "keeps incoming output from undoing a wheel scroll while editing a prompt" $ do
         let initial = baseState { tsInputBuffer = "my draft", tsStatus = StatusThinking }
@@ -765,7 +790,8 @@ spec = do
             atBeginning st = any ("START_OF_TRANSCRIPT" `T.isInfixOf`) (renderTestRows st (100, 30))
         atBeginning initial `shouldBe` False
         forM_ [KeyScrollUp, KeyScrollDown] $ \key -> do
-          let (scrolled, _) = updateTui (EvUserKey key) initial
+          let selected = initial { tsTranscriptScrollMode = FollowSelectedTool }
+              (scrolled, _) = updateTui (EvUserKey key) selected
           atBeginning scrolled `shouldBe` True
           tsFocus scrolled `shouldBe` FocusTranscript
           tsSelectedToolIndex scrolled `shouldBe` 0
@@ -777,7 +803,36 @@ spec = do
               started = case actions of
                 [ActionSetGoal condition] -> fst (activateGoal 0 condition submitted)
                 _ -> submitted
-          shouldAutoScroll (started { tsFocus = FocusInput }) (EvDone "answer") `shouldBe` True
+          tsTranscriptScrollMode started `shouldBe` FollowTail
+
+      it "preserves the tail when focusing the transcript after a tool turn" $ do
+        let card = ToolCard "c1" "read_file" "{}" Pending False
+            initial = baseState
+              { tsTranscript = transcriptFromList
+                  [TiToolCard card, TiAssistant (T.unlines (replicate 80 "older output" ++ ["LATEST ANSWER"]))]
+              }
+        forM_ [KeyTab, KeyBackTab] $ \key -> do
+          let (focused, actions) = updateTui (EvUserKey key) initial
+              rows = renderTestRows focused (100, 30)
+          tsFocus focused `shouldBe` FocusTranscript
+          tsTranscriptScrollMode focused `shouldBe` FollowTail
+          actions `shouldBe` []
+          any ("LATEST ANSWER" `T.isInfixOf`) rows `shouldBe` True
+          any ("read_file" `T.isInfixOf`) rows `shouldBe` False
+
+      it "shows a new prompt and thinking indicator after an earlier tool turn" $ do
+        let card = ToolCard "c1" "read_file" "{}" (Finished (ToolSuccess "ok")) False
+            initial = baseState
+              { tsTranscriptScrollMode = BrowseHistory
+              , tsTranscript = transcriptFromList
+                  [TiToolCard card, TiAssistant (T.unlines (replicate 80 "older output"))]
+              , tsInputBuffer = "NEXT PROMPT"
+              }
+            (started, _) = updateTui (EvUserKey KeyEnter) initial
+            rows = renderTestRows started (100, 30)
+        any ("NEXT PROMPT" `T.isInfixOf`) rows `shouldBe` True
+        any ("Thinking..." `T.isInfixOf`) rows `shouldBe` True
+        any ("read_file" `T.isInfixOf`) rows `shouldBe` False
 
       it "reveals the selected tool again when keyboard navigation resumes" $ do
         let card = ToolCard "c1" "read_file" "{}" Pending False
@@ -788,7 +843,62 @@ spec = do
             (scrolled, _) = updateTui (EvUserKey KeyScrollUp) initial
         forM_ [KeyUp, KeyDown, KeyEnter, KeyChar ' '] $ \key -> do
           let (selected, _) = updateTui (EvUserKey key) scrolled
+          tsTranscriptScrollMode selected `shouldBe` FollowSelectedTool
           any ("read_file" `T.isInfixOf`) (renderTestRows selected (100, 30)) `shouldBe` True
+          forM_ [KeyTab, KeyBackTab] $ \tabKey -> do
+            let (unfocused, _) = updateTui (EvUserKey tabKey) selected
+                (refocused, _) = updateTui (EvUserKey tabKey) unfocused
+            tsFocus unfocused `shouldBe` FocusInput
+            tsTranscriptScrollMode unfocused `shouldBe` BrowseHistory
+            tsFocus refocused `shouldBe` FocusTranscript
+            tsTranscriptScrollMode refocused `shouldBe` BrowseHistory
+
+    describe "resolveTranscriptScroll" $ do
+      let resolve mode viewport delta initial =
+            let key = if delta < 0 then KeyScrollUp else KeyScrollDown
+                (scrolled, _) = updateTui (EvUserKey key) (initial { tsTranscriptScrollMode = mode })
+                (resolved, effect) = resolveTranscriptScroll (Just viewport) delta mode scrolled
+            in (tsTranscriptScrollMode resolved, effect)
+          overflowing = baseState { tsTranscript = transcriptFromList (replicate 110 (TiUser "message")) }
+
+      it "scrolls up from the tail into history when rows are above the viewport" $ do
+        resolve FollowTail (TranscriptViewport 30 20 50) (-2) baseState
+          `shouldBe` (BrowseHistory, Just (ScrollByRows (-2)))
+
+      it "keeps following the tail when scrolling up from the top of a transcript that fits" $ do
+        resolve FollowTail (TranscriptViewport 0 20 10) (-2) baseState
+          `shouldBe` (FollowTail, Nothing)
+
+      it "scrolls up from the end of the full transcript when the tail window omitted items" $ do
+        resolve FollowTail (TranscriptViewport 280 20 300) (-2) overflowing
+          `shouldBe` (BrowseHistory, Just (ScrollFromEnd (-2)))
+
+      it "uses the viewport height for the tail window when taller than 100 rows" $ do
+        resolve FollowTail (TranscriptViewport 210 120 330) (-2) overflowing
+          `shouldBe` (BrowseHistory, Just (ScrollByRows (-2)))
+
+      it "keeps following the tail when scrolling down at the end" $ do
+        resolve FollowTail (TranscriptViewport 30 20 50) 2 baseState
+          `shouldBe` (FollowTail, Nothing)
+
+      it "enters history when scrolling down reaches the end of the selected tool's rendered slice" $ do
+        let card = ToolCard "c1" "read_file" "{}" Pending False
+            messages = replicate 55 (TiUser "message")
+            initial = baseState
+              { tsFocus = FocusTranscript
+              , tsTranscript = transcriptFromList (messages ++ [TiToolCard card] ++ messages)
+              }
+        resolve FollowSelectedTool (TranscriptViewport 278 20 300) 2 initial
+          `shouldBe` (BrowseHistory, Just (ScrollByRows 2))
+
+      it "follows the tail again when scrolling down reaches or passes the end of history" $ do
+        forM_ [28, 29] $ \top ->
+          resolve BrowseHistory (TranscriptViewport top 20 50) 2 baseState
+            `shouldBe` (FollowTail, Just ScrollToEnd)
+
+      it "keeps browsing when scrolling down stays above the end of history" $ do
+        resolve BrowseHistory (TranscriptViewport 25 20 50) 2 baseState
+          `shouldBe` (BrowseHistory, Just (ScrollByRows 2))
 
     describe "Headless Render Tests" $ do
       it "renders user text, assistant text and tool cards with strictly increasing row indices in transcript order" $ do
@@ -1247,6 +1357,20 @@ spec = do
         tsInputBuffer s1 `shouldBe` ""
         actions `shouldBe` []
         tsHistory s1 `shouldSatisfy` \h -> any (\case DiNotice msg -> "compacted" `T.isInfixOf` msg; _ -> False) h
+
+      it "follows the tail and clamps tool selection to the retained cards after /compact" $ do
+        let card callId = TiToolCard (ToolCard callId "list_dir" "{}" (Finished (ToolSuccess "ok")) False)
+            initial = baseState
+              { tsTranscript = transcriptFromList
+                  [card "old", TiUser "Recent turn", card "recent-1", card "recent-2", TiAssistant "Done"]
+              , tsTranscriptScrollMode = BrowseHistory
+              , tsSelectedToolIndex = 2
+              , tsInputBuffer = "/compact"
+              }
+            (compacted, _) = updateTui (EvUserKey KeyEnter) initial
+        transcriptToolCount (tsTranscript compacted) `shouldBe` 2
+        tsSelectedToolIndex compacted `shouldBe` 1
+        tsTranscriptScrollMode compacted `shouldBe` FollowTail
 
       let readCall args = ToolCall "reused" "read_file" args
           report = readCall "{\"path\":\"report.txt\"}"
@@ -1722,9 +1846,8 @@ spec = do
 
     describe "Transcript Auto-Scroll Policy and Thinking Indicator (Issue #25)" $ do
       describe "Auto-Scroll Policy (shouldAutoScroll)" $ do
-        it "produces a scroll-to-end for appending events when focus is on the prompt input" $ do
-          let inputState = baseState { tsFocus = FocusInput }
-              appendingEvents =
+        it "follows appending events in either focus only in FollowTail" $ do
+          let appendingEvents =
                 [ EvLLMResponse (Just "hello") [] Nothing
                 , EvDone "finished answer"
                 , EvError "fatal error"
@@ -1738,25 +1861,11 @@ spec = do
                 ]
           forM_ appendingEvents $ \ev -> do
             isTranscriptAppendingEvent ev `shouldBe` True
-            shouldAutoScroll inputState ev `shouldBe` True
-
-        it "does not produce a scroll-to-end for appending events when focus is on the transcript" $ do
-          let transcriptState = baseState { tsFocus = FocusTranscript }
-              appendingEvents =
-                [ EvLLMResponse (Just "hello") [] Nothing
-                , EvDone "finished answer"
-                , EvError "fatal error"
-                , EvToolCall "bash" "ls -la"
-                , EvToolResult "bash" (ToolSuccess "ok")
-                , EvPermissionDenied "write_file" "protected path"
-                , EvHookTriggered "PreToolUse" "ok"
-                , EvSessionSaved "sess.jsonl"
-                , EvNotificationSent "done"
-                , EvGoalMessage "Goal paused"
-                ]
-          forM_ appendingEvents $ \ev -> do
-            isTranscriptAppendingEvent ev `shouldBe` True
-            shouldAutoScroll transcriptState ev `shouldBe` False
+            forM_ [FocusInput, FocusTranscript] $ \area -> do
+              let focusedState = baseState { tsFocus = area }
+              shouldAutoScroll focusedState ev `shouldBe` True
+              forM_ [BrowseHistory, FollowSelectedTool] $ \mode ->
+                shouldAutoScroll (focusedState { tsTranscriptScrollMode = mode }) ev `shouldBe` False
 
         it "does not produce a scroll-to-end for non-appending events in either focus mode" $ do
           let inputState = baseState { tsFocus = FocusInput }
@@ -2342,13 +2451,13 @@ spec = do
         tcExpanded (toggledCards !! 119) `shouldBe` False
         tcExpanded (toggledCards !! 121) `shouldBe` False
 
-      it "renders the tail window in FocusInput and reveals selected middle cards in FocusTranscript" $ do
+      it "renders the tail in either focus and reveals explicitly selected middle cards" $ do
         let st = runTurns 250
-            tailRows = renderTestRows (st { tsFocus = FocusInput }) (100, 30)
-        -- M.renderWidget renders VpTranscript from offset 0 of the 100-item tail window (turns 201..250).
-        any ("msg-201" `T.isInfixOf`) tailRows `shouldBe` True
-        any ("msg-1" `T.isInfixOf`) tailRows `shouldBe` False
-        let midSelected = toggleToolExpanded 120 (st { tsFocus = FocusTranscript, tsSelectedToolIndex = 120, tsTranscriptManualScroll = False })
+        forM_ [FocusInput, FocusTranscript] $ \area -> do
+          let tailRows = renderTestRows (st { tsFocus = area }) (100, 30)
+          any ("msg-250" `T.isInfixOf`) tailRows `shouldBe` True
+          any ("msg-201" `T.isInfixOf`) tailRows `shouldBe` False
+        let (midSelected, _) = updateTui (EvUserKey KeyEnter) (st { tsFocus = FocusTranscript, tsSelectedToolIndex = 120 })
             midRows = renderTestRows midSelected (100, 30)
         any ("ok-121" `T.isInfixOf`) midRows `shouldBe` True
 
