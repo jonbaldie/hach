@@ -111,6 +111,16 @@ spec = do
       rows `shouldSatisfy` any (T.isInfixOf "approve")
       rows `shouldSatisfy` any (T.isInfixOf "scroll command")
 
+  describe "session header" $ do
+    it "keeps status visible before optional metadata on narrow screens" $ do
+      let state = (sampleState Nothing) { tsStatus = StatusFinished }
+      mapM_ (\cols -> head (renderStateRows state (cols, 14)) `shouldSatisfy` T.isInfixOf "✔ ready") [30, 40, 90]
+
+    it "does not append a clipped help hint to the session status" $ do
+      let state = (initialTuiState "fixture" Nothing) { tsStatus = StatusFinished, tsCurrentTurn = 1 }
+          header = head (renderStateRows state (90, 24))
+      header `shouldNotSatisfy` T.isInfixOf "readypress"
+
   describe "full-width transcript bands" $ do
     mapM_ (\cols -> it ("draws edge-to-edge rules without side walls at " <> show cols <> " columns") $ do
       let rows = renderRows Nothing (cols, 40)
