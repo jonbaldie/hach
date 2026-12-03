@@ -639,8 +639,8 @@ handleInputKey key state@TuiState{..} = case key of
 
   KeyLeft -> moveCaret (tsInputCaretFromEnd + leftStep)
   KeyRight -> moveCaret (tsInputCaretFromEnd - rightStep)
-  KeyWordLeft -> moveCaret (T.length tsInputBuffer - T.length (T.dropWhileEnd wordChar (T.dropWhileEnd (not . wordChar) before)))
-  KeyWordRight -> moveCaret (T.length (T.dropWhile wordChar (T.dropWhile (not . wordChar) after)))
+  KeyWordLeft -> moveCaret (tsInputCaretFromEnd + wordStep (reverse (clusters before)))
+  KeyWordRight -> moveCaret (tsInputCaretFromEnd - wordStep (clusters after))
   KeyHome -> moveCaret (T.length tsInputBuffer)
   KeyEnd -> moveCaret 0
 
@@ -658,7 +658,11 @@ handleInputKey key state@TuiState{..} = case key of
     (before, after)
       | tsInputCaretFromEnd == 0 = (tsInputBuffer, "")
       | otherwise = T.splitAt (T.length tsInputBuffer - tsInputCaretFromEnd) tsInputBuffer
-    wordChar c = isAlphaNum c || isMark c || c == '_'
+    clusters = T.groupBy (\_ c -> isMark c)
+    wordStep chars = sum (map T.length (separators ++ takeWhile isWord rest))
+      where
+        (separators, rest) = break isWord chars
+        isWord chunk = let c = T.head chunk in isAlphaNum c || c == '_'
     leftStep = let marks = T.takeWhileEnd isMark before
                in T.length marks + fromEnum (marks /= before)
     rightStep = case T.uncons after of

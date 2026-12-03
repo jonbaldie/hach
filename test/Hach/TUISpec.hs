@@ -198,6 +198,11 @@ spec = do
         insertAt [KeyHome, KeyWordRight, KeyWordRight] `shouldBe` "cafe\x0301,   你好_world|!"
         insertAt (replicate 3 KeyWordRight) `shouldBe` "cafe\x0301,   你好_world!|"
 
+      it "keeps a variation selector with its symbol during word motion" $ do
+        let start = baseState { tsInputBuffer = "✈️ go" }
+        tsInputBuffer (pressKeys start [KeyWordLeft, KeyWordLeft, KeyChar '|']) `shouldBe` "|✈️ go"
+        tsInputBuffer (pressKeys start [KeyHome, KeyWordRight, KeyChar '|']) `shouldBe` "✈️ go|"
+
       it "uses Home and End to edit both sides of a wide character" $ do
         let start = baseState { tsInputBuffer = "a你bc" }
             edited = pressKeys start [KeyHome, KeyRight, KeyDelete, KeyChar 'X', KeyEnd, KeyChar '!']

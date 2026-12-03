@@ -102,12 +102,10 @@ vtyToUserKey = \case
   Vty.EvKey Vty.KDown []               -> Just KeyDown
   Vty.EvKey Vty.KLeft []               -> Just KeyLeft
   Vty.EvKey Vty.KRight []              -> Just KeyRight
-  Vty.EvKey key [modKey] | modKey `elem` [Vty.MMeta, Vty.MAlt] -> case key of
-    Vty.KLeft      -> Just KeyWordLeft
-    Vty.KChar 'b'  -> Just KeyWordLeft
-    Vty.KRight     -> Just KeyWordRight
-    Vty.KChar 'f'  -> Just KeyWordRight
-    _              -> Nothing
+  Vty.EvKey key [m] | m `elem` [Vty.MMeta, Vty.MAlt]
+    , key `elem` [Vty.KLeft, Vty.KChar 'b'] -> Just KeyWordLeft
+  Vty.EvKey key [m] | m `elem` [Vty.MMeta, Vty.MAlt]
+    , key `elem` [Vty.KRight, Vty.KChar 'f'] -> Just KeyWordRight
   Vty.EvKey Vty.KHome []               -> Just KeyHome
   Vty.EvKey Vty.KEnd []                -> Just KeyEnd
   Vty.EvKey Vty.KPageUp _              -> Just KeyPageUp
