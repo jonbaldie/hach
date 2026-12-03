@@ -40,6 +40,7 @@ data Name
   = VpTranscript
   | VpTranscriptCache
   | VpInput
+  | VpHelp
   | VpApproval !Int
   deriving (Show, Eq, Ord)
 
@@ -764,16 +765,18 @@ wrapWords width text
 -- | One help entry: the key in a fixed column, the description
 -- wrapped to the remaining width with continuation lines aligned
 -- under the first description line.
-helpEntry :: Int -> Text -> Text -> Widget Name
-helpEntry width key desc =
-  let descW = max 1 (width - helpKeyWidth)
-      chunks = wrapWords descW desc
-      keyWidget = withAttr shortcutKeyAttr (txt (key <> T.replicate (helpKeyWidth - displayWidth key) " "))
-      rows (c : cs) =
-        hBox [keyWidget, withAttr dimAttr (txt c)]
-          : map (\ch -> padLeft (Pad helpKeyWidth) (withAttr dimAttr (txt ch))) cs
-      rows [] = [hBox [keyWidget, withAttr dimAttr (txt " ")]]
-  in vBox (rows chunks)
+helpEntry :: Int -> Text -> Text -> [Widget Name]
+helpEntry width key desc
+  | width < 42 =
+      map (withAttr shortcutKeyAttr . txt) (wrapWords width key) ++
+      map (padLeft (Pad 1) . withAttr dimAttr . txt) (wrapWords (max 1 (width - 1)) desc)
+  | otherwise = rows (wrapWords (width - helpKeyWidth) desc)
+  where
+    keyWidget = withAttr shortcutKeyAttr (txt (key <> T.replicate (helpKeyWidth - displayWidth key) " "))
+    rows (c : cs) =
+      hBox [keyWidget, withAttr dimAttr (txt c)]
+        : map (\ch -> padLeft (Pad helpKeyWidth) (withAttr dimAttr (txt ch))) cs
+    rows [] = [keyWidget]
 
 -- | Help dialog overlay. 'centerLayer', not 'center': 'center' fills
 -- the surrounding area with spaces, blanking the base layout
@@ -782,21 +785,19 @@ helpEntry width key desc =
 helpOverlay :: Widget Name
 helpOverlay = Widget Greedy Greedy $ do
   ctx <- getContext
-  let contentW = max 20 (ctx ^. availWidthL - 6)
-      entryW = max 1 (contentW - 2)
+  let contentW = max 1 (min 78 (ctx ^. availWidthL - 2))
+      entryW = max 1 (contentW - 4)
       section (title, entries) =
-        vBox
-          [ withAttr brandAttr (txt title)
-          , padLeft (Pad 2) $ vBox (map (uncurry (helpEntry entryW)) entries)
-          ]
-      body = vBox $ go (map section helpSections)
-        where
-          go [] = []
-          go [s] = [s]
-          go (s : ss) = s : txt " " : go ss
+        withAttr brandAttr (txt title) :
+        map (padLeft (Pad 2)) (concatMap (uncurry (helpEntry entryW)) entries)
+      rows = concat (intersperse [txt " "] (map section helpSections))
+      bodyHeight = max 1 (ctx ^. availHeightL - 3)
   render $ centerLayer $
     withBorderStyle unicodeBold $
     withAttr activeBorderAttr $
     borderWithLabel (withAttr brandAttr (txt " ✻ Agent Keyboard Guide ")) $
-    padAll 2 $
-    body
+    hLimit contentW $ padLeftRight 1 $
+    vBox
+      [ vLimit (min bodyHeight (length rows)) $ viewport VpHelp Vertical (vBox rows)
+      , withAttr dimAttr (txt (if length rows > bodyHeight then "↑/↓ scroll · Esc close" else "Esc close"))
+      ]

@@ -316,6 +316,9 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
       Nothing -> pure ()
   ActionScrollPermission askId delta ->
     vScrollBy (viewportScroll (VpApproval askId)) delta
+
+  ActionScrollHelp delta ->
+    vScrollBy (viewportScroll VpHelp) delta
   where
     startWorker expand prompt = do
       currentState <- get
@@ -630,6 +633,8 @@ applyTransition runtime prev next actions = do
   when (oldGoal /= newGoal || interrupted) $
     liftIO (rtSaveGoal runtime newGoal)
   put next
+  when (tsShowHelp next && not (tsShowHelp prev)) $
+    vScrollToBeginning (viewportScroll VpHelp)
   forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime (tsTranscriptScrollMode prev))
   final <- get
   let transcriptChanged = trVersion (tsTranscript final) /= trVersion (tsTranscript prev)
