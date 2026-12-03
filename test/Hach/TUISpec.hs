@@ -189,6 +189,15 @@ spec = do
         tsInputBuffer (pressKeys left [KeyDelete]) `shouldBe` ""
         tsInputBuffer (pressKeys left [KeyRight, KeyBackspace]) `shouldBe` ""
 
+      it "jumps over separators and Unicode words without changing the draft" $ do
+        let start = baseState { tsInputBuffer = "cafe\x0301,   你好_world!" }
+            insertAt keys = tsInputBuffer (pressKeys start (keys ++ [KeyChar '|']))
+        insertAt [KeyWordLeft] `shouldBe` "cafe\x0301,   |你好_world!"
+        insertAt (replicate 3 KeyWordLeft) `shouldBe` "|cafe\x0301,   你好_world!"
+        insertAt [KeyHome, KeyWordRight] `shouldBe` "cafe\x0301|,   你好_world!"
+        insertAt [KeyHome, KeyWordRight, KeyWordRight] `shouldBe` "cafe\x0301,   你好_world|!"
+        insertAt (replicate 3 KeyWordRight) `shouldBe` "cafe\x0301,   你好_world!|"
+
       it "uses Home and End to edit both sides of a wide character" $ do
         let start = baseState { tsInputBuffer = "a你bc" }
             edited = pressKeys start [KeyHome, KeyRight, KeyDelete, KeyChar 'X', KeyEnd, KeyChar '!']
@@ -994,6 +1003,11 @@ spec = do
       it "maps terminal caret navigation keys" $
         forM_ [(Vty.KLeft, KeyLeft), (Vty.KRight, KeyRight), (Vty.KHome, KeyHome), (Vty.KEnd, KeyEnd)] $ \(vtyKey, userKey) ->
           vtyToUserKey (Vty.EvKey vtyKey []) `shouldBe` Just userKey
+
+      it "maps Option arrows and the macOS terminal word shortcuts" $
+        forM_ [Vty.MMeta, Vty.MAlt] $ \modifier ->
+          forM_ [(Vty.KLeft, KeyWordLeft), (Vty.KChar 'b', KeyWordLeft), (Vty.KRight, KeyWordRight), (Vty.KChar 'f', KeyWordRight)] $ \(key, expected) ->
+            vtyToUserKey (Vty.EvKey key [modifier]) `shouldBe` Just expected
 
       it "scrolls on Brick mouse events over a viewport in either focus mode" $ do
         forM_ [FocusInput, FocusTranscript] $ \focusArea ->
