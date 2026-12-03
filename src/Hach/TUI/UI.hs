@@ -220,8 +220,8 @@ formatCompactLimit n
   | otherwise = T.pack (show n)
 
 -- | Render context and session token consumption widget with saturation warning styling.
-renderTokensDisplay :: Int -> Int -> Maybe Int -> UsageStatus -> Widget Name
-renderTokensDisplay ctxTokens sesTokens mLimit status =
+renderTokensDisplay :: Int -> Int -> Int -> Int -> Maybe Int -> UsageStatus -> Widget Name
+renderTokensDisplay contextWidth sessionWidth ctxTokens sesTokens mLimit status =
   let (pctPart, limitPart, attr) = case mLimit of
         Just limit | limit > 0 ->
           let pct = contextSaturationPercent ctxTokens limit
@@ -235,13 +235,18 @@ renderTokensDisplay ctxTokens sesTokens mLimit status =
       missingTag = case status of
         UsageMissing  -> " [?]"
         UsageVerified -> "    "
-      ctxText = "ctx: " <> formatCompactLimit ctxTokens <> limitPart <> pctPart <> missingTag
+      ctxText = "ctx: " <> formatCompactLimit ctxTokens <> limitPart <> pctPart
       sesText = "ses: " <> formatCompactLimit sesTokens
   in hBox
-       [ withAttr attr (txt ctxText)
+       [ withAttr attr (fixedHeaderField (contextWidth - displayWidth missingTag) ctxText <+> txt missingTag)
        , withAttr dimAttr (txt " │ ")
-       , withAttr tokenAttr (txt sesText)
+       , withAttr tokenAttr (fixedHeaderField sessionWidth sesText)
        ]
+
+fixedHeaderField :: Int -> Text -> Widget Name
+fixedHeaderField width value =
+  let label = elideDisplay width value
+  in padRight (Pad (width - displayWidth label)) (txt label)
 
 -- | Modern, sleek status bar (Claude Code / AGY CLI style).
 renderHeader :: TuiState -> Widget Name
@@ -249,28 +254,32 @@ renderHeader state@TuiState{..} = Widget Greedy Fixed $ do
   ctx <- getContext
   let width = ctx ^. availWidthL
       prefix = " ✻ agent │ "
-      statusOnly = width < 64
-      roomy = width >= 108
-      statusWidth = if statusOnly then width - displayWidth prefix else 24
+      gap = " │ "
+      modelLabel = "model: "
+      turnLabel = "turn: "
+      turnWidth = 8
+      contextWidth = 29
+      sessionWidth = 14
+      metricsWidth = displayWidth turnLabel + turnWidth + contextWidth + sessionWidth + 2 * displayWidth gap
+      statusWidth = 24
+      modelStart = displayWidth prefix + statusWidth + displayWidth gap + displayWidth modelLabel
+      name = T.unwords (T.words tsModelName)
+      modelName = if T.null name then "unknown" else name
+      inline = modelStart + displayWidth modelName + displayWidth gap + metricsWidth <= width
       (statusAttr, statusText) = renderStatus tsStatus
-      label = elideDisplay statusWidth statusText
-      status = withAttr statusAttr (txt label)
+      status = withAttr statusAttr (fixedHeaderField statusWidth statusText)
       identity = withAttr brandAttr (txt " ✻ agent ") <+> withAttr dimAttr (txt "│ ")
-      divider = withAttr dimAttr (txt "  │  ")
-      model = Widget Greedy Fixed $ do
-        modelCtx <- getContext
-        let name = T.unwords (T.words tsModelName)
-        render $ withAttr modelAttr $ txt $
-          elideDisplay (modelCtx ^. availWidthL) (if T.null name then "unknown" else name)
-      top = identity <+> padRight (Pad (statusWidth - displayWidth label)) status
-            <+> divider <+> withAttr dimAttr (txt "model: ") <+> model
-      metrics = withAttr dimAttr (txt "turn: ")
-                <+> withAttr turnAttr (txt (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
+      divider = withAttr dimAttr (txt gap)
+      model = withAttr modelAttr (txt (elideDisplay (width - modelStart) modelName))
+      top = identity <+> status <+> divider <+> withAttr dimAttr (txt modelLabel) <+> model
+      metrics = withAttr dimAttr (txt turnLabel)
+                <+> withAttr turnAttr (fixedHeaderField turnWidth (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
                 <+> divider
-                <+> renderTokensDisplay tsContextTokens (stuTotalTokens tsDisplayedSessionTokens)
+                <+> renderTokensDisplay contextWidth sessionWidth tsContextTokens (stuTotalTokens tsDisplayedSessionTokens)
                       (tuiModelContextLimit state) tsUsageStatus
-  render $ if statusOnly then identity <+> status
-           else if roomy then top <+> divider <+> metrics
+  render $ if width < metricsWidth + 1
+           then identity <+> withAttr statusAttr (txt (elideDisplay (width - displayWidth prefix) statusText))
+           else if inline then top <+> divider <+> metrics
            else top <=> padLeft (Pad 1) metrics
 
 renderStatus :: TuiStatus -> (AttrName, Text)
@@ -662,7 +671,7 @@ renderFooter :: Maybe GoalState -> Widget Name
 renderFooter goal = Widget Greedy Fixed $ do
   ctx <- getContext
   let width = ctx ^. availWidthL
-      separator = if width < 48 then " · " else "  •  "
+      separator = " • "
       badge = maybe "" (("◎ goal " <>) . goalDurationText . gsElapsedSeconds) goal
       help = ("F1", "help")
       quit = ("^Q", "quit")
