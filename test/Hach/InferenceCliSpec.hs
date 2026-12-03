@@ -23,10 +23,11 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
 import Network.Socket
-import System.Directory (canonicalizePath, doesFileExist, listDirectory, doesDirectoryExist, createDirectoryIfMissing, copyFile, createDirectory, removeDirectory, renameDirectory, renameFile)
+import System.Directory (canonicalizePath, doesFileExist, listDirectory, doesDirectoryExist, createDirectoryIfMissing, copyFile, createDirectory, createDirectoryLink, createFileLink, removeDirectory, removeDirectoryLink, removeFile, renameDirectory, renameFile)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), dropExtension)
 import System.Info (os)
+import System.Posix.Files (setFileMode)
 import Test.Hspec
 
 import Hach.InferenceFixture
@@ -44,6 +45,7 @@ spec = describe "hach against an inference fixture" $ do
   responseSpec
   failureSpec
   goalSpec
+  goalTrustSpec
   sessionSpec
   budgetSpec
   localOnlySpec
@@ -1155,6 +1157,138 @@ localOnlySpec = describe "local-only intents" $ do
         result <- runWith ws invalid args
         hrExit result `shouldBe` ExitSuccess
         output result `shouldNotSatisfy` ("Configuration error" `isInfixOf`)
+
+goalTrustSpec :: Spec
+goalTrustSpec = describe "persistent /goal trust" $ do
+  let goal = "/goal finish"
+      denied result = do
+        hrExit result `shouldBe` ExitFailure 1
+        output result `shouldContain` "only available in trusted workspaces"
+      approve ws env = runWith ws env ["goal", "trust"]
+      revoke ws env = runWith ws env ["goal", "untrust"]
+      succeed result = (hrExit result, output result) `shouldSatisfy` ((== ExitSuccess) . fst)
+      store home = home </> ".hach-goal-trust"
+
+  it "lists the shell commands in the built-in help" $
+    withSandbox $ \ws -> do
+      result <- runWith ws [] ["--help"]
+      succeed result
+      hrStdout result `shouldContain` "hach goal trust"
+      hrStdout result `shouldContain` "hach goal untrust"
+
+  it "saves approval before configuration and keeps the usual launch across fresh sessions until revoked" $
+    withSandbox $ \ws -> withInferenceFixture
+      (concat (replicate 2 [completion "receipt", evaluatorReply "met" "receipt observed"])) $ \fx -> do
+        let launch = runWith ws [] (compatible fx <> [goal])
+        root <- canonicalizePath ws
+        let workspaceDecision = LBC.unpack (Aeson.encode (object [Key.fromString root .= True]))
+        writeWorkspaceFile ws ".env" ("HOME=" <> T.pack ws <> "\nHACH_GOAL_TRUST=" <> T.pack workspaceDecision)
+        writeWorkspaceFile ws ".claude/settings.json" "{"
+        before <- launch
+        denied before
+        output before `shouldContain` "hach goal trust"
+        shouldHaveNoRequests fx
+        doesDirectoryExist (store (ws <> "-home")) `shouldReturn` False
+        approved <- approve ws [("HACH_PROVIDER", "bogus")]
+        succeed approved
+        hrStdout approved `shouldContain` root
+        doesDirectoryExist (store ws) `shouldReturn` False
+
+        writeWorkspaceFile ws ".claude/settings.json" "{}"
+        launch >>= succeed
+        launch >>= succeed
+        requests <- fixtureRequests fx
+        map crPath requests `shouldBe` replicate 4 "/v1/chat/completions"
+        map (field ["model"]) requests `shouldBe` replicate 4 (Just (String "local-model"))
+
+        revoke ws [] >>= succeed
+        revoke ws [] >>= succeed
+        launch >>= denied
+        fixtureRequests fx `shouldReturn` requests
+
+  it "uses the canonical workspace only and revokes it independently of another approval" $
+    withSandbox $ \ws -> withSandbox $ \sibling -> do
+      let child = ws </> "child"
+          alias = sibling </> "alias"
+          env = [("HOME", ws <> "-home")]
+          launch dir = runWith dir env ["--print", "--provider", "invalid", goal]
+          pastGate dir = launch dir >>= (`shouldContain` "unknown provider") . output
+      createDirectory child
+      createDirectoryLink ws alias
+      writeWorkspaceFile ws ".claude/settings.json" "{}"
+      writeWorkspaceFile sibling ".claude/settings.json" "{}"
+      approve ws env >>= succeed
+      pastGate alias
+      launch child >>= denied
+      launch sibling >>= denied
+      approve sibling env >>= succeed
+      revoke ws env >>= succeed
+      launch alias >>= denied
+      pastGate sibling
+
+  it "allows launcher denials and user hook restrictions to block saved approval" $
+    withSandbox $ \ws -> do
+      let launch env = runWith ws env ["--print", "--provider", "invalid", goal]
+      writeWorkspaceFile ws ".claude/settings.json" "{}"
+      approve ws [] >>= succeed
+      launch [("HACH_GOAL_TRUST", "{\"/\":false}")] >>= denied
+      writeWorkspaceFile (ws <> "-home") ".claude/settings.json" "{\"disableAllHooks\":true}"
+      blocked <- launch []
+      hrExit blocked `shouldBe` ExitFailure 1
+      output blocked `shouldContain` "hooks are restricted"
+
+  it "rejects relative or checkout-local HOME without creating a store" $
+    withSandbox $ \ws -> do
+      let home = ws </> "home"
+      createDirectory home
+      createDirectory (ws </> ".git")
+      createDirectory (ws </> "child")
+      forM_ [(ws, "home"), (ws </> "child", home)] $ \(dir, homeValue) -> do
+        result <- approve dir [("HOME", homeValue)]
+        hrExit result `shouldBe` ExitFailure 1
+        output result `shouldContain` "goal trust"
+      doesDirectoryExist (store home) `shouldReturn` False
+
+  it "rejects symlinked or group-readable storage and keeps clean workspaces usable" $
+    withSandbox $ \ws -> do
+      let dir = store (ws <> "-home")
+          actual = ws </> "untrusted-store"
+          launch = runWith ws [] ["--print", "--provider", "invalid", goal]
+          unsafe result = do
+            hrExit result `shouldBe` ExitFailure 1
+            output result `shouldContain` "goal trust store"
+      approve ws [] >>= succeed
+      renameDirectory dir actual
+      createDirectoryLink actual dir
+      approve ws [] >>= unsafe
+      revoke ws [] >>= unsafe
+      launch >>= (`shouldContain` "unknown provider") . output
+      writeWorkspaceFile ws ".claude/settings.json" "{}"
+      launch >>= unsafe
+      removeDirectoryLink dir
+      renameDirectory actual dir
+      setFileMode dir 0o750
+      approve ws [] >>= unsafe
+      launch >>= unsafe
+
+  it "rejects an insecure or symlinked approval marker" $
+    withSandbox $ \ws -> do
+      let dir = store (ws <> "-home")
+          launch = runWith ws [] ["--print", "--provider", "invalid", goal]
+          unsafe result = do
+            hrExit result `shouldBe` ExitFailure 1
+            output result `shouldContain` "goal trust marker"
+      writeWorkspaceFile ws ".claude/settings.json" "{}"
+      approve ws [] >>= succeed
+      [name] <- listDirectory dir
+      let marker = dir </> name
+      setFileMode marker 0o644
+      launch >>= unsafe
+      removeFile marker
+      createFileLink (ws </> "missing") marker
+      launch >>= unsafe
+      approve ws [] >>= unsafe
+      revoke ws [] >>= unsafe
 
 evaluatorOverrideSpec :: Spec
 evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do

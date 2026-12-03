@@ -178,7 +178,7 @@ spec = describe "Hach.Settings" $ do
       withGoalWorkspace $ \workspace check -> do
         createDirectoryIfMissing True (workspace </> ".agents" </> "skills")
         message <- check workspace
-        forM_ ["pwd -P", "HACH_GOAL_TRUST='{\"/path/to/workspace\":true}'", "descendants", "usual launch command"] $ \hint ->
+        forM_ ["Review this directory", "hach goal trust", "usual launch command"] $ \hint ->
           message `shouldSatisfy` maybe False (T.isInfixOf hint)
 
     it "requires approval for project resources, even when the project declares itself trusted" $

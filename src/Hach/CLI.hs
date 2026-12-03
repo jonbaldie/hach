@@ -379,12 +379,18 @@ cliFlags =
 cliHelpText :: String
 cliHelpText = unlines $
   [ "Usage: hach [options] [task prompt...]"
+  , "       hach goal {trust|untrust}"
   , ""
   , "Options:"
   ] ++ map row cliFlags ++
   [ ""
   , "ChatGPT plan: hach auth login chatgpt; hach auth models chatgpt"
   , "  Use --provider chatgpt --model SLUG. Manage usage: https://chatgpt.com/settings/usage"
+  , ""
+  , "Workspace /goal approval:"
+  , "  hach goal trust    Save approval for the current directory after reviewing it."
+  , "  hach goal untrust  Remove saved approval for the current directory."
+  , "  Saved approval applies only to this directory. Restart with your usual launch command."
   , ""
   , "Inference (each setting: flag > process environment > .env > settings.json):"
   , "  Provider  --provider, HACH_PROVIDER, or llm_provider; openrouter by default."

@@ -334,7 +334,8 @@ sandboxEnvironment workspace extra = do
   createDirectoryIfMissing True home
   pure $
     extra
-      ++ [ ("HOME", home)
+      ++ filter (not . overridden . fst)
+         [ ("HOME", home)
          , ("CLAUDE_CONFIG_DIR", home </> ".claude")
          , ("GHCRTS", "-N2")
          , ("NO_PROXY", "*")
@@ -342,8 +343,9 @@ sandboxEnvironment workspace extra = do
          ]
       ++ filter (not . cleared . fst) inherited
   where
+    overridden name = name `elem` map fst extra
     cleared name =
-      name `elem` map fst extra
+      overridden name
         || name `elem`
              [ "HOME", "CLAUDE_CONFIG_DIR", "GHCRTS", "HACH_PROVIDER"
              , "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"
