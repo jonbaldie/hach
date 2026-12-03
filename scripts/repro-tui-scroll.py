@@ -396,7 +396,7 @@ class Suite:
             marker = self.seed(terminal, "LAYOUT ANSWER")
             terminal.type("wrap this draft " * 24 + "DRAFT-END")
             pane = terminal.wait(lambda p: any("DRAFT-END" in row for row in p.prompt), "the full draft to render")
-            wrapped = sum(bool(row.strip(" ║│❯")) for row in pane.prompt if row.startswith(("║", "│")))
+            wrapped = sum(bool(row.strip(" ┃│❯")) for row in pane.prompt if row.startswith(("┃", "│")))
             self.check("typing a draft with at least four wrapped rows keeps the latest lines visible",
                        wrapped >= 4 and pane.bottom(marker), pane)
 
@@ -423,7 +423,8 @@ class Suite:
             for n in range(1, 56):
                 marker = f"BOUNDARY ANSWER {n:02d}"
                 self.submit(terminal, f"BOUNDARY PROMPT {n:02d}", Turn(marker))
-                bottom = terminal.wait(lambda p: READY in p.text and p.bottom(marker), marker)
+                terminal.wait(lambda p: READY in p.text and p.shows(marker), marker)
+            bottom = terminal.wait(lambda p: p.bottom("BOUNDARY ANSWER 55"), "BOUNDARY ANSWER 55 at the bottom")
             terminal.wheel(up=True)
             above = terminal.after_keys()
             near_tail = "BOUNDARY ANSWER 54"
