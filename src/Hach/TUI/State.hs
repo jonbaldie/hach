@@ -337,7 +337,7 @@ handleSubmitPrompt rawPrompt state
                    { trVersion = trVersion (tsTranscript state) + 1 }
             else appendTranscript [DiNotice "Conversation history compacted."] (tsTranscript state)
           newConversation = if hasEarlierTranscript
-            then compactTranscriptHistory (tsConversation state)
+            then compactTranscriptHistory (tsConversation state) retainedItems
             else tsConversation state
       in ( state { tsTranscript         = newTranscript
                  , tsConversation       = newConversation

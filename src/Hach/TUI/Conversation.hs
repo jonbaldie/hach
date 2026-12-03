@@ -10,6 +10,7 @@ module Hach.TUI.Conversation
 
 import Hach.TUI.Types
 import Hach.Types
+import Data.Maybe (mapMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 
@@ -90,32 +91,45 @@ transcriptItemsToMessages = go . collapseAdjacentTextItems . filter (not . isNot
     go (TiSystem text : rest) = SystemMsg text : go rest
     go (TiNotice _ : rest) = go rest
 
--- | Keep the equivalent of four recent cards, but read their contents from
--- model history. A partial parallel batch retains each selected call's result.
-compactTranscriptHistory :: [Message] -> [Message]
-compactTranscriptHistory history = activeSystem ++ suffix 4 newest []
-  where
-    newest = reverse [m | m <- history, not (isSystem m)]
-    activeSystem = take 1 [m | m@SystemMsg{} <- reverse history]
-    isSystem SystemMsg{} = True
-    isSystem _ = False
-    isResult ToolMsg{} = True
-    isResult _ = False
+data CardKey = PromptCard | ReplyCard | CallCard Text deriving Eq
 
-    suffix 0 _ acc = acc
-    suffix _ [] acc = acc
-    suffix slots remaining acc = case span isResult remaining of
-      (results, AssistantMsg text calls : earlier) | not (null calls) ->
-        let selected = reverse (take slots (reverse calls))
-            ids = map callId selected
-            keptResults = [m | m@(ToolMsg cid _ _) <- reverse results, cid `elem` ids]
-            left = slots - length selected
-            keptText = if left > 0 then text else Nothing
-            cost = maybe 0 (const 1) keptText
-            batch = AssistantMsg keptText selected : keptResults
-        in suffix (left - cost) earlier (batch ++ acc)
-      (_, m : earlier) -> suffix (slots - 1) earlier (m : acc)
-      (_, []) -> acc
+-- | The retained visible slice decides *which* entries survive /compact.
+-- Their payloads come from canonical history, never stale display cards.
+compactTranscriptHistory :: [Message] -> [TranscriptItem] -> [Message]
+compactTranscriptHistory history visible = activeSystem ++ concatMap project groups
+  where
+    activeSystem = take 1 [m | m@SystemMsg{} <- reverse history]
+    groups = zip [0 :: Int ..] (batches history)
+    batches [] = []
+    batches (m@AssistantMsg{} : rest) =
+      let (results, next) = span (\case ToolMsg{} -> True; _ -> False) rest
+      in (m, results) : batches next
+    batches (m : rest) = (m, []) : batches rest
+
+    visibleKey (TiUser _) = Just PromptCard
+    visibleKey (TiAssistant _) = Just ReplyCard
+    visibleKey (TiToolCard card) = Just (CallCard (tcId card))
+    visibleKey _ = Nothing
+    keys UserMsg{} = [PromptCard]
+    keys GoalGuidanceMsg{} = [PromptCard]
+    keys (AssistantMsg text calls) = [ReplyCard | isJust text] ++ map (CallCard . callId) calls
+    keys _ = []
+
+    anchors = [(i, key) | (i, (m, _)) <- groups, key <- keys m]
+    selected = match (reverse (mapMaybe visibleKey visible)) (reverse anchors)
+    match [] _ = []
+    match (key : more) candidates = case dropWhile ((/= key) . snd) candidates of
+      found : earlier -> found : match more earlier
+      [] -> match more candidates
+
+    project (i, (AssistantMsg text calls, results)) =
+      let kept = filter (\c -> (i, CallCard (callId c)) `elem` selected) calls
+          hasText = (i, ReplyCard) `elem` selected
+      in if hasText || not (null kept)
+         then AssistantMsg (if hasText then text else Nothing) kept :
+              [m | m@(ToolMsg cid _ _) <- results, cid `elem` map callId kept]
+         else []
+    project (i, (m, _)) = [m | (i, PromptCard) `elem` selected]
 
 cardToToolCall :: ToolCard -> ToolCall
 cardToToolCall card = ToolCall

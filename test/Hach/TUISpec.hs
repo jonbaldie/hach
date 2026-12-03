@@ -1280,12 +1280,15 @@ spec = do
             answer = AssistantMsg (Just "done") []
             history = [SystemMsg "rules", UserMsg "check", AssistantMsg Nothing (map call ids)]
                       ++ map result ids ++ [answer]
-            state = baseState { tsConversation = history, tsInputBuffer = "/compact"
-                              , tsTranscript = transcriptFromList (messagesToTranscriptItems history) }
-            (compacted, _) = updateTui (EvUserKey KeyEnter) state
-            kept = drop 7 ids
-        tsConversation compacted `shouldBe`
-          ([SystemMsg "rules", AssistantMsg Nothing (map call kept)] ++ map result kept ++ [answer])
+            check notices expected = do
+              let state = baseState { tsConversation = history, tsInputBuffer = "/compact"
+                                    , tsTranscript = transcriptFromList (messagesToTranscriptItems history ++ notices) }
+                  (compacted, _) = updateTui (EvUserKey KeyEnter) state
+              tsConversation compacted `shouldBe` expected
+            expected kept = [SystemMsg "rules", AssistantMsg Nothing (map call kept)] ++ map result kept ++ [answer]
+        check [] (expected (drop 7 ids))
+        check [DiNotice "Cost: 0"] (expected (drop 8 ids))
+        check (replicate 4 (DiNotice "Cost: 0")) [SystemMsg "rules"]
 
       it "invokes discovered skill when user types /skill-name" $ do
         let skillA = mkSkill "to-spec" "Generate spec" "Spec rules here" "/p" SkillGlobal
