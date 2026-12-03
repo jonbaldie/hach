@@ -2369,8 +2369,9 @@ spec = do
         tsHistory s `shouldSatisfy` \h -> any (\case DiNotice n -> "--continue" `T.isInfixOf` n && "--session-id" `T.isInfixOf` n; _ -> False) h
 
       it "handles /status" $ do
-        let (s, _) = updateTui (EvSubmit "/status") baseState
-        tsHistory s `shouldSatisfy` \h -> any (\case DiNotice n -> "Status:" `T.isInfixOf` n; _ -> False) h
+        forM_ [(Nothing, "/∞"), (Just 3, "/3")] $ \(limit, suffix) -> do
+          let (s, _) = updateTui (EvSubmit "/status") (baseState {tsMaxTurns = limit})
+          tsHistory s `shouldSatisfy` any (\case DiNotice n -> suffix `T.isSuffixOf` n; _ -> False)
 
       it "handles /memory and /init" $ do
         let (sMem, _) = updateTui (EvSubmit "/memory") baseState

@@ -143,15 +143,18 @@ spec = describe "Hach.Git" $ do
         Left _ -> False
       removeDirectoryRecursive tempDir
 
-    it "reports git's error when there is no HEAD to diff against" $ do
+    it "shows tracked working-tree contents before the first commit" $ do
       let tempDir = "dist-newstyle/test-git-diff-nohead"
       exists <- doesDirectoryExist tempDir
       when exists (removeDirectoryRecursive tempDir)
       createDirectoryIfMissing True tempDir
       root <- canonicalizePath tempDir
       callProcess "git" ["-C", root, "init", "-q"]
+      writeFile (root ++ "/greeting.txt") "reader\n"
+      callProcess "git" ["-C", root, "add", "greeting.txt"]
+      writeFile (root ++ "/greeting.txt") "explorer\n"
       diff <- getGitDiff root
-      diff `shouldSatisfy` \case Left e -> not (T.null e); Right _ -> False
+      diff `shouldSatisfy` \case Right d -> all (`T.isInfixOf` d) ["--- /dev/null", "+explorer"]; Left _ -> False
       removeDirectoryRecursive tempDir
 
   describe "createWorktree branch creation (-b)" $ do
