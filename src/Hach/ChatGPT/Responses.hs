@@ -132,7 +132,8 @@ requestValue model input tools choice effort = object $
     toolFields
       | null tools = []
       | otherwise =
-          [ "tools" .= [object
+          [ "include" .= ["reasoning.encrypted_content" :: Text]
+          , "tools" .= [object
               [ "type" .= ("namespace" :: Text)
               , "name" .= toolNamespace
               , "description" .= ("Tools executed by Hach." :: Text)

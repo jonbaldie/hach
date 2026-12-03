@@ -37,6 +37,7 @@ spec = describe "ChatGPT plan Responses transport" $ do
       , "{\"type\":\"function_call\",\"namespace\":\"hach\",\"name\":\"read_file\","
       , "\"call_id\":\"call_42\",\"arguments\":\"{}\"},"
       , "{\"type\":\"function_call_output\",\"call_id\":\"call_42\",\"output\":\"contents\"}],"
+      , "\"include\":[\"reasoning.encrypted_content\"],"
       , "\"tools\":[{\"type\":\"namespace\",\"name\":\"hach\","
       , "\"description\":\"Tools executed by Hach.\",\"tools\":[{\"type\":\"function\","
       , "\"name\":\"read_file\",\"description\":\"Read a file\","

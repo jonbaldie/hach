@@ -371,6 +371,7 @@ def exercise(plan, workspace, bin_dir):
         "HACH_PROVIDER": "openrouter", "OPENROUTER_MODEL": "fixture-billed-router",
         "OPENAI_MODEL": "fixture-billed-openai", "OPENAI_BASE_URL": RESOURCE,
         "OPENROUTER_API_KEY": plan.billed["openrouter"], "OPENAI_API_KEY": plan.billed["openai"],
+        "HACH_GOAL_TRUST": json.dumps({str(workspace.resolve()): True}),
         "CLAUDE_CODE_GOAL_PROVIDER": "openrouter",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "fixture-billed-evaluator",
         "CLAUDE_CODE_GOAL_REASONING_EFFORT": "high",
@@ -438,13 +439,21 @@ def exercise(plan, workspace, bin_dir):
     follow_prompt = "Recall what you read, then try to write the marker."
     read_ack, deny_ack, goal_ack = "Read receipt recorded.", "Write denied.", "Goal receipt given."
 
+    reasoning = {"type": "reasoning", "id": "rs_read", "summary": [],
+                 "encrypted_content": secrets.token_hex(32)}
+
     def read_request(request):
         check(any(item.get("role") == "user" and item.get("content") == read_prompt
                   for item in request["input"]), "read prompt did not reach Responses")
         check(contents not in json.dumps(request), "random contents leaked before the read")
-        return tool(request, "call_read", "read_file", path=path)
+        check("reasoning.encrypted_content" in request.get("include", []),
+              "stateless tool round did not request its encrypted reasoning")
+        status, event = tool(request, "call_read", "read_file", path=path)
+        event["response"]["output"] = [reasoning, *event["response"]["output"]]
+        return status, event
 
     def read_result(request):
+        check(reasoning in request["input"], "tool round lost its encrypted reasoning")
         check(result_for(request, "call_read") == contents,
               "upstream did not receive the contents read by Hach")
         return answer(read_ack)
