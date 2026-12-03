@@ -19,7 +19,7 @@ module Hach.TUI.UI
   ) where
 
 import Hach.TUI.Types
-import Hach.Tools (toolTarget)
+import Hach.Tools (TaskCreateArgs(..), parseTaskCreateArgs, resolveToolIdentity, toolTarget)
 import Hach.Types (GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolResult(..), contextSaturationPercent, goalDurationText)
 import Brick
 import Brick.Widgets.Border
@@ -688,12 +688,20 @@ renderFooter goal = Widget Greedy Fixed $ do
   render $ hCenter $ hBox $ intersperse (withAttr dimAttr (txt separator)) $
     badgeWidget ++ map shortcutWidget shortcuts
 
+-- Keep the transcript's compact task target, but show what approval will run.
+formatApprovalTarget :: Text -> Text -> Text
+formatApprovalTarget name rawArgs
+  | Just ("TaskCreate", _) <- resolveToolIdentity name
+  , Right (TaskCreateArgs taskName (Just command)) <- parseTaskCreateArgs (ToolCall "" name rawArgs)
+  , not (T.null (T.strip command)) = taskName <> "\n" <> command
+  | otherwise = formatToolTarget name rawArgs
+
 permissionOverlay :: PermissionPrompt -> Widget Name
 permissionOverlay PermissionPrompt{..} = Widget Greedy Greedy $ do
   ctx <- getContext
   let width = max 1 (ctx ^. availWidthL - 6)
       wrap = concatMap (wrapToDisplayWidth width) . T.splitOn "\n"
-      commandRows = wrap (formatToolTarget ppTool ppArgs)
+      commandRows = wrap (formatApprovalTarget ppTool ppArgs)
       reasonRows = wrap ppReason
       -- Border and padding use six rows; reserve the remaining fixed content
       -- before sizing the command viewport so approval controls stay visible.

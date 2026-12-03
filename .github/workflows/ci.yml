@@ -90,6 +90,15 @@ jobs:
       - name: TUI autocompaction and manual selection with repeated tool IDs
         run: python3 scripts/test-autocompact-tui.py "$(cabal list-bin exe:hach)"
 
+      - name: TUI approval display and selection regression
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v tmux >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
+          python3 scripts/test-approval-tui.py "$(cabal list-bin exe:hach)"
+
       - name: TUI keyboard guide at narrow terminal size
         if: runner.os == 'Linux'
         run: python3 scripts/repro-tui-scroll.py "$(cabal list-bin exe:hach)" --narrow-help
@@ -114,13 +123,20 @@ jobs:
 
       - name: Stage Linux CLI for independent verification
         if: matrix.os == 'ubuntu-latest'
-        run: cp "$(cabal list-bin exe:hach)" "$RUNNER_TEMP/hach"
+        run: |
+          cp "$(cabal list-bin exe:hach)" "$RUNNER_TEMP/hach"
+          cp cbits/libgrapheme/LICENSE "$RUNNER_TEMP/LICENSE-libgrapheme"
+          cp cbits/libgrapheme/LICENSE-Unicode "$RUNNER_TEMP/LICENSE-Unicode"
 
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'ubuntu-latest'
         with:
           name: hach-linux-ci
-          path: ${{ runner.temp }}/hach
+          path: |
+            ${{ runner.temp }}/hach
+            ${{ runner.temp }}/LICENSE-libgrapheme
+            ${{ runner.temp }}/LICENSE-Unicode
+          if-no-files-found: error
           retention-days: 1
 
       - name: Offline ChatGPT plan CLI acceptance

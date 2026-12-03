@@ -73,7 +73,7 @@ import qualified Brick.Main as M
 import Brick.Types (BrickEvent(..), Location(..))
 import Control.Monad (forM_, unless)
 import Data.Char (isSpace)
-import Control.Exception (finally)
+import Control.Exception (evaluate, finally)
 import Data.IORef
 import GHC.Conc (getAllocationCounter, setAllocationCounter)
 import qualified Data.Map.Strict as Map
@@ -188,6 +188,104 @@ spec = do
         tsInputBuffer (pressKeys left [KeyChar 'x']) `shouldBe` "xe\x0301"
         tsInputBuffer (pressKeys left [KeyDelete]) `shouldBe` ""
         tsInputBuffer (pressKeys left [KeyRight, KeyBackspace]) `shouldBe` ""
+
+      describe "extended grapheme clusters (#350)" $ do
+        forM_ [ ("an emoji with a skin tone", "👍🏽")
+              , ("a flag", "🇨🇦")
+              , ("a ZWJ family", "👨\x200D\&👩\x200D\&👧\x200D\&👦")
+              ] $ \(description, cluster) ->
+          it ("moves and deletes over " ++ description ++ " as one character") $ do
+            let start = baseState { tsInputBuffer = "a" <> cluster <> "b" }
+                edit keys = tsInputBuffer (pressKeys start keys)
+            edit [KeyLeft, KeyLeft, KeyChar '|'] `shouldBe` "a|" <> cluster <> "b"
+            edit [KeyHome, KeyRight, KeyRight, KeyChar '|'] `shouldBe` "a" <> cluster <> "|b"
+            edit [KeyLeft, KeyBackspace] `shouldBe` "ab"
+            edit [KeyHome, KeyRight, KeyDelete] `shouldBe` "ab"
+
+        it "steps across flags in pairs, leaving a trailing regional indicator alone" $ do
+          let start = baseState { tsInputBuffer = "🇨🇦🇺🇸🇯" }
+          tsInputBuffer (pressKeys start [KeyLeft, KeyBackspace]) `shouldBe` "🇨🇦🇯"
+          tsInputBuffer (pressKeys start [KeyHome, KeyRight, KeyDelete]) `shouldBe` "🇨🇦🇯"
+
+        it "puts the caret after the cluster joined by an inserted ZWJ" $ do
+          let start = baseState { tsInputBuffer = "👩👧!" }
+              joined = pressKeys start [KeyHome, KeyRight, KeyChar '\x200D']
+          tsInputBuffer (pressKeys joined [KeyChar '|']) `shouldBe` "👩\x200D\&👧|!"
+          tsInputBuffer (pressKeys joined [KeyBackspace]) `shouldBe` "!"
+
+        it "puts the caret after a cluster when insertion joins with the right side at Home" $ do
+          let start = baseState { tsInputBuffer = "🏽!" }
+          tsInputBuffer (pressKeys start [KeyHome, KeyChar '👍', KeyChar '|']) `shouldBe` "👍🏽|!"
+
+        it "puts the caret after a cluster formed across a deletion" $ do
+          let start = baseState { tsInputBuffer = "👩\x200D\&x👧!" }
+          forM_ [[KeyDelete], [KeyRight, KeyBackspace]] $ \delete ->
+            tsInputBuffer (pressKeys start ([KeyHome, KeyRight] ++ delete ++ [KeyChar '|']))
+              `shouldBe` "👩\x200D\&👧|!"
+
+        it "keeps a prepended code point with the letter it belongs to during word motion" $ do
+          let start = baseState { tsInputBuffer = "go 👍🏽 a\x0600\&b!" }
+              insertAt keys = tsInputBuffer (pressKeys start (keys ++ [KeyChar '|']))
+          insertAt [KeyWordLeft] `shouldBe` "go 👍🏽 |a\x0600\&b!"
+          insertAt [KeyHome, KeyWordRight, KeyWordRight] `shouldBe` "go 👍🏽 a\x0600\&b|!"
+
+      describe "ASCII prompt editing (#350)" $ do
+        it "moves, inserts, and deletes inside a long prompt recalled from history" $ do
+          let prefix = T.replicate 8192 "x"
+              suffix = T.replicate 256 "y"
+              start = baseState { tsPromptHistory = [prefix <> "bad" <> suffix] }
+              recalled = pressKeys start [KeyUp]
+              edited = pressKeys recalled (replicate 257 KeyLeft ++ [KeyBackspace, KeyDelete, KeyChar 'e'])
+          tsInputBuffer edited `shouldBe` prefix <> "be" <> suffix
+          tsInputCaretFromEnd edited `shouldBe` T.length suffix
+
+        forM_ [("Left", KeyLeft), ("Backspace", KeyBackspace)] $ \(description, key) ->
+          it ("keeps repeated " ++ description ++ " allocations bounded on a long restored draft") $ do
+            let draft = T.replicate 16384 "x" <> T.replicate 128 "y"
+                start = baseState { tsInputBuffer = draft, tsPromptHistory = ["older prompt"] }
+            restored <- evaluate (pressKeys start [KeyUp, KeyDown])
+            -- Measure only reducer work, not constructing the input or rendering it.
+            before <- getAllocationCounter
+            edited <- evaluate (pressKeys restored (replicate 128 key))
+            after <- getAllocationCounter
+            (before - after) `shouldSatisfy` (< 1024 * 1024)
+            if key == KeyLeft
+              then do
+                tsInputBuffer edited `shouldBe` draft
+                tsInputCaretFromEnd edited `shouldBe` 128
+              else do
+                tsInputBuffer edited `shouldBe` T.replicate 16384 "x"
+                tsInputCaretFromEnd edited `shouldBe` 0
+
+        it "does not allocate grapheme scans for repeated ASCII edits in the middle" $ do
+          let prefix = T.replicate 16384 "x"
+              suffix = T.replicate 128 "y"
+              start = baseState { tsInputBuffer = prefix <> suffix }
+          middle <- evaluate (pressKeys start (replicate 128 KeyLeft))
+          before <- getAllocationCounter
+          edited <- evaluate (pressKeys middle (replicate 64 KeyBackspace))
+          after <- getAllocationCounter
+          -- Allow for copying the edited buffer on each keypress, not
+          -- constructing a grapheme list through the unchanged prefix.
+          (before - after) `shouldSatisfy` (< 4 * 1024 * 1024)
+          tsInputBuffer edited `shouldBe` T.dropEnd 64 prefix <> suffix
+          tsInputCaretFromEnd edited `shouldBe` 128
+
+        it "moves over CRLF and keeps it together when a deletion joins it" $ do
+          let start = baseState { tsInputBuffer = "a\r\n" }
+              split = baseState { tsInputBuffer = "a\rx\nb" }
+          tsInputBuffer (pressKeys start [KeyLeft, KeyChar '|']) `shouldBe` "a|\r\n"
+          tsInputBuffer (pressKeys start [KeyBackspace]) `shouldBe` "a"
+          tsInputBuffer (pressKeys split [KeyHome, KeyRight, KeyRight, KeyDelete, KeyChar '|'])
+            `shouldBe` "a\r\n|b"
+
+        it "does not mistake printable ASCII next to a Prepend or combining mark for a boundary" $ do
+          let prepended = baseState { tsInputBuffer = "abc\x0600\&d" }
+              mark = baseState { tsInputBuffer = "abc\r\x0301!" }
+          tsInputBuffer (pressKeys prepended [KeyLeft, KeyChar '|']) `shouldBe` "abc|\x0600\&d"
+          tsInputBuffer (pressKeys prepended [KeyBackspace]) `shouldBe` "abc"
+          tsInputBuffer (pressKeys mark (replicate 2 KeyLeft ++ [KeyBackspace, KeyChar '|']))
+            `shouldBe` "abc\x0301|!"
 
       it "jumps over separators and Unicode words without changing the draft" $ do
         let start = baseState { tsInputBuffer = "cafe\x0301,   你好_world!" }
@@ -632,6 +730,31 @@ spec = do
         screen `shouldSatisfy` ("hello.txt" `T.isInfixOf`)
         screen `shouldSatisfy` ("Tool execution requires approval" `T.isInfixOf`)
         screen `shouldSatisfy` ("approve" `T.isInfixOf`)
+
+      describe "approval display" $ do
+        let overlay tool args = renderTestRows
+              (fst (updateTui (EvHarness (EvPermissionAsk 1 tool args "needs approval")) baseState))
+              (90, 24)
+            has text = any (T.isInfixOf text)
+        it "renders TaskCreate's name and nonblank command for every spelling (#374)" $ do
+          forM_ ["TaskCreate", "task_create", "taskcreate"] $ \tool -> do
+            let rows = overlay tool "{\"name\":\"fixture-task\",\"command\":\"printf fixture\"}"
+            rows `shouldSatisfy` has "fixture-task"
+            rows `shouldSatisfy` has "printf fixture"
+
+        it "keeps the name-only TaskCreate display for missing or blank commands (#374)" $ do
+          let nameOnly = overlay "TaskCreate" "{\"name\":\"fixture-task\"}"
+          nameOnly `shouldSatisfy` has "fixture-task"
+          overlay "TaskCreate" "{\"name\":\"fixture-task\",\"command\":\"  \\n\\t\"}" `shouldBe` nameOnly
+
+        it "starts a long command at its visible head with the decision controls (#378)" $ do
+          let rows = overlay "run_command"
+                ("{\"command\":\"# FIRST-LINE\\n" <> T.replicate 36 "# middle\\n" <> "# LAST-LINE\"}")
+          rows `shouldSatisfy` has "# FIRST-LINE"
+          rows `shouldNotSatisfy` has "# LAST-LINE"
+          rows `shouldSatisfy` has "PgDn: scroll command"
+          rows `shouldSatisfy` has "y approve"
+          rows `shouldSatisfy` has "n deny"
 
       it "transitions all unresolved (Pending or Running) cards -> Cancelled on cancel" $ do
         let calls =

@@ -1,12 +1,21 @@
 cabal-version:      3.0
 name:               hach
-version:            0.1.25.0
+version:            0.1.26.0
 synopsis:           A minimal agentic coding harness in Haskell
 license:            MIT
 author:             Jonathan Baldie
 maintainer:         jonathan@baldie.net
 category:           Control, AI, Language
 build-type:         Simple
+license-files:
+    LICENSE
+    cbits/libgrapheme/LICENSE
+    cbits/libgrapheme/LICENSE-Unicode
+extra-source-files:
+    cbits/libgrapheme/README.md
+    cbits/libgrapheme/grapheme.h
+    cbits/libgrapheme/gen/*.h
+    cbits/libgrapheme/src/*.h
 
 common common-options
     default-language:   GHC2021
@@ -62,10 +71,15 @@ library
         Hach.WireTurn
         Hach.Exception
         Hach.TUI.Conversation
+        Hach.TUI.Grapheme
         Hach.ChatGPT.Store
         Hach.Version
         Paths_hach
     autogen-modules:  Paths_hach
+    c-sources:
+        cbits/libgrapheme/src/character.c
+        cbits/libgrapheme/src/utf8.c
+        cbits/libgrapheme/src/util.c
     build-depends:
         base >= 4.18 && < 5,
         text,

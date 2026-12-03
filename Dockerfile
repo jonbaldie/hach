@@ -15,6 +15,7 @@ RUN cabal update && \
 # Copy application source code
 COPY app/ app/
 COPY src/ src/
+COPY cbits/ cbits/
 COPY LICENSE README.md ./
 
 # Create directory stubs referenced by cabal, build, and strip executable
@@ -62,6 +63,8 @@ RUN git config --system --add safe.directory '*' && \
 
 # Copy compiled binary from builder
 COPY --from=builder /build/bin/hach /usr/local/bin/hach
+COPY LICENSE /usr/local/share/doc/hach/LICENSE
+COPY cbits/libgrapheme/LICENSE cbits/libgrapheme/LICENSE-Unicode /usr/local/share/doc/hach/libgrapheme/
 
 USER 1000:1000
 WORKDIR /workspace

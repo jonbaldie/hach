@@ -464,7 +464,8 @@ data TuiState = TuiState
   , tsFocus              :: !FocusArea
   , tsInputBuffer        :: !Text
   , tsInputCaretFromEnd  :: !Int
-    -- ^ Characters to the right of the caret. Zero means the end of the prompt.
+    -- ^ Code points to the right of the caret, which sits on a grapheme
+    -- boundary. Zero means the end of the prompt.
   , tsTranscript         :: !Transcript
   , tsConversation       :: ![Message]
     -- ^ Canonical Core history for model calls and session persistence.
