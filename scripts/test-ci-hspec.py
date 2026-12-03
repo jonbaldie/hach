@@ -41,6 +41,11 @@ class HaskellImpact(unittest.TestCase):
         self.assertEqual(p['specs'], ['PureSpec'])
         self.assertFalse(p['cli'])
 
+    def test_registry_edit_does_not_broaden_executable_selection(self):
+        p = plan(['src/Hach/Pure.hs', 'test/Spec.hs'])
+        self.assertEqual(p['specs'], ['*'])
+        self.assertFalse(p['cli'])
+
     def test_fixture_and_spec_changes_select_union(self):
         p = plan(['test/Fixture.hs', 'test/CoreSpec.hs', 'test/CliSpec.hs'])
         self.assertEqual(p['specs'], ['CliSpec', 'CoreSpec'])

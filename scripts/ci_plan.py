@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from ci_hspec import selected_targets
+from ci_hspec import haskell_impact
 
 # Each acceptance test consumes the executable in addition to the files listed here.
 CLI = {
@@ -57,12 +57,10 @@ def plan(paths=None):
                 full = True
             cli.update(c)
             scripts.update(s)
-    targets = ['*'] if full else selected_targets(hs)
-    if 'exe:hach' in targets or ('*' in targets and any(p.startswith(('src/', 'app/')) for p in hs)):
+    specs, executable = (['*'], True) if full else haskell_impact(hs)
+    if executable:
         cli.update(CLI)
-    specs = [name for name in targets if name != 'exe:hach']
     if full:
-        cli.update(CLI)
         scripts.update(SCRIPTS)
     runners = [os_name for os_name in ('ubuntu-latest', 'macos-15')
                if specs or (cli if os_name == 'ubuntu-latest' else cli - LINUX_ONLY)]

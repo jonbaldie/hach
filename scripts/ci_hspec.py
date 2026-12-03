@@ -31,16 +31,16 @@ def _imported_modules(source: str) -> set[str]:
     return names
 
 
-def selected_targets(paths: list[str]) -> list[str]:
-    """Return spec modules and/or exe:hach, or ["*"] for uncertain inputs.
+def haskell_impact(paths: list[str]) -> tuple[list[str], bool]:
+    """Return selected spec modules and whether the executable is affected.
 
     The caller classifies non-Haskell changes and supplies both sides of renames.
     """
-    if not paths:
-        return []
-    changed = set(paths)
-    if RUNNER in changed:
-        return ["*"]
+    changed = set(paths) - {RUNNER}
+    all_specs = RUNNER in paths
+    fallback = (["*"], any(p.startswith(("app/", "src/")) for p in changed))
+    if not changed:
+        return (["*"] if all_specs else [], False)
 
     modules = {}
     imports = {}
@@ -52,27 +52,27 @@ def selected_targets(paths: list[str]) -> list[str]:
                 source = file.read_text(encoding="utf-8")
                 directives = set(CPP_DIRECTIVE.findall(source))
                 if directives - CPP_CONDITIONALS or GHC_PREPROCESSOR.search(source):
-                    return ["*"]
+                    return fallback
                 imports[path] = _imported_modules(source)
                 if path == RUNNER:
                     continue
                 name = ".".join(file.relative_to(ROOT / directory).with_suffix("").parts)
                 header = MODULE_HEADER.search(source)
                 if header is None or header[1] != name or name in modules:
-                    return ["*"]
+                    return fallback
                 if path != EXECUTABLE:
                     modules[name] = path
                 if directory == "test" and HACH_BINARY.search(source):
                     subprocess_consumers.add(path)
     except (OSError, UnicodeError):
-        return ["*"]
+        return fallback
 
     if not changed <= imports.keys() or RUNNER not in imports or EXECUTABLE not in imports:
-        return ["*"]
+        return fallback
 
     spec_names = imports[RUNNER] & modules.keys()
     if any(not modules[name].startswith("test/") for name in spec_names):
-        return ["*"]
+        return fallback
 
     dependencies = {
         path: {modules[name] for name in names & modules.keys()}
@@ -96,4 +96,7 @@ def selected_targets(paths: list[str]) -> list[str]:
         if changed & reachable:
             selected.append(name)
             covered.update(changed & reachable)
-    return selected if changed <= covered else ["*"]
+    if not changed <= covered:
+        return fallback
+    specs = [name for name in selected if name != 'exe:hach']
+    return (["*"] if all_specs else specs, 'exe:hach' in selected)

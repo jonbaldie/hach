@@ -2,7 +2,7 @@ name: Set up locked Cabal build
 description: Restore the toolchain, frozen dependencies and exact component build.
 inputs:
   component:
-    description: Build directory owner (build, tests, or typecheck)
+    description: Build directory owner (build, hspec, cli, or typecheck)
     required: true
 runs:
   using: composite
@@ -26,6 +26,8 @@ runs:
       with:
         path: ${{ steps.setup.outputs.cabal-store }}
         key: store-v1-${{ steps.ghcup.outputs.platform }}-${{ steps.setup.outputs.ghc-version }}-${{ steps.setup.outputs.cabal-version }}-${{ hashFiles('hach.cabal', 'cabal.project*') }}
+        restore-keys: |
+          store-v1-${{ steps.ghcup.outputs.platform }}-${{ steps.setup.outputs.ghc-version }}-${{ steps.setup.outputs.cabal-version }}-
     - if: inputs.component != 'typecheck'
       uses: actions/cache@v4
       with:
