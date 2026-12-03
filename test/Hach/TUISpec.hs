@@ -1327,6 +1327,20 @@ spec = do
           [Finished (ToolSuccess "Found report."), Finished rawFailure]
         toolText (compact final) `shouldBe` ["Found report.", toolResultToText rawFailure]
 
+      it "does not compact display-only results abandoned by another worker" $ do
+        let raw = T.replicate 3000 "a" <> "MIDDLE" <> T.replicate 3000 "z"
+            started = fst (updateTui (EvSubmit "first") baseState)
+            result = replay started [EvLLMResponse (Just "checking") [report] Nothing,
+                         EvToolCall "read_file" "{}", EvToolResult "read_file" (ToolSuccess raw)]
+            next checkpoint =
+              let state = if checkpoint then fst (updateTui (EvWorker 1 (WorkerCheckpoint
+                            [UserMsg "first", AssistantMsg (Just "checking") [report], ToolMsg "reused" "read_file" raw])) result) else result
+                  cancelled = fst (updateTui (EvUserKey KeyEsc) state)
+                  second = fst (updateTui (EvSubmit "second") cancelled)
+              in compact (replay second [EvLLMResponse (Just "done") [] usage, EvContextCompacted])
+        toolText (next False) `shouldBe` [raw]
+        toolText (next True) `shouldBe` [T.take 1024 raw <> omission <> T.takeEnd 1024 raw]
+
       it "keeps later results on the right cards when /compact hides unresolved calls" $ do
         let paths = ["a", "b", "c", "d", "e", "f"]
             readPath path = readCall ("{\"path\":\"" <> path <> "\"}")

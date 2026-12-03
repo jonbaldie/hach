@@ -114,7 +114,10 @@ updateTui event state = case event of
 
   EvConversation messages
     | tsCancelRequested state -> (state, [])
-    | otherwise -> (state { tsConversation = messages }, [])
+    | otherwise -> (state { tsConversation = messages
+                          , tsTranscript = case workerGeneration (tsRunState state) of
+                              Just run -> transcriptCommitToolContexts (Just run) (tsTranscript state)
+                              Nothing -> tsTranscript state }, [])
 
   EvWorker runId workerEvent ->
     let current = tsRunState state == RunActive runId
@@ -123,11 +126,13 @@ updateTui event state = case event of
         let billed = recordBilledUsage agentEv state
         in (if current then applyWorkerEvent agentEv billed else billed, [])
       WorkerCheckpoint messages
-        | current -> (state { tsConversation = messages }, [])
+        | current -> (state { tsConversation = messages
+                            , tsTranscript = transcriptCommitToolContexts (Just runId) (tsTranscript state) }, [])
       WorkerGoalResolved goal history goalEvents
         | current && tsRunUsesGoal state ->
             let resolved = foldl (flip applyWorkerEvent) state (goalEvents ++ [EvGoalUpdated goal])
-            in (resolved { tsConversation = history }, [])
+            in (resolved { tsConversation = history
+                         , tsTranscript = transcriptCommitToolContexts (Just runId) (tsTranscript resolved) }, [])
       WorkerFinished messages terminal
         | current -> finishRun runId [] messages terminal state
       WorkerGoalFinished goalEvents messages terminal
@@ -145,10 +150,14 @@ applyWorkerEvent event state = case event of
 finishRun :: Int -> [AgentEvent] -> Maybe [Message] -> AgentEvent -> TuiState -> (TuiState, [TuiAction])
 finishRun runId goalEvents messages terminal state =
   let reported = foldl (flip applyWorkerEvent) state goalEvents
-      finished = (handleAgentEvent terminal reported)
+      ended = handleAgentEvent terminal reported
+      finished = ended
         { tsRunState = RunIdle runId
         , tsRunUsesGoal = False
         , tsConversation = fromMaybe (tsConversation state) messages
+        , tsTranscript = case messages of
+            Just _ -> transcriptCommitToolContexts (Just runId) (tsTranscript ended)
+            Nothing -> tsTranscript ended
         }
   in case activeTuiGoal finished of
     Just goal | tsQueuedGoal finished -> startGoalRun (gsCondition goal) finished
@@ -243,6 +252,10 @@ startRun items prompt state =
       RunIdle n -> n
       RunActive n -> n
 
+workerGeneration :: RunState -> Maybe Int
+workerGeneration (RunActive n) = Just n
+workerGeneration (RunIdle _) = Nothing
+
 stopRun :: RunState -> RunState
 stopRun (RunActive n) = RunIdle n
 stopRun idle = idle
@@ -331,7 +344,7 @@ handleSubmitPrompt rawPrompt state
       let newPromptHistory = tsPromptHistory state ++ [trimmed]
           hasEarlierTranscript = transcriptLength (tsTranscript state) > manualCompactItemLimit
           newTranscript = if hasEarlierTranscript
-            then transcriptRetainLastWithNotice
+            then transcriptCommitToolContexts Nothing $ transcriptRetainLastWithNotice
                    "Prior conversation turns compacted for context efficiency." (tsTranscript state)
             else appendTranscript [DiNotice "Conversation history compacted."] (tsTranscript state)
           newConversation = if hasEarlierTranscript
@@ -859,7 +872,8 @@ handleAgentEvent event state@TuiState{..}
     let textItems = case mContent of
           Just c | not (T.null (T.strip c)) -> [TiAssistant c]
           _                                  -> []
-        cardItems = [ TiToolCard (ToolCard (callId tc) (functionName tc) (callArgsRaw tc) Pending False)
+        cardItems = [ TiToolCard ((ToolCard (callId tc) (functionName tc) (callArgsRaw tc) Pending False)
+                        { tcPendingRun = workerGeneration tsRunState })
                     | tc <- calls
                     ]
         newTranscript = appendTranscript (textItems ++ cardItems) tsTranscript
@@ -897,7 +911,7 @@ handleAgentEvent event state@TuiState{..}
     state { tsTranscript = transcriptAttachPostToolContext context tsTranscript }
 
   EvContextCompacted ->
-    state { tsTranscript = transcriptCompactToolContexts tsTranscript }
+    state { tsTranscript = transcriptCompactToolContexts (workerGeneration tsRunState) tsTranscript }
 
   EvDone ans ->
     let finalTranscript

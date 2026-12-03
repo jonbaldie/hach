@@ -11,7 +11,7 @@ module Hach.TUI.Types
 
     -- * Screen Elements
   , ToolLifecycle(..)
-  , ToolCard(ToolCardData, ToolCard, tcId, tcName, tcArgs, tcLifecycle, tcExpanded, tcContext)
+  , ToolCard(ToolCardData, ToolCard, tcId, tcName, tcArgs, tcLifecycle, tcExpanded, tcContext, tcPendingRun)
   , toolCardModelOutput
   , PermissionPrompt(..)
   , TranscriptItem(..)
@@ -34,6 +34,7 @@ module Hach.TUI.Types
   , transcriptUpdateFirstRunning
   , transcriptAttachPostToolContext
   , transcriptCompactToolContexts
+  , transcriptCommitToolContexts
   , transcriptDenyRunning
   , transcriptCancelUnresolved
   , pattern DiUser
@@ -143,11 +144,12 @@ data ToolCard = ToolCardData
   , tcLifecycle :: !ToolLifecycle
   , tcExpanded  :: !Bool
   , tcContext   :: !(Maybe Text)  -- ^ Model payload when it differs from the display copy.
+  , tcPendingRun :: !(Maybe Int)  -- ^ A worker must commit this occurrence before a later run can compact it.
   } deriving (Show, Eq)
 
 pattern ToolCard :: Text -> Text -> Text -> ToolLifecycle -> Bool -> ToolCard
-pattern ToolCard cid name args lifecycle expanded <- ToolCardData cid name args lifecycle expanded _
-  where ToolCard cid name args lifecycle expanded = ToolCardData cid name args lifecycle expanded Nothing
+pattern ToolCard cid name args lifecycle expanded <- ToolCardData cid name args lifecycle expanded _ _
+  where ToolCard cid name args lifecycle expanded = ToolCardData cid name args lifecycle expanded Nothing Nothing
 
 {-# COMPLETE ToolCard #-}
 
@@ -376,15 +378,25 @@ transcriptAttachPostToolContext context tr@Transcript{..} = case trLastFinished 
     }
 
 -- | Only cards in the current manual compaction window can be retained later.
-transcriptCompactToolContexts :: Transcript -> Transcript
-transcriptCompactToolContexts tr@Transcript{..} =
+transcriptCompactToolContexts :: Maybe Int -> Transcript -> Transcript
+transcriptCompactToolContexts run = updateManualCards $ \card ->
+  if (tcPendingRun card == Nothing || tcPendingRun card == run)
+     then case toolCardModelOutput card >>= toolResultExcerpt of
+       Just excerpt -> card { tcContext = Just excerpt }
+       Nothing -> card
+     else card
+
+-- Nothing means the user explicitly selected the visible cards with /compact.
+transcriptCommitToolContexts :: Maybe Int -> Transcript -> Transcript
+transcriptCommitToolContexts run = updateManualCards $ \card ->
+  if run == Nothing || tcPendingRun card == run then card { tcPendingRun = Nothing } else card
+
+updateManualCards :: (ToolCard -> ToolCard) -> Transcript -> Transcript
+updateManualCards update tr@Transcript{..} =
   let end = transcriptLength tr
-      compactAt items (itemIdx, TiToolCard card)
-        | Just output <- toolCardModelOutput card
-        , Just excerpt <- toolResultExcerpt output =
-            adjustToolCardAt itemIdx (\c -> c { tcContext = Just excerpt }) items
-      compactAt items _ = items
-  in tr { trItems = foldl' compactAt trItems (transcriptSlice (end - manualCompactItemLimit) end tr) }
+      apply items (idx, TiToolCard _) = adjustToolCardAt idx update items
+      apply items _ = items
+  in tr { trItems = foldl' apply trItems (transcriptSlice (end - manualCompactItemLimit) end tr) }
 
 -- | A running tool can be denied under a different name from its card
 -- when the permission check uses the canonical name of an alias.
