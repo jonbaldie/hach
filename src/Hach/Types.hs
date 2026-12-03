@@ -711,6 +711,7 @@ data AgentResult
 data AgentEvent
   = EvTurnStart !Int
   | EvPromptingLLM !Int
+  | EvInferenceRetry !Text
   | EvLLMResponse !(Maybe Text) ![ToolCall] !(Maybe TokenUsage)
   | EvPartialResponse !Text
   | EvToolCallDelta !Text
