@@ -42,7 +42,7 @@ import Hach.Types
   , PermissionMode(..)
   )
 import Control.Applicative ((<|>))
-import Data.Char (isMark)
+import Data.Char (isAlphaNum, isMark)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -639,6 +639,8 @@ handleInputKey key state@TuiState{..} = case key of
 
   KeyLeft -> moveCaret (tsInputCaretFromEnd + leftStep)
   KeyRight -> moveCaret (tsInputCaretFromEnd - rightStep)
+  KeyWordLeft -> moveCaret (tsInputCaretFromEnd + wordStep (reverse (clusters before)))
+  KeyWordRight -> moveCaret (tsInputCaretFromEnd - wordStep (clusters after))
   KeyHome -> moveCaret (T.length tsInputBuffer)
   KeyEnd -> moveCaret 0
 
@@ -656,6 +658,11 @@ handleInputKey key state@TuiState{..} = case key of
     (before, after)
       | tsInputCaretFromEnd == 0 = (tsInputBuffer, "")
       | otherwise = T.splitAt (T.length tsInputBuffer - tsInputCaretFromEnd) tsInputBuffer
+    clusters = T.groupBy (\_ c -> isMark c)
+    wordStep chars = sum (map T.length (separators ++ takeWhile isWord rest))
+      where
+        (separators, rest) = break isWord chars
+        isWord chunk = let c = T.head chunk in isAlphaNum c || c == '_'
     leftStep = let marks = T.takeWhileEnd isMark before
                in T.length marks + fromEnum (marks /= before)
     rightStep = case T.uncons after of

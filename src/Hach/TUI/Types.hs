@@ -587,6 +587,8 @@ data UserKey
   | KeyUp
   | KeyDown
   | KeyLeft
+  | KeyWordLeft
+  | KeyWordRight
   | KeyRight
   | KeyHome
   | KeyEnd
