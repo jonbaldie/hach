@@ -57,6 +57,7 @@ module Hach.Core
   , headlessAskBlockedMessageForOutcomes
   ) where
 
+import Hach.Compaction (compactMessages)
 import Hach.Types
 import Hach.Tools (resolveTool, resolveToolIdentity, resolvedToolCanonicalName, resolvedToolAuthority)
 import Control.Monad (forM, when)
@@ -421,7 +422,7 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
             [] -> do
               -- The assistant did not call any tools; return its final message.
               let content = fromMaybe "" (respContent resp)
-                  finalHistory = currentHistory ++ [AssistantMsg (respContent resp) []]
+                  finalHistory = compactHistory cfg usage (currentHistory ++ [AssistantMsg (respContent resp) []])
                   result
                     | outcomesBlockedByHeadlessAsks outcomes =
                         AgentFailed (headlessAskBlockedMessageForOutcomes outcomes)
@@ -496,7 +497,7 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
 
               let (toolMsgs, newOutcomes) = unzip toolResults
                   observation = PromptSucceeded usage newOutcomes
-                  updatedHistory = currentHistory ++ [asstMsg] ++ toolMsgs
+                  updatedHistory = compactHistory cfg usage (currentHistory ++ [asstMsg] ++ toolMsgs)
               logEvent (EvTurnComplete turn)
               case unproductiveRepeatedToolCall updatedHistory of
                 Just err -> do
@@ -504,6 +505,14 @@ agentStepWithOutcomes cfg tools turn spent outcomes currentHistory
                   pure (Left (AgentFailed err, updatedHistory, spent'), observation)
                 Nothing ->
                   pure (Right (updatedHistory, spent'), observation)
+
+compactHistory :: AgentConfig -> Maybe TokenUsage -> [Message] -> [Message]
+compactHistory cfg usage
+  | Just limit <- cfgAutoCompactLimit cfg
+  , limit > 0
+  , Just tokens <- usage
+  , tuTotalTokens tokens >= limit = compactMessages unproductiveRepeatLimit
+  | otherwise = id
 
 usageCostUsd :: Maybe TokenUsage -> Double
 usageCostUsd usage = fromMaybe 0 (usage >>= tuCost)

@@ -54,6 +54,7 @@ library
         Hach.Notifications
         Hach.Clipboard
     other-modules:
+        Hach.Compaction
         Hach.TUI.Conversation
         Hach.Version
         Paths_hach

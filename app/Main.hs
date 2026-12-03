@@ -138,9 +138,10 @@ runHach = do
   _ <- runIO ioEnv (sessionStartHook activeSid (isJust mLoadedSession))
 
   let maxBudgetUsd = resolveMaxBudgetUsd optMaxBudgetUsd envSettings
+      autoCompactLimit = resolveAutoCompactLimit optAutoCompactLimit envSettings
 
   case headlessTurn of
-    Nothing -> runTui ioEnv optPrompt optMaxTurns maxBudgetUsd optAppendSystemPrompt (setTheme envSettings) activeSid mLoadedSession
+    Nothing -> runTui ioEnv optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) activeSid mLoadedSession
     Just turn -> do
       currentWorkspace <- currentIOWorkspace ioEnv
       when (headlessEmitsBanners opts) $ do
@@ -162,7 +163,7 @@ runHach = do
         UserTurn input _ -> expandSlashInvokedPrompt currentWorkspace input
       (sysPrompt, _) <- loadProfilePrompt optToolProfile currentWorkspace optAppendSystemPrompt
       let tools = toolsForProfile optToolProfile
-          agentConfig = AgentConfig envModel (Just sysPrompt) optMaxTurns maxBudgetUsd
+          agentConfig = AgentConfig envModel (Just sysPrompt) optMaxTurns maxBudgetUsd autoCompactLimit
           initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
           save = saveRunSession currentWorkspace activeSid envModel mPrevInfo
 

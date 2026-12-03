@@ -697,6 +697,8 @@ data AgentConfig = AgentConfig
   , cfgMaxTurns     :: !(Maybe Int)
   -- | Spending ceiling in USD. 'Nothing' means unlimited.
   , cfgMaxBudgetUsd :: !(Maybe Double)
+  -- | Response context token threshold for compaction. 'Nothing' disables it.
+  , cfgAutoCompactLimit :: !(Maybe Int)
   } deriving (Show, Eq)
 
 -- | Final result of running the agent harness.

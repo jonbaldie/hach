@@ -221,6 +221,7 @@ data TuiRuntime = TuiRuntime
   , rtEnv :: !IOEnv
   , rtSystemPrompt :: !Text
   , rtBudget :: !(Maybe Double)
+  , rtAutoCompactLimit :: !(Maybe Int)
   , rtSaveGoal :: !(Maybe Text -> IO ())
   , rtSaveSession :: !(TuiState -> IO ())
   }
@@ -300,8 +301,8 @@ buildTuiSystemPrompt :: FilePath -> Maybe Text -> IO Text
 buildTuiSystemPrompt workspace extra = fst <$> loadProfilePrompt StandardTools workspace extra
 
 -- | Run the full modern TUI application.
-runTui :: IOEnv -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> IO ()
-runTui ioEnv initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeSid mLoadedSession = do
+runTui :: IOEnv -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> IO ()
+runTui ioEnv initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme activeSid mLoadedSession = do
   eventChan <- newBChan 100
   workerVar <- newTVarIO Nothing
   activeWorkspace <- currentIOWorkspace ioEnv
@@ -338,7 +339,7 @@ runTui ioEnv initialPrompt mMaxTurns mMaxBudgetUsd mAppendPrompt mTheme activeSi
       (startingState, initialActions) = initialTuiLaunch initialPrompt restoredState
       save state = saveRunSession activeWorkspace activeSid (ioModel ioEnv) (fmap fst mLoadedSession)
         (tsIncurredSpendUsd state) (tsConversation state)
-      runtime = TuiRuntime eventChan workerVar ioEnv sysPrompt mMaxBudgetUsd
+      runtime = TuiRuntime eventChan workerVar ioEnv sysPrompt mMaxBudgetUsd mAutoCompactLimit
         (saveSessionGoal activeWorkspace activeSid) save
 
       app :: App TuiState TuiEvent Name
@@ -430,7 +431,8 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
         runEnv = (runEnvForModel (tsModelName state) rtEnv)
           { ioResolveAsk = resolveAskWithGate gate emit }
         algebra = liveAlgebra emit runEnv
-        config = goalAgentConfig runEnv rtSystemPrompt (tsMaxTurns state) rtBudget
+        config = (goalAgentConfig runEnv rtSystemPrompt (tsMaxTurns state) rtBudget)
+          { cfgAutoCompactLimit = rtAutoCompactLimit }
         priorHistory = tsConversation state
         finish history event = post (WorkerFinished history event)
     worker <- async $ do
@@ -497,6 +499,7 @@ goalAgentConfig ioEnv sysPrompt mMaxTurns mMaxBudgetUsd = AgentConfig
   , cfgSystemPrompt = Just sysPrompt
   , cfgMaxTurns     = mMaxTurns
   , cfgMaxBudgetUsd = mMaxBudgetUsd
+  , cfgAutoCompactLimit = Nothing
   }
 
 -- | Post a finished run to the TUI: its final history, then its terminal

@@ -257,6 +257,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
                   , cfgSystemPrompt = Nothing
                   , cfgMaxTurns = Nothing
                   , cfgMaxBudgetUsd = Nothing
+                  , cfgAutoCompactLimit = Nothing
                   }
             _ <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg "run the skill"])
             readIORef eventsRef
@@ -284,6 +285,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
               , cfgSystemPrompt = Nothing
               , cfgMaxTurns     = Nothing
               , cfgMaxBudgetUsd = Nothing
+              , cfgAutoCompactLimit = Nothing
               }
         (_result, hist, _) <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg "write it"])
         hist `shouldSatisfy` any (\case
@@ -339,6 +341,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
                   , cfgSystemPrompt = Nothing
                   , cfgMaxTurns     = Nothing
                   , cfgMaxBudgetUsd = Nothing
+                  , cfgAutoCompactLimit = Nothing
                   }
             result <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg "write hello.txt"])
             events <- readIORef eventsRef
@@ -462,6 +465,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
                   , cfgSystemPrompt = Nothing
                   , cfgMaxTurns     = Nothing
                   , cfgMaxBudgetUsd = Nothing
+                  , cfgAutoCompactLimit = Nothing
                   }
             result <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg prompt])
             events <- readIORef eventsRef
@@ -489,7 +493,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
                     [] -> pure (Left "unexpected extra model request")
               , interpEvaluate = \_ _ -> pure (GoalEvaluation GoalMet "marker exists" Nothing)
               }
-            cfg = AgentConfig "test-model" Nothing (Just 4) Nothing
+            cfg = AgentConfig "test-model" Nothing (Just 4) Nothing Nothing
         (result, hist, state, _) <- foldAgentProgram alg (goalLoop cfg allToolDefs "create marker" 1 [UserMsg "work"])
         result `shouldBe` AgentCompleted "done"
         gsStatus state `shouldBe` GoalAchieved
@@ -503,7 +507,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
         env <- newIOEnv "k" "test-model" testDir False
         let alg = (ioAlgebra env)
               { interpPrompt = \_ _ -> pure (Right (AssistantResponse (Just "done") [] Nothing)) }
-            cfg = AgentConfig "test-model" Nothing Nothing Nothing
+            cfg = AgentConfig "test-model" Nothing Nothing Nothing Nothing
             oldHistory = [UserMsg "earlier run", ToolMsg "old" "write_file"
               (headlessAskDeniedReason ModeDefault AuthorityWorkspaceWrite)]
         (result, _, _) <- foldAgentProgram alg (agentLoop cfg [] oldHistory)
@@ -615,7 +619,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
                       pure (step msgs tools)
                     [] -> pure (Right (AssistantResponse (Just "done") [] Nothing))
               }
-            cfg = AgentConfig "test-model" Nothing Nothing Nothing
+            cfg = AgentConfig "test-model" Nothing Nothing Nothing Nothing
         (result, _, _) <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg "do mixed"])
         case result of
           AgentFailed err ->
@@ -643,6 +647,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
               , cfgSystemPrompt = Nothing
               , cfgMaxTurns     = Just 1
               , cfgMaxBudgetUsd = Nothing
+              , cfgAutoCompactLimit = Nothing
               }
         (result, _, _) <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg "write hello.txt"])
         result `shouldBe` AgentMaxTurnsReached 1

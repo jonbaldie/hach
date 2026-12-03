@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
@@ -41,7 +42,7 @@ import System.Exit (ExitCode(..))
 import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString.Lazy as LBS
-import Data.Char (isDigit, isSpace, toLower)
+import Data.Char (isDigit, isSpace, ord, toLower)
 import Data.List (intercalate, isPrefixOf, stripPrefix)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -68,6 +69,7 @@ data CliOptions = CliOptions
   , optSessionId            :: !(Maybe Text)
   , optMaxTurns             :: !(Maybe Int)
   , optMaxBudgetUsd         :: !(Maybe Double)
+  , optAutoCompactLimit     :: !(Maybe Int)
   , optAppendSystemPrompt   :: !(Maybe Text)
   , optAddDir               :: ![FilePath]
   , optWorktree             :: !(Maybe Text)
@@ -96,6 +98,7 @@ defaultCliOptions = CliOptions
   , optSessionId            = Nothing
   , optMaxTurns             = Nothing
   , optMaxBudgetUsd         = Nothing
+  , optAutoCompactLimit     = Nothing
   , optAppendSystemPrompt   = Nothing
   , optAddDir               = []
   , optWorktree             = Nothing
@@ -127,6 +130,27 @@ parseExecTimeout val
   | otherwise = case readMaybe val :: Maybe Integer of
       Just n | n >= 1 && n <= toInteger maxExecTimeoutSeconds -> Just (fromInteger n)
       _ -> Nothing
+
+parseAutoCompactLimit :: String -> Maybe Int
+parseAutoCompactLimit = digits 0
+  where
+    digits !n (c : rest)
+      | c >= '0' && c <= '9' =
+          let digit = ord c - ord '0'
+          in if n <= (maxBound - digit) `quot` 10
+               then digits (n * 10 + digit) rest
+               else Nothing
+    digits n suffix = case suffix of
+      ""  -> scale n 1
+      "k" -> scale n 1000
+      "K" -> scale n 1000
+      "m" -> scale n 1000000
+      "M" -> scale n 1000000
+      _   -> Nothing
+
+    scale n factor
+      | n > 0 && n <= maxBound `quot` factor = Just (n * factor)
+      | otherwise = Nothing
 
 -- | Parse output format string.
 parseOutputFormat :: String -> Maybe OutputFormat
@@ -335,6 +359,7 @@ cliFlags =
   , CliFlag ["--session-id"] (Just "ID") "Resume the session with this ID"
   , CliFlag ["--max-turns"] (Just "N") "Stop the agent after N turns"
   , CliFlag ["--max-budget-usd"] (Just "USD") "Stop the agent after spending this many US dollars"
+  , CliFlag ["--autocompact"] (Just "TOKENS") "Compact conversation history at this token threshold (e.g. 150k)"
   , CliFlag ["--append-system-prompt"] (Just "TEXT") "Append TEXT to the system prompt"
   , CliFlag ["--add-dir"] (Just "DIR") "Add a working directory tools may reach (repeatable)"
   , CliFlag ["-w", "--worktree"] (Just "NAME") "Work in the git worktree NAME, creating it if needed"
@@ -399,6 +424,11 @@ parseCliArgs args = go args defaultCliOptions []
     execTimeoutError =
       "--exec-timeout requires a whole number of seconds from 1 to "
         ++ show maxExecTimeoutSeconds
+
+    setAutoCompact val rest opts promptWords =
+      case parseAutoCompactLimit val of
+        Just limit -> go rest opts { optAutoCompactLimit = Just limit } promptWords
+        Nothing -> Left "--autocompact requires a positive whole token count with an optional k or m suffix, within Int range"
 
     -- '--version' is local-only, so a stray '--exec-timeout' does not block it.
     go [] opts _
@@ -522,6 +552,14 @@ parseCliArgs args = go args defaultCliOptions []
           case readMaybe val of
             Just n | n > 0 -> go rest opts { optMaxTurns = Just n } promptWords
             _              -> Left "--max-turns= requires a positive integer"
+
+      | arg == "--autocompact" =
+          case rest of
+            (val : rest') -> setAutoCompact val rest' opts promptWords
+            [] -> Left "--autocompact requires an argument"
+
+      | Just val <- stripPrefix "--autocompact=" arg =
+          setAutoCompact val rest opts promptWords
 
       | arg == "--max-budget-usd" =
           case rest of

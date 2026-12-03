@@ -52,6 +52,9 @@ jobs:
       - name: Run Tests
         run: cabal test hach:test:hach-test --test-show-details=always
 
+      - name: Public CLI autocompaction boundaries and resume
+        run: python3 scripts/test-autocompact.py "$(cabal list-bin exe:hach)"
+
       - name: Public CLI User-Agent regression
         run: python3 scripts/repro-305.py "$(cabal list-bin exe:hach)"
 
