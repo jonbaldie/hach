@@ -10,7 +10,7 @@ module Hach.TUI.Conversation
 
 import Hach.TUI.Types
 import Hach.Types
-import Data.Maybe (mapMaybe, isJust)
+import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 
@@ -57,8 +57,7 @@ messagesToTranscriptItems = go
         TiToolCard (ToolCard callIdentifier name "" (Finished (ToolSuccess content)) False)
       _ -> error "toolMessageToCard called with a non-tool message"
 
--- | Compatibility conversion for display-only callers. Live context management
--- uses canonical messages instead: display cards may contain superseded data.
+-- | Reconstruct the selected visible dialogue, including interrupted turns.
 transcriptItemsToMessages :: [TranscriptItem] -> [Message]
 transcriptItemsToMessages = go . collapseAdjacentTextItems . filter (not . isNotice)
   where
@@ -91,45 +90,19 @@ transcriptItemsToMessages = go . collapseAdjacentTextItems . filter (not . isNot
     go (TiSystem text : rest) = SystemMsg text : go rest
     go (TiNotice _ : rest) = go rest
 
-data CardKey = PromptCard | ReplyCard | CallCard Text deriving Eq
-
--- | The retained visible slice decides *which* entries survive /compact.
--- Their payloads come from canonical history, never stale display cards.
+-- | Manual /compact selects visible cards, including ones with no committed
+-- message after Esc. Use the stored result for a known call (it may be shorter).
 compactTranscriptHistory :: [Message] -> [TranscriptItem] -> [Message]
-compactTranscriptHistory history visible = activeSystem ++ concatMap project groups
+compactTranscriptHistory history visible = activeSystem ++ map storedPayload selected
   where
-    activeSystem = take 1 [m | m@SystemMsg{} <- reverse history]
-    groups = zip [0 :: Int ..] (batches history)
-    batches [] = []
-    batches (m@AssistantMsg{} : rest) =
-      let (results, next) = span (\case ToolMsg{} -> True; _ -> False) rest
-      in (m, results) : batches next
-    batches (m : rest) = (m, []) : batches rest
-
-    visibleKey (TiUser _) = Just PromptCard
-    visibleKey (TiAssistant _) = Just ReplyCard
-    visibleKey (TiToolCard card) = Just (CallCard (tcId card))
-    visibleKey _ = Nothing
-    keys UserMsg{} = [PromptCard]
-    keys GoalGuidanceMsg{} = [PromptCard]
-    keys (AssistantMsg text calls) = [ReplyCard | isJust text] ++ map (CallCard . callId) calls
-    keys _ = []
-
-    anchors = [(i, key) | (i, (m, _)) <- groups, key <- keys m]
-    selected = match (reverse (mapMaybe visibleKey visible)) (reverse anchors)
-    match [] _ = []
-    match (key : more) candidates = case dropWhile ((/= key) . snd) candidates of
-      found : earlier -> found : match more earlier
-      [] -> match more candidates
-
-    project (i, (AssistantMsg text calls, results)) =
-      let kept = filter (\c -> (i, CallCard (callId c)) `elem` selected) calls
-          hasText = (i, ReplyCard) `elem` selected
-      in if hasText || not (null kept)
-         then AssistantMsg (if hasText then text else Nothing) kept :
-              [m | m@(ToolMsg cid _ _) <- results, cid `elem` map callId kept]
-         else []
-    project (i, (m, _)) = [m | (i, PromptCard) `elem` selected]
+    newest = reverse history
+    activeSystem = take 1 [m | m@SystemMsg{} <- newest]
+    selected = transcriptItemsToMessages [item | item <- visible, not (isSystem item)]
+    isSystem TiSystem{} = True
+    isSystem _ = False
+    storedPayload m@(ToolMsg cid name _) = maybe m id $ listToMaybe
+      [r | r@(ToolMsg key tool _) <- newest, key == cid, tool == name]
+    storedPayload m = m
 
 cardToToolCall :: ToolCard -> ToolCall
 cardToToolCall card = ToolCall

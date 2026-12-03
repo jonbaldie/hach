@@ -1273,6 +1273,20 @@ spec = do
           , AssistantMsg (Just "recent answer") []
           ]
 
+      it "does not let an uncommitted or repeated prompt displace the last completed reply" $ do
+        let turn p a = [UserMsg p, AssistantMsg (Just a) []]
+            history = SystemMsg "rules" : turn "first" "ALPHA" ++ turn "second" "BRAVO"
+            check cancelled = do
+              let items = messagesToTranscriptItems history ++ [TiUser cancelled]
+                  state = baseState { tsConversation = history, tsInputBuffer = "/compact"
+                                    , tsTranscript = transcriptFromList items }
+                  (compacted, _) = updateTui (EvUserKey KeyEnter) state
+              tsConversation compacted `shouldBe`
+                [ SystemMsg "rules", AssistantMsg (Just "ALPHA") [], UserMsg "second"
+                , AssistantMsg (Just "BRAVO") [], UserMsg cancelled ]
+        check "third"
+        check "second"
+
       it "manually keeps three matching pairs from a ten-call batch followed by a final answer" $ do
         let ids = map (T.pack . show) [1 .. 10 :: Int]
             call cid = ToolCall cid "read_file" "{}"
