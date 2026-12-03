@@ -32,6 +32,7 @@ import Hach.InferenceFixture
 
 spec :: Spec
 spec = describe "hach against an inference fixture" $ do
+  chatGPTSelectionSpec
   textJourneySpec
   precedenceSpec
   baseUrlSpec
@@ -50,6 +51,26 @@ spec = describe "hach against an inference fixture" $ do
 --------------------------------------------------------------------------------
 -- Helpers
 --------------------------------------------------------------------------------
+
+chatGPTSelectionSpec :: Spec
+chatGPTSelectionSpec = describe "ChatGPT subscription routing" $ do
+  it "rejects a base URL before loading credentials or sending a request" $
+    withSandbox $ \ws -> withInferenceFixture [completion "unexpected"] $ \fx -> do
+      result <- runWith ws [("OPENAI_API_KEY", "billing-canary")]
+        ["--print", "--provider", "chatgpt", "--model", "example", "--base-url", T.unpack (fixtureBaseUrl fx), "hello"]
+      hrExit result `shouldNotBe` ExitSuccess
+      output result `shouldSatisfy` isInfixOf "--base-url cannot be used with the ChatGPT plan"
+      output result `shouldNotSatisfy` isInfixOf "billing-canary"
+      shouldHaveNoRequests fx
+
+  it "does not choose a billed provider's model from environment or dotenv" $
+    withSandbox $ \ws -> withInferenceFixture [completion "unexpected"] $ \fx -> do
+      writeDotenv ws ["OPENROUTER_API_KEY=billing-canary", "OPENROUTER_MODEL=billed-model"]
+      result <- runWith ws [("OPENAI_MODEL", "billed-model"), ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl fx))]
+        ["--print", "--provider", "chatgpt", "hello"]
+      hrExit result `shouldNotBe` ExitSuccess
+      output result `shouldSatisfy` isInfixOf "hach auth models chatgpt"
+      shouldHaveNoRequests fx
 
 slimlineSpec :: Spec
 slimlineSpec = describe "--slimline" $ do
@@ -921,6 +942,39 @@ goalSpec = describe "goal evaluation" $ do
 
 sessionSpec :: Spec
 sessionSpec = describe "sessions" $ do
+  it "keeps a saved ChatGPT session off the configured OpenRouter endpoint" $
+    withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
+      writeWorkspaceFile ws ".agents/sessions/plan.meta.json"
+        "{\"id\":\"plan\",\"created_at\":\"2026-09-06\",\"model\":\"gpt-5.4\",\"provider\":\"chatgpt\"}"
+      writeWorkspaceFile ws ".agents/sessions/plan.jsonl"
+        "{\"role\":\"assistant\",\"content\":\"saved answer\"}\n"
+      let envVars = [("HACH_PROVIDER", "openrouter"), ("OPENROUTER_API_KEY", "fixture-key")
+                    , ("OPENROUTER_MODEL", "billing-model")]
+          args = ["--print", "--base-url", T.unpack (fixtureBaseUrl fx), "continue"]
+      forM_ [["--continue"], ["--resume"], ["--session-id", "plan"]] $ \selector -> do
+        result <- runWith ws envVars (selector <> args)
+        hrExit result `shouldNotBe` ExitSuccess
+        T.toCaseFold (T.pack (output result)) `shouldSatisfy` T.isInfixOf "chatgpt"
+      switched <- runWith ws envVars (["--resume", "--provider", "openai-compatible"] <> args)
+      hrExit switched `shouldNotBe` ExitSuccess
+      output switched `shouldSatisfy` ("Start a new session" `isInfixOf`)
+      shouldHaveNoRequests fx
+
+  it "loads metadata without a provider using the current inference configuration" $
+    withSandbox $ \ws -> withInferenceFixture [completion "resumed"] $ \fx -> do
+      writeWorkspaceFile ws ".agents/sessions/legacy.meta.json"
+        "{\"id\":\"legacy\",\"created_at\":\"2026-09-06\",\"model\":\"old-model\"}"
+      writeWorkspaceFile ws ".agents/sessions/legacy.jsonl"
+        "{\"role\":\"assistant\",\"content\":\"legacy answer\"}\n"
+      result <- runWith ws [] (compatible fx <> ["--resume", "continue"])
+      hrExit result `shouldBe` ExitSuccess
+      req <- singleRequest fx
+      bodyText req `shouldSatisfy` T.isInfixOf "legacy answer"
+      field ["model"] req `shouldBe` Just (String "local-model")
+      bytes <- BS.readFile (ws </> ".agents/sessions/legacy.meta.json")
+      let metadata = Aeson.decodeStrict bytes >>= jsonAt ["provider"]
+      metadata `shouldBe` Just (String "openai-compatible")
+
   forM_ ["--continue", "--resume", "--session-id", "tui"] $ \selection ->
     forM_ ["{CORRUPTED private message", "{\"role\":\"unknown-private-role\"}"] $ \bad ->
       it ("rejects a corrupt transcript without effects (#285): " <> selection <> " " <> BC.unpack bad) $

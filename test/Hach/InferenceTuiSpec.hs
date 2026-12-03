@@ -37,7 +37,7 @@ import Hach.Sessions (defaultSessionsDir, listSessions)
 import Hach.TUI.App (goalAgentConfig, runLiveGoal)
 import Hach.TUI.State (activateGoal, updateTui)
 import Hach.TUI.Types (RunState(..), TuiAction(..), TuiEvent(..), TuiStatus(..), WorkerEvent(..), activeTuiGoal, initialTuiState, tsConversation, tsRunState, tsStatus)
-import Hach.Types (AgentEvent(..), AssistantResponse(..), GoalEvaluation(..), GoalVerdict(..), HookEvent(..), Message(..), ToolProfile(..), defaultHookResult, initialGoalState, siCostUsd)
+import Hach.Types (AgentEvent(..), AssistantResponse(..), GoalEvaluation(..), GoalVerdict(..), HookEvent(..), Message(..), ToolProfile(..), defaultHookResult, initialGoalState, siCostUsd, siModel, siProvider)
 
 spec :: Spec
 spec = describe "TUI on a pseudo-terminal" $ do
@@ -302,7 +302,8 @@ spec = describe "TUI on a pseudo-terminal" $ do
   it "resumes with the completed answer and evaluator guidance and exact spend after SIGKILL during the not-met follow-up" $
     withSandbox $ \ws -> do
       let billed cost text = completionWith text (Just (usage 4 2 (Just cost)))
-          spend = map siCostUsd <$> listSessions (defaultSessionsDir ws)
+          sessions = listSessions (defaultSessionsDir ws)
+          spend = map siCostUsd <$> sessions
           user text = object ["role" .= ("user" :: Text), "content" .= (text :: Text)]
           answer = object ["role" .= ("assistant" :: Text), "content" .= ("TUI receipt H-504" :: Text)]
       withInferenceFixture
@@ -313,9 +314,12 @@ spec = describe "TUI on a pseudo-terminal" $ do
         , billed 1 "{\"ok\":true,\"reason\":\"date recorded\"}"
         ] $ \fx -> do
           withTuiEnding KillTui ws (trustedGoalEnv "2") (goalArgs fx) $ \tui -> do
+            submit tui "/model selected-model"
+            awaitText tui "Model switched to: selected-model"
             submit tui "/goal date receipt"
             awaitRequestCount fx 3 `shouldReturn` True
-          spend `shouldReturn` [0.375]
+          map (\info -> (siProvider info, siModel info, siCostUsd info)) <$> sessions
+            `shouldReturn` [(Just "openai-compatible", "selected-model", 0.375)]
           withTui ws goalEnv (goalArgs fx ++ ["--continue"]) $ \tui -> do
             submit tui "/goal"
             awaitText tui "Goal active: date receipt (not yet evaluated)"

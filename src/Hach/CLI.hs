@@ -323,7 +323,7 @@ cliFlags =
   , CliFlag ["-v", "--version"] Nothing "Print the version and exit"
   , CliFlag ["-m", "--model"] (Just "MODEL") "Model identifier to request, passed unchanged (overrides .env)"
   , CliFlag ["--provider"] (Just "PROVIDER")
-      "Inference API: openrouter (default) or openai-compatible"
+      "Inference provider: openrouter (default), openai-compatible, or chatgpt"
   , CliFlag ["--base-url"] (Just "URL")
       "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)"
   , CliFlag ["--slimline"] Nothing "Offer only bash; read project instructions on demand"
@@ -358,6 +358,9 @@ cliHelpText = unlines $
   , "Options:"
   ] ++ map row cliFlags ++
   [ ""
+  , "ChatGPT plan: hach auth login chatgpt; hach auth models chatgpt"
+  , "  Use --provider chatgpt --model SLUG. Manage usage: https://chatgpt.com/settings/usage"
+  , ""
   , "Inference (each setting: flag > process environment > .env > settings.json):"
   , "  Provider  --provider, HACH_PROVIDER, or llm_provider; openrouter by default."
   , "  openrouter         key OPENROUTER_API_KEY (required), model OPENROUTER_MODEL;"

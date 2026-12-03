@@ -901,6 +901,7 @@ data SessionInfo = SessionInfo
   , siModel     :: !Text
   , siTurns     :: !Int
   , siCostUsd   :: !Double
+  , siProvider  :: !(Maybe Text)
   } deriving (Show, Eq, Generic)
 
 instance ToJSON SessionInfo where
@@ -910,6 +911,7 @@ instance ToJSON SessionInfo where
     , "model" .= siModel
     , "turns" .= siTurns
     , "cost_usd" .= siCostUsd
+    , "provider" .= siProvider
     ]
 
 instance FromJSON SessionInfo where
@@ -920,6 +922,7 @@ instance FromJSON SessionInfo where
       <*> o .: "model"
       <*> o .:? "turns" .!= 0
       <*> o .:? "cost_usd" .!= 0.0
+      <*> o .:? "provider"
 
 -- | Event item stored in session JSONL lines.
 data SessionEvent

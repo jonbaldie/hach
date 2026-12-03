@@ -26,6 +26,7 @@ module Hach.Sessions
   , checkpointRunSession
   ) where
 
+import Hach.Inference (InferenceConnection(icInterface), interfaceName)
 import Hach.Types
 import Control.Exception (Exception, SomeException, bracket, bracketOnError, catch, finally, mask_, onException, throwIO, try)
 import Control.Monad (when)
@@ -359,16 +360,17 @@ buildSessionHistory sysPrompt mPriorHistory prompt =
 saveRunSession, checkpointRunSession
   :: FilePath
   -> Text
+  -> InferenceConnection
   -> Text
   -> Maybe SessionInfo
   -> Double          -- ^ reported spend of this run, in USD
   -> [Message]
   -> IO ()
-saveRunSession workspace sid model previous spend history =
-  checkpointRunSession workspace sid model previous spend history `catchIOError` \err ->
+saveRunSession workspace sid connection model previous spend history =
+  checkpointRunSession workspace sid connection model previous spend history `catchIOError` \err ->
     hPutStrLn stderr ("Session save error: " <> show err)
 
-checkpointRunSession workspace activeSid model mPrevInfo runSpendUsd finalHistory = do
+checkpointRunSession workspace activeSid connection model mPrevInfo runSpendUsd finalHistory = do
   let cleanHistory = cleanHistoryForSession finalHistory
       totalTurns = length [() | AssistantMsg _ _ <- cleanHistory]
       totalCost = maybe 0.0 siCostUsd mPrevInfo + runSpendUsd
@@ -382,6 +384,7 @@ checkpointRunSession workspace activeSid model mPrevInfo runSpendUsd finalHistor
           , siModel     = model
           , siTurns     = totalTurns
           , siCostUsd   = totalCost
+          , siProvider  = Just (interfaceName (icInterface connection))
           }
     writeSession (defaultSessionsDir workspace) sessionInfo cleanHistory
 

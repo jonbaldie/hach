@@ -130,14 +130,16 @@ To list every command-line option, run `hach --help`.
 
 ## Configuration
 
-Hach sends Chat Completions requests to one inference API per run. It supports two providers:
+Hach uses one inference provider per run:
+
+- `chatgpt` uses your eligible ChatGPT subscription through OpenAI's Responses API. Hach runs the tools.
 
 - `openrouter` is the default. It uses the OpenRouter API at `https://openrouter.ai/api/v1` and needs an OpenRouter API key.
 - `openai-compatible` sends requests to any API that implements the OpenAI Chat Completions interface. Examples include a hosted gateway, a self-hosted server with a bearer token, or an unauthenticated local server.
 
 Choose the provider with `--provider`, the `HACH_PROVIDER` environment variable, or `llm_provider` in `settings.json`. Each setting is resolved in this order: command-line flag, process environment, `.env` file, then `settings.json`. API keys are read only from the environment or `.env`. Hach never stores them in settings or sessions.
 
-The two providers use separate variables. Hach does not fall back from one provider's key or model to the other's.
+The API-key providers use separate variables. Hach does not fall back from one provider's key or model to the other's.
 
 | Setting | `openrouter` | `openai-compatible` |
 | --- | --- | --- |
@@ -148,6 +150,22 @@ The two providers use separate variables. Hach does not fall back from one provi
 In the TUI, if an OpenRouter chat connection drops or times out, Hach shows a notice and retries the pending request once. Completed tools do not run again. You can cancel while waiting. If the first request reached OpenRouter, the provider may bill both attempts. HTTP errors, goal evaluations, and headless requests are not retried this way.
 
 Hach passes the model identifier to the API exactly as you give it. OpenRouter mode ignores `OPENAI_BASE_URL` and `llm_base_url`, so only an explicit `--base-url` changes where an OpenRouter key is sent.
+
+### ChatGPT subscription
+
+On your local machine, authorize **Hach** in the browser, then choose a model returned for your account:
+
+```bash
+hach auth login chatgpt
+hach auth models chatgpt
+hach --provider chatgpt --model MODEL_FROM_LIST
+```
+
+The same options work with `--print` and `--no-tui`. In the TUI, `/model` lists your plan models. `/model NAME` switches between them. A resumed ChatGPT session stays on the plan, including its `/goal` checks. Tool approval and hooks remain Hach's responsibility.
+
+Sign-in requires a local browser and an unlocked macOS Keychain or Linux Secret Service (`/usr/bin/secret-tool`, provided by `libsecret-tools` on Debian and Ubuntu). Hach does not import Codex credentials or read an API key for this provider. It uses a fixed OpenAI endpoint and does not fall back to billed inference. If access expires, sign in again. If quota runs out, [manage ChatGPT usage](https://chatgpt.com/settings/usage).
+
+This integration is for local use. See OpenAI's [ChatGPT plan usage guide](https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt) for eligibility and restrictions.
 
 ### OpenRouter
 

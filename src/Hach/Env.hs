@@ -208,6 +208,14 @@ resolveInferenceConfig InferenceFlags{..} processEnv mDotEnvContent settings = d
                       <|> fromDotEnv "HACH_PROVIDER" <|> setLlmProvider settings
   iface <- maybe (Right InterfaceOpenRouter) parseInferenceInterface rawProvider
   case iface of
+    InterfaceChatGPT -> do
+      case flagBaseUrl of
+        Just _ -> Left "--base-url cannot be used with the ChatGPT plan."
+        Nothing -> pure ()
+      model <- maybe (Left "Choose a ChatGPT plan model with --model. Run hach auth models chatgpt to list available models.") Right
+        ((flagModel >>= nonBlank) <|> (setModel settings >>= nonBlank))
+      conn <- mkInferenceConnection iface openAIBaseUrl Nothing
+      pure (EnvConfig conn model settings)
     InterfaceOpenAICompatible -> do
       let baseUrl = fromMaybe openAIBaseUrl
             (flagBaseUrl <|> fromProcess "OPENAI_BASE_URL"

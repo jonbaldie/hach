@@ -4,11 +4,12 @@
 module Main (main) where
 
 import Hach.Core
+import Hach.ChatGPT.Auth (chatGPTLogin, chatGPTModels)
 import Hach.CLI
 import Hach.Env
 import Hach.GoalCommand
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile)
-import Hach.Inference (InferenceConnection(..), interfaceName)
+import Hach.Inference (InferenceConnection(..), InferenceInterface(..), interfaceName)
 import qualified Hach.Git as Git
 import Hach.Interpreter.IO
 import Hach.Sessions
@@ -47,6 +48,11 @@ main = runHach `finally` stopBackgroundTasks
 runHach :: IO ()
 runHach = do
   rawArgs <- getArgs
+  case rawArgs of
+    ["auth", "login", "chatgpt"] -> runAuth chatGPTLogin (const (putStrLn "Connected. Run hach auth models chatgpt to choose a model."))
+    ["auth", "models", "chatgpt"] -> runAuth chatGPTModels (mapM_ TIO.putStrLn)
+    "auth" : _ -> dieAuth "Usage: hach auth {login|models} chatgpt"
+    _ -> pure ()
   cwd     <- getCurrentDirectory
 
   opts@CliOptions{..} <- case parseCliArgs rawArgs of
@@ -116,8 +122,23 @@ runHach = do
       Just <$> prepareHeadlessTurn opts cwd activeWorkspace activeSid restored
     _ -> pure Nothing
 
-  envRes <- resolveEnvConfig (InferenceFlags optProvider optBaseUrl optModel) (Just ".env")
+  flags <- case mPrevInfo of
+    Just info | siProvider info == Just "chatgpt" -> do
+      when (maybe False ((/= "chatgpt") . T.strip) optProvider) $
+        failConfiguration "This session uses the ChatGPT plan. Start a new session to use another provider."
+      let model = case optModel of
+            Just requested | not (T.null (T.strip requested)) -> requested
+            _ -> siModel info
+      pure (InferenceFlags (Just "chatgpt") optBaseUrl (Just model))
+    _ -> pure (InferenceFlags optProvider optBaseUrl optModel)
+  envRes <- resolveEnvConfig flags (Just ".env")
   EnvConfig{..} <- either (failConfiguration . renderEnvError) pure envRes
+
+  planModels <- if icInterface envConnection /= InterfaceChatGPT then pure Nothing else do
+    available <- chatGPTModels >>= either (failConfiguration . T.unpack) pure
+    when (envModel `notElem` available) $
+      failConfiguration "Model not available for this ChatGPT plan. Run hach auth models chatgpt."
+    pure (Just available)
 
   effort <- either (failConfiguration . ("Configuration error: " <>)) pure
     (resolveEffortLevel envSettings)
@@ -142,7 +163,7 @@ runHach = do
   let maxBudgetUsd = resolveMaxBudgetUsd optMaxBudgetUsd envSettings
 
   case headlessTurn of
-    Nothing -> runTui ioEnv optPrompt optMaxTurns maxBudgetUsd optAppendSystemPrompt (setTheme envSettings) activeSid mLoadedSession
+    Nothing -> runTui ioEnv planModels optPrompt optMaxTurns maxBudgetUsd optAppendSystemPrompt (setTheme envSettings) activeSid mLoadedSession
     Just turn -> do
       currentWorkspace <- currentIOWorkspace ioEnv
       when (headlessEmitsBanners opts) $ do
@@ -168,7 +189,7 @@ runHach = do
           initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
           goalCheckpoint action = action `catchIOError` \err ->
             failConfiguration ("Goal checkpoint failed: " <> show err)
-          save spent history = goalCheckpoint (checkpointRunSession currentWorkspace activeSid envModel mPrevInfo spent history)
+          save spent history = goalCheckpoint (checkpointRunSession currentWorkspace activeSid envConnection envModel mPrevInfo spent history)
           saveGoal condition = goalCheckpoint (saveSessionGoal currentWorkspace activeSid condition)
 
       let goalRun = case turn of
@@ -204,13 +225,19 @@ runHach = do
           when (not optPrint) $
             putStrLn ("\nStarting agent loop for task: " <> T.unpack prompt)
           (result, finalHistory, spentUsd) <- runIO ioEnv (agentLoop agentConfig tools initialHistory)
-          saveRunSession currentWorkspace activeSid envModel mPrevInfo spentUsd finalHistory
+          saveRunSession currentWorkspace activeSid envConnection envModel mPrevInfo spentUsd finalHistory
 
           if optPrint
             then TIO.putStrLn (formatPrintResult optOutputFormat result)
             else reportHeadlessOutcome "Task successfully completed!" finalHistory (runOutcome result Nothing)
 
           exitOnHeadlessFailure result
+
+runAuth :: IO (Either T.Text a) -> (a -> IO ()) -> IO b
+runAuth action render = action >>= either dieAuth (\value -> render value >> exitSuccess)
+
+dieAuth :: T.Text -> IO a
+dieAuth err = TIO.hPutStrLn stderr err >> exitFailure
 
 data HeadlessTurn = NewGoal T.Text | UserTurn T.Text (Maybe T.Text)
 
