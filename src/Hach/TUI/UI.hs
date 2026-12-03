@@ -16,7 +16,6 @@ module Hach.TUI.UI
   , installWideGlyphWidths
   ) where
 
-import Hach.Skills (inputSlashCompletion)
 import Hach.TUI.Types
 import Hach.Tools (toolTarget)
 import Hach.Types (GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolResult(..), contextSaturationPercent, goalDurationText)
@@ -555,7 +554,7 @@ promptPrefixCols = displayWidth promptPrefixText
 -- Trailing slash-token completion (built-in commands and user-invocable
 -- skills) is shown as dim ghost text; Tab accepts.
 renderInputPanel :: TuiState -> Widget Name
-renderInputPanel TuiState{..} =
+renderInputPanel state@TuiState{..} =
   let isFocused = tsFocus == FocusInput
       borderMod = if isFocused then withAttr activeBorderAttr else withAttr inactiveBorderAttr
       borderGlyph = if isFocused then unicodeBold else unicodeRounded
@@ -569,51 +568,56 @@ renderInputPanel TuiState{..} =
                  then showCursor VpInput (Location (promptPrefixCols, 0)) placeholder
                  else placeholder
         | otherwise =
-            wrappedPromptBody isFocused tsInputBuffer
-              (inputSlashCompletion tsSkills builtinCommands tsInputBuffer)
+            wrappedPromptBody isFocused tsInputBuffer tsInputCaretFromEnd (promptCompletion state)
   in borderMod $
      withBorderStyle borderGlyph $
      borderWithLabel (txt promptLabel) $
      padLeftRight 1 $
      padRight Max body
 
--- | Wrap the prompt, place the cursor at the end of the buffer, and keep the
--- last wrapped rows when the prompt is taller than 'maxInputBodyLines'.
-wrappedPromptBody :: Bool -> Text -> Maybe Text -> Widget Name
-wrappedPromptBody focused buffer mSuffix =
+wrappedPromptBody :: Bool -> Text -> Int -> Maybe Text -> Widget Name
+wrappedPromptBody focused buffer caretFromEnd mSuffix =
   Widget Greedy Fixed $ do
     ctx <- getContext
     let wrapW = max 1 (ctx ^. availWidthL - promptPrefixCols)
         takeN = min maxInputBodyLines (max 1 (ctx ^. availHeightL))
         bufLines = wrapToDisplayWidth wrapW buffer
-        dropped = max 0 (length bufLines - takeN)
-        shown =
-          case drop dropped bufLines of
-            [] -> [""]
-            ls -> ls
-        cursorRow = length shown - 1
-        lastLine =
-          case reverse shown of
-            (l:_) -> l
-            []    -> ""
-        cursorCol = promptPrefixCols + displayWidth lastLine
-        cursorLoc = Location (cursorCol, cursorRow)
+        (caretRow, caretCol) = wrappedCaret wrapW (T.length buffer - caretFromEnd) bufLines
+        rowCount = length bufLines
+        -- A full final row needs another row for the insertion point.
+        rows = if caretRow == rowCount then bufLines ++ [""] else bufLines
+        dropped = min caretRow (max 0 (length rows - takeN))
+        shown = take takeN (drop dropped rows)
+        cursorLoc = Location (promptPrefixCols + caretCol, caretRow - dropped)
         indent = txt (T.replicate promptPrefixCols " ")
         lineWidget i ln =
           let lead
-                | dropped == 0 && i == 0 = withAttr userPromptAttr (txt promptPrefixText)
+                | i == 0 = withAttr userPromptAttr (txt promptPrefixText)
                 | otherwise = indent
               ghost
-                | i == cursorRow
+                | i == caretRow
                 , Just suffix <- mSuffix
                 = withAttr dimAttr (txt suffix)
                 | otherwise = emptyWidget
           in lead <+> withAttr userTextAttr (txt ln) <+> ghost
-        stacked = vBox (zipWith lineWidget [0..] shown)
+        stacked = vBox (zipWith lineWidget [dropped..] shown)
         placed
           | focused = showCursor VpInput cursorLoc stacked
           | otherwise = stacked
     render placed
+
+-- | Locate the insertion point by character count, then measure its column.
+wrappedCaret :: Int -> Int -> [Text] -> (Int, Int)
+wrappedCaret width = go 0
+  where
+    go row _ [] = (row, 0)
+    go row offset (line:rest)
+      | offset < chars = (row, displayWidth (T.take offset line))
+      | offset == chars && null rest && columns < width = (row, columns)
+      | otherwise = go (row + 1) (offset - chars) rest
+      where
+        chars = T.length line
+        columns = displayWidth line
 
 --------------------------------------------------------------------------------
 -- Footer & Help
@@ -691,6 +695,8 @@ helpSections =
     )
   , ( "Task Input:"
     , [ ("Enter", "Submit prompt to the autonomous agent")
+      , ("Left / Right", "Move the prompt caret")
+      , ("Home / End", "Jump to the start / end of the prompt")
       , ("Up / Down", "Recall previous / next prompt history")
       , ("PgUp / PgDn", "Scroll transcript 5 lines")
       , ("Ctrl+U", "Clear current input line")
