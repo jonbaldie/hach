@@ -894,10 +894,8 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
 
       it "rejects unsupported effort from loaded settings" $ withUserConfig $ do
         writeSettings (".hach" </> "settings.json") "{\"effort_level\":\"turbo\"}"
-        settings <- loadSettingsOrFail
-        case resolveEffortLevel settings of
-          Left err -> err `shouldContain` "Unsupported effort_level: turbo"
-          Right v  -> expectationFailure ("expected Left, got " <> show v)
+        result <- loadLayeredSettings testDir
+        either show (const "") result `shouldContain` "Unsupported effort_level: turbo"
 
 reasoningEffort :: Aeson.Value -> Maybe Text
 reasoningEffort (Aeson.Object o) =

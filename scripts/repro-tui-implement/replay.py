@@ -43,7 +43,8 @@ if not env.get('OPENROUTER_API_KEY'):
     for line in (REPO/'.env').read_text().splitlines():
         if line.startswith('OPENROUTER_API_KEY='): env['OPENROUTER_API_KEY']=line.split('=',1)[1].strip().strip('\"\'')
 assert env.get('OPENROUTER_API_KEY')
-env.update(TERM='xterm-256color',HACH_PROBE_DIR=str(wire),CLAUDE_CONFIG_DIR=str(project/'isolated-user-config'))
+home=run/'home'; home.mkdir()
+env.update(TERM='xterm-256color',HACH_PROBE_DIR=str(wire),HOME=str(home),CLAUDE_CONFIG_DIR=str(home))
 master,slave=pty.openpty()
 fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',40,120,0,0))
 p=subprocess.Popen([str(ARTIFACTS/'hach-probe'),'--model','openai/gpt-5.6-luna','--max-turns',os.environ.get('HACH_PROBE_MAX_TURNS','12')],cwd=project,env=env,stdin=slave,stdout=slave,stderr=slave)

@@ -25,7 +25,7 @@ import System.Directory
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, openTempFile)
-import System.Posix.Files (fileGroup, fileOwner, getFileStatus, setOwnerAndGroup)
+import System.Posix.Files (createNamedPipe, fileGroup, fileOwner, getFileStatus, setOwnerAndGroup)
 import System.Posix.User (getEffectiveUserID)
 import Test.Hspec
 
@@ -95,6 +95,13 @@ spec = describe "Hach.Settings" $ do
             seFile err `shouldBe` path
             seMessage err `shouldNotBe` ""
             renderSettingsError err `shouldContain` path
+
+    it "names a non-regular settings file without waiting for input" $
+      withTemporaryDirectory $ \dir -> do
+        let path = dir </> "settings.json"
+        createNamedPipe path 0o600
+        result <- loadSettingsFromFile path
+        either seFile (const "") result `shouldBe` path
 
     it "treats a missing file as absent, not as a failure" $
       withTemporaryDirectory $ \dir ->

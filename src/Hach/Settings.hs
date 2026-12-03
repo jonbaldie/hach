@@ -16,9 +16,10 @@ module Hach.Settings
 
 import Hach.Types
 import Hach.GoalTrust (hasSavedGoalTrust)
+import Hach.Inference (chatCompletionsEndpoint, parseInferenceInterface)
 import Control.Applicative ((<|>))
 import Control.Exception (tryJust)
-import Control.Monad (unless)
+import Control.Monad (unless, (>=>))
 import Data.Bifunctor (first)
 import Data.Aeson
   ( FromJSON(..), ToJSON(..), (.:?), (.!=), object, (.=), withObject
@@ -111,7 +112,7 @@ instance FromJSON Settings where
     Settings
       <$> o .:? "model"
       <*> o .:? "fallback_model"
-      <*> o .:? "effort_level"
+      <*> explicitParseFieldMaybe (checkedText parseEffortLevel) o "effort_level"
       <*> o .:? "max_budget_usd"
       <*> o .:? "permission_mode"
       <*> o .:? "permission_rules" .!= []
@@ -123,8 +124,10 @@ instance FromJSON Settings where
       <*> o .:? "working_directories" .!= []
       <*> o .:? "output_style"
       <*> o .:? "auto_compact_limit"
-      <*> o .:? "llm_provider"
-      <*> o .:? "llm_base_url"
+      <*> explicitParseFieldMaybe (checkedText parseInferenceInterface) o "llm_provider"
+      <*> explicitParseFieldMaybe (checkedText chatCompletionsEndpoint) o "llm_base_url"
+    where
+      checkedText check = parseJSON >=> \raw -> either fail (const (pure raw)) (check raw)
 
 -- | Parse the @hooks@ block. The object form keyed by event name is canonical;
 -- the array-of-pairs form is still accepted because it was once the only form
@@ -179,9 +182,7 @@ renderSettingsError SettingsError{..} =
 -- silent fallback to 'defaultSettings'.
 loadSettingsFromFile :: FilePath -> IO (Either SettingsError (Maybe Settings))
 loadSettingsFromFile path = do
-  result <- tryIOError $ do
-    exists <- pathExists path
-    if exists then Just <$> BS.readFile path else pure Nothing
+  result <- tryIOError (readRegularFile path)
   pure $ case result of
     Left err -> Left (SettingsError path (show err))
     Right bytes -> traverse (first (SettingsError path) . Aeson.eitherDecodeStrict) bytes
@@ -316,17 +317,18 @@ layerDisablesHooks :: FilePath -> IO Bool
 layerDisablesHooks file = maybe False id <$> readPolicyFile (\o -> o .:? "disableAllHooks" .!= False) file
 
 readPolicyFile :: (Aeson.Object -> Parser a) -> FilePath -> IO (Maybe a)
-readPolicyFile parser path = do
-  entry <- ifPresent (getSymbolicLinkStatus path)
-  traverse (const readEntry) entry
+readPolicyFile parser path = readRegularFile path >>= traverse decodePolicy
   where
-    readEntry = do
-      status <- getFileStatus path
-      unless (isRegularFile status) (invalid "expected a regular file")
-      bytes <- BS.readFile path
-      either invalid pure (Aeson.eitherDecodeStrict bytes >>= parseEither (withObject "settings" parser))
-    invalid :: String -> IO b
-    invalid message = ioError (userError (show path <> ": " <> message))
+    decodePolicy bytes = either (ioError . userError . ((show path <> ": ") <>)) pure
+      (Aeson.eitherDecodeStrict bytes >>= parseEither (withObject "settings" parser))
+
+readRegularFile :: FilePath -> IO (Maybe BS.ByteString)
+readRegularFile path = do
+  exists <- pathExists path
+  if not exists then pure Nothing else do
+    status <- getFileStatus path
+    unless (isRegularFile status) $ ioError (userError (show path <> ": expected a regular file"))
+    Just <$> BS.readFile path
 
 ifPresent :: IO a -> IO (Maybe a)
 ifPresent action = do

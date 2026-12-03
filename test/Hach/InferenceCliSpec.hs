@@ -319,6 +319,14 @@ precedenceSpec = describe "configuration precedence" $ do
       requests <- fixtureRequests fx
       map (field ["model"]) requests `shouldBe` map (Just . String) ["user", "project", "local", "flag"]
 
+  it "names an invalid provider setting even when a flag would override it" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws ".hach/settings.json" "{\"llm_provider\":\"typo\"}"
+      result <- runWith ws [] ["--provider", "chatgpt"]
+      hrExit result `shouldBe` ExitFailure 1
+      output result `shouldContain` ".hach/settings.json"
+      output result `shouldContain` "unknown provider"
+
   it "defaults to OpenRouter rather than importing legacy settings" $
     withSandbox $ \ws -> do
       forM_ [ws, ws <> "-home"] $ \base -> do
@@ -421,10 +429,9 @@ precedenceSpec = describe "configuration precedence" $ do
         output result `shouldSatisfy` ("openai-compatible" `isInfixOf`)
         shouldHaveNoRequests fx
 
-  it "lets a valid flag supersede an invalid lower-priority provider and base URL" $
+  it "lets valid flags supersede an invalid environment provider and base URL" $
     withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
-      writeSettings ws $ object ["llm_provider" .= ("nonsense" :: Text), "llm_base_url" .= ("ftp://x" :: Text)]
-      result <- runWith ws [("OPENAI_BASE_URL", "http://user:pw@host/v1")]
+      result <- runWith ws [("HACH_PROVIDER", "nonsense"), ("OPENAI_BASE_URL", "http://user:pw@host/v1")]
         (compatible fx <> ["hi"])
       hrExit result `shouldBe` ExitSuccess
       _ <- singleRequest fx

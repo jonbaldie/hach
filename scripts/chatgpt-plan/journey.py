@@ -457,6 +457,19 @@ def exercise(plan, workspace, bin_dir):
     legacy.write_text("{")
     provider = env.pop("HACH_PROVIDER")
     key = env.pop("OPENROUTER_API_KEY")
+    tmux = ["tmux", "-L", "hach-fish", "-f", "/dev/null"]
+    run("start bare hach in Fish", *tmux, "new-session", "-d", "-x", "140", "-y", "32", "fish", "-c", "hach")
+    try:
+        deadline = time.monotonic() + 15
+        while True:
+            pane, _ = run("capture Hach prompt", *tmux, "capture-pane", "-p")
+            if all(marker in pane for marker in ("Prompt (Active)", MODEL, "Using ChatGPT plan")):
+                break
+            check(time.monotonic() < deadline, "bare hach in Fish did not reach the configured ChatGPT prompt")
+            time.sleep(0.1)
+        print("PASS bare hach in Fish reaches the user-configured ChatGPT prompt", flush=True)
+    finally:
+        run("close Fish smoke session", *tmux, "kill-server")
     output("user settings select ChatGPT without flags or an OpenRouter key", [*print_json, "Say hello."],
            expected={"answer": "Hello."}, replies=(lambda _: answer("Hello."),))
     managed = Path("/etc/hach/managed-settings.json")
