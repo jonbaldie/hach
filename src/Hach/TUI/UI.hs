@@ -704,8 +704,7 @@ helpSections =
     )
   , ( "Task Input:"
     , [ ("Enter", "Submit prompt to the autonomous agent")
-      , ("Left / Right", "Move the prompt caret")
-      , ("Option+Left / Right", "Move backward / forward one word in the prompt")
+      , ("Left / Right", "Move caret (hold Option for words)")
       , ("Home / End", "Jump to the start / end of the prompt")
       , ("Up / Down", "Recall previous / next prompt history")
       , ("PgUp / PgDn", "Scroll transcript 5 lines")
