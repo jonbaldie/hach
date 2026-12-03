@@ -1243,8 +1243,10 @@ spec = do
         actions `shouldBe` []
         tsHistory s1 `shouldSatisfy` \h -> any (\case DiNotice msg -> "compacted" `T.isInfixOf` msg; _ -> False) h
 
-      it "keeps recent canonical messages and never restores superseded tool results from display cards" $ do
-        let card = ToolCard "call_1" "list_dir" "{\"path\":\".\"}" (Finished (ToolSuccess "file")) False
+      it "reuses a stored excerpt only for a card with matching output, even when IDs repeat" $ do
+        let content = T.replicate 5000 "a"
+            excerpt = T.take 1024 content <> "\n[Middle of tool result omitted by Hach]\n" <> T.takeEnd 1024 content
+            card = ToolCard "call_1" "list_dir" "{\"path\":\".\"}" (Finished (ToolSuccess content)) False
             transcript =
               [ TiUser "old turn"
               , TiAssistant "checking"
@@ -1259,7 +1261,9 @@ spec = do
                   , UserMsg "old turn", AssistantMsg (Just "old response") []
                   , UserMsg "expanded question"
                   , AssistantMsg (Just "checking") [ToolCall "call_1" "list_dir" "{\"path\":\".\"}"]
-                  , ToolMsg "call_1" "list_dir" "canonical excerpt"
+                  , ToolMsg "call_1" "list_dir" excerpt
+                  , AssistantMsg Nothing [ToolCall "call_1" "list_dir" "{}"]
+                  , ToolMsg "call_1" "list_dir" "other output"
                   , UserMsg "recent turn", AssistantMsg (Just "recent answer") []
                   ]
               , tsInputBuffer = "/compact"
@@ -1268,7 +1272,7 @@ spec = do
         tsConversation s1 `shouldBe`
           [ SystemMsg "current system"
           , AssistantMsg (Just "checking") [ToolCall "call_1" "list_dir" "{\"path\":\".\"}"]
-          , ToolMsg "call_1" "list_dir" "canonical excerpt"
+          , ToolMsg "call_1" "list_dir" excerpt
           , UserMsg "recent turn"
           , AssistantMsg (Just "recent answer") []
           ]

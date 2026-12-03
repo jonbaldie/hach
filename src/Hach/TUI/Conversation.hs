@@ -10,7 +10,7 @@ module Hach.TUI.Conversation
 
 import Hach.TUI.Types
 import Hach.Types
-import Data.Maybe (listToMaybe)
+import Hach.Compaction (clipToolResult)
 import Data.Text (Text)
 import qualified Data.Text as T
 
@@ -91,7 +91,8 @@ transcriptItemsToMessages = go . collapseAdjacentTextItems . filter (not . isNot
     go (TiNotice _ : rest) = go rest
 
 -- | Manual /compact selects visible cards, including ones with no committed
--- message after Esc. Use the stored result for a known call (it may be shorter).
+-- message after Esc. Reuse an excerpt only if it matches this card's own
+-- output as well as its ID and tool name; providers may reuse call IDs.
 compactTranscriptHistory :: [Message] -> [TranscriptItem] -> [Message]
 compactTranscriptHistory history visible = activeSystem ++ map storedPayload selected
   where
@@ -100,8 +101,9 @@ compactTranscriptHistory history visible = activeSystem ++ map storedPayload sel
     selected = transcriptItemsToMessages [item | item <- visible, not (isSystem item)]
     isSystem TiSystem{} = True
     isSystem _ = False
-    storedPayload m@(ToolMsg cid name _) = maybe m id $ listToMaybe
-      [r | r@(ToolMsg key tool _) <- newest, key == cid, tool == name]
+    storedPayload m@ToolMsg{}
+      | shortened /= m && shortened `elem` history = shortened
+      where shortened = clipToolResult m
     storedPayload m = m
 
 cardToToolCall :: ToolCard -> ToolCall

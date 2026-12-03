@@ -1,4 +1,4 @@
-module Hach.Compaction (compactMessages) where
+module Hach.Compaction (compactMessages, clipToolResult) where
 
 import qualified Data.Text as T
 import Hach.Types (Message(..))
