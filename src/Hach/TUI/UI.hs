@@ -247,7 +247,7 @@ renderHeader state@TuiState{..} =
   hBox
     [ withAttr brandAttr (txt " ✻ agent ")
     , withAttr dimAttr (txt "│ ")
-    , renderStatus tsStatus
+    , padRight (Pad (statusWidth - displayWidth statusLabel)) (withAttr statusAttr (txt statusLabel))
     , withAttr dimAttr (txt "  │  model: ")
     , Widget Greedy Fixed $ do
         ctx <- getContext
@@ -260,14 +260,21 @@ renderHeader state@TuiState{..} =
     , renderTokensDisplay tsContextTokens (stuTotalTokens tsDisplayedSessionTokens) (tuiModelContextLimit state) tsUsageStatus
     ]
 
-renderStatus :: TuiStatus -> Widget Name
+  where
+    statusWidth = 24
+    (statusAttr, statusText) = renderStatus tsStatus
+    statusLabel = elideDisplay statusWidth statusText
+
+renderStatus :: TuiStatus -> (AttrName, Text)
 renderStatus = \case
-  StatusIdle                   -> withAttr statusIdleAttr (txt "● idle")
-  StatusThinking               -> withAttr statusThinkingAttr (txt "● thinking...")
-  StatusRunningTool t          -> withAttr statusRunningAttr (txt ("● running " <> t <> "..."))
-  StatusAwaitingPermission t   -> withAttr statusThinkingAttr (txt ("● approve " <> t <> "?"))
-  StatusFinished               -> withAttr statusIdleAttr (txt "✔ ready")
-  StatusError err              -> withAttr statusErrorAttr (txt ("✖ error: " <> T.take 25 err))
+  StatusIdle                 -> (statusIdleAttr, "● idle")
+  StatusThinking             -> (statusThinkingAttr, "● thinking...")
+  StatusRunningTool t        -> (statusRunningAttr, "● running " <> singleLine t <> "...")
+  StatusAwaitingPermission t -> (statusThinkingAttr, "● approve " <> singleLine t <> "?")
+  StatusFinished             -> (statusIdleAttr, "✔ ready")
+  StatusError err            -> (statusErrorAttr, "✖ error: " <> singleLine err)
+  where
+    singleLine = T.unwords . T.words
 
 --------------------------------------------------------------------------------
 -- Transcript Panel (Claude Code Style Unified Stream)
