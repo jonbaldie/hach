@@ -9,7 +9,12 @@ fi
 binary=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 image=hach-chatgpt-plan-fixture
-docker build --tag "$image" "$scripts/chatgpt-plan"
+ubuntu_version=26.04
+if [[ -r /etc/os-release ]]; then
+  source /etc/os-release
+  if [[ $ID == ubuntu ]]; then ubuntu_version=$VERSION_ID; fi
+fi
+docker build --build-arg "UBUNTU_VERSION=$ubuntu_version" --tag "$image" "$scripts/chatgpt-plan"
 docker run --rm --init --network none --dns 127.0.0.1 --cpus=2 --memory=2g \
   --read-only --security-opt no-new-privileges \
   --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE \
