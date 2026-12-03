@@ -174,6 +174,13 @@ spec = describe "Hach.Settings" $ do
         createDirectoryIfMissing True (workspace </> ".agents" </> "sessions")
         check workspace `shouldReturn` Nothing
 
+    it "explains how to approve a reviewed directory without a Hach checkout" $
+      withGoalWorkspace $ \workspace check -> do
+        createDirectoryIfMissing True (workspace </> ".agents" </> "skills")
+        message <- check workspace
+        forM_ ["pwd -P", "HACH_GOAL_TRUST='{\"/path/to/workspace\":true}' hach", "descendants"] $ \hint ->
+          message `shouldSatisfy` maybe False (T.isInfixOf hint)
+
     it "requires approval for project resources, even when the project declares itself trusted" $
       withGoalWorkspace $ \workspace check -> do
         writeConfig (workspace </> ".agents" </> "settings.local.json")
