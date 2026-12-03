@@ -251,15 +251,13 @@ renderHeader state@TuiState{..} =
   hBox
     [ withAttr brandAttr (txt " ✻ agent ")
     , withAttr dimAttr (txt "│ ")
-    , withAttr dimAttr (txt "model: ")
+    , renderStatus tsStatus
+    , withAttr dimAttr (txt "  │  model: ")
     , withAttr modelAttr (txt tsModelName)
     , withAttr dimAttr (txt "  │  turn: ")
     , withAttr turnAttr (txt (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
     , withAttr dimAttr (txt "  │  ")
     , renderTokensDisplay tsContextTokens (stuTotalTokens tsDisplayedSessionTokens) (tuiModelContextLimit state) tsUsageStatus
-    , withAttr dimAttr (txt "  │  ")
-    , renderStatus tsStatus
-    , padLeft Max (withAttr dimAttr (txt "press ? for help "))
     ]
 
 renderStatus :: TuiStatus -> Widget Name
