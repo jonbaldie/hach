@@ -47,6 +47,9 @@ esac
             (root / 'created').unlink()
             metadata = dict(isDraft=False, isPrerelease=False, assets=[{'name': p.name} for p in dist.iterdir()])
             (root / 'metadata').write_text(json.dumps(metadata))
+            self.assertNotEqual(publish(), 0)
+            metadata['body'] = notice + '\n\nGenerated release notes'
+            (root / 'metadata').write_text(json.dumps(metadata))
             self.assertEqual(publish(), 0)
             (remote / name).write_bytes(b'different archive')
             self.assertNotEqual(publish(), 0)
