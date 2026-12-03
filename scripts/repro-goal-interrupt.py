@@ -1,4 +1,4 @@
-"""Interrupt headless Hach during its judge request, then resume the same goal."""
+"""Resume headless Hach after SIGINT at three pending goal inference boundaries."""
 
 import argparse
 import json
@@ -11,25 +11,43 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def replay(binary):
-    judging = threading.Event()
+RECEIPT = "Signed receipt 741-K"
+GUIDANCE = "Still need receipt date"
+TOOL = "read-receipt"
+READ = {"role": "assistant", "content": None, "tool_calls": [{
+    "id": TOOL, "type": "function",
+    "function": {"name": "read_file", "arguments": '{"path":"note"}'},
+}]}
+
+
+def replay(binary, phase, completed):
+    waiting = threading.Event()
     release = threading.Event()
     requests = []
-    answer = "Signed receipt 741-K"
+    stall_index = len(completed)
+    replies = [*completed, 'discarded', 'Done', '{"ok":true,"reason":"receipt checked"}']
 
     class Endpoint(BaseHTTPRequestHandler):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            index = len(requests)
             requests.append(request)
-            response = [answer, '{"ok":false}', "Done", '{"ok":true,"reason":"receipt checked"}'][len(requests)-1]
-            if len(requests) == 2:
-                judging.set()
-                release.wait(15)
-            body = json.dumps({"choices": [{"message": {"role": "assistant", "content": response}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6, "cost": 0.125}}).encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
+            if index >= len(replies):
+                self.send_error(400, 'unexpected request')
+                return
+            if index == stall_index:
+                waiting.set()
+                release.wait(30)
+            reply = replies[index]
+            msg = {"role": "assistant", "content": reply} if isinstance(reply, str) else reply
+            finish = 'tool_calls' if 'tool_calls' in msg else 'stop'
+            body = json.dumps({"choices": [{"message": msg, "finish_reason": finish}],
+                               "usage": {"prompt_tokens": 4, "completion_tokens": 2,
+                                         "total_tokens": 6, "cost": 0.125}}).encode()
             try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -38,31 +56,44 @@ def replay(binary):
             pass
 
     with tempfile.TemporaryDirectory() as workspace, ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        Path(workspace, 'note').write_text(RECEIPT)
         listener = threading.Thread(target=server.serve_forever, daemon=True)
         listener.start()
         try:
             env = dict(PATH=os.environ['PATH'], HOME=workspace, GHCRTS='-N2', LC_ALL='C.UTF-8')
-            cmd = [binary, '--print', '--provider', 'openai-compatible', '--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'fixture']
+            cmd = [binary, '--print', '--provider', 'openai-compatible', '--base-url',
+                   f'http://127.0.0.1:{server.server_port}/v1', '--model', 'fixture']
             opts = dict(cwd=workspace, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             with subprocess.Popen(cmd + ['/goal produce a receipt'], **opts) as proc:
                 try:
-                    if not judging.wait(8):
-                        raise RuntimeError('no judge request')
-                    assert not requests[1].get('tools') and answer in json.dumps(requests[1]['messages'])
+                    if not waiting.wait(15):
+                        raise RuntimeError(f'no pending request: {phase}')
+                    pending = requests[stall_index]
+                    assert bool(pending.get('tools')) == (phase != 'judge')
+                    assert RECEIPT in json.dumps(pending['messages'])
                     proc.send_signal(signal.SIGINT)
-                    proc.communicate(timeout=5)
+                    proc.communicate(timeout=8)
                     assert proc.returncode != 0
                 finally:
                     release.set()
                     if proc.poll() is None:
                         proc.kill()
             status = subprocess.run(cmd + ['--continue', '/goal'], **opts, timeout=10, check=True)
-            assert 'Goal active: produce a receipt' in status.stdout and len(requests) == 2
-            resumed = subprocess.run(cmd + ['--continue', 'confirm the receipt'], **opts, timeout=10, check=True)
-            assert 'Goal achieved' in resumed.stderr and len(requests) == 4
-            kept = any(m.get('role') == 'assistant' and m.get('content') == answer for m in requests[2]['messages'])
-            print(f'judge saw receipt: yes; restored goal: yes; resumed agent has receipt: {kept}')
-            assert kept, 'resuming after interrupt discarded the completed agent answer'
+            assert 'Goal active: produce a receipt' in status.stdout and len(requests) == stall_index + 1
+            resumed = subprocess.run(cmd + ['--continue', 'confirm the receipt'], **opts, timeout=15, check=True)
+            assert 'Goal achieved' in resumed.stderr and len(requests) == len(replies)
+            history = requests[-2]['messages']
+            if phase == 'judge':
+                kept = sum(m.get('role') == 'assistant' and m.get('content') == RECEIPT for m in history) == 1
+                print(f'judge saw receipt: yes; restored goal: yes; resumed agent has receipt: {kept}')
+                assert kept, 'resuming after interrupt discarded the completed agent answer'
+            # The pending agent saw a canonical transcript; the pending judge saw its rendering.
+            expected = (requests[0]['messages'][1:] + [{'role': 'assistant', 'content': RECEIPT}]
+                        if phase == 'judge' else pending['messages'][1:])
+            assert history[1:-1] == expected, (phase, history[1:-1], expected)
+            assert history[-1]['content'] == 'confirm the receipt'
+            assert RECEIPT in json.dumps(requests[-1]['messages']) and not requests[-1].get('tools')
+            print(f'{phase}: resumed with exact transcript and no duplicated evidence')
         finally:
             release.set()
             server.shutdown()
@@ -72,4 +103,7 @@ def replay(binary):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('hach', type=Path)
-    replay(parser.parse_args().hach.resolve())
+    binary = parser.parse_args().hach.resolve()
+    replay(binary, 'judge', [RECEIPT])
+    replay(binary, 'after tool', [READ])
+    replay(binary, 'after not-met', [RECEIPT, json.dumps({'ok': False, 'reason': GUIDANCE})])

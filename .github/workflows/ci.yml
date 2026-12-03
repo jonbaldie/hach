@@ -61,6 +61,9 @@ jobs:
       - name: Public CLI interaction-permission regression
         run: python3 scripts/repro-191.py "$(cabal list-bin exe:hach)"
 
+      - name: Public CLI interrupted goal regression
+        run: python3 scripts/repro-goal-interrupt.py "$(cabal list-bin exe:hach)"
+
       - name: Public CLI search-limit regression
         run: python3 scripts/repro-301.py "$(cabal list-bin exe:hach)"
 
