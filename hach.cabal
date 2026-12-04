@@ -74,6 +74,7 @@ library
         Hach.TUI.Conversation
         Hach.TUI.Grapheme
         Hach.TUI.Prompt
+        Hach.TUI.Terminal
         Hach.ChatGPT.Store
         Hach.Version
         Paths_hach
