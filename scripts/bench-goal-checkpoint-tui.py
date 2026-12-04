@@ -218,6 +218,7 @@ def measure(binary, turns, profile=None):
                 assert sum(m["role"] == "tool" for m in messages) == turns
                 assert json.loads(meta.read_bytes())["turns"] == 2 * turns + 1
                 checkpoint_bytes = len(saved) + meta.stat().st_size + backup_bytes
+                suffix_bytes = len(saved) - len(previous_transcript) if saved.startswith(previous_transcript) else None
 
                 ack_file = root / ".checkpoint-ack-ms"
                 ack_ms = None
@@ -235,7 +236,7 @@ def measure(binary, turns, profile=None):
                 return dict(
                     turns=turns, messages=len(messages), checkpoint_bytes=checkpoint_bytes,
                     transcript_growth_bytes=len(saved) - len(previous_transcript),
-                    append_only=saved.startswith(previous_transcript), worker_ack_ms=ack_ms,
+                    appendable_suffix_bytes=suffix_bytes, worker_ack_ms=ack_ms,
                     control_key_ms=(control_end - control_started) * 1000,
                     key_ms=(key_end - key_started) * 1000,
                     staged_to_publish_ms=(published[0] - staged) * 1000 if write_observed else None,
@@ -284,7 +285,11 @@ def verify(binary, case):
                     assert stage != "published" and transcript.stat().st_ino == server.before, (
                         "the key must reach tmux before checkpoint publication")
                     notice = "Turn cancelled by user" if case == "interrupt" else "Goal cleared:"
-                    terminal.wait(lambda pane: notice in pane.text, notice)
+                    try:
+                        terminal.wait(lambda pane: notice in pane.text, notice)
+                    except scroll.CheckError:
+                        print(terminal.last.text, file=sys.stderr)
+                        raise
                     assert transcript.stat().st_ino != server.before
                     assert RECEIPT.encode() in transcript.read_bytes()
                     assert goal.exists() == (case == "interrupt")
@@ -340,7 +345,7 @@ def main():
                     key: [round(fn(values), 3) for fn in (statistics.median, min, max)]
                     for key in ("control_key_ms", "key_ms", "staged_to_publish_ms", "staged_to_judge_ms",
                                 "publish_to_judge_ms", "reply_to_judge_ms", "checkpoint_bytes",
-                                "transcript_growth_bytes", "worker_ack_ms")
+                                "transcript_growth_bytes", "appendable_suffix_bytes", "worker_ack_ms")
                     if (values := [row[key] for row in data if row[key] is not None])
                 }, key_delivered_during_write=sum(row["key_delivered_during_write"] for row in data),
                     visible_during_write=sum(row["visible_during_write"] for row in data))), flush=True)
