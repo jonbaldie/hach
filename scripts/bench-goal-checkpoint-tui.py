@@ -148,6 +148,12 @@ def until(probe, description):
     raise TimeoutError(description)
 
 
+def focus_prompt(terminal):
+    if scroll.PROMPT not in terminal.capture().text:
+        terminal.key("Tab")
+        terminal.wait(lambda pane: scroll.PROMPT in pane.text, "prompt focus during goal")
+
+
 def redraw(terminal, key):
     started = time.monotonic()
     terminal.type(key)
@@ -167,8 +173,7 @@ def measure(binary, turns, profile=None):
                 assert terminal.capture().shows(f"Saved record {turns - 1}"), terminal.last.text
                 terminal.submit("/goal confirm receipt")
                 assert server.answer.arrived.wait(WAIT), terminal.capture().text
-                terminal.key("Tab")
-                terminal.wait(lambda pane: scroll.PROMPT in pane.text, "prompt focus during goal")
+                focus_prompt(terminal)
                 control_started, _, control_end = redraw(terminal, "%")
                 terminal.key("C-u")
                 terminal.wait(lambda pane: all("%" not in row for row in pane.prompt), "prompt clear")
@@ -267,8 +272,7 @@ def verify(binary, case):
                         transcript.parent.chmod(mode)
                 else:
                     if case == "detach":
-                        terminal.key("Tab")
-                        terminal.wait(lambda pane: scroll.PROMPT in pane.text, "prompt focus during goal")
+                        focus_prompt(terminal)
                         terminal.type("/goal clear")
                         terminal.wait(lambda pane: any("/goal clear" in row for row in pane.prompt),
                                       "the pending goal clear command")

@@ -217,6 +217,22 @@ spec = do
         inputText (pressKeys left [KeyDelete]) `shouldBe` ""
         inputText (pressKeys left [KeyRight, KeyBackspace]) `shouldBe` ""
 
+      it "draws a mid-buffer edit like the same draft entered in order" $
+        let chunks = listOf1 (elements ["x", " ", "e\x0301", "界", "👍🏽"])
+        in forAll chunks $ \left -> forAll chunks $ \right ->
+          let prefix = T.concat left
+              suffix = T.concat right
+              typed = map KeyChar . T.unpack
+              edited = pressKeys baseState (typed suffix ++ [KeyHome] ++ typed prefix)
+              fresh = pressKeys (baseState { tsInputBuffer = promptBuffer (prefix <> suffix) })
+                        (replicate (length right) KeyLeft)
+          in conjoin
+              [ inputText edited === prefix <> suffix
+              , tsInputCaretFromEnd edited === T.length suffix
+              , map (renderTestRows edited) [(80, 24), (28, 12)] ===
+                  map (renderTestRows fresh) [(80, 24), (28, 12)]
+              ]
+
       describe "extended grapheme clusters (#350)" $ do
         forM_ [ ("an emoji with a skin tone", "👍🏽")
               , ("a flag", "🇨🇦")
