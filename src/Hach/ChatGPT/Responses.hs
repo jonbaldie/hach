@@ -1,6 +1,7 @@
 module Hach.ChatGPT.Responses
   ( sendChatGPTResponses
   , sendChatGPTResponsesWithReplay
+  , sendChatGPTResponsesWithRetry
   , ResponsesReplay
   , chatGPTResponsesEndpoint
   , ResponsesResult
@@ -10,7 +11,7 @@ module Hach.ChatGPT.Responses
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (try)
+import Control.Exception (throwIO, try)
 import Control.Monad (unless)
 import Data.Aeson
   ( Object, Value, decode, decodeStrict', object, withObject
@@ -29,13 +30,14 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Hach.ChatGPT.Auth (chatGPTToken)
+import Hach.Inference.Retry (withConnectionRetry)
 import Hach.Types
   ( AssistantResponse(..), EffortLevel, Message(..), TokenUsage(..)
   , ToolCall(..), ToolDef(..), effortLevelName
   )
 import Hach.WireTurn (providerMessage, wireTurns)
 import Network.HTTP.Client
-  ( BodyReader, HttpException, Manager, Request(..), RequestBody(..), Response
+  ( BodyReader, HttpException(..), HttpExceptionContent(ResponseTimeout), Manager, Request(..), RequestBody(..), Response
   , parseRequest, responseBody, responseHeaders, responseStatus
   , responseTimeoutMicro, withResponse
   )
@@ -65,7 +67,13 @@ sendChatGPTResponsesWithReplay
   :: Maybe ResponsesReplay
   -> Manager -> Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel
   -> IO (Either (Text, Maybe TokenUsage) (AssistantResponse, ResponsesReplay))
-sendChatGPTResponsesWithReplay replay manager model messages tools choice effort = do
+sendChatGPTResponsesWithReplay = sendChatGPTResponsesWithRetry Nothing
+
+sendChatGPTResponsesWithRetry
+  :: Maybe (IO Bool) -> Maybe ResponsesReplay
+  -> Manager -> Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel
+  -> IO (Either (Text, Maybe TokenUsage) (AssistantResponse, ResponsesReplay))
+sendChatGPTResponsesWithRetry onRetry replay manager model messages tools choice effort = do
   credential <- chatGPTToken
   case credential of
     Left err -> pure (streamError (T.take 512 (T.map withoutControls err)))
@@ -73,12 +81,11 @@ sendChatGPTResponsesWithReplay replay manager model messages tools choice effort
       | T.null token || not (T.all bearerCharacter token) ->
           pure (streamError "ChatGPT sign-in returned an invalid access token. Sign in again.")
       | otherwise -> do
-          result <- timeout requestDeadline (try (send token))
+          result <- try (send token)
           pure $ case result of
-            Nothing -> streamError "ChatGPT request timed out."
-            Just (Left (_ :: HttpException)) ->
-              streamError "Could not complete the connection to ChatGPT."
-            Just (Right reply) -> finalize <$> reply
+            Left (HttpExceptionRequest _ ResponseTimeout) -> streamError "ChatGPT request timed out."
+            Left _ -> streamError "Could not complete the connection to ChatGPT."
+            Right reply -> finalize <$> reply
   where
     input = case replay of
       Just (ResponsesReplay priorModel priorMessages priorItems)
@@ -106,7 +113,9 @@ sendChatGPTResponsesWithReplay replay manager model messages tools choice effort
             , checkResponse = \_ _ -> pure ()
             , responseTimeout = responseTimeoutMicro requestDeadline
             }
-      withResponse request manager readResponse
+      withConnectionRetry onRetry $ do
+        reply <- timeout requestDeadline (withResponse request manager readResponse)
+        maybe (throwIO (HttpExceptionRequest request ResponseTimeout)) pure reply
 
     withoutControls c = if isControl c then ' ' else c
     bearerCharacter c = isAscii c && (isAlphaNum c || c `elem` ("-._~+/=" :: String))

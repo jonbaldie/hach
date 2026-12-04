@@ -44,7 +44,8 @@ module Hach.Inference
 
 import Hach.Types
 import Hach.Version (userAgent)
-import Hach.ChatGPT.Responses (encodeResponsesRequest, sendChatGPTResponses)
+import Hach.ChatGPT.Responses (encodeResponsesRequest, sendChatGPTResponsesWithRetry)
+import Hach.Inference.Retry (withConnectionRetry)
 import Hach.WireTurn (providerMessage, wireTurns)
 import Control.Applicative ((<|>))
 import Control.Exception
@@ -542,11 +543,7 @@ sendInference mgr conn req =
 -- | Replay only the pending interactive completion, once and on the same connection.
 sendInteractiveInference :: IO Bool -> Manager -> InferenceConnection -> ChatRequest -> IO (Either Text AssistantResponse)
 sendInteractiveInference onRetry mgr conn req =
-  first fst <$> sendInferenceRequest retryNotice Nothing mgr conn req
-  where
-    retryNotice = case icInterface conn of
-      InterfaceOpenRouter -> Just onRetry
-      _ -> Nothing
+  first fst <$> sendInferenceRequest (Just onRetry) Nothing mgr conn req
 
 -- | Bound the output and retain reported usage even if the reply is unusable.
 sendInferenceWithMaxTokens
@@ -557,8 +554,8 @@ sendInferenceWithMaxTokens = sendInferenceRequest Nothing . Just
 sendInferenceRequest
   :: Maybe (IO Bool) -> Maybe Int -> Manager -> InferenceConnection -> ChatRequest
   -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
-sendInferenceRequest _ _ mgr InferenceConnection{icInterface = InterfaceChatGPT} ChatRequest{..} =
-  sendChatGPTResponses mgr reqModel reqMessages reqTools reqToolChoice reqEffort
+sendInferenceRequest onRetry _ mgr InferenceConnection{icInterface = InterfaceChatGPT} ChatRequest{..} =
+  fmap fst <$> sendChatGPTResponsesWithRetry onRetry Nothing mgr reqModel reqMessages reqTools reqToolChoice reqEffort
 sendInferenceRequest onRetry maxTokens mgr InferenceConnection{..} chatReq = do
   initReq <- parseRequest (T.unpack icEndpoint)
   let req = initReq
@@ -568,29 +565,13 @@ sendInferenceRequest onRetry maxTokens mgr InferenceConnection{..} chatReq = do
         , redirectCount = 0
         , checkResponse = \_ _ -> pure ()
         }
-  let attempt = try (httpLbs req mgr)
-  initial <- attempt
-  res <- case (initial, onRetry) of
-    (Left ex, Just permitRetry) | transientConnectionFailure ex -> do
-      permitted <- permitRetry
-      if permitted then attempt else pure initial
-    _ -> pure initial
+  res <- try (withConnectionRetry onRetry (httpLbs req mgr))
   case res of
     Left ex
       | Just (_ :: SomeAsyncException) <- fromException ex -> throwIO ex
       | otherwise -> pure (Left (safe (requestFailure ex), Nothing))
     Right response -> pure (first (\err -> (safe err, responseUsage response)) (classify response))
   where
-    transientConnectionFailure ex = case fromException ex of
-      Just (HttpExceptionRequest _ failure) -> case failure of
-        ConnectionTimeout -> True
-        ResponseTimeout -> True
-        ConnectionFailure{} -> True
-        NoResponseDataReceived -> True
-        ConnectionClosed -> True
-        _ -> False
-      _ -> False
-
     authHeader = [ (hAuthorization, "Bearer " <> TE.encodeUtf8 k) | Just k <- [icApiKey] ]
     attributionHeaders = case icInterface of
       InterfaceOpenRouter ->
