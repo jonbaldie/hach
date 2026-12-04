@@ -408,7 +408,7 @@ evaluateGoalIO env condition transcript = do
                 <> "Based on the conversation transcript above, has the following stopping condition been satisfied? Answer based on transcript evidence only.\nCondition: "
                 <> condition
               request = ChatRequest model [SystemMsg evaluatorSystemPrompt, UserMsg prompt] [] Nothing
-                (case effort >>= either (const Nothing) Just . parseEffortLevel of
+                (case maybe (Just EffortMedium) (either (const Nothing) Just . parseEffortLevel) effort of
                    Just e | e /= EffortNone -> Just e
                    _ -> Nothing)
           response <- sendInferenceWithMaxTokens 512 (ioManager env) conn request
