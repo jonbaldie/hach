@@ -237,7 +237,7 @@ You can also set the provider and API root for a project in `.hach/settings.json
 
 Plain `http://` URLs are unencrypted. Use them only for servers on your own machine or a network you trust.
 
-Hach sends `reasoning_effort` only when `effort_level` is set. Many models served through compatible APIs do not accept it, so leave `effort_level` unset for those models. If an API rejects the value, Hach reports the error. It does not retry the request without the setting.
+For the main session, Hach sends `reasoning_effort` only when `effort_level` is set. Many models served through compatible APIs do not accept it, so leave `effort_level` unset for those models. For `/goal` on those models, also set `CLAUDE_CODE_GOAL_REASONING_EFFORT=none`. If an API rejects the value, Hach reports the error. It does not retry the request without the setting.
 
 Compatible APIs often do not report a cost. When the cost is missing, the terminal UI's `/cost` report says so and does not show an estimate.
 
@@ -248,7 +248,7 @@ Use `/goal <condition>` when Hach should keep working until there is evidence th
 - `/goal` shows the active condition, elapsed time, judged turns, token usage and last check. `/goal clear` stops it early; `stop`, `off`, `reset`, `none` and `cancel` are aliases. Conditions are limited to 4,000 UTF-16 code units.
 - Eight consecutive not-met checks without tool use pause the loop. Set `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` to change that number (`0` disables the cap). An interrupt or an evaluator error also leaves the goal set. Your next ordinary prompt continues it.
 - `hach --print '/goal all tests pass'` runs the same loop. Goal notices go to stderr; stdout retains the requested text or JSON format. Use `--continue`, `--resume`, or `--session-id` to inspect, clear or continue a saved goal. Only active goals are restored; their timer, turn count and token counters restart.
-- The judge defaults to the session model, without reasoning effort. `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `CLAUDE_CODE_GOAL_PROVIDER`, and `CLAUDE_CODE_GOAL_REASONING_EFFORT` configure the judge separately. Hach supports its OpenRouter and OpenAI-compatible inference connections, not Pi's provider registry.
+- The judge defaults to the session model with medium reasoning effort, independent of the session effort. Set `CLAUDE_CODE_GOAL_REASONING_EFFORT=none` to omit reasoning effort. `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `CLAUDE_CODE_GOAL_PROVIDER`, and `CLAUDE_CODE_GOAL_REASONING_EFFORT` configure the judge separately. Hach supports its OpenRouter and OpenAI-compatible inference connections, not Pi's provider registry.
 
 If `/goal` asks for workspace approval, review the project configuration and run `hach goal trust` from that directory in a trusted shell. Restart Hach with your usual provider and model. Approval is saved for that directory alone. Run `hach goal untrust` there to remove it.
 

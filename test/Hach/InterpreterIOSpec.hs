@@ -931,7 +931,7 @@ evaluatorSpec = describe "goal evaluator" $ do
           _ -> False
 
   around_ withDefaultGoalEnv $ describe "completion request" $ do
-    it "asks with rendered transcript evidence, no tools, no inherited effort, and a 512-token cap" $
+    it "asks with rendered transcript evidence, no tools, medium effort, and a 512-token cap" $
       Fixture.withInferenceFixture [Fixture.completion "{\"ok\":true,\"reason\":\"TESTS PASSED\"}"] $ \fx -> do
         env <- evaluatorTestEnv InterfaceOpenAICompatible fx (Just "session-key") "."
         let history =
@@ -948,7 +948,7 @@ evaluatorSpec = describe "goal evaluator" $ do
         requestField ["max_completion_tokens"] request `shouldBe` Just (Aeson.Number 512)
         requestField ["tools"] request `shouldBe` Nothing
         requestField ["tool_choice"] request `shouldBe` Nothing
-        requestField ["reasoning_effort"] request `shouldBe` Nothing
+        requestField ["reasoning_effort"] request `shouldBe` Just (Aeson.String "medium")
         case Aeson.fromJSON <$> requestField ["messages"] request of
           Just (Aeson.Success [SystemMsg instructions, UserMsg prompt]) -> do
             instructions `shouldSatisfy` T.isInfixOf "independently confirm"

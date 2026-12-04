@@ -847,9 +847,9 @@ goalSpec = describe "goal evaluation" $ do
       output revoked `shouldSatisfy` ("hach goal trust" `isInfixOf`)
       map (field ["model"]) <$> fixtureRequests fx `shouldReturn` replicate 2 (Just (String "local-model"))
 
-  it "evaluates a met goal through the same connection without tools" $
+  it "evaluates a met goal through the same connection with medium effort and no tools" $
     withSandbox $ \ws -> withInferenceFixture [completion "worked on it", evaluatorReply "met" "looks done"] $ \fx -> do
-      writeSettings ws $ object ["effort_level" .= ("medium" :: Text)]
+      writeSettings ws $ object ["effort_level" .= ("high" :: Text)]
       root <- canonicalizePath ws
       let trust = LBC.unpack (Aeson.encode (object [Key.fromString root .= True]))
       result <- runWith ws [("OPENAI_API_KEY", "sk-goal"), ("HACH_GOAL_TRUST", trust)]
@@ -859,14 +859,24 @@ goalSpec = describe "goal evaluation" $ do
       crPath evaluation `shouldBe` crPath turn
       requestHeader "authorization" evaluation `shouldBe` Just "Bearer sk-goal"
       field ["model"] evaluation `shouldBe` Just (String "local-model")
-      field ["reasoning_effort"] turn `shouldBe` Just (String "medium")
-      field ["reasoning_effort"] evaluation `shouldBe` Nothing
+      field ["reasoning_effort"] turn `shouldBe` Just (String "high")
+      field ["reasoning_effort"] evaluation `shouldBe` Just (String "medium")
       bodyText turn `shouldSatisfy` T.isInfixOf "Briefly acknowledge the goal"
       bodyText evaluation `shouldSatisfy` T.isInfixOf "worked on it"
       hrStderr result `shouldSatisfy` ("Evaluator: looks done" `isInfixOf`)
       field ["tools"] evaluation `shouldBe` Nothing
       field ["tool_choice"] evaluation `shouldBe` Nothing
       field ["tools"] turn `shouldSatisfy` isJust
+
+  it "omits evaluator effort with an explicit none override without changing session effort" $
+    withSandbox $ \ws -> withInferenceFixture [completion "receipt", evaluatorReply "met" "receipt observed"] $ \fx -> do
+      writeSettings ws $ object ["effort_level" .= ("high" :: Text)]
+      root <- canonicalizePath ws
+      let trust = LBC.unpack (Aeson.encode (object [Key.fromString root .= True]))
+      result <- runWith ws [("HACH_GOAL_TRUST", trust), ("CLAUDE_CODE_GOAL_REASONING_EFFORT", "none")]
+        (compatible fx <> ["/goal verify the receipt"])
+      hrExit result `shouldBe` ExitSuccess
+      map (field ["reasoning_effort"]) <$> fixtureRequests fx `shouldReturn` [Just (String "high"), Nothing]
 
   it "stops before the follow-up and preserves the last paid turn if a checkpoint cannot commit" $
     withSandbox $ \ws -> do
@@ -1362,6 +1372,7 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
         models judge `shouldReturn` [Just (String "typo-model")]
         models session `shouldReturn` replicate 2 (Just (String "session-model"))
         map (isJust . field ["tools"]) <$> fixtureRequests session `shouldReturn` [True, False]
+        map (field ["reasoning", "effort"]) <$> fixtureRequests session `shouldReturn` [Nothing, Just (String "medium")]
 
   it "recognizes a compatible model_not_found error object without a message" $
     withSandbox $ \ws -> withInferenceFixture
