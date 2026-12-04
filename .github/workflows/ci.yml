@@ -114,8 +114,8 @@ jobs:
       - uses: ./.github/actions/cabal
         with:
           component: ${{ fromJSON(needs.plan.outputs.plan).specs[0] && 'hspec' || 'cli' }}
-      - name: Install tmux for the approval regression
-        if: runner.os == 'Linux' && contains(fromJSON(needs.plan.outputs.plan).cli, 'test-approval-tui.py')
+      - name: Install tmux for the public TUI regressions
+        if: runner.os == 'Linux' && (contains(fromJSON(needs.plan.outputs.plan).cli, 'test-approval-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-inference-retry-tui.py'))
         run: |
           if ! command -v tmux >/dev/null; then
             sudo apt-get update

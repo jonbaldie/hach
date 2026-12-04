@@ -11,18 +11,19 @@ import Network.HTTP.Client
 import Network.HTTP.Types (statusIsSuccessful)
 import System.Timeout (timeout)
 
-withInferenceResponse :: Maybe (IO Bool) -> Maybe Int -> Request -> Manager
+withInferenceResponse :: [IO Bool] -> Maybe Int -> Request -> Manager
                       -> (Response BodyReader -> IO a) -> IO a
-withInferenceResponse onRetry deadline request manager consume = case onRetry of
-  Nothing -> attempt
-  Just permit -> do
-    initial <- tryJust interrupted attempt
-    case initial of
-      Right reply -> pure reply
-      Left err -> do
-        permitted <- permit
-        if permitted then attempt else throwIO err
+withInferenceResponse retries deadline request manager consume = go retries
   where
+    go [] = attempt
+    go (permit : remaining) = do
+      result <- tryJust interrupted attempt
+      case result of
+        Right reply -> pure reply
+        Left err -> do
+          permitted <- permit
+          if permitted then go remaining else throwIO err
+
     attempt = do
       -- Once error headers arrive, a missing diagnostic body must not replay the POST.
       errorReply <- newIORef Nothing

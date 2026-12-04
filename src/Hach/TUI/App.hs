@@ -201,15 +201,20 @@ tuiAlgebra chan = liveAlgebra (pure True) (writeBChan chan . EvHarness)
 
 liveAlgebra :: IO Bool -> (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
 liveAlgebra goalAttached emit env = (ioAlgebraWithLog forward env)
-  { interpPrompt = \msgs tools -> sessionInference (Just (onRetry msgs)) env
+  { interpPrompt = \msgs tools -> sessionInference (retryActions msgs) env
       (chatRequestFor env msgs tools (Just "auto")) }
   where
-    onRetry msgs = do
-      emit (EvInferenceRetry "Connection interrupted; retrying once…")
-      threadDelay 1000000
-      case reverse msgs of
-        GoalGuidanceMsg{} : _ -> goalAttached
-        _ -> pure True
+    retryActions msgs = zipWith backoff [1 :: Int ..] delays
+      where
+        delays = [1, 2, 4]
+        backoff index seconds = do
+          emit (EvInferenceRetry ("Connection interrupted; retrying in "
+            <> tshow seconds <> "s (" <> tshow index <> "/" <> tshow (length delays) <> ")…"))
+          threadDelay (seconds * 1000000)
+          case reverse msgs of
+            GoalGuidanceMsg{} : _ -> goalAttached
+            _ -> pure True
+        tshow n = T.pack (show n)
     forward = \case
       EvDone{}  -> pure ()
       EvError{} -> pure ()
