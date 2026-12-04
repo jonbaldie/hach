@@ -48,6 +48,7 @@ import Hach.TUI.Conversation
   , transcriptItemsToMessages
   )
 import Hach.Tools
+import Hach.TUI.Prompt (resizePrompt)
 import Hach.TUI.State
 import Hach.TUI.Types
 import Hach.TUI.UI
@@ -400,8 +401,11 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
         , appHandleEvent  = handleBrickEvent runtime
         , appStartEvent   = do
             vty <- getVtyHandle
-            reporting <- liftIO $ Vty.getModeStatus (Vty.outputIface vty) Vty.Mouse
-            applyTransition runtime restoredState startingState { tsMouseReporting = reporting } initialActions
+            let output = Vty.outputIface vty
+            reporting <- liftIO $ Vty.getModeStatus output Vty.Mouse
+            (cols, _) <- liftIO $ Vty.displayBounds output
+            applyTransition runtime restoredState
+              (resizeInput cols startingState { tsMouseReporting = reporting }) initialActions
         , appAttrMap      = const tuiAttrMap
         }
 
@@ -688,15 +692,19 @@ applyTransition runtime prev next actions = do
              || tsStatus final /= tsStatus prev
   when changed (invalidateCacheEntry VpTranscriptCache)
 
+resizeInput :: Int -> TuiState -> TuiState
+resizeInput cols state = state { tsInputBuffer = resizePrompt (promptWrapWidth cols) (tsInputBuffer state) }
+
 -- | Handle Brick UI events.
 handleBrickEvent :: TuiRuntime -> BrickEvent Name TuiEvent -> EventM Name TuiState ()
 handleBrickEvent runtime = \case
   AppEvent event -> dispatch event
   MouseDown LatestButton Vty.BLeft [] _ -> dispatch (EvUserKey KeyLatest)
-  VtyEvent (Vty.EvResize _ _) -> do
+  VtyEvent (Vty.EvResize cols _) -> do
     invalidateCacheEntry VpTranscriptCache
     modify (\state -> state { tsHistoryWindowOrigin = Nothing })
     state <- get
+    put (resizeInput cols state)
     when (tsShowHelp state) (vScrollToBeginning (viewportScroll VpHelp))
   event -> mapM_ (dispatch . EvUserKey) (brickToUserKey event)
   where

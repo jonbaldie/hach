@@ -170,7 +170,7 @@ spec = do
         in collect (length hist) $
              tsPromptHistoryIndex st1 == Just (length hist - 1)
              && tsPromptHistoryIndex st2 == Nothing
-             && tsInputBuffer st2 == tsInputBuffer st1 `T.snoc` c
+             && promptText (tsInputBuffer st2) == promptText (tsInputBuffer st1) `T.snoc` c
 
     it "backspace after Up also leaves browse mode" $ vigorous $
       forAll (listOf1 genNonEmptyTxt) $ \hist ->

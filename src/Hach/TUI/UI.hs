@@ -14,11 +14,13 @@ module Hach.TUI.UI
   , transcriptWindowStart
   , transcriptWindowSize
   , transcriptWindowStep
+  , promptWrapWidth
   , Name(..)
   , wideGlyphs
   , installWideGlyphWidths
   ) where
 
+import Hach.TUI.Prompt (PromptBuffer, displayColWidth, displayWidth, promptLength, promptWindow)
 import Hach.TUI.Types
 import Hach.Tools (TaskCreateArgs(..), parseTaskCreateArgs, resolveToolIdentity, toolTarget)
 import Hach.Types (GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolResult(..), contextSaturationPercent, goalDurationText)
@@ -573,14 +575,6 @@ renderToolCard isSelected ToolCardData{..} =
 -- Task Input Panel
 --------------------------------------------------------------------------------
 
--- | Terminal columns occupied by a character. Combining marks are width 0.
-displayColWidth :: Char -> Int
-displayColWidth c = max 0 (Vty.safeWcwidth c)
-
--- | Terminal columns occupied by a string.
-displayWidth :: Text -> Int
-displayWidth = T.foldl' (\n c -> n + displayColWidth c) 0
-
 elideDisplay :: Int -> Text -> Text
 elideDisplay width text
   | width <= 0 = ""
@@ -598,21 +592,20 @@ elideDisplay width text
 wrapToDisplayWidth :: Int -> Text -> [Text]
 wrapToDisplayWidth width text
   | width < 1 = [text]
-  | T.null text = [""]
-  | otherwise = go "" 0 text
+  | otherwise = go [] 0 text
   where
     go line lineW rest =
       case T.uncons rest of
-        Nothing -> [line]
+        Nothing -> [T.pack (reverse line)]
         Just (c, cs) ->
           let cw = displayColWidth c
           in if cw == 0
-               then go (line `T.snoc` c) lineW cs
+               then go (c : line) lineW cs
                else if lineW + cw <= width
-                 then go (line `T.snoc` c) (lineW + cw) cs
-                 else if T.null line
-                   then T.singleton c : go "" 0 cs
-                   else line : go (T.singleton c) cw cs
+                 then go (c : line) (lineW + cw) cs
+                 else if null line
+                   then T.singleton c : go [] 0 cs
+                   else T.pack (reverse line) : go [c] cw cs
 
 -- | Keep the input panel from crowding out the transcript: show at most this
 -- many wrapped rows, always including the line that holds the typing cursor.
@@ -625,6 +618,15 @@ promptPrefixText = "❯ "
 promptPrefixCols :: Int
 promptPrefixCols = displayWidth promptPrefixText
 
+promptPadding :: Int
+promptPadding = 1
+
+promptWrapWidth :: Int -> Int
+promptWrapWidth = bodyWrapWidth . subtract (2 * promptPadding)
+
+bodyWrapWidth :: Int -> Int
+bodyWrapWidth width = max 1 (width - promptPrefixCols)
+
 -- | Modern prompt input bar.
 -- Long prompts wrap on display columns so the typing position stays visible.
 -- Trailing slash-token completion (built-in commands and user-invocable
@@ -636,7 +638,7 @@ renderInputPanel state@TuiState{..} =
       borderGlyph = if isFocused then unicodeBold else unicodeRounded
       promptLabel = if isFocused then " [ ❯ Prompt (Active) ] " else " ❯ Prompt "
       body
-        | T.null tsInputBuffer =
+        | promptLength tsInputBuffer == 0 =
             let placeholder =
                   withAttr userPromptAttr (txt promptPrefixText)
                     <+> withAttr dimAttr (txt "Type a task prompt…")
@@ -644,26 +646,21 @@ renderInputPanel state@TuiState{..} =
                  then showCursor VpInput (Location (promptPrefixCols, 0)) placeholder
                  else placeholder
         | otherwise =
-            wrappedPromptBody isFocused tsInputBuffer tsInputCaretFromEnd (promptCompletion state)
+            wrappedPromptBody isFocused tsInputBuffer (promptCompletion state)
       promptBg = Vty.rgbColor (26 :: Int) (48 :: Int) (46 :: Int)
   in borderMod (withBorderStyle borderGlyph (hBorderWithLabel (txt promptLabel))) <=>
      tintBand promptBg [userTextAttr, userPromptAttr, dimAttr]
-       (withAttr userTextAttr (padLeftRight 1 (padRight Max body)))
+       (withAttr userTextAttr (padLeftRight promptPadding (padRight Max body)))
 
-wrappedPromptBody :: Bool -> Text -> Int -> Maybe Text -> Widget Name
-wrappedPromptBody focused buffer caretFromEnd mSuffix =
+wrappedPromptBody :: Bool -> PromptBuffer -> Maybe Text -> Widget Name
+wrappedPromptBody focused buffer mSuffix =
   Widget Greedy Fixed $ do
     ctx <- getContext
-    let wrapW = max 1 (ctx ^. availWidthL - promptPrefixCols)
+    let wrapW = bodyWrapWidth (ctx ^. availWidthL)
         takeN = min maxInputBodyLines (max 1 (ctx ^. availHeightL))
-        bufLines = wrapToDisplayWidth wrapW buffer
-        (caretRow, caretCol) = wrappedCaret wrapW (T.length buffer - caretFromEnd) bufLines
-        rowCount = length bufLines
-        -- A full final row needs another row for the insertion point.
-        rows = if caretRow == rowCount then bufLines ++ [""] else bufLines
-        dropped = min caretRow (max 0 (length rows - takeN))
-        shown = take takeN (drop dropped rows)
-        cursorLoc = Location (promptPrefixCols + caretCol, caretRow - dropped)
+        (dropped, (cursorRow, cursorCol), shown) = promptWindow wrapW takeN buffer
+        caretRow = dropped + cursorRow
+        cursorLoc = Location (promptPrefixCols + cursorCol, cursorRow)
         indent = txt (T.replicate promptPrefixCols " ")
         lineWidget i ln =
           let lead
@@ -680,19 +677,6 @@ wrappedPromptBody focused buffer caretFromEnd mSuffix =
           | focused = showCursor VpInput cursorLoc stacked
           | otherwise = stacked
     render placed
-
--- | Locate the insertion point by character count, then measure its column.
-wrappedCaret :: Int -> Int -> [Text] -> (Int, Int)
-wrappedCaret width = go 0
-  where
-    go row _ [] = (row, 0)
-    go row offset (line:rest)
-      | offset < chars = (row, displayWidth (T.take offset line))
-      | offset == chars && null rest && columns < width = (row, columns)
-      | otherwise = go (row + 1) (offset - chars) rest
-      where
-        chars = T.length line
-        columns = displayWidth line
 
 --------------------------------------------------------------------------------
 -- Footer & Help

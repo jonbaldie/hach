@@ -73,6 +73,7 @@ library
         Hach.Exception
         Hach.TUI.Conversation
         Hach.TUI.Grapheme
+        Hach.TUI.Prompt
         Hach.ChatGPT.Store
         Hach.Version
         Paths_hach

@@ -89,6 +89,9 @@ import qualified Data.Text.IO as TIO
 import System.Timeout (timeout)
 import Test.Hspec
 
+inputText :: TuiState -> T.Text
+inputText = promptText . tsInputBuffer
+
 renderTestRows :: TuiState -> (Int, Int) -> [T.Text]
 renderTestRows st region =
   let pic = M.renderWidget (Just tuiAttrMap) (drawUI st) region
@@ -161,57 +164,57 @@ spec = do
       it "accumulates characters typed by the user" $ do
         let s1 = fst $ updateTui (EvUserKey (KeyChar 'H')) baseState
             s2 = fst $ updateTui (EvUserKey (KeyChar 'i')) s1
-        tsInputBuffer s2 `shouldBe` "Hi"
+        inputText s2 `shouldBe` "Hi"
 
       it "handles backspace correctly" $ do
         let s1 = baseState { tsInputBuffer = "Hello" }
             s2 = fst $ updateTui (EvUserKey KeyBackspace) s1
-        tsInputBuffer s2 `shouldBe` "Hell"
+        inputText s2 `shouldBe` "Hell"
 
       it "deletes the previous word with Option+Backspace" $ do
         let start = baseState { tsInputBuffer = "one,   two three!" }
             atMiddle = pressKeys start (replicate 6 KeyLeft)
             deleted = pressKeys atMiddle [KeyWordBackspace]
             repeated = pressKeys deleted [KeyWordBackspace]
-        tsInputBuffer deleted `shouldBe` "one,   three!"
+        inputText deleted `shouldBe` "one,   three!"
         tsInputCaretFromEnd deleted `shouldBe` 6
-        tsInputBuffer repeated `shouldBe` "three!"
+        inputText repeated `shouldBe` "three!"
         tsInputCaretFromEnd repeated `shouldBe` 6
 
       it "deletes separators and Unicode words before the caret" $ do
         let start = baseState { tsInputBuffer = "cafe\x0301,   你好_world!" }
             deleted = pressKeys start [KeyWordBackspace]
-        tsInputBuffer deleted `shouldBe` "cafe\x0301,   "
-        tsInputBuffer (pressKeys deleted [KeyWordBackspace]) `shouldBe` ""
+        inputText deleted `shouldBe` "cafe\x0301,   "
+        inputText (pressKeys deleted [KeyWordBackspace]) `shouldBe` ""
 
       it "leaves the draft unchanged at the start and preserves plain Backspace" $ do
         let start = baseState { tsInputBuffer = "word" }
             atStart = pressKeys start [KeyHome, KeyWordBackspace]
             plain = pressKeys start [KeyBackspace]
-        tsInputBuffer atStart `shouldBe` "word"
+        inputText atStart `shouldBe` "word"
         tsInputCaretFromEnd atStart `shouldBe` 4
-        tsInputBuffer plain `shouldBe` "wor"
+        inputText plain `shouldBe` "wor"
 
       it "keeps Delete at the end equivalent to Backspace" $ do
         let s1 = baseState { tsInputBuffer = "Hello" }
             s2 = fst $ updateTui (EvUserKey KeyDelete) s1
-        tsInputBuffer s2 `shouldBe` "Hell"
+        inputText s2 `shouldBe` "Hell"
 
       it "keeps edits within the buffer at both ends" $ do
         let start = baseState { tsInputBuffer = "abc" }
             atStart = pressKeys start (replicate 5 KeyLeft ++ [KeyBackspace, KeyChar 'X'])
             atEnd = pressKeys atStart (replicate 5 KeyRight ++ [KeyChar 'Y'])
-        tsInputBuffer atStart `shouldBe` "Xabc"
-        tsInputBuffer atEnd `shouldBe` "XabcY"
-        tsInputBuffer (pressKeys baseState [KeyHome, KeyEnd, KeyLeft, KeyRight, KeyBackspace, KeyDelete])
+        inputText atStart `shouldBe` "Xabc"
+        inputText atEnd `shouldBe` "XabcY"
+        inputText (pressKeys baseState [KeyHome, KeyEnd, KeyLeft, KeyRight, KeyBackspace, KeyDelete])
           `shouldBe` ""
 
       it "moves and deletes across a letter and its combining accent together" $ do
         let start = baseState { tsInputBuffer = "e\x0301" }
             left = pressKeys start [KeyLeft]
-        tsInputBuffer (pressKeys left [KeyChar 'x']) `shouldBe` "xe\x0301"
-        tsInputBuffer (pressKeys left [KeyDelete]) `shouldBe` ""
-        tsInputBuffer (pressKeys left [KeyRight, KeyBackspace]) `shouldBe` ""
+        inputText (pressKeys left [KeyChar 'x']) `shouldBe` "xe\x0301"
+        inputText (pressKeys left [KeyDelete]) `shouldBe` ""
+        inputText (pressKeys left [KeyRight, KeyBackspace]) `shouldBe` ""
 
       describe "extended grapheme clusters (#350)" $ do
         forM_ [ ("an emoji with a skin tone", "👍🏽")
@@ -219,8 +222,8 @@ spec = do
               , ("a ZWJ family", "👨\x200D\&👩\x200D\&👧\x200D\&👦")
               ] $ \(description, cluster) ->
           it ("moves and deletes over " ++ description ++ " as one character") $ do
-            let start = baseState { tsInputBuffer = "a" <> cluster <> "b" }
-                edit keys = tsInputBuffer (pressKeys start keys)
+            let start = baseState { tsInputBuffer = promptBuffer ("a" <> cluster <> "b") }
+                edit keys = inputText (pressKeys start keys)
             edit [KeyLeft, KeyLeft, KeyChar '|'] `shouldBe` "a|" <> cluster <> "b"
             edit [KeyHome, KeyRight, KeyRight, KeyChar '|'] `shouldBe` "a" <> cluster <> "|b"
             edit [KeyLeft, KeyBackspace] `shouldBe` "ab"
@@ -228,28 +231,28 @@ spec = do
 
         it "steps across flags in pairs, leaving a trailing regional indicator alone" $ do
           let start = baseState { tsInputBuffer = "🇨🇦🇺🇸🇯" }
-          tsInputBuffer (pressKeys start [KeyLeft, KeyBackspace]) `shouldBe` "🇨🇦🇯"
-          tsInputBuffer (pressKeys start [KeyHome, KeyRight, KeyDelete]) `shouldBe` "🇨🇦🇯"
+          inputText (pressKeys start [KeyLeft, KeyBackspace]) `shouldBe` "🇨🇦🇯"
+          inputText (pressKeys start [KeyHome, KeyRight, KeyDelete]) `shouldBe` "🇨🇦🇯"
 
         it "puts the caret after the cluster joined by an inserted ZWJ" $ do
           let start = baseState { tsInputBuffer = "👩👧!" }
               joined = pressKeys start [KeyHome, KeyRight, KeyChar '\x200D']
-          tsInputBuffer (pressKeys joined [KeyChar '|']) `shouldBe` "👩\x200D\&👧|!"
-          tsInputBuffer (pressKeys joined [KeyBackspace]) `shouldBe` "!"
+          inputText (pressKeys joined [KeyChar '|']) `shouldBe` "👩\x200D\&👧|!"
+          inputText (pressKeys joined [KeyBackspace]) `shouldBe` "!"
 
         it "puts the caret after a cluster when insertion joins with the right side at Home" $ do
           let start = baseState { tsInputBuffer = "🏽!" }
-          tsInputBuffer (pressKeys start [KeyHome, KeyChar '👍', KeyChar '|']) `shouldBe` "👍🏽|!"
+          inputText (pressKeys start [KeyHome, KeyChar '👍', KeyChar '|']) `shouldBe` "👍🏽|!"
 
         it "puts the caret after a cluster formed across a deletion" $ do
           let start = baseState { tsInputBuffer = "👩\x200D\&x👧!" }
           forM_ [[KeyDelete], [KeyRight, KeyBackspace]] $ \delete ->
-            tsInputBuffer (pressKeys start ([KeyHome, KeyRight] ++ delete ++ [KeyChar '|']))
+            inputText (pressKeys start ([KeyHome, KeyRight] ++ delete ++ [KeyChar '|']))
               `shouldBe` "👩\x200D\&👧|!"
 
         it "keeps a prepended code point with the letter it belongs to during word motion" $ do
           let start = baseState { tsInputBuffer = "go 👍🏽 a\x0600\&b!" }
-              insertAt keys = tsInputBuffer (pressKeys start (keys ++ [KeyChar '|']))
+              insertAt keys = inputText (pressKeys start (keys ++ [KeyChar '|']))
           insertAt [KeyWordLeft] `shouldBe` "go 👍🏽 |a\x0600\&b!"
           insertAt [KeyHome, KeyWordRight, KeyWordRight] `shouldBe` "go 👍🏽 a\x0600\&b|!"
 
@@ -260,13 +263,13 @@ spec = do
               start = baseState { tsPromptHistory = [prefix <> "bad" <> suffix] }
               recalled = pressKeys start [KeyUp]
               edited = pressKeys recalled (replicate 257 KeyLeft ++ [KeyBackspace, KeyDelete, KeyChar 'e'])
-          tsInputBuffer edited `shouldBe` prefix <> "be" <> suffix
+          inputText edited `shouldBe` prefix <> "be" <> suffix
           tsInputCaretFromEnd edited `shouldBe` T.length suffix
 
         forM_ [("Left", KeyLeft), ("Backspace", KeyBackspace)] $ \(description, key) ->
           it ("keeps repeated " ++ description ++ " allocations bounded on a long restored draft") $ do
             let draft = T.replicate 16384 "x" <> T.replicate 128 "y"
-                start = baseState { tsInputBuffer = draft, tsPromptHistory = ["older prompt"] }
+                start = baseState { tsInputBuffer = promptBuffer draft, tsPromptHistory = ["older prompt"] }
             restored <- evaluate (pressKeys start [KeyUp, KeyDown])
             -- Measure only reducer work, not constructing the input or rendering it.
             before <- getAllocationCounter
@@ -275,45 +278,54 @@ spec = do
             (before - after) `shouldSatisfy` (< 1024 * 1024)
             if key == KeyLeft
               then do
-                tsInputBuffer edited `shouldBe` draft
+                inputText edited `shouldBe` draft
                 tsInputCaretFromEnd edited `shouldBe` 128
               else do
-                tsInputBuffer edited `shouldBe` T.replicate 16384 "x"
+                inputText edited `shouldBe` T.replicate 16384 "x"
                 tsInputCaretFromEnd edited `shouldBe` 0
+
+        it "shares the long suffix when typing at Home (#399)" $ do
+          let suffix = T.replicate 16384 "y"
+              start = baseState { tsInputBuffer = promptBuffer suffix }
+          atHome <- evaluate (pressKeys start [KeyHome])
+          before <- getAllocationCounter
+          edited <- evaluate (pressKeys atHome (replicate 128 (KeyChar 'x')))
+          after <- getAllocationCounter
+          (before - after) `shouldSatisfy` (< 1024 * 1024)
+          inputText edited `shouldBe` T.replicate 128 "x" <> suffix
+          tsInputCaretFromEnd edited `shouldBe` T.length suffix
 
         it "does not allocate grapheme scans for repeated ASCII edits in the middle" $ do
           let prefix = T.replicate 16384 "x"
               suffix = T.replicate 128 "y"
-              start = baseState { tsInputBuffer = prefix <> suffix }
+              start = baseState { tsInputBuffer = promptBuffer (prefix <> suffix) }
           middle <- evaluate (pressKeys start (replicate 128 KeyLeft))
           before <- getAllocationCounter
           edited <- evaluate (pressKeys middle (replicate 64 KeyBackspace))
           after <- getAllocationCounter
-          -- Allow for copying the edited buffer on each keypress, not
-          -- constructing a grapheme list through the unchanged prefix.
           (before - after) `shouldSatisfy` (< 4 * 1024 * 1024)
-          tsInputBuffer edited `shouldBe` T.dropEnd 64 prefix <> suffix
+          inputText edited `shouldBe` T.dropEnd 64 prefix <> suffix
           tsInputCaretFromEnd edited `shouldBe` 128
 
         it "moves over CRLF and keeps it together when a deletion joins it" $ do
           let start = baseState { tsInputBuffer = "a\r\n" }
               split = baseState { tsInputBuffer = "a\rx\nb" }
-          tsInputBuffer (pressKeys start [KeyLeft, KeyChar '|']) `shouldBe` "a|\r\n"
-          tsInputBuffer (pressKeys start [KeyBackspace]) `shouldBe` "a"
-          tsInputBuffer (pressKeys split [KeyHome, KeyRight, KeyRight, KeyDelete, KeyChar '|'])
+          inputText (pressKeys start [KeyLeft, KeyChar '|']) `shouldBe` "a|\r\n"
+          inputText (pressKeys start [KeyBackspace]) `shouldBe` "a"
+          inputText (pressKeys split [KeyHome, KeyRight, KeyRight, KeyDelete, KeyChar '|'])
             `shouldBe` "a\r\n|b"
 
         it "does not mistake printable ASCII next to a Prepend or combining mark for a boundary" $ do
           let prepended = baseState { tsInputBuffer = "abc\x0600\&d" }
               mark = baseState { tsInputBuffer = "abc\r\x0301!" }
-          tsInputBuffer (pressKeys prepended [KeyLeft, KeyChar '|']) `shouldBe` "abc|\x0600\&d"
-          tsInputBuffer (pressKeys prepended [KeyBackspace]) `shouldBe` "abc"
-          tsInputBuffer (pressKeys mark (replicate 2 KeyLeft ++ [KeyBackspace, KeyChar '|']))
+          inputText (pressKeys prepended [KeyLeft, KeyChar '|']) `shouldBe` "abc|\x0600\&d"
+          inputText (pressKeys prepended [KeyBackspace]) `shouldBe` "abc"
+          inputText (pressKeys mark (replicate 2 KeyLeft ++ [KeyBackspace, KeyChar '|']))
             `shouldBe` "abc\x0301|!"
 
       it "jumps over separators and Unicode words without changing the draft" $ do
         let start = baseState { tsInputBuffer = "cafe\x0301,   你好_world!" }
-            insertAt keys = tsInputBuffer (pressKeys start (keys ++ [KeyChar '|']))
+            insertAt keys = inputText (pressKeys start (keys ++ [KeyChar '|']))
         insertAt [KeyWordLeft] `shouldBe` "cafe\x0301,   |你好_world!"
         insertAt (replicate 3 KeyWordLeft) `shouldBe` "|cafe\x0301,   你好_world!"
         insertAt [KeyHome, KeyWordRight] `shouldBe` "cafe\x0301|,   你好_world!"
@@ -322,28 +334,28 @@ spec = do
 
       it "keeps a variation selector with its symbol during word motion" $ do
         let start = baseState { tsInputBuffer = "✈️ go" }
-        tsInputBuffer (pressKeys start [KeyWordLeft, KeyWordLeft, KeyChar '|']) `shouldBe` "|✈️ go"
-        tsInputBuffer (pressKeys start [KeyHome, KeyWordRight, KeyChar '|']) `shouldBe` "✈️ go|"
+        inputText (pressKeys start [KeyWordLeft, KeyWordLeft, KeyChar '|']) `shouldBe` "|✈️ go"
+        inputText (pressKeys start [KeyHome, KeyWordRight, KeyChar '|']) `shouldBe` "✈️ go|"
 
       it "uses Home and End to edit both sides of a wide character" $ do
         let start = baseState { tsInputBuffer = "a你bc" }
             edited = pressKeys start [KeyHome, KeyRight, KeyDelete, KeyChar 'X', KeyEnd, KeyChar '!']
-        tsInputBuffer edited `shouldBe` "aXbc!"
+        inputText edited `shouldBe` "aXbc!"
 
       it "starts the next input at the end after clearing or submitting a slash command" $ do
         let start = pressKeys (baseState { tsInputBuffer = "/status" }) [KeyHome]
         forM_ [KeyCtrl 'u', KeyEnter] $ \clear ->
-          tsInputBuffer (pressKeys start [clear, KeyChar 'a', KeyChar 'b']) `shouldBe` "ab"
+          inputText (pressKeys start [clear, KeyChar 'a', KeyChar 'b']) `shouldBe` "ab"
 
       it "handles Ctrl+U to clear the input buffer" $ do
         let s1 = baseState { tsInputBuffer = "Clear me" }
             s2 = fst $ updateTui (EvUserKey (KeyCtrl 'u')) s1
-        tsInputBuffer s2 `shouldBe` ""
+        inputText s2 `shouldBe` ""
 
       it "submits prompt on Enter and emits ActionRunAgent" $ do
         let s1 = baseState { tsInputBuffer = "Refactor module" }
             (s2, actions) = updateTui (EvUserKey KeyEnter) s1
-        tsInputBuffer s2 `shouldBe` ""
+        inputText s2 `shouldBe` ""
         tsStatus s2 `shouldBe` StatusThinking
         tsHistory s2 `shouldBe` [DiUser "Refactor module"]
         actions `shouldBe` [ActionRunAgent "Refactor module"]
@@ -363,7 +375,7 @@ spec = do
             let region = (cols, regionH)
                 rows = renderTestRows st region
             in (rows, T.unlines rows)
-          promptState prompt = baseState { tsInputBuffer = prompt, tsFocus = FocusInput }
+          promptState prompt = baseState { tsInputBuffer = promptBuffer prompt, tsFocus = FocusInput }
           inputRows = drop 1 . dropWhile (not . T.isInfixOf "Prompt (Active)") . dropEnd 1
           dropEnd n rows = take (length rows - n) rows
           packedInput = T.filter (not . isSpace) . T.concat . inputRows
@@ -416,7 +428,7 @@ spec = do
         let prompt = longPrompt 20
             s1 = promptState prompt
             (s2, actions) = updateTui (EvUserKey KeyEnter) s1
-        tsInputBuffer s2 `shouldBe` ""
+        inputText s2 `shouldBe` ""
         actions `shouldBe` [ActionRunAgent prompt]
 
       it "corrects taxl to tail in a wrapped prompt and submits the whole buffer (#346)" $ do
@@ -447,15 +459,15 @@ spec = do
       it "keeps the typing position visible after backspacing across a wrap boundary" $ do
         let prompt = longPrompt 3
             s1 = fst $ updateTui (EvUserKey KeyBackspace) (promptState prompt)
-        tsInputBuffer s1 `shouldBe` T.init prompt
+        inputText s1 `shouldBe` T.init prompt
         let (rows, screen) = screenFor 40 s1
-            dump = dumpScreen 40 (tsInputBuffer s1) rows screen
+            dump = dumpScreen 40 (inputText s1) rows screen
         unless ("TAILXY" `T.isInfixOf` packedInput rows) $
           expectationFailure dump
 
       it "restores the placeholder after clearing a long prompt" $ do
         let s1 = fst $ updateTui (EvUserKey (KeyCtrl 'u')) (promptState (longPrompt 8))
-        tsInputBuffer s1 `shouldBe` ""
+        inputText s1 `shouldBe` ""
         let (rows, screen) = screenFor 40 s1
         any ("Type a task prompt" `T.isInfixOf`) rows `shouldBe` True
         tailMarker `T.isInfixOf` screen `shouldBe` False
@@ -464,7 +476,7 @@ spec = do
         let prompt = longPrompt 8
             s0 = baseState { tsPromptHistory = [prompt], tsInputBuffer = "draft", tsFocus = FocusInput }
             s1 = fst $ updateTui (EvUserKey KeyUp) s0
-        tsInputBuffer s1 `shouldBe` prompt
+        inputText s1 `shouldBe` prompt
         let (rows, screen) = screenFor 40 s1
             dump = dumpScreen 40 prompt rows screen
         unless (tailMarker `T.isInfixOf` packedInput rows) $
@@ -490,9 +502,9 @@ spec = do
         atEnd `shouldSatisfy` T.isInfixOf "/clear"
         inMiddle `shouldSatisfy` T.isInfixOf "/cle"
         inMiddle `shouldNotSatisfy` T.isInfixOf "/clear"
-        tsInputBuffer focusSwitched `shouldBe` "/cle"
+        inputText focusSwitched `shouldBe` "/cle"
         tsFocus focusSwitched `shouldBe` FocusTranscript
-        tsInputBuffer completed `shouldBe` "/clear!"
+        inputText completed `shouldBe` "/clear!"
 
     describe "Focus Navigation" $ do
       it "cycles focus with Tab between Input and Transcript" $ do
@@ -538,7 +550,7 @@ spec = do
         let (s3, _) = updateTui (EvUserKey (KeyChar 'n')) s2
             (s4, _) = updateTui (EvUserKey (KeyChar 'e')) s3
             (s5, _) = updateTui (EvUserKey (KeyChar 'w')) s4
-        tsInputBuffer s5 `shouldBe` "new"
+        inputText s5 `shouldBe` "new"
 
       it "restores FocusInput and allows typing after cancelling turn with Ctrl+C when busy" $ do
         let s0 = baseState { tsInputBuffer = "Initial prompt" }
@@ -551,7 +563,7 @@ spec = do
         tsFocus s2 `shouldBe` FocusInput
         let (s3, _) = updateTui (EvUserKey (KeyChar 'h')) s2
             (s4, _) = updateTui (EvUserKey (KeyChar 'i')) s3
-        tsInputBuffer s4 `shouldBe` "hi"
+        inputText s4 `shouldBe` "hi"
 
       it "allows submitting a new prompt after cancelling turn with Esc" $ do
         let s0 = baseState { tsInputBuffer = "First prompt" }
@@ -598,9 +610,9 @@ spec = do
         let helpOpen = baseState { tsShowHelp = True, tsInputBuffer = "draft" }
             (typed, typedActions) = updateTui (EvUserKey (KeyChar 'x')) helpOpen
             (submitted, submitActions) = updateTui (EvUserKey KeyEnter) helpOpen
-        tsInputBuffer typed `shouldBe` "draft"
+        inputText typed `shouldBe` "draft"
         typedActions `shouldBe` []
-        tsInputBuffer submitted `shouldBe` "draft"
+        inputText submitted `shouldBe` "draft"
         tsStatus submitted `shouldBe` tsStatus helpOpen
         submitActions `shouldBe` []
 
@@ -945,7 +957,7 @@ spec = do
             s2 = fst $ updateTui (EvHarness (EvDone "First answer")) s1
         tsFocus s2 `shouldBe` FocusInput
         let (s3, _) = updateTui (EvUserKey (KeyChar 'a')) s2
-        tsInputBuffer s3 `shouldBe` "a"
+        inputText s3 `shouldBe` "a"
 
       it "restores FocusInput on EvError so user can retry" $ do
         let s0 = baseState { tsInputBuffer = "Failing task" }
@@ -995,7 +1007,7 @@ spec = do
             updated = handleAgentEvent response scrolled
         actions `shouldBe` [ActionScrollTranscript (-2)]
         tsFocus scrolled `shouldBe` FocusInput
-        tsInputBuffer scrolled `shouldBe` "my draft"
+        inputText scrolled `shouldBe` "my draft"
         shouldAutoScroll scrolled response `shouldBe` False
         shouldAutoScroll updated response `shouldBe` False
 
@@ -1175,7 +1187,7 @@ spec = do
                 let (scrolled, actions) = updateTui (EvUserKey key) initial
                 actions `shouldBe` [ActionScrollTranscript delta]
                 tsFocus scrolled `shouldBe` focusArea
-                tsInputBuffer scrolled `shouldBe` "my draft"
+                inputText scrolled `shouldBe` "my draft"
 
       it "converts mouse scroll wheel up to KeyScrollUp" $ do
         vtyToUserKey (Vty.EvMouseDown 10 10 Vty.BScrollUp []) `shouldBe` Just KeyScrollUp
@@ -1192,23 +1204,23 @@ spec = do
         let start = baseState { tsPromptHistory = ["old", "latest"], tsInputBuffer = "draft" }
             recalled = pressKeys start [KeyLeft, KeyUp, KeyUp, KeyDown]
             restored = pressKeys recalled [KeyHome, KeyDown, KeyChar '!']
-        tsInputBuffer (pressKeys recalled [KeyChar '!']) `shouldBe` "latest!"
-        tsInputBuffer restored `shouldBe` "draf!t"
+        inputText (pressKeys recalled [KeyChar '!']) `shouldBe` "latest!"
+        inputText restored `shouldBe` "draf!t"
 
       it "recalls the previous prompt on KeyUp" $ do
         let s0 = baseState { tsPromptHistory = ["prompt 1", "prompt 2"] }
             (s1, _) = updateTui (EvUserKey KeyUp) s0
-        tsInputBuffer s1 `shouldBe` "prompt 2"
+        inputText s1 `shouldBe` "prompt 2"
         tsPromptHistoryIndex s1 `shouldBe` Just 1
 
       it "recalls earlier prompts on subsequent KeyUps" $ do
         let s0 = baseState { tsPromptHistory = ["prompt 1", "prompt 2", "prompt 3"] }
             (s1, _) = updateTui (EvUserKey KeyUp) s0
             (s2, _) = updateTui (EvUserKey KeyUp) s1
-        tsInputBuffer s2 `shouldBe` "prompt 2"
+        inputText s2 `shouldBe` "prompt 2"
         tsPromptHistoryIndex s2 `shouldBe` Just 1
         let (s3, _) = updateTui (EvUserKey KeyUp) s2
-        tsInputBuffer s3 `shouldBe` "prompt 1"
+        inputText s3 `shouldBe` "prompt 1"
         tsPromptHistoryIndex s3 `shouldBe` Just 0
 
       it "stops at the oldest prompt on repeated KeyUps" $ do
@@ -1216,7 +1228,7 @@ spec = do
             (s1, _) = updateTui (EvUserKey KeyUp) s0
             (s2, _) = updateTui (EvUserKey KeyUp) s1
             (s3, _) = updateTui (EvUserKey KeyUp) s2
-        tsInputBuffer s3 `shouldBe` "prompt 1"
+        inputText s3 `shouldBe` "prompt 1"
         tsPromptHistoryIndex s3 `shouldBe` Just 0
 
       it "moves forward in history with KeyDown and restores draft buffer" $ do
@@ -1225,17 +1237,17 @@ spec = do
               , tsInputBuffer   = "my pending draft"
               }
             (s1, _) = updateTui (EvUserKey KeyUp) s0
-        tsInputBuffer s1 `shouldBe` "prompt 2"
+        inputText s1 `shouldBe` "prompt 2"
         tsPromptDraft s1 `shouldBe` "my pending draft"
 
         let (s2, _) = updateTui (EvUserKey KeyUp) s1
-        tsInputBuffer s2 `shouldBe` "prompt 1"
+        inputText s2 `shouldBe` "prompt 1"
 
         let (s3, _) = updateTui (EvUserKey KeyDown) s2
-        tsInputBuffer s3 `shouldBe` "prompt 2"
+        inputText s3 `shouldBe` "prompt 2"
 
         let (s4, _) = updateTui (EvUserKey KeyDown) s3
-        tsInputBuffer s4 `shouldBe` "my pending draft"
+        inputText s4 `shouldBe` "my pending draft"
         tsPromptHistoryIndex s4 `shouldBe` Nothing
 
       it "leaves history browse mode when the recalled prompt is edited" $ do
@@ -1243,17 +1255,17 @@ spec = do
             (s1, _) = updateTui (EvUserKey KeyUp) s0
             (s2, _) = updateTui (EvUserKey (KeyChar 'x')) s1
             (s3, _) = updateTui (EvUserKey KeyDown) s2
-        tsInputBuffer s2 `shouldBe` "betax"
+        inputText s2 `shouldBe` "betax"
         tsPromptHistoryIndex s2 `shouldBe` Nothing
-        tsInputBuffer s3 `shouldBe` "betax"
+        inputText s3 `shouldBe` "betax"
 
       it "accepting Tab completion after Up leaves history browse mode" $ do
         let s0 = baseState { tsPromptHistory = ["alpha", "/cle"], tsInputBuffer = "draft" }
             (s1, _) = updateTui (EvUserKey KeyUp) s0
             (s2, _) = updateTui (EvUserKey KeyTab) s1
-        tsInputBuffer s1 `shouldBe` "/cle"
+        inputText s1 `shouldBe` "/cle"
         tsPromptHistoryIndex s1 `shouldBe` Just 1
-        tsInputBuffer s2 `shouldBe` "/clear"
+        inputText s2 `shouldBe` "/clear"
         tsPromptHistoryIndex s2 `shouldBe` Nothing
         tsFocus s2 `shouldBe` FocusInput
 
@@ -1526,14 +1538,14 @@ spec = do
             (s1, actions) = updateTui (EvUserKey KeyEnter) s0
         transcriptItems (tsTranscript s1) `shouldBe` []
         tsConversation s1 `shouldBe` []
-        tsInputBuffer s1 `shouldBe` ""
+        inputText s1 `shouldBe` ""
         actions `shouldBe` []
 
       it "cancels running agent turn when /clear is submitted while busy" $ do
         let s0 = baseState { tsStatus = StatusThinking, tsTranscript = transcriptFromList [DiUser "Hello"], tsInputBuffer = "/clear" }
             (s1, actions) = updateTui (EvUserKey KeyEnter) s0
         transcriptItems (tsTranscript s1) `shouldBe` []
-        tsInputBuffer s1 `shouldBe` ""
+        inputText s1 `shouldBe` ""
         tsStatus s1 `shouldBe` StatusIdle
         actions `shouldBe` [ActionCancelAgent]
 
@@ -1578,20 +1590,20 @@ spec = do
         let s0 = baseState { tsShowHelp = False, tsInputBuffer = "/help" }
             (s1, actions) = updateTui (EvUserKey KeyEnter) s0
         tsShowHelp s1 `shouldBe` True
-        tsInputBuffer s1 `shouldBe` ""
+        inputText s1 `shouldBe` ""
         actions `shouldBe` []
 
       it "handles /cost locally by appending token notice without running agent" $ do
         let s0 = baseState { tsContextTokens = 1500, tsInputBuffer = "/cost" }
             (s1, actions) = updateTui (EvUserKey KeyEnter) s0
-        tsInputBuffer s1 `shouldBe` ""
+        inputText s1 `shouldBe` ""
         actions `shouldBe` []
         tsHistory s1 `shouldSatisfy` \h -> any (\case DiNotice msg -> "1,500" `T.isInfixOf` msg; _ -> False) h
 
       it "handles /compact locally by appending compact notice without running agent" $ do
         let s0 = baseState { tsInputBuffer = "/compact" }
             (s1, actions) = updateTui (EvUserKey KeyEnter) s0
-        tsInputBuffer s1 `shouldBe` ""
+        inputText s1 `shouldBe` ""
         actions `shouldBe` []
         tsHistory s1 `shouldSatisfy` \h -> any (\case DiNotice msg -> "compacted" `T.isInfixOf` msg; _ -> False) h
 
@@ -2166,7 +2178,7 @@ spec = do
         let (submitted, actions) = updateTui (EvSubmit "/goal all tests pass") baseState
             (started, kickoff) = activateGoal 30 "all tests pass" submitted
         actions `shouldBe` [ActionSetGoal "all tests pass"]
-        tsInputBuffer submitted `shouldBe` ""
+        inputText submitted `shouldBe` ""
         tsGoalState submitted `shouldBe` Nothing
         kickoff `shouldBe` [ActionKickoffGoal (goalKickoff "all tests pass")]
         tsHistory started `shouldContain` [DiNotice "Goal set: all tests pass"]
@@ -2309,7 +2321,7 @@ spec = do
       it "accepts the inline completion on Tab when a skill prefix is being typed" $ do
         let s0 = skillState { tsInputBuffer = "/go" }
             (s1, actions) = updateTui (EvUserKey KeyTab) s0
-        tsInputBuffer s1 `shouldBe` "/goal"
+        inputText s1 `shouldBe` "/goal"
         actions `shouldBe` []
 
       it "keeps focus on the input box when Tab accepts a completion" $ do
@@ -2326,7 +2338,7 @@ spec = do
         let s0 = skillState { tsInputBuffer = "/goal" }
             (s1, _) = updateTui (EvUserKey KeyTab) s0
         tsFocus s1 `shouldBe` FocusHistory
-        tsInputBuffer s1 `shouldBe` "/goal"
+        inputText s1 `shouldBe` "/goal"
 
       it "falls back to cycling focus on Tab when the input buffer is empty" $ do
         let (s1, _) = updateTui (EvUserKey KeyTab) skillState
@@ -2335,7 +2347,7 @@ spec = do
       it "preserves leading prompt text when accepting a completion" $ do
         let s0 = skillState { tsInputBuffer = "please run /go" }
             (s1, _) = updateTui (EvUserKey KeyTab) s0
-        tsInputBuffer s1 `shouldBe` "please run /goal"
+        inputText s1 `shouldBe` "please run /goal"
 
       it "cycles focus on Tab from non-input panels even with skills present" $ do
         let s0 = skillState { tsFocus = FocusTranscript, tsInputBuffer = "/go" }
@@ -2345,7 +2357,7 @@ spec = do
       it "completes a built-in slash command with no skills present" $ do
         let s0 = baseState { tsInputBuffer = "/cle" }
             (s1, _) = updateTui (EvUserKey KeyTab) s0
-        tsInputBuffer s1 `shouldBe` "/clear"
+        inputText s1 `shouldBe` "/clear"
         tsFocus s1 `shouldBe` FocusInput
 
     describe "Goal Execution Unlimited Turns in TUI (Bug Repro)" $ do
@@ -2536,7 +2548,7 @@ spec = do
 
         let (sInit, initActions) = updateTui (EvSubmit "/init") baseState
         tsHistory sInit `shouldBe` []
-        tsInputBuffer sInit `shouldBe` ""
+        inputText sInit `shouldBe` ""
         tsPromptHistory sInit `shouldBe` ["/init"]
         initActions `shouldBe` [ActionInitializeProject]
 
