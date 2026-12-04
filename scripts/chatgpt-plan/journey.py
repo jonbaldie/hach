@@ -274,6 +274,7 @@ class CutBody:
     status: int
     prefix: bytes
     length: int | None = None
+    chunked: bool = False
 
 
 class Endpoint(BaseHTTPRequestHandler):
@@ -327,7 +328,11 @@ class Endpoint(BaseHTTPRequestHandler):
                 if reply is None:  # Close the HTTP/1.0 connection without sending headers.
                     return
                 if isinstance(reply, CutBody):
+                    self.protocol_version = "HTTP/1.1"
                     self.send_response(reply.status)
+                    self.send_header("Connection", "close")
+                    if reply.chunked:
+                        self.send_header("Transfer-Encoding", "chunked")
                     self.send_header("Content-Type", "text/event-stream" if reply.status == 200 else "application/json")
                     if reply.length is not None:
                         self.send_header("Content-Length", str(reply.length))
@@ -567,7 +572,9 @@ def exercise(plan, workspace, bin_dir):
             subprocess.run([*tmux, "kill-server"], **tui)
 
     delta = b'data: {"type":"response.output_text.delta","delta":"unfinished"}\n\n'
-    for drop in (None, CutBody(200, delta), CutBody(200, delta, len(delta) + 100)):
+    drops = [None, CutBody(200, delta), CutBody(200, delta, len(delta) + 100),
+             CutBody(200, b"100\r\n" + delta, chunked=True)]
+    for drop in drops:
         interrupted = []
 
         def drop_after_read(request):
@@ -581,7 +588,7 @@ def exercise(plan, workspace, bin_dir):
 
         pane = tui_turn([read_request, drop_after_read, resume_after_read], b"Recovered after reading.")
         check(b"retrying once" in pane, "missing retry notice")
-    check((workspace / "tool-runs").read_text().splitlines() == ["run"] * 3,
+    check((workspace / "tool-runs").read_text().splitlines() == ["run"] * len(drops),
           "retry ran a completed tool again")
     print("PASS ChatGPT TUI retries the same tool result without a user bump", flush=True)
 

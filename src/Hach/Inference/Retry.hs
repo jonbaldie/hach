@@ -46,5 +46,6 @@ withInferenceResponse onRetry deadline request manager consume = case onRetry of
       ConnectionClosed -> Just err
       ResponseBodyTooShort{} -> Just err
       IncompleteHeaders -> Just err
+      InvalidChunkHeaders -> Just err  -- http-client also reports this for EOF inside a chunk.
       _ -> Nothing
     interrupted _ = Nothing
