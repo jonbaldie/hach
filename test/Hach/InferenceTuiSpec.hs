@@ -54,20 +54,22 @@ spec = describe "TUI on a pseudo-terminal" $ do
         (BS.isInfixOf "\ESC[?1002h" <$> readIORef (tuiOutput tui)) `shouldReturn` True
 
   it "preserves prompt editing and restores the keyboard mode in direct iTerm2" $
-    withSandbox $ \ws -> withInferenceFixture [completion "draft received"] $ \fx -> do
+    withSandbox $ \ws -> withInferenceFixture [completion "keypad draft received", completion "edited draft received"] $ \fx -> do
       let args = ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"]
       withTuiEnding AlreadyQuitTui ws [("TERM_PROGRAM", "iTerm.app"), ("TMUX", ""), ("STY", "")] args $ \tui -> do
         (BS.isInfixOf "\ESC[>1u" <$> readIORef (tuiOutput tui)) `shouldReturn` True
         sendKeys tui "\ESC[11~"
         awaitText tui "Agent Keyboard Guide"
         sendKeys tui "\ESC[91;5u"
+        sendKeys tui "Keypad \ESC[57399u\ESC[57400u\ESC[57409u\ESC[106;5u"
+        awaitText tui "keypad draft received"
         sendKeys tui "discard this\ESC[117;5uWrite release notess"
         awaitText tui "Write release notess"
-        sendKeys tui "\DEL\ESC[127;3unotes today\ESC[1;3D\ESC[127;67u"
-        sendKeys tui "summaryxx\ESC[104;5u\DEL\ESC[12~\ESC[13~\ESC[14~ \ESC[13;2u"
-        awaitText tui "draft received"
-        [req] <- fixtureRequests fx
-        lastUserPrompt req `shouldBe` Just "Write release summary today"
+        sendKeys tui "\DEL\ESC[127;3unotes today\ESC[1;67D\ESC[127;67u"
+        sendKeys tui "summaryxx\ESC[104;5u\DEL\ESC[12~\ESC[13~\ESC[14~ \ESC[57414u"
+        awaitText tui "edited draft received"
+        requests <- fixtureRequests fx
+        map lastUserPrompt requests `shouldBe` [Just "Keypad 01.", Just "Write release summary today"]
         sendKeys tui "\ESC[113;69u"
         awaitOutput tui "\ESC[<u"
       withTui ws [("TERM_PROGRAM", "iTerm.app"), ("TMUX", "fixture")] args $ \tui ->

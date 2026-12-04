@@ -71,7 +71,7 @@ import Control.Concurrent.STM
   , tryTakeTMVar
   , writeTVar
   )
-import Control.Exception (SomeException, finally)
+import Control.Exception (SomeException, bracket, finally)
 import Hach.Exception (trySync)
 import Control.Monad (forM_, forever, void, when)
 import System.IO.Error (tryIOError)
@@ -392,9 +392,8 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
   installWideGlyphWidths
 
   let buildVty = buildTuiVty mouseEnabled
-  initialVty <- buildVty
   finalState <- withAsync (forever (threadDelay 1000000 >> writeBChan eventChan EvGoalTick)) $ \_ ->
-    customMain initialVty buildVty (Just eventChan) app startingState
+    bracket buildVty Vty.shutdown (\initialVty -> customMain initialVty buildVty (Just eventChan) app startingState)
       `finally` (takeWorker runtime >>= mapM_ (cancel . workerThread))
   saveWith saveRunSession finalState
 
