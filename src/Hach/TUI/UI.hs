@@ -12,6 +12,7 @@ module Hach.TUI.UI
   , tokenCritAttr
   , renderMaxTurns
   , transcriptWindow
+  , revealSelectedToolWindow
   , transcriptWindowStep
   , promptWrapWidth
   , Name(..)
@@ -367,12 +368,21 @@ transcriptWindowSize terminalHeight = terminalHeight + 2 * transcriptWindowStep
 
 transcriptWindow :: Int -> TuiState -> TranscriptWindow
 transcriptWindow terminalHeight state
-  | tsTranscriptScrollMode state == FollowTail =
-      TranscriptWindow (max 0 (transcriptLength (tsTranscript state) - size)) size
+  | tsTranscriptScrollMode state == FollowTail = tailWindow
+  -- A first render can start on a selection before Brick has a viewport.
+  | twCapacity window == 0 = revealSelectedToolWindow terminalHeight state tailWindow { twCapacity = 2 * size }
   | otherwise = window { twCapacity = max (twCapacity window) (2 * size) }
   where
     window = tsHistoryWindow state
     size = transcriptWindowSize terminalHeight
+    tailWindow = TranscriptWindow (max 0 (transcriptLength (tsTranscript state) - size)) size
+
+revealSelectedToolWindow :: Int -> TuiState -> TranscriptWindow -> TranscriptWindow
+revealSelectedToolWindow height state window@(TranscriptWindow start size)
+  | Just index <- selectedTranscriptItem state
+  , index < start || index >= start + size - height =
+      window { twStart = max 0 (index - size `div` 2) }
+  | otherwise = window
 
 selectedTranscriptItem :: TuiState -> Maybe Int
 selectedTranscriptItem state

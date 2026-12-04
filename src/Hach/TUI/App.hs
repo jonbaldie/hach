@@ -686,14 +686,9 @@ applyTransition runtime prev next actions = do
     let TranscriptWindow start previousSize = transcriptWindow height prev
         -- Reserve space for worker output beyond the tail we just left.
         size = if entering then 2 * previousSize else previousSize
-        selected = transcriptToolItemIndex (tsSelectedToolIndex next) (tsTranscript next)
-        newStart
-          | selecting, Just index <- selected
-          , index < start || index >= start + size - height =
-              max 0 (index - size `div` 2)
-          | otherwise = start
-    modify (\state -> state { tsHistoryWindow = TranscriptWindow newStart size })
-    when (newStart /= start) $
+        window = revealSelectedToolWindow height next (TranscriptWindow start size)
+    modify (\state -> state { tsHistoryWindow = window })
+    when (twStart window /= start) $
       vScrollToBeginning (viewportScroll VpTranscript)
   -- A new worker can reuse an ask ID while Brick still has its old offset.
   case (tsPendingAsk prev, tsPendingAsk next) of
