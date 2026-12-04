@@ -81,7 +81,7 @@ def journey(binary, provider, mode):
             if mode == "cancel":
                 wait("retrying in 2s (2/3)")
                 tmux("send-keys", "C-c")
-                wait("Turn cancelled by user.")
+                wait("error: Turn cancelled")
                 time.sleep(2.1)  # Cross the next scheduled retry; no POST should arrive.
                 assert len(server.attempts) == 2, server.attempts
             elif mode == "http-error":
