@@ -144,6 +144,9 @@ class Pane:
         transcript = "\n".join(self.transcript)
         return all(marker in transcript for marker in markers)
 
+    def history_rows(self):
+        return [line for line in self.transcript if "↓ Latest" not in line]
+
     def bottom(self, marker):
         return any(marker in line for line in self.transcript[-3:])
 
@@ -487,20 +490,41 @@ class Suite:
             print("PASS Escape dismisses help without cancelling a turn", flush=True)
 
     def traverse_history(self, terminal, above):
-        def rows(pane):
-            return [line for line in pane.transcript if "↓ Latest" not in line]
-
-        origin = previous = rows(above)
+        origin = previous = above.history_rows()
         for key in ("PageUp", "PageDown"):
             for _ in range(45):
                 terminal.key(key)
-                pane = terminal.wait(lambda p: rows(p) != previous, f"{key} in long history")
-                current = rows(pane)
+                pane = terminal.wait(lambda p: p.history_rows() != previous, f"{key} in long history")
+                current = pane.history_rows()
                 overlap = current[5:] == previous[:-5] if key == "PageUp" else current[:-5] == previous[5:]
                 if not overlap or "↓ Latest" not in pane.text:
                     raise CheckError(f"{key} skipped rows in long history")
                 previous = current
         self.check("paging across history windows and back preserves every row", previous == origin, pane)
+
+    def resize(self, terminal, height):
+        terminal.tmux("resize-window", "-x", "90", "-y", str(height))
+        return terminal.wait(lambda p: len(p.text.splitlines()) == height and "↓ Latest" in p.text,
+                             f"history at terminal height {height}")
+
+    def clear_browsing_draft(self, terminal):
+        draft = "wrapped draft " * 38 + "DRAFT-END"
+        terminal.type(draft)
+        terminal.key(*(["PageUp"] * 70))
+        terminal.after_keys()
+        terminal.key(*(["PageDown"] * 23))
+        for _ in range(21):
+            terminal.key("PageDown")
+            before = terminal.after_keys()
+            terminal.key("C-u")
+            after = terminal.wait(lambda p: "Type a task prompt" in p.text, "the draft to clear")
+            rows = before.history_rows()
+            if len(after.history_rows()) < len(rows) + 4 or after.history_rows()[:len(rows)] != rows:
+                self.check("clearing a tall draft keeps the history anchor", False, after)
+                return
+            terminal.type(draft)
+        terminal.key("C-u")
+        self.check("clearing a tall draft keeps the history anchor across paging boundaries", True, after)
 
     def boundary(self, terminal):
         with terminal.open("--mouse"):
@@ -515,7 +539,14 @@ class Suite:
             bottom_row, above_row = bottom.row(near_tail), above.row(near_tail)
             self.check("wheel-up with 110 items moves up locally from the bottom",
                        bottom_row is not None and above_row is not None and 1 <= above_row - bottom_row <= 5, above)
-            self.traverse_history(terminal, above)
+            short = self.resize(terminal, 17)
+            rows = short.history_rows()
+            self.check("shrinking history preserves its top rows", rows == above.history_rows()[:len(rows)], short)
+            restored = self.resize(terminal, 24)
+            self.check("restoring terminal height preserves the original history", restored.transcript == above.transcript, restored)
+            terminal.key("Tab", "End", "Tab")
+            terminal.wheel(up=True)
+            self.traverse_history(terminal, terminal.after_keys())
             terminal.wheel(up=False)
             terminal.type("/status")
             pane = terminal.wait(lambda p: any("/status" in row for row in p.prompt), "the boundary /status prompt")
@@ -525,13 +556,17 @@ class Suite:
             pane = terminal.wait(lambda p: "Type a task prompt" in p.text, "the boundary /status submission")
             self.check("wheel-down with 110 items re-enables auto-scroll",
                        pane.bottom(STATUS), pane)
+            self.clear_browsing_draft(terminal)
+            terminal.key("Tab", "End", "Tab")
             self.seed(terminal, "AFTER TOOL", tool=True)
             terminal.key("Tab", "Up")
             selected = terminal.wait(lambda p: p.shows(TOOL) and "↓ Latest" in p.text, "selected tool")
+            selected = self.resize(terminal, 17)
+            self.check("the selected tool stays visible after shrinking", selected.shows(TOOL), selected)
             terminal.wheel(up=True)
             above = terminal.after_keys()
             self.check("wheel above a selected tool keeps its place in long history",
-                       above.row(TOOL) == selected.row(TOOL) + 2, above)
+                       selected.shows(TOOL) and above.row(TOOL) == selected.row(TOOL) + 2, above)
             terminal.key(*(["PageUp"] * 55))
             earlier = terminal.after_keys()
             self.check("paging back leaves the tool off screen", not earlier.shows(TOOL), earlier)
@@ -539,6 +574,10 @@ class Suite:
             selected = terminal.after_keys()
             self.check("selecting an offscreen tool brings its card back into view",
                        selected.shows(TOOL) and "↓ Latest" in selected.text, selected)
+            terminal.key(*(["Up"] * 600))
+            first = terminal.after_keys()
+            self.check("repeated Up at the first tool reaches the beginning of history",
+                       first.shows("BOUNDARY PROMPT 01") and "↓ Latest" in first.text, first)
 
 
 def main():

@@ -11,7 +11,7 @@ module Hach.TUI.UI
   , tokenWarnAttr
   , tokenCritAttr
   , renderMaxTurns
-  , transcriptWindowStart
+  , transcriptWindow
   , transcriptWindowSize
   , transcriptWindowStep
   , promptWrapWidth
@@ -321,8 +321,7 @@ renderTranscriptPanel state@TuiState{..} =
      (Widget Greedy Greedy $ do
        ctx <- getContext
        let viewH = ctx ^. availHeightL
-           size = transcriptWindowSize (ctx ^. windowHeightL)
-           start = transcriptWindowStart size state
+           TranscriptWindow start size = transcriptWindow (ctx ^. windowHeightL) state
            end = min (start + size) (transcriptLength tsTranscript)
            selected = selectedTranscriptItem state
            items
@@ -364,16 +363,13 @@ transcriptWindowStep = 8
 transcriptWindowSize :: Int -> Int
 transcriptWindowSize terminalHeight = terminalHeight + 2 * transcriptWindowStep
 
-transcriptWindowStart :: Int -> TuiState -> Int
-transcriptWindowStart size state
-  | tsTranscriptScrollMode state == FollowTail = tailStart
-  | Just selected <- selectedTranscriptItem state
-  , selected < start || selected >= start + size =
-      min tailStart (max 0 (selected - size `div` 2))
-  | otherwise = start
+transcriptWindow :: Int -> TuiState -> TranscriptWindow
+transcriptWindow terminalHeight state
+  | tsTranscriptScrollMode state == FollowTail =
+      TranscriptWindow (max 0 (transcriptLength (tsTranscript state) - size)) size
+  | otherwise = tsHistoryWindow state
   where
-    start = tsHistoryWindowStart state
-    tailStart = max 0 (transcriptLength (tsTranscript state) - size)
+    size = transcriptWindowSize terminalHeight
 
 selectedTranscriptItem :: TuiState -> Maybe Int
 selectedTranscriptItem state

@@ -316,9 +316,8 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
         forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime prevMode)
   ActionScrollTranscript delta -> do
     mViewport <- lookupViewport VpTranscript
-    size <- currentTranscriptWindowSize
     current <- get
-    let start = tsHistoryWindowStart current
+    let window@(TranscriptWindow start size) = tsHistoryWindow current
         total = transcriptLength (tsTranscript current)
         geometry vp = TranscriptViewport (vp ^. vpTop) (snd (vp ^. vpSize)) (snd (vp ^. vpContentSize))
           (start + size >= total)
@@ -330,15 +329,15 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
       Just (ScrollByRows rows)
         | Just vp <- scrollGeometry
         , let target = tvTop vp + rows
-              lastTop = tvContentHeight vp - tvHeight vp
+              -- Leave a full terminal of rows below the anchor for a shrinking draft.
+              lastTop = tvContentHeight vp - size `div` 2
               newStart
                 | target < 0 = max 0 (start - transcriptWindowStep)
-                | target > lastTop && not (tvIncludesTail vp) =
-                    min (total - size) (start + transcriptWindowStep)
+                | rows > 0 && target > lastTop && not (tvIncludesTail vp) =
+                    min (total - size `div` 2) (start + transcriptWindowStep)
                 | otherwise = start
-        , tsTranscriptScrollMode state == BrowseHistory
         , newStart /= start ->
-            put state { tsHistoryWindowStart = newStart
+            put state { tsHistoryWindow = window { twStart = newStart }
                       , tsHistoryWindowOrigin = Just (TranscriptWindowOrigin start target) }
         | otherwise -> vScrollBy scroller rows
       Just ScrollToEnd -> vScrollToEnd scroller
@@ -660,11 +659,6 @@ runOutcomeEvent outcome = case outcome of
   RunSucceeded ans -> EvDone ans
   _                -> EvError (renderRunOutcome outcome)
 
-currentTranscriptWindowSize :: EventM Name TuiState Int
-currentTranscriptWindowSize = do
-  vty <- getVtyHandle
-  transcriptWindowSize . snd <$> liftIO (Vty.displayBounds (Vty.outputIface vty))
-
 applyTransition :: TuiRuntime -> TuiState -> TuiState -> [TuiAction] -> EventM Name TuiState ()
 applyTransition runtime prev next actions = do
   let oldGoal = gsCondition <$> activeTuiGoal prev
@@ -678,16 +672,23 @@ applyTransition runtime prev next actions = do
   when (oldGoal /= newGoal || interrupted) $
     liftIO (rtSaveGoal runtime newGoal)
   put next { tsHistoryWindowOrigin = Nothing }
-  when (tsTranscriptScrollMode next /= FollowTail &&
-        (tsTranscriptScrollMode prev == FollowTail ||
-         (tsTranscriptScrollMode next == FollowSelectedTool &&
-          (tsTranscriptScrollMode prev /= FollowSelectedTool ||
-           tsSelectedToolIndex prev /= tsSelectedToolIndex next)))) $ do
-    size <- currentTranscriptWindowSize
-    let previousStart = transcriptWindowStart size prev
-        currentStart = transcriptWindowStart size next { tsHistoryWindowStart = previousStart }
-    modify (\state -> state { tsHistoryWindowStart = currentStart })
-    when (currentStart /= previousStart) $
+  let entering = tsTranscriptScrollMode prev == FollowTail && tsTranscriptScrollMode next /= FollowTail
+      selecting = tsTranscriptScrollMode next == FollowSelectedTool &&
+        (tsTranscriptScrollMode prev /= FollowSelectedTool || tsSelectedToolIndex prev /= tsSelectedToolIndex next)
+  when (entering || selecting) $ do
+    vty <- getVtyHandle
+    (_, height) <- liftIO (Vty.displayBounds (Vty.outputIface vty))
+    let TranscriptWindow start previousSize = transcriptWindow height prev
+        -- Reserve space for worker output beyond the tail we just left.
+        size = if entering then 2 * previousSize else previousSize
+        selected = transcriptToolItemIndex (tsSelectedToolIndex next) (tsTranscript next)
+        newStart
+          | selecting, Just index <- selected
+          , index < start || index >= start + size - height =
+              max 0 (index - size `div` 2)
+          | otherwise = start
+    modify (\state -> state { tsHistoryWindow = TranscriptWindow newStart size })
+    when (newStart /= start) $
       vScrollToBeginning (viewportScroll VpTranscript)
   -- A new worker can reuse an ask ID while Brick still has its old offset.
   case (tsPendingAsk prev, tsPendingAsk next) of
@@ -695,14 +696,18 @@ applyTransition runtime prev next actions = do
     _ -> pure ()
   when (tsShowHelp next && not (tsShowHelp prev)) $
     vScrollToBeginning (viewportScroll VpHelp)
-  forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime (tsTranscriptScrollMode prev))
+  let runAction action = case action of
+        ActionDetachGoal -> pure ()
+        ActionScrollTranscript _ | selecting -> pure () -- The selected card requests visibility.
+        _ -> runTuiAction runtime (tsTranscriptScrollMode prev) action
+  mapM_ runAction actions
   final <- get
   let transcriptChanged = trVersion (tsTranscript final) /= trVersion (tsTranscript prev)
       changed = transcriptChanged
              || tsFocus final /= tsFocus prev
              || tsSelectedToolIndex final /= tsSelectedToolIndex prev
              || tsTranscriptScrollMode final /= tsTranscriptScrollMode prev
-             || tsHistoryWindowStart final /= tsHistoryWindowStart prev
+             || tsHistoryWindow final /= tsHistoryWindow prev
              || tsStatus final /= tsStatus prev
   when changed (invalidateCacheEntry VpTranscriptCache)
 
@@ -714,9 +719,12 @@ handleBrickEvent :: TuiRuntime -> BrickEvent Name TuiEvent -> EventM Name TuiSta
 handleBrickEvent runtime = \case
   AppEvent event -> dispatch event
   MouseDown LatestButton Vty.BLeft [] _ -> dispatch (EvUserKey KeyLatest)
-  VtyEvent (Vty.EvResize cols _) -> do
+  VtyEvent (Vty.EvResize cols height) -> do
     invalidateCacheEntry VpTranscriptCache
-    modify (\state -> state { tsHistoryWindowOrigin = Nothing })
+    modify $ \state ->
+      let window = tsHistoryWindow state
+          size = max (twCapacity window) (2 * transcriptWindowSize height)
+      in state { tsHistoryWindowOrigin = Nothing, tsHistoryWindow = window { twCapacity = size } }
     state <- get
     put (resizeInput cols state)
     when (tsShowHelp state) (vScrollToBeginning (viewportScroll VpHelp))

@@ -49,6 +49,7 @@ module Hach.TUI.Types
   , RunState(..)
   , TranscriptScrollMode(..)
   , TranscriptViewport(..)
+  , TranscriptWindow(..)
   , TranscriptWindowOrigin(..)
   , TranscriptScrollEffect(..)
   , activeTuiGoal
@@ -458,6 +459,11 @@ data TranscriptViewport = TranscriptViewport
   , tvIncludesTail  :: !Bool
   } deriving (Show, Eq)
 
+data TranscriptWindow = TranscriptWindow
+  { twStart :: !Int
+  , twCapacity :: !Int
+  } deriving (Show, Eq)
+
 -- | A row offset relative to the first item of the previous rendered window.
 data TranscriptWindowOrigin = TranscriptWindowOrigin !Int !Int
   deriving (Show, Eq)
@@ -483,7 +489,7 @@ data TuiState = TuiState
   , tsTranscriptScroll   :: !Int
   , tsMouseReporting :: !Bool
   , tsTranscriptScrollMode :: !TranscriptScrollMode
-  , tsHistoryWindowStart :: !Int
+  , tsHistoryWindow :: !TranscriptWindow
   , tsHistoryWindowOrigin :: !(Maybe TranscriptWindowOrigin)
   , tsSelectedToolIndex  :: !Int
   , tsShowHelp           :: !Bool
@@ -554,7 +560,7 @@ initialTuiState model maxTurns = TuiState
   , tsTranscriptScroll   = 0
   , tsMouseReporting = False
   , tsTranscriptScrollMode = FollowTail
-  , tsHistoryWindowStart = 0
+  , tsHistoryWindow = TranscriptWindow 0 0
   , tsHistoryWindowOrigin = Nothing
   , tsSelectedToolIndex  = 0
   , tsShowHelp           = False
