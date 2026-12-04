@@ -9,11 +9,19 @@ import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-Terminal = importlib.import_module("repro-tui-scroll").Terminal
+scroll = importlib.import_module("repro-tui-scroll")
 wire = importlib.import_module("test-autocompact")
 
 
 class Endpoint(wire.Endpoint):
+    def do_POST(self):
+        gate = self.server.next_request_gate
+        self.server.next_request_gate = None
+        if gate is not None and not gate.hold():
+            self.send_error(504, "Approval fixture gate timed out")
+            return
+        super().do_POST()
+
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Length", "11")
@@ -26,7 +34,7 @@ def overlay(pane):
 
 
 def check_approvals(tui, server):
-    def ask(call_id, tool, **args):
+    def ask(call_id, tool, *, focus_transcript=False, **args):
         server.replies.extend([
             ({"role": "assistant", "content": None, "tool_calls": [{
                 "id": call_id, "type": "function",
@@ -34,7 +42,18 @@ def check_approvals(tui, server):
             }]}, None),
             wire.answer(f"DONE {call_id}"),
         ])
-        tui.submit(f"Run fixture {call_id}")
+        if focus_transcript:
+            gate = scroll.Gate()
+            server.next_request_gate = gate
+            try:
+                tui.submit(f"Run fixture {call_id}")
+                tui.at_gate(gate, lambda p: scroll.PROMPT in p.text, "the held approval request")
+                tui.key("Tab")
+                tui.wait(lambda p: scroll.TRANSCRIPT in p.text, "the transcript to gain focus")
+            finally:
+                gate.released.set()
+        else:
+            tui.submit(f"Run fixture {call_id}")
         return tui.wait(overlay, f"the {call_id} approval")
 
     def decide(call_id, key, expected_result):
@@ -79,7 +98,7 @@ def check_approvals(tui, server):
     prefix, tail = ": # TASK-APPROVAL-PREFIX", "TASK-APPROVAL-TAIL"
     command = prefix.ljust(84, "x") + "".join(f"WRAP-{i:02}-".ljust(84, "x") for i in range(2, 25)) + tail
     tui.tmux("resize-window", "-x", "90", "-y", "80")
-    ask("task", "task_create", name="fixture-task", command=command)
+    ask("task", "task_create", focus_transcript=True, name="fixture-task", command=command)
     pane = tui.wait(lambda p: overlay(p) and "scroll command" not in overlay(p), "the tall approval")
     selected = selected_cards(pane)
     assert selected == [("task_create", "fixture-task")], pane.text
@@ -107,10 +126,11 @@ def check_approvals(tui, server):
 def main(binary):
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
         server.requests, server.replies = [], []
+        server.next_request_gate = None
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
-        tui = Terminal(str(Path(binary).resolve()), Path(tmp), f"http://127.0.0.1:{server.server_port}",
-                       "approvals", permission_mode="default")
+        tui = scroll.Terminal(str(Path(binary).resolve()), Path(tmp), f"http://127.0.0.1:{server.server_port}",
+                              "approvals", permission_mode="default")
         try:
             with tui.open():
                 check_approvals(tui, server)
