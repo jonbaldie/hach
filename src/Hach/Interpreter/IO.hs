@@ -498,7 +498,7 @@ sessionInference retry IOEnv{..} req@ChatRequest{..}
       case result of
         Right (answer, next) -> writeIORef ioPlanReplay (Just next) >> pure (Right answer)
         Left (err, _) -> pure (Left err)
-  | notice : _ <- retry = sendInteractiveInference notice ioManager ioConnection req
+  | not (null retry) = sendInteractiveInference retry ioManager ioConnection req
   | otherwise = sendInference ioManager ioConnection req
 
 -- | Concrete IO algebra interpreting agent instructions against the configured inference endpoint and OS.

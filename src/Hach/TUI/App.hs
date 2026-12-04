@@ -36,7 +36,7 @@ import Hach.Core
 import Hach.CLI (renderRunOutcome)
 import Hach.Env (loadProfilePrompt)
 import Hach.Git (getGitDiff)
-import Hach.Inference (InferenceInterface(InterfaceChatGPT), connectionCostPolicy, fetchOpenRouterModels, icInterface)
+import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels)
 import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
@@ -203,14 +203,12 @@ liveAlgebra goalAttached emit env = (ioAlgebraWithLog forward env)
   { interpPrompt = \msgs tools -> sessionInference (retryActions msgs) env
       (chatRequestFor env msgs tools (Just "auto")) }
   where
-    retryActions msgs
-      | icInterface (ioConnection env) == InterfaceChatGPT = zipWith backoff [1 :: Int ..] [1, 2, 4]
-      | otherwise = [waitToRetry 1 "retrying once…"]
+    retryActions msgs = zipWith backoff [1 :: Int ..] delays
       where
-        backoff index seconds = waitToRetry seconds $
-          "retrying in " <> tshow seconds <> "s (" <> tshow index <> "/3)…"
-        waitToRetry seconds message = do
-          emit (EvInferenceRetry ("Connection interrupted; " <> message))
+        delays = [1, 2, 4]
+        backoff index seconds = do
+          emit (EvInferenceRetry ("Connection interrupted; retrying in "
+            <> tshow seconds <> "s (" <> tshow index <> "/" <> tshow (length delays) <> ")…"))
           threadDelay (seconds * 1000000)
           case reverse msgs of
             GoalGuidanceMsg{} : _ -> goalAttached

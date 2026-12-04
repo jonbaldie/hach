@@ -541,10 +541,10 @@ sendInference :: Manager -> InferenceConnection -> ChatRequest -> IO (Either Tex
 sendInference mgr conn req =
   first fst <$> sendInferenceRequest [] Nothing mgr conn req
 
--- | Replay only the pending interactive completion, once and on the same connection.
-sendInteractiveInference :: IO Bool -> Manager -> InferenceConnection -> ChatRequest -> IO (Either Text AssistantResponse)
+-- | Replay only the pending interactive completion, on the same connection.
+sendInteractiveInference :: [IO Bool] -> Manager -> InferenceConnection -> ChatRequest -> IO (Either Text AssistantResponse)
 sendInteractiveInference onRetry mgr conn req =
-  first fst <$> sendInferenceRequest [onRetry] Nothing mgr conn req
+  first fst <$> sendInferenceRequest onRetry Nothing mgr conn req
 
 -- | Bound the output and retain reported usage even if the reply is unusable.
 sendInferenceWithMaxTokens
