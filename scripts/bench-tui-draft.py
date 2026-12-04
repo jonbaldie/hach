@@ -53,6 +53,14 @@ def trial(binary, server, size, profile):
     return burst, sorted(single)[math.ceil(0.95 * len(single)) - 1]
 
 
+def verify_cursor(terminal, pane, text, columns):
+    row, col = next((i, line.index(text)) for i, line in enumerate(pane.text.splitlines()) if text in line)
+    cursor = terminal.tmux("display-message", "-p", "#{cursor_x} #{cursor_y}").strip()
+    expected = f"{col + columns} {row}"
+    if cursor != expected:
+        raise RuntimeError(f"expected cursor at {expected}, found {cursor}")
+
+
 def verify_editing(binary, server):
     prefix = "HEAD" + "x" * 600
     draft = prefix + "ae\u0301b@"
@@ -63,7 +71,8 @@ def verify_editing(binary, server):
             terminal.type(draft)
             marker(terminal, "@")
             terminal.key("Home")
-            terminal.wait(lambda pane: any("HEAD" in row for row in pane.prompt), "the caret at the draft start")
+            pane = terminal.wait(lambda p: any("HEAD" in row for row in p.prompt), "the draft start")
+            verify_cursor(terminal, pane, "HEAD", 0)
             terminal.tmux("resize-window", "-x", "44", "-y", "24")
             terminal.wait(lambda pane: any("HEAD" in row for row in pane.prompt) and
                           all(len(row) <= 44 for row in pane.text.splitlines()), "the narrower pane")
@@ -71,9 +80,11 @@ def verify_editing(binary, server):
             marker(terminal, "@")
             terminal.key("Left", "Left", "BSpace")
             terminal.type("界")
-            terminal.wait(lambda pane: any("a界b@" in row for row in pane.prompt), "the whole grapheme replaced")
+            pane = terminal.wait(lambda p: any("a界b@" in row for row in p.prompt), "the whole grapheme replaced")
+            verify_cursor(terminal, pane, "a界b@", 3)
             terminal.tmux("resize-window", "-x", "90", "-y", "24")
-            terminal.wait(lambda pane: any("a界b@" in row for row in pane.prompt), "the rewrapped edit")
+            pane = terminal.wait(lambda p: any("a界b@" in row for row in p.prompt), "the rewrapped edit")
+            verify_cursor(terminal, pane, "a界b@", 3)
             server.turns = {expected: Turn("EDITED DRAFT CONFIRMED")}
             terminal.key("Enter")
             terminal.wait(lambda pane: pane.shows("EDITED DRAFT CONFIRMED"), "exact edited prompt match")
