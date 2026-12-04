@@ -76,7 +76,7 @@ def run_checks(binary, server):
             assert not server.replies, 'Hach made fewer requests than expected'
             return result.stdout.strip(), [r['messages'] for r in server.requests]
 
-        settings = root / '.agents' / 'settings.json'
+        settings = root / '.hach' / 'settings.json'
         settings.parent.mkdir()
 
         def case(label, threshold, usage, shortened, setting=None):

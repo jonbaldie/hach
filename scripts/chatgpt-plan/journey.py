@@ -449,6 +449,37 @@ def exercise(plan, workspace, bin_dir):
         "--provider", "chatgpt", "--model", "fixture-hidden", *print_json, "Say hello.",
     ], error="model not available")
 
+    config = HOME / ".config/hach/settings.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps({"llm_provider": "chatgpt", "model": MODEL}))
+    legacy = HOME / ".claude/settings.json"
+    legacy.parent.mkdir(exist_ok=True)
+    legacy.write_text("{")
+    provider = env.pop("HACH_PROVIDER")
+    key = env.pop("OPENROUTER_API_KEY")
+    tmux = ["tmux", "-L", "hach-fish", "-f", "/dev/null"]
+    run("start bare hach in Fish", *tmux, "new-session", "-d", "-x", "140", "-y", "32", "fish", "-c", "hach")
+    try:
+        deadline = time.monotonic() + 15
+        while True:
+            pane, _ = run("capture Hach prompt", *tmux, "capture-pane", "-p")
+            if all(marker in pane for marker in ("Prompt (Active)", MODEL, "Using ChatGPT plan")):
+                break
+            check(time.monotonic() < deadline, "bare hach in Fish did not reach the configured ChatGPT prompt")
+            time.sleep(0.1)
+        print("PASS bare hach in Fish reaches the user-configured ChatGPT prompt", flush=True)
+    finally:
+        run("close Fish smoke session", *tmux, "kill-server")
+    output("user settings select ChatGPT without flags or an OpenRouter key", [*print_json, "Say hello."],
+           expected={"answer": "Hello."}, replies=(lambda _: answer("Hello."),))
+    managed = Path("/etc/hach/managed-settings.json")
+    managed.write_text('{"disableAllHooks":true}')
+    output("system policy blocks goals in an approved workspace", [*print_json, "/goal Say hello."],
+           error="hooks are restricted")
+    managed.unlink()
+    env.update(HACH_PROVIDER=provider, OPENROUTER_API_KEY=key)
+    config.unlink()
+
     path = f"notes-{secrets.token_hex(6)}.txt"
     contents = f"fixture file contents {secrets.token_hex(24)}"
     (workspace / path).write_text(contents)
@@ -581,7 +612,7 @@ def main():
         binary.chmod(0o755)
         workspace = root / "workspace"
         workspace.mkdir()
-        settings = workspace / ".claude"
+        settings = workspace / ".hach"
         settings.mkdir()
         (settings / "settings.json").write_text(json.dumps({
             "permission_rules": [{"action": "deny", "tool": "write_file"}],

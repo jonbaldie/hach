@@ -23,6 +23,7 @@ docker run --rm --init --network none --dns 127.0.0.1 --cpus=2 --memory=2g \
   --add-host api.openai.com:127.0.0.1 \
   --add-host openrouter.ai:127.0.0.1 \
   --tmpfs /tmp:rw,nosuid,nodev,exec,mode=1777 \
+  --tmpfs /etc/hach:rw,nosuid,nodev,mode=0755 \
   --tmpfs /etc/ssl/certs:rw,nosuid,nodev,mode=0755 \
   --tmpfs /home/hach-fixture:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001 \
   --mount "type=bind,source=$binary,target=/input/hach,readonly" \

@@ -226,7 +226,7 @@ arrayItems (Array xs) = toList xs
 arrayItems _ = []
 
 writeSettings :: FilePath -> Value -> IO ()
-writeSettings ws = writeWorkspaceFile ws (".claude" </> "settings.json")
+writeSettings ws = writeWorkspaceFile ws (".hach" </> "settings.json")
   . TE.decodeUtf8 . LBC.toStrict . Aeson.encode
 
 writeDotenv :: FilePath -> [Text] -> IO ()
@@ -306,6 +306,38 @@ textJourneySpec = describe "compatible text journey" $ do
 
 precedenceSpec :: Spec
 precedenceSpec = describe "configuration precedence" $ do
+  it "sends the model selected by user, project, local and flag in turn" $
+    withSandbox $ \ws -> withInferenceFixture (replicate 4 (completion "ok")) $ \fx -> do
+      writeWorkspaceFile (ws <> "-home") ".config/hach/settings.json" $ TE.decodeUtf8 $ LBC.toStrict $ Aeson.encode $ object
+        [ "llm_provider" .= ("openai-compatible" :: Text), "llm_base_url" .= fixtureBaseUrl fx, "model" .= ("user" :: Text) ]
+      let send args = runWith ws [] (["--print", "hi"] ++ args) >>= (\r -> hrExit r `shouldBe` ExitSuccess)
+      send []
+      writeWorkspaceFile ws ".hach/settings.json" "{\"model\":\"project\"}"
+      send []
+      writeWorkspaceFile ws ".hach/settings.local.json" "{\"model\":\"local\"}"
+      send []
+      send ["--model", "flag"]
+      requests <- fixtureRequests fx
+      map (field ["model"]) requests `shouldBe` map (Just . String) ["user", "project", "local", "flag"]
+
+  it "names an invalid provider setting even when a flag would override it" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws ".hach/settings.json" "{\"llm_provider\":\"typo\"}"
+      result <- runWith ws [] ["--provider", "chatgpt"]
+      hrExit result `shouldBe` ExitFailure 1
+      output result `shouldContain` ".hach/settings.json"
+      output result `shouldContain` "unknown provider"
+
+  it "defaults to OpenRouter rather than importing legacy settings" $
+    withSandbox $ \ws -> do
+      forM_ [ws, ws <> "-home"] $ \base -> do
+        writeWorkspaceFile base ".claude/settings.json" "{"
+        writeWorkspaceFile base ".agents/settings.json" "{\"llm_provider\":\"chatgpt\",\"model\":\"sonnet\"}"
+      result <- runWith ws [] []
+      hrExit result `shouldBe` ExitFailure 1
+      output result `shouldSatisfy` isInfixOf "OPENROUTER_API_KEY is missing"
+      hrStderr result `shouldNotSatisfy` isInfixOf "Claude Code hooks"
+
   it "selects compatible mode, endpoint, model, and key from the process environment" $
     withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
       result <- runWith ws
@@ -398,10 +430,9 @@ precedenceSpec = describe "configuration precedence" $ do
         output result `shouldSatisfy` ("openai-compatible" `isInfixOf`)
         shouldHaveNoRequests fx
 
-  it "lets a valid flag supersede an invalid lower-priority provider and base URL" $
+  it "lets valid flags supersede an invalid environment provider and base URL" $
     withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
-      writeSettings ws $ object ["llm_provider" .= ("nonsense" :: Text), "llm_base_url" .= ("ftp://x" :: Text)]
-      result <- runWith ws [("OPENAI_BASE_URL", "http://user:pw@host/v1")]
+      result <- runWith ws [("HACH_PROVIDER", "nonsense"), ("OPENAI_BASE_URL", "http://user:pw@host/v1")]
         (compatible fx <> ["hi"])
       hrExit result `shouldBe` ExitSuccess
       _ <- singleRequest fx
@@ -1184,7 +1215,7 @@ goalTrustSpec = describe "persistent /goal trust" $ do
         root <- canonicalizePath ws
         let workspaceDecision = LBC.unpack (Aeson.encode (object [Key.fromString root .= True]))
         writeWorkspaceFile ws ".env" ("HOME=" <> T.pack ws <> "\nHACH_GOAL_TRUST=" <> T.pack workspaceDecision)
-        writeWorkspaceFile ws ".claude/settings.json" "{"
+        writeWorkspaceFile ws ".hach/settings.json" "{"
         before <- launch
         denied before
         output before `shouldContain` "hach goal trust"
@@ -1195,7 +1226,7 @@ goalTrustSpec = describe "persistent /goal trust" $ do
         hrStdout approved `shouldContain` root
         doesDirectoryExist (store ws) `shouldReturn` False
 
-        writeWorkspaceFile ws ".claude/settings.json" "{}"
+        writeWorkspaceFile ws ".hach/settings.json" "{}"
         launch >>= succeed
         launch >>= succeed
         requests <- fixtureRequests fx
@@ -1216,8 +1247,8 @@ goalTrustSpec = describe "persistent /goal trust" $ do
           pastGate dir = launch dir >>= (`shouldContain` "unknown provider") . output
       createDirectory child
       createDirectoryLink ws alias
-      writeWorkspaceFile ws ".claude/settings.json" "{}"
-      writeWorkspaceFile sibling ".claude/settings.json" "{}"
+      writeWorkspaceFile ws ".hach/settings.json" "{}"
+      writeWorkspaceFile sibling ".hach/settings.json" "{}"
       approve ws env >>= succeed
       pastGate alias
       launch child >>= denied
@@ -1230,10 +1261,10 @@ goalTrustSpec = describe "persistent /goal trust" $ do
   it "allows launcher denials and user hook restrictions to block saved approval" $
     withSandbox $ \ws -> do
       let launch env = runWith ws env ["--print", "--provider", "invalid", goal]
-      writeWorkspaceFile ws ".claude/settings.json" "{}"
+      writeWorkspaceFile ws ".hach/settings.json" "{}"
       approve ws [] >>= succeed
       launch [("HACH_GOAL_TRUST", "{\"/\":false}")] >>= denied
-      writeWorkspaceFile (ws <> "-home") ".claude/settings.json" "{\"disableAllHooks\":true}"
+      writeWorkspaceFile (ws <> "-home") ".config/hach/settings.json" "{\"disableAllHooks\":true}"
       blocked <- launch []
       hrExit blocked `shouldBe` ExitFailure 1
       output blocked `shouldContain` "hooks are restricted"
@@ -1264,7 +1295,7 @@ goalTrustSpec = describe "persistent /goal trust" $ do
       approve ws [] >>= unsafe
       revoke ws [] >>= unsafe
       launch >>= (`shouldContain` "unknown provider") . output
-      writeWorkspaceFile ws ".claude/settings.json" "{}"
+      writeWorkspaceFile ws ".hach/settings.json" "{}"
       launch >>= unsafe
       removeDirectoryLink dir
       renameDirectory actual dir
@@ -1279,7 +1310,7 @@ goalTrustSpec = describe "persistent /goal trust" $ do
           unsafe result = do
             hrExit result `shouldBe` ExitFailure 1
             output result `shouldContain` "goal trust marker"
-      writeWorkspaceFile ws ".claude/settings.json" "{}"
+      writeWorkspaceFile ws ".hach/settings.json" "{}"
       approve ws [] >>= succeed
       [name] <- listDirectory dir
       let marker = dir </> name

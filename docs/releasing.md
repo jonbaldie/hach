@@ -1,5 +1,7 @@
 # Patch releases
 
+Release publication prepends a [settings migration notice](../README.md#configuration) for users upgrading from 0.1.26 or earlier. It links to the tagged instructions before the Homebrew formula is published. If a retry finds an existing release without the notice, add the printed notice to its release notes and rerun the failed job.
+
 Bump `version` in `hach.cabal`, land the tested PR, and tag its verified merge commit. For example, Cabal `0.1.20.0` accepts tag `v0.1.20`. Push the tag to `origin` to start Release. The tag check and tap configuration check run before the three native builds.
 
 The `Publish Homebrew Formula` job checks out `jonbaldie/homebrew-tap` using the Hach Actions secret `HOMEBREW_TAP_DEPLOY_KEY`. Its public half is a **write-enabled deploy key on that tap only**. To rotate it, add a fresh key pair the same way, replace the secret, verify publication, then revoke the old key. Do not use a maintainer’s GitHub login token.

@@ -7,6 +7,8 @@ Hach is a coding harness written in Haskell. It runs an autonomous loop between 
 
 ## Installation
 
+**Upgrading?** [Move your Hach settings and permission rules before installing](#configuration).
+
 ### Homebrew (macOS)
 
 ```bash
@@ -132,7 +134,17 @@ To list every command-line option, run `hach --help`.
 
 ## Configuration
 
-When Hach reads `~/.claude/settings.json`, it warns and skips recognized Claude Code hook groups such as `PreToolUse`, `Stop`, and `SessionStart`. Their commands use a different protocol and never run in Hach. Use snake_case Hach hooks and `permission_rules` for Hach policy; Claude Code's `permissions.deny` is not a Hach rule. Hach still rejects unknown events, invalid native settings, and Claude hook syntax in project files or `.agents/settings.json`.
+**Before upgrading from 0.1.26 or earlier:** move your Hach settings and policy first. The new binary does not import, edit, or warn about settings in `.claude` or `.agents`. Rules left only there will no longer protect Hach.
+
+| Copy Hach settings from the previously active file | To |
+| --- | --- |
+| `~/.claude/settings.json` or `~/.agents/settings.json` | `~/.config/hach/settings.json` |
+| `.claude/settings.json` or `.agents/settings.json` in the project | `.hach/settings.json` |
+| `.claude/settings.local.json` or `.agents/settings.local.json` in the project | `.hach/settings.local.json` (keep personal overrides out of Git) |
+
+If you used `CLAUDE_CONFIG_DIR`, check that location for your old user settings too. Copy `permission_rules` and native Hach hooks (such as `pre_tool_use`); leave Claude’s `PreToolUse` and `permissions.deny` in Claude’s file. Review model and provider choices rather than copying Claude’s model. Test a known denied action before resuming work. Administrators must also [move managed `/goal` restrictions](docs/goal-trust.md#hook-restrictions) before rollout.
+
+For example, after `hach auth login chatgpt`, set `{"llm_provider":"chatgpt","model":"gpt-6.2-astra"}` in `~/.config/hach/settings.json` if `hach auth models chatgpt` lists that model. Then run `hach` without flags. Project settings override user settings, local settings override project settings, and `--model` overrides all three. Missing settings are optional; invalid Hach settings stop startup and name the file.
 
 Hach uses one inference provider per run:
 
@@ -213,7 +225,7 @@ A local server with no authentication needs no API key and no OpenRouter credent
 hach --provider openai-compatible --base-url http://localhost:8080/v1 --model local-model
 ```
 
-You can also set the provider and API root for a project in `.claude/settings.json`:
+You can also set the provider and API root for a project in `.hach/settings.json`:
 
 ```json
 {

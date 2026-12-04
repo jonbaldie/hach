@@ -15,8 +15,8 @@ run=ARTIFACTS/name
 run.mkdir() # never reuse state
 project=run/'project'; project.mkdir()
 wire=run/'wire'; wire.mkdir()
-(project/'.agents').mkdir()
-(project/'.agents/settings.json').write_text(json.dumps({'effort_level':'high','permission_mode':mode}))
+(project/'.hach').mkdir()
+(project/'.hach/settings.json').write_text(json.dumps({'effort_level':'high','permission_mode':mode}))
 (project/'.gitignore').write_text('__pycache__/\n')
 (project/'AGENTS.md').write_text('This is an isolated Python fixture. All work must stay within this project. Implement directly using the existing public function as the seam. Run python3 -m unittest -v. Review the diff yourself; no delegation, network tools, or publishing. Commit the result locally.\n')
 (project/'numbers.py').write_text('def clamp(value, lower, upper):\n    raise NotImplementedError\n')
@@ -43,7 +43,8 @@ if not env.get('OPENROUTER_API_KEY'):
     for line in (REPO/'.env').read_text().splitlines():
         if line.startswith('OPENROUTER_API_KEY='): env['OPENROUTER_API_KEY']=line.split('=',1)[1].strip().strip('\"\'')
 assert env.get('OPENROUTER_API_KEY')
-env.update(TERM='xterm-256color',HACH_PROBE_DIR=str(wire),CLAUDE_CONFIG_DIR=str(project/'isolated-user-config'))
+home=run/'home'; home.mkdir()
+env.update(TERM='xterm-256color',HACH_PROBE_DIR=str(wire),HOME=str(home),CLAUDE_CONFIG_DIR=str(home))
 master,slave=pty.openpty()
 fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',40,120,0,0))
 p=subprocess.Popen([str(ARTIFACTS/'hach-probe'),'--model','openai/gpt-5.6-luna','--max-turns',os.environ.get('HACH_PROBE_MAX_TURNS','12')],cwd=project,env=env,stdin=slave,stdout=slave,stderr=slave)

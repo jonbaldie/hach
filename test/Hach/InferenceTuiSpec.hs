@@ -144,7 +144,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
 
   it "runs a turn with a Tool Card, switches model, reports unknown cost, and recovers from cancellation" $
     withSandbox $ \ws -> do
-      writeWorkspaceFile ws (".claude/settings.json") "{\"effort_level\": \"low\"}"
+      writeWorkspaceFile ws (".hach/settings.json") "{\"effort_level\": \"low\"}"
       withInferenceFixture
         [ toolCallCompletion [toolCall "call_ls" "list_dir" (object ["path" .= ("." :: Text)])] (Just (usage 30 4 Nothing))
         , completionWith "fixture-answer-one" (Just (usage 40 6 Nothing))
@@ -258,7 +258,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
 
   it "keeps a visible verdict when the user interrupts the Stop hook" $
     withSandbox $ \ws -> do
-      writeWorkspaceFile ws ".claude/settings.json"
+      writeWorkspaceFile ws ".hach/settings.json"
         "{\"hooks\":[[\"stop\",[{\"handler\":{\"type\":\"command\",\"command\":\"i=0; while test ! -f release-stop && test $i -lt 200; do sleep 0.1; i=$((i+1)); done\"}}]]]}"
       withInferenceFixture [completion "prepared", completion "{\"ok\":true,\"reason\":\"settled-71852\"}",
                             completion "checked", completion "{\"ok\":true,\"reason\":\"verified\"}"] $ \fx -> do
@@ -368,14 +368,14 @@ spec = describe "TUI on a pseudo-terminal" $ do
             submit tui "/goal stamp receipt"
             awaitText tui "Evaluator: stamp verified"
           withInferenceFixture [Stall] $ \hook -> do
-            writeWorkspaceFile ws ".agents/settings.json" ("{\"hooks\":{\"user_prompt_submit\":[{\"handler\":{\"type\":\"http\",\"url\":\"" <> fixtureBaseUrl hook <> "\"}}]}}")
+            writeWorkspaceFile ws ".hach/settings.json" ("{\"hooks\":{\"user_prompt_submit\":[{\"handler\":{\"type\":\"http\",\"url\":\"" <> fixtureBaseUrl hook <> "\"}}]}}")
             withTui ws goalEnv (goalArgs fx ++ args ++ ["--continue"]) $ \tui -> do
               submit tui "/goal second task"
               awaitRequestCount hook 1 `shouldReturn` True
               sendKeys tui "\t"
               submit tui "/goal clear"
               awaitText tui "Goal cleared: second task"
-          writeWorkspaceFile ws ".agents/settings.json" "{}"
+          writeWorkspaceFile ws ".hach/settings.json" "{}"
           withTui ws goalEnv (goalArgs fx ++ args ++ ["--continue"]) $ \tui -> do
             submit tui "independent inquiry"
             awaitText tui "independent reply"
@@ -454,7 +454,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
           withTui ws goalEnv (goalArgs fx) $ \tui -> do
             submit tui "/goal original condition"
             awaitText tui "Goal paused after 1 turns"
-          writeWorkspaceFile ws ".claude/settings.json" "{\"disableAllHooks\":true}"
+          writeWorkspaceFile ws ".hach/settings.json" "{\"disableAllHooks\":true}"
           withTui ws goalEnv (goalArgs fx ++ ["--continue"]) $ \tui -> do
             submit tui "/goal replacement condition"
             awaitText tui "/goal can't run while hooks are restricted"

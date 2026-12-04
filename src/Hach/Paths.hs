@@ -15,7 +15,7 @@ module Hach.Paths
   ) where
 
 import Control.Exception (SomeException, try)
-import Data.List (isPrefixOf, maximumBy, nub)
+import Data.List (isInfixOf, isPrefixOf, maximumBy, nub)
 import Data.Ord (comparing)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -152,7 +152,8 @@ isProtectedPath :: FilePath -> Bool
 isProtectedPath fp =
   let dirs = splitDirectories fp
       cleanDirs = [ d | d <- dirs, d /= "." && d /= "./" ]
-  in any (`elem` [".git", ".claude", ".agents", ".agent"]) cleanDirs
+  in any (`elem` [".git", ".claude", ".agents", ".agent", ".hach"]) cleanDirs
+     || [".config", "hach"] `isInfixOf` cleanDirs
 
 -- | Linear wildcard matching where '*' may span directory separators.
 matchStarGlob :: Text -> Text -> Bool

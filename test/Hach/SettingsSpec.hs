@@ -25,7 +25,7 @@ import System.Directory
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, openTempFile)
-import System.Posix.Files (fileGroup, fileOwner, getFileStatus, setOwnerAndGroup)
+import System.Posix.Files (createNamedPipe, fileGroup, fileOwner, getFileStatus, setOwnerAndGroup)
 import System.Posix.User (getEffectiveUserID)
 import Test.Hspec
 
@@ -96,34 +96,40 @@ spec = describe "Hach.Settings" $ do
             seMessage err `shouldNotBe` ""
             renderSettingsError err `shouldContain` path
 
+    it "names a non-regular settings file without waiting for input" $
+      withTemporaryDirectory $ \dir -> do
+        let path = dir </> "settings.json"
+        createNamedPipe path 0o600
+        result <- loadSettingsFromFile path
+        either seFile (const "") result `shouldBe` path
+
     it "treats a missing file as absent, not as a failure" $
       withTemporaryDirectory $ \dir ->
         loadSettingsFromFile (dir </> "settings.json") `shouldReturn` Right Nothing
 
     it "fails the layered load rather than dropping the layer's rules" $
       withTemporaryWorkspace $ \workspace -> do
-        let path = workspace </> ".claude" </> "settings.json"
-        createDirectoryIfMissing True (workspace </> ".claude")
+        let path = workspace </> ".hach" </> "settings.json"
+        createDirectoryIfMissing True (workspace </> ".hach")
         writeFile path "{\"permission_rules\": 7}"
         res <- loadLayeredSettings workspace
         case res of
           Right s -> expectationFailure ("expected a failure, got " <> show s)
           Left err -> seFile err `shouldBe` path
 
-    it "does not fall through to the .agents copy when .claude fails to decode" $
+    it "ignores malformed legacy user, project and local settings" $
       withTemporaryWorkspace $ \workspace -> do
-        createDirectoryIfMissing True (workspace </> ".claude")
-        createDirectoryIfMissing True (workspace </> ".agents")
-        writeFile (workspace </> ".claude" </> "settings.json") "{\"max_budget_usd\": 0,}"
-        writeFile (workspace </> ".agents" </> "settings.json") "{\"max_budget_usd\": 0}"
-        res <- loadLayeredSettings workspace
-        either seFile (const "") res `shouldBe` (workspace </> ".claude" </> "settings.json")
+        forM_ [takeDirectory workspace, workspace] $ \base ->
+          forM_ [".claude", ".agents"] $ \dir ->
+            forM_ ["settings.json", "settings.local.json"] $ \name ->
+              writeConfig (base </> dir </> name) "{"
+        loadLayeredSettings workspace `shouldReturn` Right defaultSettings
 
     it "still merges layers that all decode" $
       withTemporaryWorkspace $ \workspace -> do
-        createDirectoryIfMissing True (workspace </> ".claude")
-        writeFile (workspace </> ".claude" </> "settings.json") "{\"model\": \"project-model\", \"theme\": \"nord\"}"
-        writeFile (workspace </> ".claude" </> "settings.local.json") "{\"model\": \"local-model\"}"
+        createDirectoryIfMissing True (workspace </> ".hach")
+        writeFile (workspace </> ".hach" </> "settings.json") "{\"model\": \"project-model\", \"theme\": \"nord\"}"
+        writeFile (workspace </> ".hach" </> "settings.local.json") "{\"model\": \"local-model\"}"
         res <- loadLayeredSettings workspace
         fmap setModel res `shouldBe` Right (Just "local-model")
         fmap setTheme res `shouldBe` Right (Just "nord")
@@ -139,26 +145,16 @@ spec = describe "Hach.Settings" $ do
         res <- loadSettingsFromFile path
         fmap (fmap setHooks) res `shouldBe` Right (Just expected)
 
-    it "keeps native hooks and deny rules beside Claude user hooks (#208)" $
-      withTemporaryWorkspace $ \workspace -> do
-        let dir = takeDirectory workspace </> "isolated-config" </> ".claude"
-        createDirectoryIfMissing True dir
-        writeFile (dir </> "settings.json") "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"exit 2\"}]}],\"Stop\":[],\"pre_tool_use\":[{\"matcher\":\"Bash\",\"handler\":{\"type\":\"command\",\"command\":\"true\"}}]},\"permission_rules\":[{\"action\":\"deny\",\"tool\":\"write_file\"}]}"
-        res <- loadLayeredSettings workspace
-        fmap setHooks res `shouldBe` Right expected
-        fmap setPermissionRules res `shouldBe` Right [PermissionRule RuleDeny (Just "write_file") Nothing]
-        loadLayeredSettings (takeDirectory dir) `shouldReturn` res
-
     forM_ [("bad native rule", "\"permission_rules\":7", "permission_rules"),
            ("unknown event", "\"hooks\":{\"PreToolUs\":[]}", "Unknown hook event"),
            ("native handler in Claude event", "\"hooks\":{\"Stop\":[{\"handler\":{}}]}", "Unknown hook event")] $ \(label, field, err) ->
       it ("rejects " <> label <> " in user settings") $ withTemporaryWorkspace $ \workspace -> do
-        let path = takeDirectory workspace </> "isolated-config" </> ".claude" </> "settings.json"
+        let path = takeDirectory workspace </> ".config" </> "hach" </> "settings.json"
         writeConfig path ("{" <> field <> "}")
         res <- loadLayeredSettings workspace
         either seMessage (const "") res `shouldContain` err
 
-    forM_ [".agents/settings.json", ".claude/settings.json", ".claude/settings.local.json"] $ \file ->
+    forM_ [".hach/settings.json", ".hach/settings.local.json"] $ \file ->
       it ("still rejects Claude groups in project " <> file) $ withTemporaryWorkspace $ \workspace -> do
         writeConfig (workspace </> file) "{\"hooks\":{\"Notification\":[]}}"
         res <- loadLayeredSettings workspace
@@ -208,7 +204,7 @@ spec = describe "Hach.Settings" $ do
 
     it "requires approval for project resources, even when the project declares itself trusted" $
       withGoalWorkspace $ \workspace check -> do
-        writeConfig (workspace </> ".agents" </> "settings.local.json")
+        writeConfig (workspace </> ".hach" </> "settings.local.json")
           "{\"HACH_GOAL_TRUST\": true, \"trusted\": true, \"disableAllHooks\": true}"
         writeConfig (workspace </> ".env") ("HACH_GOAL_TRUST=" <> trustValue [(workspace, True)])
         expectGate "trusted workspaces" (check workspace)
@@ -238,7 +234,7 @@ spec = describe "Hach.Settings" $ do
             denied = workspace </> "denied"
         createDirectory child
         createDirectory denied
-        writeConfig (child </> ".claude" </> "settings.json") "{}"
+        writeConfig (child </> ".hach" </> "settings.json") "{}"
         let alias = takeDirectory workspace </> "alias"
         createDirectoryLink child alias
         withEnv "HACH_GOAL_TRUST" (Just (trustValue [(workspace, True), (denied, False)])) $ do
@@ -249,7 +245,7 @@ spec = describe "Hach.Settings" $ do
       withGoalWorkspace $ \workspace check -> do
         let other = takeDirectory workspace </> "other"
             link = workspace </> "link"
-        writeConfig (other </> ".claude" </> "settings.json") "{}"
+        writeConfig (other </> ".hach" </> "settings.json") "{}"
         createDirectoryLink other link
         withEnv "HACH_GOAL_TRUST" (Just (trustValue [(workspace, True)])) $
           expectGate "trusted workspaces" (check link)
@@ -261,26 +257,26 @@ spec = describe "Hach.Settings" $ do
 
     it "honors the user hook restriction before trust and cannot be reset by project or local settings" $
       withGoalWorkspace $ \workspace check -> do
-        let user = takeDirectory workspace </> "isolated-config"
-        writeConfig (user </> ".agents" </> "settings.json") "{\"disableAllHooks\": true}"
-        writeConfig (workspace </> ".claude" </> "settings.json") "{\"disableAllHooks\": false}"
-        writeConfig (workspace </> ".claude" </> "settings.local.json") "{\"disableAllHooks\": false}"
+        let user = takeDirectory workspace </> ".config" </> "hach"
+        writeConfig (user </> "settings.json") "{\"disableAllHooks\": true}"
+        writeConfig (workspace </> ".hach" </> "settings.json") "{\"disableAllHooks\": false}"
+        writeConfig (workspace </> ".hach" </> "settings.local.json") "{\"disableAllHooks\": false}"
         expectGate "hooks are restricted" (check workspace)
         withEnv "HACH_GOAL_TRUST" (Just (trustValue [(workspace, True)])) $
           expectGate "hooks are restricted" (check workspace)
 
-    it "also honors the direct CLAUDE_CONFIG_DIR settings file for /goal" $
+    it "ignores CLAUDE_CONFIG_DIR for /goal" $
       withGoalWorkspace $ \workspace check -> do
-        let user = takeDirectory workspace </> "isolated-config"
-        writeConfig (user </> "settings.json") "{\"disableAllHooks\": true}"
-        expectGate "hooks are restricted" (check workspace)
+        let legacy = takeDirectory workspace </> "legacy"
+        writeConfig (legacy </> "settings.json") "{"
+        withEnv "CLAUDE_CONFIG_DIR" (Just legacy) $ check workspace `shouldReturn` Nothing
 
     it "honors checkout-root local restrictions from an approved subdirectory" $
       withGoalWorkspace $ \workspace check -> do
         let subdir = workspace </> "subdir"
         createDirectory subdir
-        writeConfig (workspace </> ".claude" </> "settings.local.json") "{\"disableAllHooks\": true}"
-        writeConfig (subdir </> ".claude" </> "settings.local.json") "{\"disableAllHooks\": false}"
+        writeConfig (workspace </> ".hach" </> "settings.local.json") "{\"disableAllHooks\": true}"
+        writeConfig (subdir </> ".hach" </> "settings.local.json") "{\"disableAllHooks\": false}"
         withEnv "HACH_GOAL_TRUST" (Just (trustValue [(subdir, True)])) $
           expectGate "hooks are restricted" (check subdir)
 
@@ -290,24 +286,24 @@ spec = describe "Hach.Settings" $ do
             dotGit = linked </> ".git"
             admin = workspace </> ".git" </> "worktrees" </> "linked"
         writeConfig dotGit ("gitdir: " <> admin <> "\n")
-        writeConfig (workspace </> ".claude" </> "settings.local.json") "{\"disableAllHooks\": true}"
+        writeConfig (workspace </> ".hach" </> "settings.local.json") "{\"disableAllHooks\": true}"
         check linked `shouldReturn` Nothing
         writeConfig (admin </> "gitdir") (dotGit <> "\n")
         withEnv "HACH_GOAL_TRUST" (Just (trustValue [(workspace, True)])) $
           expectGate "trusted workspaces" (check linked)
         withEnv "HACH_GOAL_TRUST" (Just (trustValue [(linked, True)])) $
           expectGate "hooks are restricted" (check linked)
-        removeFile (workspace </> ".claude" </> "settings.local.json")
+        removeFile (workspace </> ".hach" </> "settings.local.json")
         let subdir = linked </> "subdir"
         createDirectory subdir
-        writeConfig (linked </> ".agents" </> "settings.local.json") "{\"disableAllHooks\": true}"
+        writeConfig (linked </> ".hach" </> "settings.local.json") "{\"disableAllHooks\": true}"
         withEnv "HACH_GOAL_TRUST" (Just (trustValue [(subdir, True)])) $
           expectGate "hooks are restricted" (check subdir)
 
     it "does not load a checkout-local settings file owned by another user" $
       withGoalWorkspace $ \workspace check -> do
         let subdir = workspace </> "subdir"
-            file = workspace </> ".agents" </> "settings.local.json"
+            file = workspace </> ".hach" </> "settings.local.json"
         createDirectory subdir
         createDirectory (takeDirectory file)
         uid <- getEffectiveUserID
@@ -331,7 +327,7 @@ spec = describe "Hach.Settings" $ do
           then pendingWith "Creating a differently owned directory requires root"
           else do
             let subdir = workspace </> "subdir"
-                config = workspace </> ".agents"
+                config = workspace </> ".hach"
             createDirectory subdir
             writeConfig (config </> "settings.local.json") "{\"disableAllHooks\": true}"
             group <- fileGroup <$> getFileStatus config
@@ -339,27 +335,27 @@ spec = describe "Hach.Settings" $ do
             withEnv "HACH_GOAL_TRUST" (Just (trustValue [(subdir, True)])) $
               check subdir `shouldReturn` Nothing
 
-    it "uses .claude before .agents independently in each layer" $
+    it "ignores legacy project policy and honors Hach local policy" $
       withGoalWorkspace $ \workspace check -> do
-        writeConfig (workspace </> ".claude" </> "settings.json") "{}"
-        writeConfig (workspace </> ".agents" </> "settings.json") "{\"disableAllHooks\": true}"
-        withEnv "HACH_GOAL_TRUST" (Just (trustValue [(workspace, True)])) $ do
-          check workspace `shouldReturn` Nothing
-          writeConfig (workspace </> ".agents" </> "settings.local.json") "{\"disableAllHooks\": true}"
+        forM_ [".agents", ".claude"] $ \dir -> writeConfig (workspace </> dir </> "settings.json") "{"
+        check workspace `shouldReturn` Nothing
+        writeConfig (workspace </> ".hach" </> "settings.local.json") "{\"disableAllHooks\": true}"
+        withEnv "HACH_GOAL_TRUST" (Just (trustValue [(workspace, True)])) $
           expectGate "hooks are restricted" (check workspace)
 
     it "ignores allowManagedHooksOnly in ordinary settings" $
       withGoalWorkspace $ \workspace check -> do
-        let user = takeDirectory workspace </> "isolated-config"
-        writeConfig (user </> ".claude" </> "settings.json") "{\"allowManagedHooksOnly\": true}"
-        writeConfig (workspace </> ".claude" </> "settings.json") "{\"allowManagedHooksOnly\": true}"
+        let user = takeDirectory workspace </> ".config" </> "hach"
+        writeConfig (user </> "settings.json") "{\"allowManagedHooksOnly\": true}"
+        writeConfig (workspace </> ".hach" </> "settings.json") "{\"allowManagedHooksOnly\": true}"
         withEnv "HACH_GOAL_TRUST" (Just (trustValue [(workspace, True)])) $
           check workspace `shouldReturn` Nothing
 
     forM_ ["disableAllHooks", "allowManagedHooksOnly"] $ \key ->
       it ("gives managed " <> key <> " priority over trust and ordinary settings") $
         withGoalWorkspace $ \workspace check -> do
-          writeConfig (workspace </> ".claude" </> "settings.json") ("{\"" <> key <> "\": false}")
+          writeConfig (takeDirectory workspace </> ".config/hach/settings.json") ("{\"" <> key <> "\": false}")
+          writeConfig (workspace </> ".hach" </> "settings.json") ("{\"" <> key <> "\": false}")
           writeConfig (managedFile workspace) ("{\"" <> key <> "\": true}")
           expectGate "hooks are restricted" (check workspace)
           withEnv "HACH_GOAL_TRUST" (Just (trustValue [(workspace, True)])) $
@@ -391,7 +387,7 @@ spec = describe "Hach.Settings" $ do
 
     it "fails closed on selected invalid settings instead of falling back to .agents" $
       withGoalWorkspace $ \workspace check -> do
-        writeConfig (workspace </> ".claude" </> "settings.json") "{"
+        writeConfig (workspace </> ".hach" </> "settings.json") "{"
         writeConfig (workspace </> ".agents" </> "settings.json") "{}"
         withEnv "HACH_GOAL_TRUST" (Just (trustValue [(workspace, True)])) $
           expectGate "could not verify settings" (check workspace)
@@ -429,13 +425,13 @@ withTemporaryDirectory action = do
   action dir `finally` removeDirectoryRecursive dir
 
 -- | A temporary workspace with the user settings layer pointed somewhere empty,
--- so the developer's own ~/.claude/settings.json cannot influence the result.
+-- so the developer's own ~/.config/hach/settings.json cannot influence the result.
 withTemporaryWorkspace :: (FilePath -> IO a) -> IO a
 withTemporaryWorkspace action =
   withTemporaryDirectory $ \dir -> do
     let workspace = dir </> "workspace"
     createDirectory workspace
-    withEnv "CLAUDE_CONFIG_DIR" (Just (dir </> "isolated-config")) (action workspace)
+    withEnv "HOME" (Just dir) (action workspace)
 
 withEnv :: String -> Maybe String -> IO a -> IO a
 withEnv name value action = do

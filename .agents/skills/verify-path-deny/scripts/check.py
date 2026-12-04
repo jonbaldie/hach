@@ -196,7 +196,7 @@ def make_cases(workspace: Path, mode: str):
             ),
         },
     })
-    settings_dir = workspace / ".claude"
+    settings_dir = workspace / ".hach"
     settings_dir.mkdir()
     (settings_dir / "settings.json").write_text(
         json.dumps({"permission_rules": rules}, indent=2) + "\n",

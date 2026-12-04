@@ -81,7 +81,7 @@ def verify(binary, hooks, edges):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         if hooks:
-            settings = root / '.agents' / 'settings.json'
+            settings = root / '.hach' / 'settings.json'
             settings.parent.mkdir()
             settings.write_text(json.dumps({'hooks': {'post_tool_use': [{'handler': {
                 'type': 'command', 'command': '''printf '%s' '{"additionalContext":"HOOK-RECEIPT"}'; exit 2'''

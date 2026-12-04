@@ -563,8 +563,8 @@ headlessCliSpec = describe "headless CLI prompt acquisition" $ do
         jsonArgs = ["--print", "--output-format", "json"]
         withoutKey = filter ((/= "OPENROUTER_API_KEY") . fst)
         writeProjectSettings workspace content = do
-          createDirectoryIfMissing True (workspace </> ".claude")
-          writeFile (workspace </> ".claude" </> "settings.json") content
+          createDirectoryIfMissing True (workspace </> ".hach")
+          writeFile (workspace </> ".hach" </> "settings.json") content
         expectJsonConfigError fragment (exitCode, stdoutText, _) = do
           exitCode `shouldBe` ExitFailure 1
           case Aeson.decode (LBS.pack stdoutText) :: Maybe Aeson.Value of
@@ -747,8 +747,8 @@ headlessCliSpec = describe "headless CLI prompt acquisition" $ do
     it "honours max_budget_usd from settings.json the same way as the flag" $ do
       executable <- hachExecutable
       withTemporaryWorkspace $ \workspace -> do
-        createDirectoryIfMissing True (workspace </> ".claude")
-        writeFile (workspace </> ".claude" </> "settings.json") "{\"max_budget_usd\": 0}\n"
+        createDirectoryIfMissing True (workspace </> ".hach")
+        writeFile (workspace </> ".hach" </> "settings.json") "{\"max_budget_usd\": 0}\n"
         (exitCode, stdoutText, stderrText) <-
           runBudget executable workspace 0
             ["--print", "--model", "test-model", "Reply with exactly the word pong"]
@@ -770,8 +770,8 @@ headlessCliSpec = describe "headless CLI prompt acquisition" $ do
 
   describe "unparseable settings files (Issue #165)" $ do
     let runWithSettings executable workspace requests settings args = do
-          createDirectoryIfMissing True (workspace </> ".claude")
-          writeFile (workspace </> ".claude" </> "settings.json") settings
+          createDirectoryIfMissing True (workspace </> ".hach")
+          writeFile (workspace </> ".hach" </> "settings.json") settings
           withRejectingEndpoint workspace requests $ \testEnvironment endpointArgs -> do
             let command =
                   (proc executable (endpointArgs <> args))
@@ -796,7 +796,7 @@ headlessCliSpec = describe "headless CLI prompt acquisition" $ do
           let combined = stdoutText <> stderrText
 
           exitCode `shouldBe` ExitFailure 1
-          combined `shouldContain` (".claude" </> "settings.json")
+          combined `shouldContain` (".hach" </> "settings.json")
           combined `shouldNotContain` "Starting agent loop"
           combined `shouldNotContain` "OpenRouter API error"
 
@@ -876,8 +876,8 @@ headlessCliSpec = describe "headless CLI prompt acquisition" $ do
           "{\"hooks\":[" <> intercalate "," entries <> "]}\n"
         entry event handlers = "[\"" <> event <> "\",[" <> intercalate "," handlers <> "]]"
         runWithHooks executable workspace requests settings args = do
-          createDirectoryIfMissing True (workspace </> ".claude")
-          writeFile (workspace </> ".claude" </> "settings.json") settings
+          createDirectoryIfMissing True (workspace </> ".hach")
+          writeFile (workspace </> ".hach" </> "settings.json") settings
           withRejectingEndpoint workspace requests $ \testEnvironment endpointArgs -> do
             let command =
                   (proc executable (endpointArgs <> args))
@@ -922,18 +922,18 @@ headlessCliSpec = describe "headless CLI prompt acquisition" $ do
 
 -- | Process environment for a spawned hach: stub credentials, and a user
 -- settings layer pointed at a directory that does not exist, so the
--- developer's own ~/.claude/settings.json cannot reach the run.
+-- developer's own ~/.config/hach/settings.json cannot reach the run.
 isolatedEnvironment :: FilePath -> IO [(String, String)]
 isolatedEnvironment workspace = do
   environment <- getEnvironment
   pure $ limitHachRts $
     ("OPENROUTER_API_KEY", "test")
       : ("OPENROUTER_MODEL", "test-model")
-      : ("CLAUDE_CONFIG_DIR", workspace <> "-isolated-config")
+      : ("HOME", workspace)
       : filter (not . overridden . fst) environment
   where
     overridden name =
-      name `elem` ["OPENROUTER_API_KEY", "OPENROUTER_MODEL", "CLAUDE_CONFIG_DIR", "HACH_PROVIDER"]
+      name `elem` ["OPENROUTER_API_KEY", "OPENROUTER_MODEL", "HOME", "HACH_PROVIDER"]
         || "OPENAI_" `isPrefixOf` name
 
 -- | Run in the default OpenRouter mode, with the isolated environment and
