@@ -169,7 +169,8 @@ import Hach.Version (userAgent)
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Concurrent.Async (wait, withAsync)
-import Control.Exception (IOException, SomeException, onException, try)
+import Control.Exception (IOException, SomeException, finally, onException, try)
+import Control.Monad (when)
 import Hach.Exception (trySync)
 import Data.Aeson
   ( FromJSON(..), (.:), (.:?), (.!=), object, (.=)
@@ -204,7 +205,8 @@ import System.FilePath
   )
 import System.IO (IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hIsEOF, hSeek, withBinaryFile)
 import System.IO.Error (isDoesNotExistError)
-import System.Posix.Signals (sigKILL)
+import System.Posix.Signals (Handler(..), installHandler, raiseSignal, sigKILL, sigTERM)
+import System.Posix.Types (ProcessGroupID)
 import System.Process (CreateProcess(..), StdStream(CreatePipe), cleanupProcess, createProcess, getPid, proc, shell, waitForProcess)
 import System.Timeout (timeout)
 
@@ -1267,35 +1269,66 @@ runWorkspaceShell launch root cmd mTimeout = do
       pure $ Left ("Command timed out after " <> T.pack (show secs) <> " seconds: " <> cmd)
     Right (Just triple) -> pure $ Right triple
 
+-- | Run a command in its own process group, killing the group on timeout,
+-- on interrupt, and on SIGTERM.
+--
+-- SIGINT raises 'UserInterrupt', so 'onException' below already cleans up
+-- for it, but the default SIGTERM disposition kills Hach without a
+-- catchable exception, which would leave the group running (#325).
+-- Install a SIGTERM handler for the duration of the command: it records
+-- the signal before killing the group, so the waiting thread cannot reap
+-- the killed command and return before the signal is visible. Once the
+-- command has been reaped and the previous handler restored, re-raise
+-- SIGTERM so Hach still dies by the signal (143 for callers) after
+-- cleaning up. If the previous disposition ignores SIGTERM, 'raiseSignal'
+-- returns and the result is returned as usual.
 runGroupWithTimeout :: Int -> CreateProcess -> IO (Maybe (ExitCode, Text, Text))
 runGroupWithTimeout micros cp = do
-  procs@(mIn, mOut, mErr, ph) <- createProcess cp
-  -- Capture the pid now: once the shell is reaped 'getPid' returns Nothing,
-  -- but its backgrounded children still live in the group it led.
-  mPid <- getPid ph
-  let killGroup = do
-        mapM_ (signalGroup sigKILL) mPid
-        cleanupProcess procs
-      collect = case (mIn, mOut, mErr) of
-        (Just hIn, Just hOut, Just hErr) -> do
-          hClose hIn
-          -- Read raw bytes and decode leniently: commands may emit output that
-          -- is not valid UTF-8, which must not abort the whole call.
-          let readLenient h = TE.decodeUtf8With TE.lenientDecode <$> BS.hGetContents h
-          withAsync (readLenient hOut) $ \outA ->
-            withAsync (readLenient hErr) $ \errA -> do
-              -- Drain the pipes before waiting: 'waitForProcess' is a blocking
-              -- foreign call the timeout cannot always interrupt.
-              out <- wait outA
-              err <- wait errA
-              code <- waitForProcess ph
-              pure (code, out, err)
-        _ -> ioError (userError "runWorkspaceShell: process pipes were not created")
-  result <- timeout micros collect `onException` killGroup
-  case result of
-    Nothing -> killGroup
-    Just _ -> cleanupProcess procs
+  signalled <- newTVarIO False
+  groupVar <- newTVarIO (Nothing :: Maybe ProcessGroupID)
+  prevHandler <- installHandler sigTERM (Catch (onSigTerm signalled groupVar)) Nothing
+  result <- runGroup signalled groupVar `finally` restoreHandler prevHandler
+  signalledAfter <- readTVarIO signalled
+  when signalledAfter $ raiseSignal sigTERM
   pure result
+  where
+    restoreHandler prevHandler = installHandler sigTERM prevHandler Nothing >> pure ()
+    onSigTerm signalled groupVar = do
+      atomically $ writeTVar signalled True
+      mGroup <- readTVarIO groupVar
+      mapM_ (signalGroup sigKILL) mGroup
+    runGroup signalled groupVar = do
+      procs@(mIn, mOut, mErr, ph) <- createProcess cp
+      -- Capture the pid now: once the shell is reaped 'getPid' returns Nothing,
+      -- but its backgrounded children still live in the group it led.
+      mPid <- getPid ph
+      atomically $ writeTVar groupVar mPid
+      -- SIGTERM may have arrived before the group was known; kill it now.
+      wasSignalled <- readTVarIO signalled
+      when wasSignalled $ mapM_ (signalGroup sigKILL) mPid
+      let killGroup = do
+            mapM_ (signalGroup sigKILL) mPid
+            cleanupProcess procs
+          collect = case (mIn, mOut, mErr) of
+            (Just hIn, Just hOut, Just hErr) -> do
+              hClose hIn
+              -- Read raw bytes and decode leniently: commands may emit output that
+              -- is not valid UTF-8, which must not abort the whole call.
+              let readLenient h = TE.decodeUtf8With TE.lenientDecode <$> BS.hGetContents h
+              withAsync (readLenient hOut) $ \outA ->
+                withAsync (readLenient hErr) $ \errA -> do
+                  -- Drain the pipes before waiting: 'waitForProcess' is a blocking
+                  -- foreign call the timeout cannot always interrupt.
+                  out <- wait outA
+                  err <- wait errA
+                  code <- waitForProcess ph
+                  pure (code, out, err)
+            _ -> ioError (userError "runWorkspaceShell: process pipes were not created")
+      result <- timeout micros collect `onException` killGroup
+      case result of
+        Nothing -> killGroup
+        Just _ -> cleanupProcess procs
+      pure result
 
 executeRunCommand :: FilePath -> RunCommandArgs -> IO ToolResult
 executeRunCommand = executeCommandWith shell

@@ -1,12 +1,13 @@
 module Hach.CLISpec (spec) where
 
-import Control.Exception (finally)
+import Control.Concurrent (threadDelay)
+import Control.Exception (SomeException, bracket, finally, try)
 import Hach.CLI
 import Hach.GoalCommand
 import Hach.InferenceFixture (FixtureReply, fixtureBaseUrl, fixtureRequests, replyJson, withInferenceFixture)
 import Hach.Core
 import Hach.Types
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy.Char8 as LBS
@@ -28,13 +29,21 @@ import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.IO (hClose, openTempFile)
 import System.FilePath ((</>))
+import System.Posix.Signals (sigINT, sigTERM, signalProcess)
 import System.Process
   ( CreateProcess (..)
+  , ProcessHandle
+  , StdStream (..)
   , callProcess
+  , createProcess
+  , getPid
+  , getProcessExitCode
   , proc
   , readCreateProcessWithExitCode
   , readProcess
+  , terminateProcess
   )
+import System.Timeout (timeout)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
@@ -258,6 +267,74 @@ headlessCliSpec = describe "headless CLI prompt acquisition" $ do
         exitCode `shouldBe` ExitFailure 1
         stdoutText `shouldContain` "--exec-timeout requires a whole number of seconds"
         doesFileExist (workspace </> "ran") `shouldReturn` False
+
+  describe "--exec signal cleanup (Issue #325)" $ do
+    let alive workspace pidFile = do
+          pid <- T.unpack . T.strip <$> TIO.readFile (workspace </> pidFile)
+          (code, _, _) <- readCreateProcessWithExitCode (proc "kill" ["-0", pid]) ""
+          pure (code == ExitSuccess)
+        killLeftover workspace pidFile = do
+          exists <- doesFileExist (workspace </> pidFile)
+          when exists $ do
+            pid <- T.unpack . T.strip <$> TIO.readFile (workspace </> pidFile)
+            _ <- try (readCreateProcessWithExitCode (proc "kill" ["-9", pid]) "")
+              :: IO (Either SomeException (ExitCode, String, String))
+            pure ()
+        pidReady workspace pidFile = do
+          exists <- doesFileExist (workspace </> pidFile)
+          if not exists
+            then pure False
+            else do
+              contents <- T.strip <$> TIO.readFile (workspace </> pidFile)
+              pure (not (T.null contents)
+                    && all (\c -> '0' <= c && c <= '9') (T.unpack contents))
+        awaitPidFiles workspace remaining
+          | remaining <= (0 :: Int) = expectationFailure "shell.pid/child.pid were not created"
+          | otherwise = do
+              shellReady <- pidReady workspace "shell.pid"
+              childReady <- pidReady workspace "child.pid"
+              if shellReady && childReady
+                then pure ()
+                else threadDelay 50000 >> awaitPidFiles workspace (remaining - 50000)
+        awaitExit :: ProcessHandle -> IO ExitCode
+        awaitExit ph = getProcessExitCode ph >>= maybe (threadDelay 20000 >> awaitExit ph) pure
+        runSignalled workspace sig = do
+          executable <- hachExecutable
+          environment <- hachEnvironment
+          let command =
+                (proc executable
+                  [ "--exec-timeout", "100", "--exec"
+                  , "echo $$ > shell.pid; sleep 30 & echo $! > child.pid; wait"
+                  ])
+                  { cwd = Just workspace
+                  , env = Just environment
+                  , std_in = NoStream
+                  , std_out = CreatePipe
+                  , std_err = CreatePipe
+                  }
+              cleanup (_, _, _, ph) = do
+                killLeftover workspace "shell.pid"
+                killLeftover workspace "child.pid"
+                terminateProcess ph
+                _ <- timeout 5000000 (awaitExit ph)
+                pure ()
+          bracket (createProcess command) cleanup $ \(_, _, _, ph) -> do
+            awaitPidFiles workspace 5000000
+            Just hachPid <- getPid ph
+            signalProcess sig hachPid
+            mExit <- timeout 10000000 (awaitExit ph)
+            case mExit of
+              Nothing -> expectationFailure "hach did not exit after the signal"
+              Just exitCode -> do
+                exitCode `shouldBe` ExitFailure (negate (fromIntegral sig))
+                alive workspace "shell.pid" `shouldReturn` False
+                alive workspace "child.pid" `shouldReturn` False
+
+    it "kills the --exec process group when hach receives SIGTERM" $
+      withTemporaryWorkspace $ \workspace -> runSignalled workspace sigTERM
+
+    it "still kills the --exec process group when hach receives SIGINT" $
+      withTemporaryWorkspace $ \workspace -> runSignalled workspace sigINT
 
   it "rejects worktree case collisions on CLI startup" $ do
     executable <- hachExecutable
