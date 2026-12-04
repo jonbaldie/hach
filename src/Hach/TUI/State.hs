@@ -48,6 +48,8 @@ import Data.Char (isAlphaNum)
 import qualified Data.Foldable as Foldable
 import Data.Maybe (fromMaybe, isJust, maybeToList)
 import qualified Data.Map.Strict as Map
+import Data.Sequence ((|>))
+import qualified Data.Sequence as Seq
 import qualified Data.Text as T
 import Text.Printf (printf)
 
@@ -235,7 +237,7 @@ appendNotice notice state = state { tsTranscript = appendTranscript [TiNotice no
 rememberPrompt :: T.Text -> TuiState -> TuiState
 rememberPrompt prompt state = state
   { tsInputBuffer = wrapPrompt (promptWidth (tsInputBuffer state)) ""
-  , tsPromptHistory = tsPromptHistory state ++ [prompt]
+  , tsPromptHistory = tsPromptHistory state |> prompt
   , tsPromptHistoryIndex = Nothing
   , tsPromptDraft = ""
   }
@@ -600,13 +602,13 @@ handleInputKey key state@TuiState{..} = case key of
     handleSubmitPrompt (promptText tsInputBuffer) state
 
   KeyUp
-    | null tsPromptHistory -> (state, [])
+    | Seq.null tsPromptHistory -> (state, [])
     | otherwise ->
-        let total = length tsPromptHistory
+        let total = Seq.length tsPromptHistory
             (newIdx, draft) = case tsPromptHistoryIndex of
               Nothing  -> (total - 1, tsInputBuffer)
               Just idx -> (max 0 (idx - 1), tsPromptDraft)
-            newBuffer = wrapPrompt (promptWidth tsInputBuffer) (tsPromptHistory !! newIdx)
+            newBuffer = wrapPrompt (promptWidth tsInputBuffer) (Seq.index tsPromptHistory newIdx)
         in ( state { tsInputBuffer        = newBuffer
                    , tsPromptHistoryIndex = Just newIdx
                    , tsPromptDraft        = draft
@@ -617,9 +619,9 @@ handleInputKey key state@TuiState{..} = case key of
   KeyDown -> case tsPromptHistoryIndex of
     Nothing -> (state, [])
     Just idx
-      | idx + 1 < length tsPromptHistory ->
+      | idx + 1 < Seq.length tsPromptHistory ->
           let newIdx = idx + 1
-              newBuffer = wrapPrompt (promptWidth tsInputBuffer) (tsPromptHistory !! newIdx)
+              newBuffer = wrapPrompt (promptWidth tsInputBuffer) (Seq.index tsPromptHistory newIdx)
           in ( state { tsInputBuffer        = newBuffer
                      , tsPromptHistoryIndex = Just newIdx
                      }

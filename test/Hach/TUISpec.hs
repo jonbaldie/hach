@@ -77,6 +77,7 @@ import Control.Exception (evaluate, finally)
 import Data.IORef
 import GHC.Conc (getAllocationCounter, setAllocationCounter)
 import qualified Data.Map.Strict as Map
+import qualified Data.Sequence as Seq
 import qualified Data.Text as T
 import qualified Data.Text.Lazy as TL
 import qualified Data.Vector as V
@@ -260,7 +261,7 @@ spec = do
         it "moves, inserts, and deletes inside a long prompt recalled from history" $ do
           let prefix = T.replicate 8192 "x"
               suffix = T.replicate 256 "y"
-              start = baseState { tsPromptHistory = [prefix <> "bad" <> suffix] }
+              start = baseState { tsPromptHistory = Seq.singleton (prefix <> "bad" <> suffix) }
               recalled = pressKeys start [KeyUp]
               edited = pressKeys recalled (replicate 257 KeyLeft ++ [KeyBackspace, KeyDelete, KeyChar 'e'])
           inputText edited `shouldBe` prefix <> "be" <> suffix
@@ -269,7 +270,7 @@ spec = do
         forM_ [("Left", KeyLeft), ("Backspace", KeyBackspace)] $ \(description, key) ->
           it ("keeps repeated " ++ description ++ " allocations bounded on a long restored draft") $ do
             let draft = T.replicate 16384 "x" <> T.replicate 128 "y"
-                start = baseState { tsInputBuffer = promptBuffer draft, tsPromptHistory = ["older prompt"] }
+                start = baseState { tsInputBuffer = promptBuffer draft, tsPromptHistory = Seq.singleton "older prompt" }
             restored <- evaluate (pressKeys start [KeyUp, KeyDown])
             -- Measure only reducer work, not constructing the input or rendering it.
             before <- getAllocationCounter
@@ -474,7 +475,7 @@ spec = do
 
       it "keeps a recalled long prompt visible" $ do
         let prompt = longPrompt 8
-            s0 = baseState { tsPromptHistory = [prompt], tsInputBuffer = "draft", tsFocus = FocusInput }
+            s0 = baseState { tsPromptHistory = Seq.singleton prompt, tsInputBuffer = "draft", tsFocus = FocusInput }
             s1 = fst $ updateTui (EvUserKey KeyUp) s0
         inputText s1 `shouldBe` prompt
         let (rows, screen) = screenFor 40 s1
@@ -1201,20 +1202,20 @@ spec = do
 
     describe "Prompt History Navigation (Up/Down in FocusInput)" $ do
       it "recalls at the end and restores the draft's caret when browsing finishes" $ do
-        let start = baseState { tsPromptHistory = ["old", "latest"], tsInputBuffer = "draft" }
+        let start = baseState { tsPromptHistory = Seq.fromList ["old", "latest"], tsInputBuffer = "draft" }
             recalled = pressKeys start [KeyLeft, KeyUp, KeyUp, KeyDown]
             restored = pressKeys recalled [KeyHome, KeyDown, KeyChar '!']
         inputText (pressKeys recalled [KeyChar '!']) `shouldBe` "latest!"
         inputText restored `shouldBe` "draf!t"
 
       it "recalls the previous prompt on KeyUp" $ do
-        let s0 = baseState { tsPromptHistory = ["prompt 1", "prompt 2"] }
+        let s0 = baseState { tsPromptHistory = Seq.fromList ["prompt 1", "prompt 2"] }
             (s1, _) = updateTui (EvUserKey KeyUp) s0
         inputText s1 `shouldBe` "prompt 2"
         tsPromptHistoryIndex s1 `shouldBe` Just 1
 
       it "recalls earlier prompts on subsequent KeyUps" $ do
-        let s0 = baseState { tsPromptHistory = ["prompt 1", "prompt 2", "prompt 3"] }
+        let s0 = baseState { tsPromptHistory = Seq.fromList ["prompt 1", "prompt 2", "prompt 3"] }
             (s1, _) = updateTui (EvUserKey KeyUp) s0
             (s2, _) = updateTui (EvUserKey KeyUp) s1
         inputText s2 `shouldBe` "prompt 2"
@@ -1224,7 +1225,7 @@ spec = do
         tsPromptHistoryIndex s3 `shouldBe` Just 0
 
       it "stops at the oldest prompt on repeated KeyUps" $ do
-        let s0 = baseState { tsPromptHistory = ["prompt 1", "prompt 2"] }
+        let s0 = baseState { tsPromptHistory = Seq.fromList ["prompt 1", "prompt 2"] }
             (s1, _) = updateTui (EvUserKey KeyUp) s0
             (s2, _) = updateTui (EvUserKey KeyUp) s1
             (s3, _) = updateTui (EvUserKey KeyUp) s2
@@ -1233,7 +1234,7 @@ spec = do
 
       it "moves forward in history with KeyDown and restores draft buffer" $ do
         let s0 = baseState
-              { tsPromptHistory = ["prompt 1", "prompt 2"]
+              { tsPromptHistory = Seq.fromList ["prompt 1", "prompt 2"]
               , tsInputBuffer   = "my pending draft"
               }
             (s1, _) = updateTui (EvUserKey KeyUp) s0
@@ -1251,7 +1252,7 @@ spec = do
         tsPromptHistoryIndex s4 `shouldBe` Nothing
 
       it "leaves history browse mode when the recalled prompt is edited" $ do
-        let s0 = baseState { tsPromptHistory = ["alpha", "beta"], tsInputBuffer = "draft" }
+        let s0 = baseState { tsPromptHistory = Seq.fromList ["alpha", "beta"], tsInputBuffer = "draft" }
             (s1, _) = updateTui (EvUserKey KeyUp) s0
             (s2, _) = updateTui (EvUserKey (KeyChar 'x')) s1
             (s3, _) = updateTui (EvUserKey KeyDown) s2
@@ -1260,7 +1261,7 @@ spec = do
         inputText s3 `shouldBe` "betax"
 
       it "accepting Tab completion after Up leaves history browse mode" $ do
-        let s0 = baseState { tsPromptHistory = ["alpha", "/cle"], tsInputBuffer = "draft" }
+        let s0 = baseState { tsPromptHistory = Seq.fromList ["alpha", "/cle"], tsInputBuffer = "draft" }
             (s1, _) = updateTui (EvUserKey KeyUp) s0
             (s2, _) = updateTui (EvUserKey KeyTab) s1
         inputText s1 `shouldBe` "/cle"
@@ -1272,13 +1273,13 @@ spec = do
       it "appends submitted prompt to tsPromptHistory on Enter and resets index" $ do
         let s0 = baseState { tsInputBuffer = "first query" }
             (s1, _) = updateTui (EvUserKey KeyEnter) s0
-        tsPromptHistory s1 `shouldBe` ["first query"]
+        tsPromptHistory s1 `shouldBe` Seq.singleton "first query"
         tsPromptHistoryIndex s1 `shouldBe` Nothing
 
         let s2 = fst (updateTui (EvHarness (EvDone "answer")) s1)
             s3 = s2 { tsInputBuffer = "second query" }
             (s4, _) = updateTui (EvUserKey KeyEnter) s3
-        tsPromptHistory s4 `shouldBe` ["first query", "second query"]
+        tsPromptHistory s4 `shouldBe` Seq.fromList ["first query", "second query"]
         tsPromptHistoryIndex s4 `shouldBe` Nothing
 
     describe "Context Window and Session Token Usage Tracking" $ do
@@ -2549,7 +2550,7 @@ spec = do
         let (sInit, initActions) = updateTui (EvSubmit "/init") baseState
         tsHistory sInit `shouldBe` []
         inputText sInit `shouldBe` ""
-        tsPromptHistory sInit `shouldBe` ["/init"]
+        tsPromptHistory sInit `shouldBe` Seq.singleton "/init"
         initActions `shouldBe` [ActionInitializeProject]
 
         let initialized = applyProjectInitializationResult ProjectInitialized sInit

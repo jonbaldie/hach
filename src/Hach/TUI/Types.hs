@@ -489,7 +489,7 @@ data TuiState = TuiState
   , tsShowHelp           :: !Bool
   , tsShouldQuit         :: !Bool
   , tsCancelRequested    :: !Bool
-  , tsPromptHistory      :: ![Text]
+  , tsPromptHistory      :: !(Seq Text)
   , tsPromptHistoryIndex :: !(Maybe Int)
   , tsPromptDraft        :: !PromptBuffer
   , tsContextTokens      :: !Int
@@ -560,7 +560,7 @@ initialTuiState model maxTurns = TuiState
   , tsShowHelp           = False
   , tsShouldQuit         = False
   , tsCancelRequested    = False
-  , tsPromptHistory      = []
+  , tsPromptHistory      = Seq.empty
   , tsPromptHistoryIndex = Nothing
   , tsPromptDraft        = ""
   , tsContextTokens      = 0
