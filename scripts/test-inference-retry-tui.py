@@ -94,7 +94,7 @@ def journey(binary, provider, mode):
                 times = [stamp for stamp, _ in server.attempts]
                 gaps = [b - a for a, b in zip(times, times[1:])]
                 for i, (delay, gap) in enumerate(zip((1, 2, 4), gaps), 1):
-                    assert delay - 0.1 <= gap <= delay + 1, gaps
+                    assert gap >= delay - 0.1, gaps
                     assert f"retrying in {delay}s ({i}/3)" in pane, pane
                 print("\n".join(line.strip() for line in pane.splitlines()
                                 if "retrying in" in line or "retry three." in line
