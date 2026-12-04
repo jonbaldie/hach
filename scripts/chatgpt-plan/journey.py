@@ -269,6 +269,14 @@ class Plan:
         return reply(request)
 
 
+@dataclass
+class CutBody:
+    status: int
+    prefix: bytes
+    length: int | None = None
+    chunked: bool = False
+
+
 class Endpoint(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -316,7 +324,22 @@ class Endpoint(BaseHTTPRequestHandler):
                 self.payload(200, plan.models())
                 return
             if (method, path) == ("POST", "/v1/responses"):
-                status, response = plan.respond(json.loads(self.body()))
+                reply = plan.respond(json.loads(self.body()))
+                if reply is None:  # Close the HTTP/1.0 connection without sending headers.
+                    return
+                if isinstance(reply, CutBody):
+                    self.protocol_version = "HTTP/1.1"
+                    self.send_response(reply.status)
+                    self.send_header("Connection", "close")
+                    if reply.chunked:
+                        self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Content-Type", "text/event-stream" if reply.status == 200 else "application/json")
+                    if reply.length is not None:
+                        self.send_header("Content-Length", str(reply.length))
+                    self.end_headers()
+                    self.wfile.write(reply.prefix)
+                    return
+                status, response = reply
                 self.payload(status, response, stream=status == 200)
                 return
         check(False, "request reached a billed or unexpected endpoint")
@@ -527,6 +550,53 @@ def exercise(plan, workspace, bin_dir):
                   for item in request["input"]), "goal evaluator did not receive transcript evidence")
         return answer(json.dumps({"ok": True, "reason": goal_ack}))
 
+    def tui_turn(replies, expected):
+        plan.replies.extend(replies)
+        tui = dict(cwd=workspace, env=env, user=UID, group=GID, extra_groups=(),
+                   capture_output=True, check=True, timeout=15)
+        subprocess.run([*tmux, "new-session", "-d", "-x", "140", "-y", "40",
+                        *hach, *select, read_prompt], **tui)
+        try:
+            deadline = time.monotonic() + 20
+            while True:
+                pane = subprocess.run([*tmux, "capture-pane", "-p"], **tui).stdout
+                clean(pane, "retry transcript")
+                check(not plan.failures, "; ".join(plan.failures))
+                if expected in pane and not plan.replies:
+                    return pane
+                check(b"Could not complete the connection to ChatGPT." not in pane,
+                      "TUI stopped: Could not complete the connection to ChatGPT.")
+                check(time.monotonic() < deadline, "TUI did not render the expected result")
+                time.sleep(0.1)
+        finally:
+            subprocess.run([*tmux, "kill-server"], **tui)
+
+    delta = b'data: {"type":"response.output_text.delta","delta":"unfinished"}\n\n'
+    drops = [None, CutBody(200, delta), CutBody(200, delta, len(delta) + 100),
+             CutBody(200, b"100\r\n" + delta, chunked=True)]
+    for drop in drops:
+        interrupted = []
+
+        def drop_after_read(request):
+            read_result(request)
+            interrupted.append(request)
+            return drop
+
+        def resume_after_read(request):
+            check(interrupted == [request], "retry changed the pending Responses request")
+            return answer("Recovered after reading.")
+
+        pane = tui_turn([read_request, drop_after_read, resume_after_read], b"Recovered after reading.")
+        check(b"retrying once" in pane, "missing retry notice")
+    check((workspace / "tool-runs").read_text().splitlines() == ["run"] * len(drops),
+          "retry ran a completed tool again")
+    print("PASS ChatGPT TUI retries the same tool result without a user bump", flush=True)
+
+    pane = tui_turn([lambda _: CutBody(401, b'{', 500)], b"ChatGPT (HTTP 401)")
+    check(b"retrying once" not in pane, "retried after an HTTP rejection")
+    output("headless disconnect is not retried", [*select, *print_json, read_prompt],
+           error="Could not complete the connection", replies=(lambda _: None,))
+
     output("read tool and correlated result", [*select, *print_json, read_prompt],
            expected={"answer": read_ack}, replies=(read_request, read_result))
     output("rejected model override preserves the saved selection", [
@@ -616,6 +686,7 @@ def main():
         settings.mkdir()
         (settings / "settings.json").write_text(json.dumps({
             "permission_rules": [{"action": "deny", "tool": "write_file"}],
+            "hooks": {"post_tool_use": [{"handler": {"type": "command", "command": "echo run >> tool-runs"}}]},
         }))
         os.chown(workspace, UID, GID)
         plan = Plan(root)

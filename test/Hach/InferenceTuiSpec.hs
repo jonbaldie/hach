@@ -69,20 +69,21 @@ spec = describe "TUI on a pseudo-terminal" $ do
             crBody req `shouldNotSatisfy` BC.isInfixOf "do-not-inline-this-marker") [normal, goal]
           field ["tools"] evaluator `shouldBe` Nothing
 
-  it "continues an OpenRouter tool turn after a connection drops without another prompt" $
-    withSandbox $ \ws -> withInferenceFixture
-      [ Reply 200 [] "{\"data\":[]}"
-      , toolCallCompletion [toolCall "ls" "list_dir" (object ["path" .= ("." :: Text)])] Nothing
-      , Hangup
-      , completion "recovered-answer"
-      ] $ \fx -> withTui ws [("OPENROUTER_API_KEY", "fixture")]
-        ["--provider", "openrouter", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+  forM_ ["openrouter", "openai-compatible"] $ \provider ->
+    it ("continues a " ++ provider ++ " tool turn after a connection drops without another prompt") $
+      withSandbox $ \ws -> withInferenceFixture
+        ([Reply 200 [] "{\"data\":[]}" | provider == "openrouter"] ++
+         [ toolCallCompletion [toolCall "ls" "list_dir" (object ["path" .= ("." :: Text)])] Nothing
+         , Hangup
+         , completion "recovered-answer"
+         ]) $ \fx -> withTui ws [("OPENROUTER_API_KEY", "fixture")]
+          ["--provider", provider, "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
           submit tui "look around"
           awaitScreen tui "completion or terminal failure" (\s -> any (`isInfixOf` s) ["recovered-answer", "request failed"])
           rendered <- screenText tui
           rendered `shouldSatisfy` ("retrying once" `isInfixOf`)
           rendered `shouldSatisfy` ("recovered-answer" `isInfixOf`)
-          [_, _, interrupted, resumed] <- fixtureRequests fx
+          [_, interrupted, resumed] <- filter ((== "/v1/chat/completions") . crPath) <$> fixtureRequests fx
           crBody resumed `shouldBe` crBody interrupted
 
   it "does not retry a disconnected automatic follow-up after /goal clear" $
