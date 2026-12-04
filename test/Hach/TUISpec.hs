@@ -1673,7 +1673,7 @@ spec = do
         forM_ [(Nothing, combined), (usage, excerpt)] $ \(tokens, expected) -> do
           let ((history, events), displayed) = hookRun tokens
               (beforeHook, afterHook) = break (== EvPostToolContext combined) events
-              selectedOther = fst (updateTui (EvUserKey KeyUp) (replay displayed beforeHook))
+              selectedOther = pressKeys (replay displayed beforeHook) [KeyTab, KeyUp]
               withCost = fst (updateTui (EvSubmit "/cost") selectedOther)
               finished = complete history (replay (compact withCost) afterHook)
           tsSelectedToolIndex selectedOther `shouldBe` 0
