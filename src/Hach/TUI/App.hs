@@ -49,6 +49,7 @@ import Hach.TUI.Conversation
   )
 import Hach.Tools
 import Hach.TUI.State
+import Hach.TUI.Terminal (buildTuiVty)
 import Hach.TUI.Types
 import Hach.TUI.UI
 import Hach.Types
@@ -70,7 +71,7 @@ import Control.Concurrent.STM
   , tryTakeTMVar
   , writeTVar
   )
-import Control.Exception (SomeException, finally)
+import Control.Exception (SomeException, bracket, finally)
 import Hach.Exception (trySync)
 import Control.Monad (forM_, forever, void, when)
 import System.IO.Error (tryIOError)
@@ -82,7 +83,6 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Clock (getMonotonicTime)
 import qualified Graphics.Vty as Vty
-import qualified Graphics.Vty.CrossPlatform as VtyCross
 import Lens.Micro ((^.))
 
 -- | Convert Vty events to abstracted 'UserKey's.
@@ -396,13 +396,9 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
   -- which shifts everything drawn after them and breaks border alignment.
   installWideGlyphWidths
 
-  let buildVty = do
-        vty <- VtyCross.mkVty Vty.defaultConfig
-        when mouseEnabled $ Vty.setMode (Vty.outputIface vty) Vty.Mouse True
-        pure vty
-  initialVty <- buildVty
+  let buildVty = buildTuiVty mouseEnabled
   finalState <- withAsync (forever (threadDelay 1000000 >> writeBChan eventChan EvGoalTick)) $ \_ ->
-    customMain initialVty buildVty (Just eventChan) app startingState
+    bracket buildVty Vty.shutdown (\initialVty -> customMain initialVty buildVty (Just eventChan) app startingState)
       `finally` (takeWorker runtime >>= mapM_ (cancel . workerThread))
   saveWith saveRunSession finalState
 
