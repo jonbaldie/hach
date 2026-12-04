@@ -12,7 +12,6 @@ module Hach.TUI.UI
   , tokenCritAttr
   , renderMaxTurns
   , transcriptWindow
-  , transcriptWindowSize
   , transcriptWindowStep
   , promptWrapWidth
   , Name(..)
@@ -330,7 +329,10 @@ renderTranscriptPanel state@TuiState{..} =
              | otherwise =
                  renderTranscriptItems state selected start end
                    ++ [renderThinkingLine | tsStatus == StatusThinking && end == transcriptLength tsTranscript]
-           content = cached VpTranscriptCache (vBox items)
+           -- Brick redraws at the new dimensions before dispatching EvResize.
+           content
+             | tsTranscriptScrollMode /= FollowTail && size > twCapacity tsHistoryWindow = vBox items
+             | otherwise = cached VpTranscriptCache (vBox items)
        previous <- unsafeLookupViewport VpTranscript
        render $ viewport VpTranscript Vertical $ Widget Greedy Fixed $ do
          result <- render content
@@ -367,8 +369,9 @@ transcriptWindow :: Int -> TuiState -> TranscriptWindow
 transcriptWindow terminalHeight state
   | tsTranscriptScrollMode state == FollowTail =
       TranscriptWindow (max 0 (transcriptLength (tsTranscript state) - size)) size
-  | otherwise = tsHistoryWindow state
+  | otherwise = window { twCapacity = max (twCapacity window) (2 * size) }
   where
+    window = tsHistoryWindow state
     size = transcriptWindowSize terminalHeight
 
 selectedTranscriptItem :: TuiState -> Maybe Int

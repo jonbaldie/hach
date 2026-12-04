@@ -504,8 +504,9 @@ class Suite:
 
     def resize(self, terminal, height):
         terminal.tmux("resize-window", "-x", "90", "-y", str(height))
-        return terminal.wait(lambda p: len(p.text.splitlines()) == height and "↓ Latest" in p.text,
-                             f"history at terminal height {height}")
+        terminal.wait(lambda p: len(p.text.splitlines()) == height and p.prompt_row == height - 3
+                      and "↓ Latest" in p.text, f"history at terminal height {height}")
+        return terminal.after_keys()
 
     def clear_browsing_draft(self, terminal):
         draft = "wrapped draft " * 38 + "DRAFT-END"
@@ -557,6 +558,13 @@ class Suite:
             self.check("wheel-down with 110 items re-enables auto-scroll",
                        pane.bottom(STATUS), pane)
             self.clear_browsing_draft(terminal)
+            terminal.key(*(["PageUp"] * 100 + ["PageDown"] * 10))
+            before = terminal.after_keys()
+            tall = self.resize(terminal, 350)
+            rows = before.history_rows()
+            self.check("enlarging history fills the new rows from the same anchor",
+                       tall.history_rows()[:len(rows)] == rows, tall)
+            self.resize(terminal, 24)
             terminal.key("Tab", "End", "Tab")
             self.seed(terminal, "AFTER TOOL", tool=True)
             terminal.key("Tab", "Up")

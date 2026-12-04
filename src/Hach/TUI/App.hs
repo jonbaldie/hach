@@ -339,7 +339,7 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
               newStart
                 | target < 0 = max 0 (start - transcriptWindowStep)
                 | rows > 0 && target > lastTop && not (tvIncludesTail vp) =
-                    min (total - size `div` 2) (start + transcriptWindowStep)
+                    start + transcriptWindowStep
                 | otherwise = start
         , newStart /= start ->
             put state { tsHistoryWindow = window { twStart = newStart }
@@ -726,10 +726,8 @@ handleBrickEvent runtime = \case
   MouseDown LatestButton Vty.BLeft [] _ -> dispatch (EvUserKey KeyLatest)
   VtyEvent (Vty.EvResize cols height) -> do
     invalidateCacheEntry VpTranscriptCache
-    modify $ \state ->
-      let window = tsHistoryWindow state
-          size = max (twCapacity window) (2 * transcriptWindowSize height)
-      in state { tsHistoryWindowOrigin = Nothing, tsHistoryWindow = window { twCapacity = size } }
+    modify $ \state -> state
+      { tsHistoryWindowOrigin = Nothing, tsHistoryWindow = transcriptWindow height state }
     state <- get
     put (resizeInput cols state)
     when (tsShowHelp state) (vScrollToBeginning (viewportScroll VpHelp))
