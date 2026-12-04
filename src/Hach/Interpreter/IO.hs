@@ -490,7 +490,7 @@ evaluatorTarget env modelOverride provider =
       where needle = T.toLower name
 
 -- The goal evaluator has its own transcript and never replaces the tool loop's replay state.
-sessionInference :: Maybe (IO Bool) -> IOEnv -> ChatRequest -> IO (Either Text AssistantResponse)
+sessionInference :: [IO Bool] -> IOEnv -> ChatRequest -> IO (Either Text AssistantResponse)
 sessionInference retry IOEnv{..} req@ChatRequest{..}
   | icInterface ioConnection == InterfaceChatGPT = do
       prior <- readIORef ioPlanReplay
@@ -498,7 +498,7 @@ sessionInference retry IOEnv{..} req@ChatRequest{..}
       case result of
         Right (answer, next) -> writeIORef ioPlanReplay (Just next) >> pure (Right answer)
         Left (err, _) -> pure (Left err)
-  | Just notice <- retry = sendInteractiveInference notice ioManager ioConnection req
+  | notice : _ <- retry = sendInteractiveInference notice ioManager ioConnection req
   | otherwise = sendInference ioManager ioConnection req
 
 -- | Concrete IO algebra interpreting agent instructions against the configured inference endpoint and OS.
@@ -521,7 +521,7 @@ ioAlgebraWithLog :: (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
 ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
   { interpPrompt = \msgs tools -> do
       let req = chatRequestFor env msgs tools (Just "auto")
-      sessionInference Nothing env req
+      sessionInference [] env req
 
   , interpTool = \call -> do
       case resolveToolIdentity (functionName call) of

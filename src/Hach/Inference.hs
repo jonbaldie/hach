@@ -539,21 +539,21 @@ newInferenceManager =
 -- (cancellation) propagate rather than becoming an API error.
 sendInference :: Manager -> InferenceConnection -> ChatRequest -> IO (Either Text AssistantResponse)
 sendInference mgr conn req =
-  first fst <$> sendInferenceRequest Nothing Nothing mgr conn req
+  first fst <$> sendInferenceRequest [] Nothing mgr conn req
 
 -- | Replay only the pending interactive completion, once and on the same connection.
 sendInteractiveInference :: IO Bool -> Manager -> InferenceConnection -> ChatRequest -> IO (Either Text AssistantResponse)
 sendInteractiveInference onRetry mgr conn req =
-  first fst <$> sendInferenceRequest (Just onRetry) Nothing mgr conn req
+  first fst <$> sendInferenceRequest [onRetry] Nothing mgr conn req
 
 -- | Bound the output and retain reported usage even if the reply is unusable.
 sendInferenceWithMaxTokens
   :: Int -> Manager -> InferenceConnection -> ChatRequest
   -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
-sendInferenceWithMaxTokens = sendInferenceRequest Nothing . Just
+sendInferenceWithMaxTokens = sendInferenceRequest [] . Just
 
 sendInferenceRequest
-  :: Maybe (IO Bool) -> Maybe Int -> Manager -> InferenceConnection -> ChatRequest
+  :: [IO Bool] -> Maybe Int -> Manager -> InferenceConnection -> ChatRequest
   -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
 sendInferenceRequest onRetry _ mgr InferenceConnection{icInterface = InterfaceChatGPT} ChatRequest{..} =
   fmap fst <$> sendChatGPTResponsesWithRetry onRetry Nothing mgr reqModel reqMessages reqTools reqToolChoice reqEffort

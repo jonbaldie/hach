@@ -36,7 +36,7 @@ import Hach.Core
 import Hach.CLI (renderRunOutcome)
 import Hach.Env (loadProfilePrompt)
 import Hach.Git (getGitDiff)
-import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels)
+import Hach.Inference (InferenceInterface(InterfaceChatGPT), connectionCostPolicy, fetchOpenRouterModels, icInterface)
 import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
@@ -200,15 +200,22 @@ tuiAlgebra chan = liveAlgebra (pure True) (writeBChan chan . EvHarness)
 
 liveAlgebra :: IO Bool -> (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
 liveAlgebra goalAttached emit env = (ioAlgebraWithLog forward env)
-  { interpPrompt = \msgs tools -> sessionInference (Just (onRetry msgs)) env
+  { interpPrompt = \msgs tools -> sessionInference (retryActions msgs) env
       (chatRequestFor env msgs tools (Just "auto")) }
   where
-    onRetry msgs = do
-      emit (EvInferenceRetry "Connection interrupted; retrying once…")
-      threadDelay 1000000
-      case reverse msgs of
-        GoalGuidanceMsg{} : _ -> goalAttached
-        _ -> pure True
+    retryActions msgs
+      | icInterface (ioConnection env) == InterfaceChatGPT = zipWith backoff [1 :: Int ..] [1, 2, 4]
+      | otherwise = [waitToRetry 1 "retrying once…"]
+      where
+        backoff index seconds = waitToRetry seconds $
+          "retrying in " <> tshow seconds <> "s (" <> tshow index <> "/3)…"
+        waitToRetry seconds message = do
+          emit (EvInferenceRetry ("Connection interrupted; " <> message))
+          threadDelay (seconds * 1000000)
+          case reverse msgs of
+            GoalGuidanceMsg{} : _ -> goalAttached
+            _ -> pure True
+        tshow n = T.pack (show n)
     forward = \case
       EvDone{}  -> pure ()
       EvError{} -> pure ()

@@ -67,10 +67,10 @@ sendChatGPTResponsesWithReplay
   :: Maybe ResponsesReplay
   -> Manager -> Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel
   -> IO (Either (Text, Maybe TokenUsage) (AssistantResponse, ResponsesReplay))
-sendChatGPTResponsesWithReplay = sendChatGPTResponsesWithRetry Nothing
+sendChatGPTResponsesWithReplay = sendChatGPTResponsesWithRetry []
 
 sendChatGPTResponsesWithRetry
-  :: Maybe (IO Bool) -> Maybe ResponsesReplay
+  :: [IO Bool] -> Maybe ResponsesReplay
   -> Manager -> Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel
   -> IO (Either (Text, Maybe TokenUsage) (AssistantResponse, ResponsesReplay))
 sendChatGPTResponsesWithRetry onRetry replay manager model messages tools choice effort = do
