@@ -355,7 +355,10 @@ renderTranscriptPanel state@TuiState{..} =
                    offset = if start < previousStart then height else negate height
                pure (pin (previousTop + offset))
              Nothing
-               | top > lastTop && null (result ^. visibilityRequestsL) -> pure (pin lastTop)
+               -- A taller viewport can leave blank rows below the live tail.
+               -- Keep the browse anchor unless the content itself shrank.
+               | top > lastTop, Just vp <- previous, snd (vp ^. vpContentSize) > imageHeight
+               , null (result ^. visibilityRequestsL) -> pure (pin lastTop)
                | otherwise -> pure result)
 
 transcriptWindowStep :: Int

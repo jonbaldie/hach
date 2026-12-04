@@ -39,6 +39,7 @@ import Hach.Git (getGitDiff)
 import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels)
 import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
+import qualified Data.Sequence as Seq
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
 import Hach.Sessions (buildSessionHistory, checkpointRunSession, loadSessionGoal, saveRunSession, saveSessionGoal)
 import Hach.Settings (goalUnavailable)
@@ -678,8 +679,15 @@ applyTransition runtime prev next actions = do
     liftIO (rtSaveGoal runtime newGoal)
   put next { tsHistoryWindowOrigin = Nothing }
   let entering = tsTranscriptScrollMode prev == FollowTail && tsTranscriptScrollMode next /= FollowTail
+      selectedExpanded state = do
+        let transcript = tsTranscript state
+        index <- transcriptToolItemIndex (tsSelectedToolIndex state) transcript
+        TiToolCard card <- Seq.lookup index (trItems transcript)
+        pure (tcExpanded card)
+      toggled = trVersion (tsTranscript prev) /= trVersion (tsTranscript next)
+             && selectedExpanded prev /= selectedExpanded next
       selecting = tsTranscriptScrollMode next == FollowSelectedTool &&
-        (tsTranscriptScrollMode prev /= FollowSelectedTool || tsSelectedToolIndex prev /= tsSelectedToolIndex next)
+        (tsTranscriptScrollMode prev /= FollowSelectedTool || tsSelectedToolIndex prev /= tsSelectedToolIndex next || toggled)
   when (entering || selecting) $ do
     vty <- getVtyHandle
     (_, height) <- liftIO (Vty.displayBounds (Vty.outputIface vty))

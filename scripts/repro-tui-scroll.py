@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -264,7 +264,8 @@ class Suite:
     def run(self, name, story):
         workspace = self.root / name
         workspace.mkdir()
-        terminal = Terminal(self.binary, workspace, self.server.url, name)
+        url = self.server.url if self.server is not None else "http://127.0.0.1:1"
+        terminal = Terminal(self.binary, workspace, url, name)
         try:
             story(terminal)
         except (CheckError, OSError, subprocess.SubprocessError) as error:
@@ -527,6 +528,54 @@ class Suite:
         terminal.key("C-u")
         self.check("clearing a tall draft keeps the history anchor across paging boundaries", True, after)
 
+    def history_edges(self, terminal):
+        sessions = terminal.workspace / ".agents/sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "edges.meta.json").write_text(json.dumps({
+            "id": "edges", "created_at": "2026-12-04T00:00:00Z",
+            "model": "fixture", "turns": 56, "provider": "openrouter",
+        }))
+        with (sessions / "edges.jsonl").open("w") as output:
+            for n in range(1, 56):
+                print(json.dumps({"role": "user", "content": f"PROMPT {n:02d}"}), file=output)
+                print(json.dumps({"role": "assistant", "content": f"ANSWER {n:02d}"}), file=output)
+            for message in (
+                {"role": "user", "content": "Fetch the fixture"},
+                {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "fetch", "type": "function", "function": {"name": TOOL, "arguments": "{}"},
+                }]},
+                {"role": "tool", "tool_call_id": "fetch", "name": TOOL, "content": "fixture result"},
+                {"role": "assistant", "content": lines("TAIL")},
+            ):
+                print(json.dumps(message), file=output)
+
+        with terminal.open("--session-id", "edges", "--mouse"):
+            bottom = terminal.wait(lambda p: p.bottom("TAIL 32"), "the saved live tail")
+            terminal.type("x" * 450 + "DRAFT-END")
+            terminal.wait(lambda p: "DRAFT-END" in p.text and p.prompt_row == bottom.prompt_row - 5,
+                          "a six-row draft")
+            terminal.wheel(up=True)
+            before = terminal.wait(lambda p: "↓ Latest" in p.text, "one wheel notch above the tail")
+            terminal.key("C-u")
+            after = terminal.wait(lambda p: "Type a task prompt" in p.text, "the cleared draft")
+            rows = before.history_rows()
+            self.check(f"clearing six draft rows preserves the near-tail anchor "
+                       f"({rows[0].strip()} → {after.history_rows()[0].strip()})",
+                       after.prompt_row == bottom.prompt_row and after.history_rows()[:len(rows)] == rows
+                       and "↓ Latest" in after.text, after)
+
+            terminal.key("Tab", "End", "Up")
+            terminal.wait(lambda p: p.shows(TOOL, "↵ details"), "the selected collapsed tool")
+            for key, detail in (("Enter", "(expanded)"), ("Space", "↵ details")):
+                terminal.key(*(["Up"] * 600))
+                first = terminal.after_keys()
+                if not first.shows("PROMPT 01") or first.shows(TOOL):
+                    raise CheckError(f"{key} probe did not reach the first prompt with the tool offscreen")
+                terminal.key(key)
+                toggled = terminal.after_keys()
+                self.check(f"{key} reveals the offscreen selected tool with {detail}",
+                           toggled.shows(TOOL, detail), toggled)
+
     def boundary(self, terminal):
         with terminal.open("--mouse"):
             for n in range(1, 56):
@@ -592,23 +641,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hach", type=Path, metavar="PATH_TO_HACH")
     parser.add_argument("--narrow-help", action="store_true", help="run just the narrow keyboard guide story")
+    parser.add_argument("--history-edges", action="store_true", help="run just the offline scroll-anchor and tool-toggle probes")
     args = parser.parse_args()
     binary = args.hach.resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"not an executable: {binary}")
 
     try:
-        with tempfile.TemporaryDirectory(prefix="hach-scroll-") as tmp, fixture() as server:
+        endpoint = nullcontext(None) if args.history_edges else fixture()
+        with tempfile.TemporaryDirectory(prefix="hach-scroll-") as tmp, endpoint as server:
             suite = Suite(str(binary), server, Path(tmp))
             stories = (
                 ("latest", suite.latest), ("new-prompt", suite.new_prompt), ("active", suite.active),
                 ("manual", suite.manual), ("pinned", suite.already_at_bottom),
                 ("continue", suite.resume), ("layout", suite.layout),
                 ("tab", suite.tab), ("boundary", suite.boundary),
-                ("narrow-help", suite.narrow_help),
+                ("narrow-help", suite.narrow_help), ("history-edges", suite.history_edges),
             )
+            only = "history-edges" if args.history_edges else "narrow-help" if args.narrow_help else None
             for name, story in stories:
-                if not args.narrow_help or name == "narrow-help":
+                if only is None or name == only:
                     suite.run(name, story)
             return int(suite.failed)
     except OSError as error:
