@@ -300,7 +300,8 @@ class Suite:
             gate = Gate()
             prompt = "NEW PROMPT AFTER TOOL"
             self.submit(terminal, prompt, Turn("SECOND ANSWER", answer_gate=gate))
-            pane = terminal.at_gate(gate, lambda p: TRANSCRIPT in p.text, "the new prompt's inference request")
+            pane = terminal.at_gate(gate, lambda p: p.shows(THINKING), "the new prompt's inference request")
+            self.check("new prompt keeps focus in the editor", PROMPT in pane.text, pane)
             self.check("new prompt after a tool turn stays at the bottom",
                        pane.shows(prompt) and pane.bottom(THINKING) and not pane.shows(TOOL), pane)
             gate.released.set()
