@@ -168,6 +168,30 @@ spec = do
             s2 = fst $ updateTui (EvUserKey KeyBackspace) s1
         tsInputBuffer s2 `shouldBe` "Hell"
 
+      it "deletes the previous word with Option+Backspace" $ do
+        let start = baseState { tsInputBuffer = "one,   two three!" }
+            atMiddle = pressKeys start (replicate 6 KeyLeft)
+            deleted = pressKeys atMiddle [KeyWordBackspace]
+            repeated = pressKeys deleted [KeyWordBackspace]
+        tsInputBuffer deleted `shouldBe` "one,   three!"
+        tsInputCaretFromEnd deleted `shouldBe` 6
+        tsInputBuffer repeated `shouldBe` "three!"
+        tsInputCaretFromEnd repeated `shouldBe` 6
+
+      it "deletes separators and Unicode words before the caret" $ do
+        let start = baseState { tsInputBuffer = "cafe\x0301,   你好_world!" }
+            deleted = pressKeys start [KeyWordBackspace]
+        tsInputBuffer deleted `shouldBe` "cafe\x0301,   "
+        tsInputBuffer (pressKeys deleted [KeyWordBackspace]) `shouldBe` ""
+
+      it "leaves the draft unchanged at the start and preserves plain Backspace" $ do
+        let start = baseState { tsInputBuffer = "word" }
+            atStart = pressKeys start [KeyHome, KeyWordBackspace]
+            plain = pressKeys start [KeyBackspace]
+        tsInputBuffer atStart `shouldBe` "word"
+        tsInputCaretFromEnd atStart `shouldBe` 4
+        tsInputBuffer plain `shouldBe` "wor"
+
       it "keeps Delete at the end equivalent to Backspace" $ do
         let s1 = baseState { tsInputBuffer = "Hello" }
             s2 = fst $ updateTui (EvUserKey KeyDelete) s1
@@ -1137,6 +1161,11 @@ spec = do
         forM_ [Vty.MMeta, Vty.MAlt] $ \modifier ->
           forM_ [(Vty.KLeft, KeyWordLeft), (Vty.KChar 'b', KeyWordLeft), (Vty.KRight, KeyWordRight), (Vty.KChar 'f', KeyWordRight)] $ \(key, expected) ->
             vtyToUserKey (Vty.EvKey key [modifier]) `shouldBe` Just expected
+
+      it "maps Option+Backspace while preserving plain Backspace" $ do
+        forM_ [Vty.MMeta, Vty.MAlt] $ \modifier ->
+          vtyToUserKey (Vty.EvKey Vty.KBS [modifier]) `shouldBe` Just KeyWordBackspace
+        vtyToUserKey (Vty.EvKey Vty.KBS []) `shouldBe` Just KeyBackspace
 
       it "scrolls on Brick mouse events over a viewport in either focus mode" $ do
         forM_ [FocusInput, FocusTranscript] $ \focusArea ->

@@ -582,6 +582,7 @@ data UserKey
   = KeyChar !Char
   | KeyEnter
   | KeyBackspace
+  | KeyWordBackspace
   | KeyDelete
   | KeyTab
   | KeyBackTab
