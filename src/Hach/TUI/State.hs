@@ -166,7 +166,7 @@ finishRun runId goalEvents messages terminal state =
             Nothing -> tsTranscript ended
         }
   in case activeTuiGoal finished of
-    Just goal | tsQueuedGoal finished -> startGoalRun (gsCondition goal) finished
+    Just goal | tsQueuedGoal finished -> startGoalRun (gsCondition goal) finished { tsFocus = tsFocus state }
     _ -> (finished { tsQueuedGoal = False }, [])
 
 -- | Add a billed request's usage to the session the moment the TUI observes
@@ -249,7 +249,6 @@ startRun items prompt state =
           , tsTranscript = appendTranscript items (transcriptCancelUnresolved (tsTranscript state))
           , tsTranscriptScrollMode = FollowTail
           , tsStatus = StatusThinking
-          , tsFocus = FocusTranscript
           , tsCancelRequested = False
           , tsPendingAsk = Nothing
           }
