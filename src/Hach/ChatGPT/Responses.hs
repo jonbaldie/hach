@@ -30,19 +30,19 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Hach.ChatGPT.Auth (chatGPTToken)
-import Hach.Inference.Retry (withConnectionRetry)
+import Hach.Inference.Retry (withInferenceResponse)
 import Hach.Types
   ( AssistantResponse(..), EffortLevel, Message(..), TokenUsage(..)
   , ToolCall(..), ToolDef(..), effortLevelName
   )
 import Hach.WireTurn (providerMessage, wireTurns)
 import Network.HTTP.Client
-  ( BodyReader, HttpException(..), HttpExceptionContent(ResponseTimeout), Manager, Request(..), RequestBody(..), Response
+  ( BodyReader, HttpException(..), HttpExceptionContent(ConnectionClosed, ResponseTimeout)
+  , Manager, Request(..), RequestBody(..), Response
   , parseRequest, responseBody, responseHeaders, responseStatus
-  , responseTimeoutMicro, withResponse
+  , responseTimeoutMicro
   )
 import Network.HTTP.Types (hAccept, hAuthorization, hContentType, statusCode)
-import System.Timeout (timeout)
 
 -- | Keep reported usage even when a terminal event contains no usable reply.
 type ResponsesResult = Either (Text, Maybe TokenUsage) AssistantResponse
@@ -84,6 +84,7 @@ sendChatGPTResponsesWithRetry onRetry replay manager model messages tools choice
           result <- try (send token)
           pure $ case result of
             Left (HttpExceptionRequest _ ResponseTimeout) -> streamError "ChatGPT request timed out."
+            Left (HttpExceptionRequest _ ConnectionClosed) -> interrupted
             Left _ -> streamError "Could not complete the connection to ChatGPT."
             Right reply -> finalize <$> reply
   where
@@ -113,9 +114,8 @@ sendChatGPTResponsesWithRetry onRetry replay manager model messages tools choice
             , checkResponse = \_ _ -> pure ()
             , responseTimeout = responseTimeoutMicro requestDeadline
             }
-      withConnectionRetry onRetry $ do
-        reply <- timeout requestDeadline (withResponse request manager readResponse)
-        maybe (throwIO (HttpExceptionRequest request ResponseTimeout)) pure reply
+      withInferenceResponse onRetry (Just requestDeadline) request manager $
+        readResponse (throwIO (HttpExceptionRequest request ConnectionClosed))
 
     withoutControls c = if isControl c then ' ' else c
     bearerCharacter c = isAscii c && (isAlphaNum c || c `elem` ("-._~+/=" :: String))
@@ -186,8 +186,8 @@ historyItems = concatMap (toItems . providerMessage) . wireTurns
 messageItem :: Text -> Text -> Value
 messageItem role content = object ["role" .= role, "content" .= content]
 
-readResponse :: Response BodyReader -> IO WireResult
-readResponse response
+readResponse :: IO WireResult -> Response BodyReader -> IO WireResult
+readResponse onEOF response
   | code >= 300 && code < 400 = pure (streamError (responsesHttpError code LBS.empty))
   | code < 200 || code >= 300 = do
       body <- readErrorBody (responseBody response)
@@ -195,7 +195,7 @@ readResponse response
   | Just contentType <- lookup hContentType (responseHeaders response)
   , B8.map toLower (B8.strip (B8.takeWhile (/= ';') contentType)) /= "text/event-stream" =
       pure (streamError "ChatGPT did not return an event stream.")
-  | otherwise = readWireStream (responseBody response)
+  | otherwise = readWireStream onEOF (responseBody response)
   where
     code = statusCode (responseStatus response)
 
@@ -232,15 +232,15 @@ maxFrameBytes :: Int
 maxFrameBytes = 16 * 1024 * 1024
 
 readResponsesStream :: BodyReader -> IO ResponsesResult
-readResponsesStream = fmap (fmap fst) . readWireStream
+readResponsesStream = fmap (fmap fst) . readWireStream (pure interrupted)
 
-readWireStream :: BodyReader -> IO WireResult
-readWireStream next = readChunk False emptyFrame
+readWireStream :: IO WireResult -> BodyReader -> IO WireResult
+readWireStream onEOF next = readChunk False emptyFrame
   where
     readChunk afterCR frame = do
       chunk <- next
       if BS.null chunk
-        then pure interrupted
+        then onEOF
         else consume afterCR frame chunk
 
     consume afterCR frame chunk
@@ -276,7 +276,7 @@ decodeFrame fields
   where
     payload = BS.intercalate "\n" (reverse fields)
 
-interrupted :: WireResult
+interrupted :: Either (Text, Maybe TokenUsage) a
 interrupted = streamError "ChatGPT's response stream ended before completion."
 
 parseEvent :: Value -> Parser StreamEvent

@@ -45,7 +45,7 @@ module Hach.Inference
 import Hach.Types
 import Hach.Version (userAgent)
 import Hach.ChatGPT.Responses (encodeResponsesRequest, sendChatGPTResponsesWithRetry)
-import Hach.Inference.Retry (withConnectionRetry)
+import Hach.Inference.Retry (withInferenceResponse)
 import Hach.WireTurn (providerMessage, wireTurns)
 import Control.Applicative ((<|>))
 import Control.Exception
@@ -77,6 +77,7 @@ import Network.HTTP.Client
   , Request(..)
   , RequestBody(RequestBodyLBS)
   , Response(..)
+  , brConsume
   , httpLbs
   , newManager
   , parseRequest
@@ -565,7 +566,9 @@ sendInferenceRequest onRetry maxTokens mgr InferenceConnection{..} chatReq = do
         , redirectCount = 0
         , checkResponse = \_ _ -> pure ()
         }
-  res <- try (withConnectionRetry onRetry (httpLbs req mgr))
+  res <- try $ withInferenceResponse onRetry Nothing req mgr $ \response -> do
+    body <- LBS.fromChunks <$> brConsume (responseBody response)
+    pure response {responseBody = body}
   case res of
     Left ex
       | Just (_ :: SomeAsyncException) <- fromException ex -> throwIO ex
