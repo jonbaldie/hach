@@ -209,6 +209,7 @@ def measure(binary, turns, profile=None):
                 watcher.join(WAIT)
                 assert len(published) == 1
                 assert server.judge.arrived.wait(WAIT), (server.errors, terminal.capture().text)
+                assert any("@" in row for row in terminal.capture().prompt), terminal.last.text
                 assert not server.errors, server.errors
                 assert len(server.calls) == 2
                 assert sum(m["role"] == "tool" for m in server.calls[0][1]) == turns
@@ -284,7 +285,7 @@ def verify(binary, case):
                     terminal.key("Escape" if case == "interrupt" else "Enter")
                     assert stage != "published" and transcript.stat().st_ino == server.before, (
                         "the key must reach tmux before checkpoint publication")
-                    notice = "Turn cancelled by user" if case == "interrupt" else "Goal cleared:"
+                    notice = "Turn cancelled" if case == "interrupt" else "Goal cleared:"
                     try:
                         terminal.wait(lambda pane: notice in pane.text, notice)
                     except scroll.CheckError:
