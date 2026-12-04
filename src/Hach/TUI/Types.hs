@@ -474,6 +474,7 @@ data TuiState = TuiState
     -- requests of interrupted runs. Saved as the session's spend; @/cost reset@
     -- does not clear it.
   , tsTranscriptScroll   :: !Int
+  , tsMouseReporting :: !Bool
   , tsTranscriptScrollMode :: !TranscriptScrollMode
   , tsSelectedToolIndex  :: !Int
   , tsShowHelp           :: !Bool
@@ -544,6 +545,7 @@ initialTuiState model maxTurns = TuiState
   , tsConversation       = []
   , tsIncurredSpendUsd   = 0
   , tsTranscriptScroll   = 0
+  , tsMouseReporting = False
   , tsTranscriptScrollMode = FollowTail
   , tsSelectedToolIndex  = 0
   , tsShowHelp           = False
@@ -598,6 +600,7 @@ data UserKey
   | KeyPageUp
   | KeyPageDown
   | KeyScrollUp
+  | KeyLatest
   | KeyScrollDown
   | KeyF1
   | KeyCtrl !Char

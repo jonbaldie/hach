@@ -40,6 +40,7 @@ import Graphics.Vty.UnicodeWidthTable.Types (UnicodeWidthTable(..), WidthTableRa
 data Name
   = VpTranscript
   | VpTranscriptCache
+  | LatestButton
   | VpInput
   | VpHelp
   | VpApproval !Int
@@ -180,9 +181,16 @@ baseLayout state =
   vBox
     [ renderHeader state
     , renderTranscriptPanel state
+    , latestControl
     , renderInputPanel state
     , renderFooter (activeTuiGoal state)
     ]
+  where
+    latestControl
+      | tsTranscriptScrollMode state == FollowTail = emptyWidget
+      | tsMouseReporting state = hCenter $ clickable LatestButton $ withAttr activeBorderAttr (txt "[ ↓ Latest ]")
+      | otherwise = hCenter $ withAttr dimAttr $ txt $ if tsFocus state == FocusTranscript
+          then "End: latest" else "Transcript → End: latest"
 
 --------------------------------------------------------------------------------
 -- Header
@@ -345,12 +353,7 @@ renderTranscriptItems viewH TuiState{..} =
       (startIdx, endIdx) = case tsTranscriptScrollMode of
         FollowTail -> (tailStart, totalItems)
         BrowseHistory -> (0, totalItems)
-        FollowSelectedTool -> case mSelectedItemIdx of
-          Just selIdx ->
-            let win = max transcriptRenderWindow viewH
-                start = max 0 (min tailStart (selIdx - win `div` 2))
-            in (start, min totalItems (start + win))
-          Nothing -> (tailStart, totalItems)
+        FollowSelectedTool -> (0, totalItems)
       visibleSlice = transcriptSlice startIdx endIdx tsTranscript
       renderIndexed (itemIdx, item) = case item of
         TiUser u      -> renderUser u
@@ -737,7 +740,7 @@ helpSections :: [(Text, [(Text, Text)])]
 helpSections =
   [ ( "Navigation & Global:"
     , [ ("Tab / Shift+Tab", "Switch focus (Input ⇄ Transcript)")
-      , ("Mouse wheel", "Scroll transcript when started with --mouse")
+      , ("Mouse wheel", "Scroll transcript (unless started with --no-mouse)")
       , ("Tab (in input)", "Accept a /skill autocomplete suggestion, else switch focus")
       , ("Ctrl+Q", "Quit the application immediately")
       , ("Esc / Ctrl+C", "Cancel running turn (Esc closes help first)")
@@ -756,6 +759,7 @@ helpSections =
     )
   , ( "Transcript:"
     , [ ("Up / Down", "Select tool card (when present) or scroll 1 line")
+      , ("End", "Return to latest and follow new output")
       , ("PgUp / PgDn", "Scroll transcript 5 lines")
       , ("Enter / Space", "Expand / collapse selected tool card")
       , ("c", "Clear transcript and reset context")

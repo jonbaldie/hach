@@ -91,7 +91,7 @@ defaultCliOptions = CliOptions
   , optBaseUrl              = Nothing
   , optPrompt               = Nothing
   , optToolProfile          = StandardTools
-  , optMouse                = False
+  , optMouse                = True
   , optNoTui                = False
   , optPrint                = False
   , optOutputFormat         = OutputText
@@ -353,7 +353,8 @@ cliFlags =
   , CliFlag ["--base-url"] (Just "URL")
       "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)"
   , CliFlag ["--slimline"] Nothing "Offer only bash; read project instructions on demand"
-  , CliFlag ["--mouse"] Nothing "Enable TUI wheel scrolling instead of native mouse selection"
+  , CliFlag ["--mouse"] Nothing "Enable TUI mouse controls (default)"
+  , CliFlag ["--no-mouse"] Nothing "Use native terminal text selection instead of TUI mouse controls"
   , CliFlag ["--no-tui"] Nothing "Run the agent headless instead of the terminal UI"
   , CliFlag ["-p", "--print"] Nothing "Run headless and print only the final answer"
   , CliFlag ["--output-format"] (Just "text|json") "Format of the --print answer (default: text)"
@@ -465,6 +466,8 @@ parseCliArgs args = go args defaultCliOptions []
 
     go ("--slimline" : rest) opts promptWords =
       go rest opts { optToolProfile = Slimline } promptWords
+    go ("--no-mouse" : rest) opts promptWords =
+      go rest opts { optMouse = False } promptWords
     go ("--mouse" : rest) opts promptWords =
       go rest opts { optMouse = True } promptWords
     go ("--no-tui" : rest) opts promptWords =

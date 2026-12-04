@@ -83,8 +83,7 @@ def run_tests(p, platform):
         subprocess.run(['cabal', 'build', 'exe:hach'], check=True)
         binary = subprocess.check_output(['cabal', 'list-bin', 'exe:hach'], text=True).strip()
         for test in selected:
-            args = ['--narrow-help'] if test == 'repro-tui-scroll.py' else []
-            subprocess.run(['bash' if test.endswith('.sh') else 'python3', 'scripts/' + test, binary, *args],
+            subprocess.run(['bash' if test.endswith('.sh') else 'python3', 'scripts/' + test, binary],
                            check=True, timeout=480 if test == 'test-chatgpt-plan.sh' else None)
 
 

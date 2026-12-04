@@ -366,6 +366,30 @@ class Suite:
                        pane.bottom("MANUAL ANSWER 32"), pane)
             self.status_after_wheel(terminal, "MANUAL ANSWER 32", from_above=True)
 
+    def latest(self, terminal):
+        with terminal.open():
+            self.seed(terminal, "FIRST TOOL", tool=True)
+            marker = self.seed(terminal, "TOOL SESSION", tool=True)
+            terminal.key("Tab", "Down")
+            pane = terminal.after_keys()
+            self.check("Down at the last tool does not pin an old card", pane.bottom(marker), pane)
+            self.check("default terminal reports mouse input",
+                       terminal.tmux("display-message", "-p", "#{mouse_any_flag}").strip() == "1", pane)
+            terminal.key("Up", "End", "Down")
+            self.check("End then Down stays live with an older selected tool", terminal.after_keys().bottom(marker), terminal.last)
+            terminal.wheel(up=True, count=5)
+            pane = terminal.wait(lambda p: "↓ Latest" in p.text, "the return-to-latest button")
+            row = next(i for i, line in enumerate(pane.text.splitlines()) if "↓ Latest" in line)
+            self.check("button sits directly above Prompt", row + 1 == pane.prompt_row, pane)
+            col = pane.text.splitlines()[row].index("↓ Latest")
+            event = f"\x1b[<0;{col + 1};{row + 1}M\x1b[<0;{col + 1};{row + 1}m".encode()
+            terminal.tmux("send-keys", "-H", *(f"{byte:02x}" for byte in event))
+            pane = terminal.wait(lambda p: p.bottom(marker) and "↓ Latest" not in p.text, "click to return to newest output")
+            terminal.key("Tab")
+            terminal.submit("/status")
+            pane = terminal.wait(lambda p: p.bottom(STATUS), "new output after clicking Latest")
+            self.check("click resumes following future output", "↓ Latest" not in pane.text, pane)
+
     def already_at_bottom(self, terminal):
         with terminal.open("--mouse"):
             self.seed(terminal, "PINNED SEED")
@@ -483,6 +507,13 @@ class Suite:
             pane = terminal.wait(lambda p: "Type a task prompt" in p.text, "the boundary /status submission")
             self.check("wheel-down with 110 items re-enables auto-scroll",
                        pane.bottom(STATUS), pane)
+            self.seed(terminal, "AFTER TOOL", tool=True)
+            terminal.key("Tab", "Up")
+            selected = terminal.wait(lambda p: p.shows(TOOL) and "↓ Latest" in p.text, "selected tool")
+            terminal.wheel(up=True)
+            above = terminal.after_keys()
+            self.check("wheel above a selected tool keeps its place in long history",
+                       above.row(TOOL) == selected.row(TOOL) + 2, above)
 
 
 def main():
@@ -498,7 +529,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="hach-scroll-") as tmp, fixture() as server:
             suite = Suite(str(binary), server, Path(tmp))
             stories = (
-                ("new-prompt", suite.new_prompt), ("active", suite.active),
+                ("latest", suite.latest), ("new-prompt", suite.new_prompt), ("active", suite.active),
                 ("manual", suite.manual), ("pinned", suite.already_at_bottom),
                 ("continue", suite.resume), ("layout", suite.layout),
                 ("tab", suite.tab), ("boundary", suite.boundary),

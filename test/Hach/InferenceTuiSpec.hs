@@ -43,14 +43,14 @@ import Hach.Types (AgentEvent(..), AssistantResponse(..), GoalEvaluation(..), Go
 
 spec :: Spec
 spec = describe "TUI on a pseudo-terminal" $ do
-  it "leaves mouse reporting off unless the user requests wheel scrolling (#367)" $
+  it "reports mouse input by default and preserves native selection with --no-mouse" $
     withSandbox $ \ws -> do
       let args = ["--provider", "openai-compatible", "--base-url", "http://127.0.0.1:1/v1", "--model", "tui-model"]
           reportsMouse bytes = any (`BS.isInfixOf` bytes)
             ["\ESC[?9h", "\ESC[?1000h", "\ESC[?1002h", "\ESC[?1003h"]
-      withTui ws [] args $ \tui ->
+      withTui ws [] ("--no-mouse" : args) $ \tui ->
         (reportsMouse <$> readIORef (tuiOutput tui)) `shouldReturn` False
-      withTui ws [] ("--mouse" : args) $ \tui ->
+      withTui ws [] args $ \tui ->
         (BS.isInfixOf "\ESC[?1002h" <$> readIORef (tuiOutput tui)) `shouldReturn` True
 
   it "uses the slimline prefix and sole bash schema in both normal and goal turns" $

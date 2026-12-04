@@ -380,7 +380,10 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
         { appDraw         = drawUI
         , appChooseCursor = showFirstCursor
         , appHandleEvent  = handleBrickEvent runtime
-        , appStartEvent   = applyTransition runtime restoredState startingState initialActions
+        , appStartEvent   = do
+            vty <- getVtyHandle
+            reporting <- liftIO $ Vty.getModeStatus (Vty.outputIface vty) Vty.Mouse
+            applyTransition runtime restoredState startingState { tsMouseReporting = reporting } initialActions
         , appAttrMap      = const tuiAttrMap
         }
 
@@ -654,6 +657,7 @@ applyTransition runtime prev next actions = do
 handleBrickEvent :: TuiRuntime -> BrickEvent Name TuiEvent -> EventM Name TuiState ()
 handleBrickEvent runtime = \case
   AppEvent event -> dispatch event
+  MouseDown LatestButton Vty.BLeft [] _ -> dispatch (EvUserKey KeyLatest)
   VtyEvent (Vty.EvResize _ _) -> do
     invalidateCacheEntry VpTranscriptCache
     state <- get
