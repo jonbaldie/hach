@@ -316,7 +316,10 @@ class Endpoint(BaseHTTPRequestHandler):
                 self.payload(200, plan.models())
                 return
             if (method, path) == ("POST", "/v1/responses"):
-                status, response = plan.respond(json.loads(self.body()))
+                reply = plan.respond(json.loads(self.body()))
+                if reply is None:  # Close the HTTP/1.0 connection without sending headers.
+                    return
+                status, response = reply
                 self.payload(status, response, stream=status == 200)
                 return
         check(False, "request reached a billed or unexpected endpoint")
@@ -526,6 +529,39 @@ def exercise(plan, workspace, bin_dir):
         check(any(item.get("role") == "user" and goal_ack in item.get("content", "")
                   for item in request["input"]), "goal evaluator did not receive transcript evidence")
         return answer(json.dumps({"ok": True, "reason": goal_ack}))
+
+    interrupted = []
+
+    def drop_after_read(request):
+        read_result(request)
+        interrupted.append(request)
+        return None
+
+    def resume_after_read(request):
+        check(interrupted == [request], "retry changed the pending Responses request")
+        return answer("Recovered after reading.")
+
+    plan.replies.extend([read_request, drop_after_read, resume_after_read])
+    tui = dict(cwd=workspace, env=env, user=UID, group=GID, extra_groups=(),
+               capture_output=True, check=True, timeout=15)
+    subprocess.run([*tmux, "new-session", "-d", "-x", "140", "-y", "40",
+                    *hach, *select, read_prompt], **tui)
+    try:
+        deadline = time.monotonic() + 20
+        while True:
+            pane = subprocess.run([*tmux, "capture-pane", "-p"], **tui).stdout
+            clean(pane, "retry transcript")
+            check(b"Could not complete the connection to ChatGPT." not in pane,
+                  "TUI stopped: Could not complete the connection to ChatGPT.")
+            if b"Recovered after reading." in pane:
+                break
+            check(not plan.failures, "; ".join(plan.failures))
+            check(time.monotonic() < deadline, "TUI did not recover the pending tool turn")
+            time.sleep(0.1)
+        check(not plan.replies and b"retrying once" in pane, "missing retry or notice")
+        print("PASS ChatGPT TUI retries the same tool result without a user bump", flush=True)
+    finally:
+        subprocess.run([*tmux, "kill-server"], **tui)
 
     output("read tool and correlated result", [*select, *print_json, read_prompt],
            expected={"answer": read_ack}, replies=(read_request, read_result))
