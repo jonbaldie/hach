@@ -68,6 +68,7 @@ library
         Hach.Clipboard
     other-modules:
         Hach.Compaction
+        Hach.Inference.Retry
         Hach.WireTurn
         Hach.Exception
         Hach.TUI.Conversation

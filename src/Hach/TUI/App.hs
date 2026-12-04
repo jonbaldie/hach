@@ -204,7 +204,7 @@ liveAlgebra goalAttached emit env = (ioAlgebraWithLog forward env)
       (chatRequestFor env msgs tools (Just "auto")) }
   where
     onRetry msgs = do
-      emit (EvInferenceRetry "OpenRouter connection interrupted; retrying once…")
+      emit (EvInferenceRetry "Connection interrupted; retrying once…")
       threadDelay 1000000
       case reverse msgs of
         GoalGuidanceMsg{} : _ -> goalAttached

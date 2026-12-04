@@ -25,7 +25,7 @@ module Hach.Interpreter.IO
   ) where
 
 import Hach.Core
-import Hach.ChatGPT.Responses (ResponsesReplay, sendChatGPTResponsesWithReplay)
+import Hach.ChatGPT.Responses (ResponsesReplay, sendChatGPTResponsesWithRetry)
 import Hach.Env (EnvConfig(envConnection), InferenceFlags(..), inferenceEnvNames, noInferenceFlags, resolveInferenceConfig)
 import qualified Hach.Git as Git
 import Hach.Hooks (executeHooks)
@@ -494,7 +494,7 @@ sessionInference :: Maybe (IO Bool) -> IOEnv -> ChatRequest -> IO (Either Text A
 sessionInference retry IOEnv{..} req@ChatRequest{..}
   | icInterface ioConnection == InterfaceChatGPT = do
       prior <- readIORef ioPlanReplay
-      result <- sendChatGPTResponsesWithReplay prior ioManager reqModel reqMessages reqTools reqToolChoice reqEffort
+      result <- sendChatGPTResponsesWithRetry retry prior ioManager reqModel reqMessages reqTools reqToolChoice reqEffort
       case result of
         Right (answer, next) -> writeIORef ioPlanReplay (Just next) >> pure (Right answer)
         Left (err, _) -> pure (Left err)
