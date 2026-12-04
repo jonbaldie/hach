@@ -540,6 +540,7 @@ handleUnaskedKey key state@TuiState{..} = case key of
 
   KeyBackTab -> changeFocus (prevFocus tsFocus)
 
+  KeyLatest     -> (state { tsTranscriptScrollMode = FollowTail }, [])
   KeyScrollUp   -> scrollTranscript (-2) state
   KeyScrollDown -> scrollTranscript 2 state
   KeyPageUp     -> scrollTranscript (-5) state
@@ -707,6 +708,9 @@ handleInputKey key state@TuiState{..} = case key of
 handleTranscriptKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
 handleTranscriptKey key state@TuiState{..} = case key of
     KeyUp -> selectTool (-1) (max 0 (tsSelectedToolIndex - 1))
+    KeyEnd -> followLatest
+    KeyDown | totalCards > 0 && (tsTranscriptScrollMode == FollowTail ||
+              (tsTranscriptScrollMode == FollowSelectedTool && tsSelectedToolIndex == totalCards - 1)) -> followLatest
     KeyDown -> selectTool 1 (min (totalCards - 1) (tsSelectedToolIndex + 1))
 
     KeyEnter -> toggleSelectedTool
@@ -724,6 +728,7 @@ handleTranscriptKey key state@TuiState{..} = case key of
     _ ->
       (state, [])
   where
+    followLatest = (state { tsTranscriptScrollMode = FollowTail }, [])
     totalCards = transcriptToolCount tsTranscript
     selectTool delta idx =
       let (scrolled, actions) = scrollTranscript delta state
@@ -742,14 +747,15 @@ resolveTranscriptScroll mViewport delta prevMode state
   | delta < 0 && prevMode == FollowTail && omittedPrefix = (browse, Just (ScrollFromEnd delta))
   | delta < 0 && prevMode == FollowTail && maybe False ((<= 0) . tvTop) mViewport = (follow, Nothing)
   | delta > 0 && prevMode == FollowTail = (follow, Nothing)
-  | delta > 0 && (prevMode == BrowseHistory || not omittedPrefix) && maybe False reachesEnd mViewport = (follow, Just ScrollToEnd)
+  | delta > 0 && maybe False reachesEnd mViewport = (follow, Just ScrollToEnd)
   | otherwise = (browse, scrollByRows)
   where
     browse = state { tsTranscriptScrollMode = BrowseHistory }
     follow = state { tsTranscriptScrollMode = FollowTail }
     scrollByRows = Just (ScrollByRows delta)
     omittedPrefix = transcriptTailStart (maybe 0 tvHeight mViewport) (transcriptLength (tsTranscript state)) > 0
-    reachesEnd viewport = tvTop viewport + delta >= max 0 (tvContentHeight viewport - tvHeight viewport)
+    -- Returning to live output gives the button's row back to the viewport.
+    reachesEnd viewport = tvTop viewport + delta >= max 0 (tvContentHeight viewport - tvHeight viewport - 1)
 
 -- | Toggle the expanded state of a tool card.
 toggleToolExpanded :: Int -> TuiState -> TuiState

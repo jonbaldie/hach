@@ -368,12 +368,15 @@ class Suite:
 
     def latest(self, terminal):
         with terminal.open():
+            self.seed(terminal, "FIRST TOOL", tool=True)
             marker = self.seed(terminal, "TOOL SESSION", tool=True)
             terminal.key("Tab", "Down")
             pane = terminal.after_keys()
             self.check("Down at the last tool does not pin an old card", pane.bottom(marker), pane)
             self.check("default terminal reports mouse input",
                        terminal.tmux("display-message", "-p", "#{mouse_any_flag}").strip() == "1", pane)
+            terminal.key("Up", "End", "Down")
+            self.check("End then Down stays live with an older selected tool", terminal.after_keys().bottom(marker), terminal.last)
             terminal.wheel(up=True, count=5)
             pane = terminal.wait(lambda p: "↓ Latest" in p.text, "the return-to-latest button")
             row = next(i for i, line in enumerate(pane.text.splitlines()) if "↓ Latest" in line)
@@ -504,6 +507,13 @@ class Suite:
             pane = terminal.wait(lambda p: "Type a task prompt" in p.text, "the boundary /status submission")
             self.check("wheel-down with 110 items re-enables auto-scroll",
                        pane.bottom(STATUS), pane)
+            self.seed(terminal, "AFTER TOOL", tool=True)
+            terminal.key("Tab", "Up")
+            selected = terminal.wait(lambda p: p.shows(TOOL) and "↓ Latest" in p.text, "selected tool")
+            terminal.wheel(up=True)
+            above = terminal.after_keys()
+            self.check("wheel above a selected tool keeps its place in long history",
+                       above.row(TOOL) == selected.row(TOOL) + 2, above)
 
 
 def main():

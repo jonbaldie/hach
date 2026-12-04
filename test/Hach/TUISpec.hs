@@ -811,7 +811,7 @@ spec = do
         let tool1 = TiToolCard (ToolCard "c1" "read_file" "{}" Pending False)
             tool2 = TiToolCard (ToolCard "c2" "write_file" "{}" Pending False)
             tool3 = TiToolCard (ToolCard "c3" "run_command" "{}" Pending False)
-            s0 = baseState { tsFocus = FocusTranscript, tsTranscript = transcriptFromList [tool1, tool2, tool3], tsSelectedToolIndex = 1 }
+            s0 = baseState { tsFocus = FocusTranscript, tsTranscript = transcriptFromList [tool1, tool2, tool3], tsSelectedToolIndex = 1, tsTranscriptScrollMode = FollowSelectedTool }
             (sUp, aUp) = updateTui (EvUserKey KeyUp) s0
         tsSelectedToolIndex sUp `shouldBe` 0
         aUp `shouldBe` [ActionScrollTranscript (-1)]
@@ -823,7 +823,8 @@ spec = do
         aDown `shouldBe` [ActionScrollTranscript 1]
         let (sDown2, aDown2) = updateTui (EvUserKey KeyDown) sDown
         tsSelectedToolIndex sDown2 `shouldBe` 2
-        aDown2 `shouldBe` [ActionScrollTranscript 1]
+        tsTranscriptScrollMode sDown2 `shouldBe` FollowTail
+        aDown2 `shouldBe` []
 
       it "scrolls transcript one line on Up and Down in FocusTranscript when no tool cards exist" $ do
         let s0 = baseState { tsFocus = FocusTranscript, tsTranscript = transcriptFromList [TiUser "hi", TiAssistant "hello"] }
@@ -832,7 +833,7 @@ spec = do
         let (_sUp, aUp) = updateTui (EvUserKey KeyUp) sDown
         aUp `shouldBe` [ActionScrollTranscript (-1)]
 
-      it "scrolls transcript on Up and Down in FocusTranscript even when tool cards exist" $ do
+      it "selects a tool on Up but stays live on Down at the tail" $ do
         let card = ToolCard "1" "bash" "ls" (Finished (ToolSuccess "ok")) False
             st = baseState
               { tsFocus = FocusTranscript
@@ -843,8 +844,8 @@ spec = do
         actionsUp `shouldBe` [ActionScrollTranscript (-1)]
         tsTranscriptScroll stUp `shouldBe` 9
         let (stDown, actionsDown) = updateTui (EvUserKey KeyDown) st
-        actionsDown `shouldBe` [ActionScrollTranscript 1]
-        tsTranscriptScroll stDown `shouldBe` 11
+        actionsDown `shouldBe` []
+        tsTranscriptScrollMode stDown `shouldBe` FollowTail
 
       it "scrolls transcript 5 lines on PgUp and PgDn in FocusTranscript" $ do
         let s0 = baseState { tsFocus = FocusTranscript }
@@ -1076,7 +1077,7 @@ spec = do
         resolve FollowTail (TranscriptViewport 30 20 50) 2 baseState
           `shouldBe` (FollowTail, Nothing)
 
-      it "enters history when scrolling down reaches the end of the selected tool's rendered slice" $ do
+      it "resumes following at the bottom after inspecting a tool in a long transcript" $ do
         let card = ToolCard "c1" "read_file" "{}" Pending False
             messages = replicate 55 (TiUser "message")
             initial = baseState
@@ -1084,7 +1085,7 @@ spec = do
               , tsTranscript = transcriptFromList (messages ++ [TiToolCard card] ++ messages)
               }
         resolve FollowSelectedTool (TranscriptViewport 278 20 300) 2 initial
-          `shouldBe` (BrowseHistory, Just (ScrollByRows 2))
+          `shouldBe` (FollowTail, Just ScrollToEnd)
 
       it "follows the tail again when scrolling down reaches or passes the end of history" $ do
         forM_ [28, 29] $ \top ->
