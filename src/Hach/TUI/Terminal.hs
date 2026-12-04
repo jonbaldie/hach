@@ -35,15 +35,30 @@ buildTuiVty mouseEnabled = mask_ $ do
 -- but reports Escape and modified keys as CSI-u rather than raw control bytes.
 enhancedInput :: Vty.InputMap
 enhancedInput =
-  [ (Nothing, "\ESC[27u", Vty.EvKey Vty.KEsc [])
-  , (Nothing, "\ESC[11~", Vty.EvKey (Vty.KFun 1) [])
+  [ (Nothing, sequenceFor code locks '~', Vty.EvKey (Vty.KFun function) [])
+  | (code, function) <- zip [11 :: Int .. 14] [1..]
+  , locks <- lockBits
   ] ++
-  [ (Nothing, "\ESC[" ++ show code ++ ";" ++ show (bits + 1) ++ "u", keyEvent key modifiers)
-  | (code, key) <- specialKeys ++ [(ord c, Vty.KChar c) | c <- [' ' .. '~']]
-  , bits <- [1 :: Int .. 7]
+  [ (Nothing, sequenceFor code (bits + locks) 'u', keyEvent key modifiers)
+  | ((code, key), bits) <- ((27, Vty.KEsc), 0) : modifiedKeys
   , let modifiers = [m | (bit, m) <- zip [0..] [Vty.MShift, Vty.MMeta, Vty.MCtrl], testBit bits bit]
+  , locks <- lockBits
   ]
   where
+    modifiedKeys = [(entry, bits) | entry <- specialKeys ++ printableKeys, bits <- [1..7]]
+    printableKeys = [(ord c, Vty.KChar c) | c <- [' ' .. '~']]
+    -- Caps Lock and Num Lock may be reported but are not Vty modifiers.
+    lockBits = [0, 64, 128, 192 :: Int]
+    sequenceFor code bits suffix = "\ESC[" ++ show code ++ parameter ++ [suffix]
+      where parameter = if bits == 0 then "" else ';' : show (bits + 1)
     specialKeys = [(9, Vty.KChar '\t'), (13, Vty.KEnter), (27, Vty.KEsc), (127, Vty.KBS)]
-    keyEvent Vty.KBS [Vty.MShift] = Vty.EvKey Vty.KBS []
-    keyEvent key modifiers = Vty.EvKey key modifiers
+    -- Preserve the legacy byte aliases now distinguished by CSI-u.
+    keyEvent key modifiers = case (key, modifiers) of
+      (Vty.KBS, [Vty.MShift]) -> plain Vty.KBS
+      (Vty.KEnter, [Vty.MShift]) -> plain Vty.KEnter
+      (Vty.KChar 'h', [Vty.MCtrl]) -> plain Vty.KBS
+      (Vty.KChar 'i', [Vty.MCtrl]) -> plain (Vty.KChar '\t')
+      (Vty.KChar 'm', [Vty.MCtrl]) -> plain Vty.KEnter
+      (Vty.KChar '[', [Vty.MCtrl]) -> plain Vty.KEsc
+      _ -> Vty.EvKey key modifiers
+    plain key = Vty.EvKey key []

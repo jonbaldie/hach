@@ -60,15 +60,15 @@ spec = describe "TUI on a pseudo-terminal" $ do
         (BS.isInfixOf "\ESC[>1u" <$> readIORef (tuiOutput tui)) `shouldReturn` True
         sendKeys tui "\ESC[11~"
         awaitText tui "Agent Keyboard Guide"
-        sendKeys tui "\ESC[27u"
+        sendKeys tui "\ESC[91;5u"
         sendKeys tui "discard this\ESC[117;5uWrite release notess"
         awaitText tui "Write release notess"
-        sendKeys tui "\DEL\ESC[127;3unotes today\ESC[1;3D\ESC[127;3u"
-        submit tui "summaryx\DEL "
+        sendKeys tui "\DEL\ESC[127;3unotes today\ESC[1;3D\ESC[127;67u"
+        sendKeys tui "summaryxx\ESC[104;5u\DEL\ESC[12~\ESC[13~\ESC[14~ \ESC[13;2u"
         awaitText tui "draft received"
         [req] <- fixtureRequests fx
         lastUserPrompt req `shouldBe` Just "Write release summary today"
-        sendKeys tui "\ESC[113;5u"
+        sendKeys tui "\ESC[113;69u"
         awaitOutput tui "\ESC[<u"
       withTui ws [("TERM_PROGRAM", "iTerm.app"), ("TMUX", "fixture")] args $ \tui ->
         (BS.isInfixOf "\ESC[>1u" <$> readIORef (tuiOutput tui)) `shouldReturn` False
