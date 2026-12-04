@@ -77,7 +77,7 @@ import Control.Monad (forM_, forever, void, when)
 import System.IO.Error (tryIOError)
 import System.Timeout (timeout)
 import Control.Monad.IO.Class (liftIO)
-import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -231,12 +231,21 @@ data TuiWorker = TuiWorker
   { workerThread :: !(Async ())
   , workerPermission :: !PermissionGate
   , workerGoalDetached :: !(TVar Bool)
-  , workerCheckpointSaved :: !(TMVar (Either IOError ()))
+  , workerCheckpoint :: !Checkpoint
   }
+
+data Checkpoint = Checkpoint
+  { checkpointWrite :: !(TMVar (IO ()))
+  , checkpointResult :: !(TMVar (Either SomeException ()))
+  , checkpointApplied :: !(TMVar ())
+  }
+
+data PendingCheckpoint = PendingCheckpoint !Int ![Message] !Checkpoint
 
 data TuiRuntime = TuiRuntime
   { rtEvents :: !(BChan TuiEvent)
   , rtWorker :: !(TVar (Maybe TuiWorker))
+  , rtCheckpoint :: !(IORef (Maybe PendingCheckpoint))
   , rtEnv :: !IOEnv
   , rtSystemPrompt :: !Text
   , rtBudget :: !(Maybe Double)
@@ -353,6 +362,7 @@ runTui :: Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Doub
 runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme activeSid mLoadedSession = do
   eventChan <- newBChan 100
   workerVar <- newTVarIO Nothing
+  checkpointRef <- newIORef Nothing
   activeWorkspace <- currentIOWorkspace ioEnv
   mRestoredCondition <- case mLoadedSession of
     Just _ -> loadSessionGoal activeWorkspace activeSid
@@ -391,7 +401,7 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
       (startingState, initialActions) = initialTuiLaunch initialPrompt readyState
       saveWith writer state = writer activeWorkspace activeSid (ioConnection ioEnv) (tsModelName state) (fmap fst mLoadedSession)
         (tsIncurredSpendUsd state) (tsConversation state)
-      runtime = TuiRuntime eventChan workerVar ioEnv sysPrompt mMaxBudgetUsd mAutoCompactLimit
+      runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv sysPrompt mMaxBudgetUsd mAutoCompactLimit
         (saveSessionGoal activeWorkspace activeSid) (saveWith checkpointRunSession)
 
       app :: App TuiState TuiEvent Name
@@ -483,12 +493,16 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
     takeWorker runtime >>= interruptWorker . fmap workerThread
     gate <- newPermissionGate
     detached <- newTVarIO False
-    saved <- newEmptyTMVarIO
+    checkpoint <- Checkpoint <$> newEmptyTMVarIO <*> newEmptyTMVarIO <*> newEmptyTMVarIO
     let post event = do
           writeBChan rtEvents (EvWorker runId event)
           case event of
             WorkerCheckpoint{} -> do
-              result <- atomically (takeTMVar saved)
+              save <- atomically (takeTMVar (checkpointWrite checkpoint))
+              result <- trySync save
+              atomically (putTMVar (checkpointResult checkpoint) result)
+              writeBChan rtEvents (EvWorker runId WorkerCheckpointWritten)
+              atomically (takeTMVar (checkpointApplied checkpoint))
               either (ioError . userError . ("Goal checkpoint failed: " <>) . show) pure result
             _ -> pure ()
         emit = post . WorkerAgent
@@ -515,7 +529,7 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
               Just gs -> do
                 cap <- goalBlockCap
                 runLiveGoal (ioToolProfile runEnv) post detached algebra config cap gs finalPrompt priorHistory
-    atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached saved))
+    atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached checkpoint))
 
 runLiveGoal
   :: ToolProfile -> (WorkerEvent -> IO ()) -> TVar Bool -> AgentAlgebra IO -> AgentConfig
@@ -708,6 +722,10 @@ handleBrickEvent runtime = \case
     when (tsShowHelp state) (vScrollToBeginning (viewportScroll VpHelp))
   event -> mapM_ (dispatch . EvUserKey) (brickToUserKey event)
   where
+    dispatch (EvWorker runId WorkerCheckpointWritten) = do
+      pending <- liftIO (readIORef (rtCheckpoint runtime))
+      forM_ pending $ \checkpoint@(PendingCheckpoint generation _ _) ->
+        when (generation == runId) (finishCheckpoint checkpoint)
     dispatch event = do
       prev <- get
       (next, actions) <- case (event, activeTuiGoal prev) of
@@ -716,18 +734,38 @@ handleBrickEvent runtime = \case
         (_, Just goal) -> do
           now <- liftIO getMonotonicTime
           pure (updateTui event prev { tsGoalState = Just (goalStateAt now goal) })
-      case event of
-        EvWorker runId WorkerCheckpoint{} | tsRunState next == RunActive runId -> do
-          result <- liftIO (tryIOError (rtSaveSession runtime next))
-          case result of
-            Right () -> applyTransition runtime prev next actions
-            Left _ -> pure ()  -- The worker reports the failure; keep the acknowledged state.
-          liftIO $ do
-            worker <- atomically (readTVar (rtWorker runtime))
-            forM_ worker $ \w -> atomically (putTMVar (workerCheckpointSaved w) result)
+      pending <- liftIO (readIORef (rtCheckpoint runtime))
+      case (event, pending) of
+        (_, Just checkpoint) | ordersSession prev event actions ->
+          finishCheckpoint checkpoint >> dispatch event
+        (EvWorker runId (WorkerCheckpoint history), Nothing)
+          | tsRunState next == RunActive runId -> liftIO $ do
+              worker <- atomically (readTVar (rtWorker runtime))
+              forM_ worker $ \w -> do
+                let checkpoint = workerCheckpoint w
+                writeIORef (rtCheckpoint runtime) (Just (PendingCheckpoint runId history checkpoint))
+                atomically (putTMVar (checkpointWrite checkpoint) (rtSaveSession runtime next))
         _ | ActionDetachGoal `elem` actions, tsConversation prev /= tsConversation next -> do
               saved <- liftIO (tryIOError (rtSaveSession runtime next))
               case saved of
                 Right () -> applyTransition runtime prev next actions
                 Left err -> applyTransition runtime prev (appendNotice ("Goal checkpoint failed: " <> T.pack (show err)) prev) []
           | otherwise -> applyTransition runtime prev next actions
+
+    finishCheckpoint (PendingCheckpoint runId history Checkpoint{..}) = do
+      result <- liftIO (atomically (takeTMVar checkpointResult))
+      case result of
+        Right () -> do
+          prev <- get
+          let (next, actions) = updateTui (EvWorker runId (WorkerCheckpoint history)) prev
+          applyTransition runtime prev next actions
+        Left _ -> pure ()
+      liftIO $ do
+        writeIORef (rtCheckpoint runtime) Nothing
+        atomically (putTMVar checkpointApplied ())
+
+    -- Submissions can replace history or switch goals. Apply the checkpoint
+    -- first so they see the same history as they would after a synchronous save.
+    ordersSession state (EvUserKey KeyEnter) _ = tsFocus state == FocusInput
+    ordersSession _ EvSubmit{} _ = True
+    ordersSession _ _ actions = any (`elem` actions) [ActionCancelAgent, ActionQuit]
