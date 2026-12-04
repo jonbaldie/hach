@@ -528,7 +528,7 @@ spec = do
 
       it "restores FocusInput and allows typing after cancelling turn with Esc" $ do
         let s0 = baseState { tsInputBuffer = "Initial prompt" }
-            (s1, _) = updateTui (EvUserKey KeyEnter) s0
+            s1 = pressKeys s0 [KeyEnter, KeyTab]
         tsStatus s1 `shouldBe` StatusThinking
         tsFocus s1 `shouldBe` FocusTranscript
         let (s2, actions) = updateTui (EvUserKey KeyEsc) s1
@@ -542,7 +542,7 @@ spec = do
 
       it "restores FocusInput and allows typing after cancelling turn with Ctrl+C when busy" $ do
         let s0 = baseState { tsInputBuffer = "Initial prompt" }
-            (s1, _) = updateTui (EvUserKey KeyEnter) s0
+            s1 = pressKeys s0 [KeyEnter, KeyTab]
         tsStatus s1 `shouldBe` StatusThinking
         tsFocus s1 `shouldBe` FocusTranscript
         let (s2, actions) = updateTui (EvUserKey (KeyCtrl 'c')) s1
@@ -1673,7 +1673,7 @@ spec = do
         forM_ [(Nothing, combined), (usage, excerpt)] $ \(tokens, expected) -> do
           let ((history, events), displayed) = hookRun tokens
               (beforeHook, afterHook) = break (== EvPostToolContext combined) events
-              selectedOther = fst (updateTui (EvUserKey KeyUp) (replay displayed beforeHook))
+              selectedOther = pressKeys (replay displayed beforeHook) [KeyTab, KeyUp]
               withCost = fst (updateTui (EvSubmit "/cost") selectedOther)
               finished = complete history (replay (compact withCost) afterHook)
           tsSelectedToolIndex selectedOther `shouldBe` 0
@@ -2275,8 +2275,7 @@ spec = do
 
       it "answers status and clears a busy goal without accepting its pending verdict" $ do
         let (running, _) = activateGoal 0 "tests pass" baseState
-            editor = fst (updateTui (EvUserKey KeyTab) running)
-            (reported, statusActions) = updateTui (EvUserKey KeyEnter) editor { tsInputBuffer = "/goal" }
+            (reported, statusActions) = updateTui (EvUserKey KeyEnter) running { tsInputBuffer = "/goal" }
             (cleared, clearActions) = updateTui (EvUserKey KeyEnter) reported { tsInputBuffer = "/goal clear" }
             stale = EvWorker 1 (WorkerAgent (EvGoalMessage "Goal achieved (obsolete)"))
             answer = EvWorker 1 (WorkerFinished (Just []) (EvDone "Work already in progress"))
@@ -2301,6 +2300,11 @@ spec = do
         tsConversation next `shouldBe` work
         tsHistory next `shouldNotContain` [DiNotice "obsolete"]
         (gsCondition <$> activeTuiGoal next) `shouldBe` Just "tests pass"
+        tsFocus next `shouldBe` FocusInput
+        let browsing = pressKeys replacement [KeyTab]
+            (nextWhileBrowsing, browsingKickoff) = updateTui finished browsing
+        browsingKickoff `shouldBe` kickoff
+        tsFocus nextWhileBrowsing `shouldBe` FocusTranscript
 
     describe "Skill Invocation Autocomplete (Tab accepts ghost text)" $ do
       let goal = mkSkill "goal" "Goal skill" "body" "/p" SkillGlobal

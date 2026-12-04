@@ -75,6 +75,23 @@ spec = describe "TUI on a pseudo-terminal" $ do
       withTui ws [("TERM_PROGRAM", "iTerm.app"), ("TMUX", "fixture")] args $ \tui ->
         (BS.isInfixOf "\ESC[>1u" <$> readIORef (tuiOutput tui)) `shouldReturn` False
 
+  it "accepts the next prompt draft without switching focus after submission" $
+    withSandbox $ \ws -> do
+      release <- newEmptyMVar
+      withInferenceFixture [After release (completion "first answer"), completion "second answer"] $ \fx ->
+        withTui ws [] ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+          submit tui "first task"
+          awaitRequestCount fx 1 `shouldReturn` True
+          sendKeys tui "follow-up draft"
+          awaitText tui "follow-up draft"
+          length <$> fixtureRequests fx `shouldReturn` 1
+          putMVar release ()
+          awaitText tui "ready"
+          sendKeys tui "\r"
+          awaitText tui "second answer"
+          [_, followup] <- fixtureRequests fx
+          lastUserPrompt followup `shouldBe` Just "follow-up draft"
+
   it "uses the slimline prefix and sole bash schema in both normal and goal turns" $
     withSandbox $ \ws -> withInferenceFixture
       [completion "ordinary answer", completion "goal answer", completion "{\"ok\":true,\"reason\":\"observed\"}"] $ \fx -> do
@@ -115,7 +132,6 @@ spec = describe "TUI on a pseudo-terminal" $ do
         ["--provider", "openrouter", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
           submit tui "/goal stamp receipt"
           awaitText tui "retrying once"
-          sendKeys tui "\t"
           submit tui "/goal clear"
           awaitText tui "Goal cleared: stamp receipt"
           awaitScreen tui "ready after clear" $ \s -> case T.breakOn "Goal cleared: stamp receipt" (T.pack s) of
@@ -248,7 +264,6 @@ spec = describe "TUI on a pseudo-terminal" $ do
           withTui ws goalEnv (goalArgs fx) $ \tui -> do
             submit tui "/goal inspect the receipt"
             awaitRequestCount fx 2 `shouldReturn` True
-            sendKeys tui "\t"  -- A running turn focuses the transcript; Tab returns to input.
             submit tui "/goal file the receipt"
             awaitText tui "Goal set: file the receipt"
             putMVar release ()
@@ -374,7 +389,6 @@ spec = describe "TUI on a pseudo-terminal" $ do
           withTui ws (trustedGoalEnv "2") (goalArgs fx ++ args) $ \tui -> do
             submit tui "/goal stamp receipt"
             awaitRequestCount fx 3 `shouldReturn` True
-            sendKeys tui "\t"
             submit tui "/goal clear"
             awaitText tui "Goal cleared: stamp receipt"
           withTui ws goalEnv (goalArgs fx ++ args ++ ["--continue"]) $ \tui -> do
@@ -395,7 +409,6 @@ spec = describe "TUI on a pseudo-terminal" $ do
             withTui ws goalEnv (goalArgs fx ++ args ++ ["--continue"]) $ \tui -> do
               submit tui "/goal second task"
               awaitRequestCount hook 1 `shouldReturn` True
-              sendKeys tui "\t"
               submit tui "/goal clear"
               awaitText tui "Goal cleared: second task"
           writeWorkspaceFile ws ".hach/settings.json" "{}"
@@ -503,7 +516,6 @@ spec = describe "TUI on a pseudo-terminal" $ do
           withTui ws goalEnv (goalArgs fx) $ \tui -> do
             submit tui "/goal original condition"
             awaitRequestCount fx 2 `shouldReturn` True
-            sendKeys tui "\t"
             submit tui "/goal replacement condition"
             awaitText tui "Goal set: replacement condition"
             awaitText tui "Goal could not be achieved"
