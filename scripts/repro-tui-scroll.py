@@ -559,7 +559,7 @@ class Suite:
             terminal.key("C-u")
             after = terminal.wait(lambda p: "Type a task prompt" in p.text, "the cleared draft")
             rows = before.history_rows()
-            self.check(f"clearing six draft rows preserves the near-tail anchor "
+            self.check("clearing six draft rows preserves the near-tail anchor "
                        f"({rows[0].strip()} → {after.history_rows()[0].strip()})",
                        after.prompt_row == bottom.prompt_row and after.history_rows()[:len(rows)] == rows
                        and "↓ Latest" in after.text, after)
@@ -640,15 +640,18 @@ class Suite:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hach", type=Path, metavar="PATH_TO_HACH")
-    parser.add_argument("--narrow-help", action="store_true", help="run just the narrow keyboard guide story")
-    parser.add_argument("--history-edges", action="store_true", help="run just the offline scroll-anchor and tool-toggle probes")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--narrow-help", dest="story", action="store_const", const="narrow-help",
+                         help="run just the narrow keyboard guide story")
+    selection.add_argument("--history-edges", dest="story", action="store_const", const="history-edges",
+                         help="run just the offline scroll-anchor and tool-toggle probes")
     args = parser.parse_args()
     binary = args.hach.resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"not an executable: {binary}")
 
     try:
-        endpoint = nullcontext(None) if args.history_edges else fixture()
+        endpoint = nullcontext() if args.story == "history-edges" else fixture()
         with tempfile.TemporaryDirectory(prefix="hach-scroll-") as tmp, endpoint as server:
             suite = Suite(str(binary), server, Path(tmp))
             stories = (
@@ -658,9 +661,8 @@ def main():
                 ("tab", suite.tab), ("boundary", suite.boundary),
                 ("narrow-help", suite.narrow_help), ("history-edges", suite.history_edges),
             )
-            only = "history-edges" if args.history_edges else "narrow-help" if args.narrow_help else None
             for name, story in stories:
-                if only is None or name == only:
+                if args.story is None or args.story == name:
                     suite.run(name, story)
             return int(suite.failed)
     except OSError as error:
