@@ -486,6 +486,22 @@ class Suite:
             terminal.wait(lambda p: READY in p.text and p.shows("Finished after help"), "the original turn to finish")
             print("PASS Escape dismisses help without cancelling a turn", flush=True)
 
+    def traverse_history(self, terminal, above):
+        def rows(pane):
+            return [line for line in pane.transcript if "↓ Latest" not in line]
+
+        origin = previous = rows(above)
+        for key in ("PageUp", "PageDown"):
+            for _ in range(45):
+                terminal.key(key)
+                pane = terminal.wait(lambda p: rows(p) != previous, f"{key} in long history")
+                current = rows(pane)
+                overlap = current[5:] == previous[:-5] if key == "PageUp" else current[:-5] == previous[5:]
+                if not overlap or "↓ Latest" not in pane.text:
+                    raise CheckError(f"{key} skipped rows in long history")
+                previous = current
+        self.check("paging across history windows and back preserves every row", previous == origin, pane)
+
     def boundary(self, terminal):
         with terminal.open("--mouse"):
             for n in range(1, 56):
@@ -499,6 +515,7 @@ class Suite:
             bottom_row, above_row = bottom.row(near_tail), above.row(near_tail)
             self.check("wheel-up with 110 items moves up locally from the bottom",
                        bottom_row is not None and above_row is not None and 1 <= above_row - bottom_row <= 5, above)
+            self.traverse_history(terminal, above)
             terminal.wheel(up=False)
             terminal.type("/status")
             pane = terminal.wait(lambda p: any("/status" in row for row in p.prompt), "the boundary /status prompt")
@@ -515,6 +532,13 @@ class Suite:
             above = terminal.after_keys()
             self.check("wheel above a selected tool keeps its place in long history",
                        above.row(TOOL) == selected.row(TOOL) + 2, above)
+            terminal.key(*(["PageUp"] * 55))
+            earlier = terminal.after_keys()
+            self.check("paging back leaves the tool off screen", not earlier.shows(TOOL), earlier)
+            terminal.key("Up")
+            selected = terminal.after_keys()
+            self.check("selecting an offscreen tool brings its card back into view",
+                       selected.shows(TOOL) and "↓ Latest" in selected.text, selected)
 
 
 def main():

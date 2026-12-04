@@ -22,7 +22,7 @@ import Hach.Skills (parseSkillInvocations, skillName)
 import Hach.TUI.Conversation (compactVisibleConversation)
 import Hach.TUI.Grapheme (graphemes)
 import Hach.TUI.Types
-import Hach.TUI.UI (formatTokens, transcriptTailStart)
+import Hach.TUI.UI (formatTokens)
 import Hach.Types
   ( AgentEvent(..)
   , GoalState(..)
@@ -745,7 +745,6 @@ resolveTranscriptScroll :: Maybe TranscriptViewport -> Int -> TranscriptScrollMo
 resolveTranscriptScroll mViewport delta prevMode state
   | delta == 0 = (state, Nothing)
   | tsTranscriptScrollMode state == FollowSelectedTool = (state, scrollByRows)
-  | delta < 0 && prevMode == FollowTail && omittedPrefix = (browse, Just (ScrollFromEnd delta))
   | delta < 0 && prevMode == FollowTail && maybe False ((<= 0) . tvTop) mViewport = (follow, Nothing)
   | delta > 0 && prevMode == FollowTail = (follow, Nothing)
   | delta > 0 && maybe False reachesEnd mViewport = (follow, Just ScrollToEnd)
@@ -754,9 +753,9 @@ resolveTranscriptScroll mViewport delta prevMode state
     browse = state { tsTranscriptScrollMode = BrowseHistory }
     follow = state { tsTranscriptScrollMode = FollowTail }
     scrollByRows = Just (ScrollByRows delta)
-    omittedPrefix = transcriptTailStart (maybe 0 tvHeight mViewport) (transcriptLength (tsTranscript state)) > 0
     -- Returning to live output gives the button's row back to the viewport.
-    reachesEnd viewport = tvTop viewport + delta >= max 0 (tvContentHeight viewport - tvHeight viewport - 1)
+    reachesEnd viewport = tvIncludesTail viewport
+      && tvTop viewport + delta >= max 0 (tvContentHeight viewport - tvHeight viewport - 1)
 
 -- | Toggle the expanded state of a tool card.
 toggleToolExpanded :: Int -> TuiState -> TuiState

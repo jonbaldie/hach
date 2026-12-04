@@ -306,13 +306,31 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
         forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime prevMode)
   ActionScrollTranscript delta -> do
     mViewport <- lookupViewport VpTranscript
-    let geometry vp = TranscriptViewport (vp ^. vpTop) (snd (vp ^. vpSize)) (snd (vp ^. vpContentSize))
+    size <- currentTranscriptWindowSize
+    current <- get
+    let start = tsHistoryWindowStart current
+        total = transcriptLength (tsTranscript current)
+        geometry vp = TranscriptViewport (vp ^. vpTop) (snd (vp ^. vpSize)) (snd (vp ^. vpContentSize))
+          (start + size >= total)
+        scrollGeometry = geometry <$> mViewport
+        (state, effect) = resolveTranscriptScroll scrollGeometry delta prevMode current
         scroller = viewportScroll VpTranscript
-    (state, effect) <- resolveTranscriptScroll (geometry <$> mViewport) delta prevMode <$> get
     put state
     case effect of
-      Just (ScrollByRows rows) -> vScrollBy scroller rows
-      Just (ScrollFromEnd rows) -> vScrollToEnd scroller >> vScrollBy scroller rows
+      Just (ScrollByRows rows)
+        | Just vp <- scrollGeometry
+        , let target = tvTop vp + rows
+              lastTop = tvContentHeight vp - tvHeight vp
+              newStart
+                | target < 0 = max 0 (start - transcriptWindowStep)
+                | target > lastTop && not (tvIncludesTail vp) =
+                    min (total - size) (start + transcriptWindowStep)
+                | otherwise = start
+        , tsTranscriptScrollMode state == BrowseHistory
+        , newStart /= start ->
+            put state { tsHistoryWindowStart = newStart
+                      , tsHistoryWindowOrigin = Just (TranscriptWindowOrigin start target) }
+        | otherwise -> vScrollBy scroller rows
       Just ScrollToEnd -> vScrollToEnd scroller
       Nothing -> pure ()
   ActionScrollPermission askId delta ->
@@ -624,6 +642,11 @@ runOutcomeEvent outcome = case outcome of
   RunSucceeded ans -> EvDone ans
   _                -> EvError (renderRunOutcome outcome)
 
+currentTranscriptWindowSize :: EventM Name TuiState Int
+currentTranscriptWindowSize = do
+  vty <- getVtyHandle
+  transcriptWindowSize . snd <$> liftIO (Vty.displayBounds (Vty.outputIface vty))
+
 applyTransition :: TuiRuntime -> TuiState -> TuiState -> [TuiAction] -> EventM Name TuiState ()
 applyTransition runtime prev next actions = do
   let oldGoal = gsCondition <$> activeTuiGoal prev
@@ -636,7 +659,18 @@ applyTransition runtime prev next actions = do
     liftIO (rtSaveSession runtime next)
   when (oldGoal /= newGoal || interrupted) $
     liftIO (rtSaveGoal runtime newGoal)
-  put next
+  put next { tsHistoryWindowOrigin = Nothing }
+  when (tsTranscriptScrollMode next /= FollowTail &&
+        (tsTranscriptScrollMode prev == FollowTail ||
+         (tsTranscriptScrollMode next == FollowSelectedTool &&
+          (tsTranscriptScrollMode prev /= FollowSelectedTool ||
+           tsSelectedToolIndex prev /= tsSelectedToolIndex next)))) $ do
+    size <- currentTranscriptWindowSize
+    let previousStart = transcriptWindowStart size prev
+        currentStart = transcriptWindowStart size next { tsHistoryWindowStart = previousStart }
+    modify (\state -> state { tsHistoryWindowStart = currentStart })
+    when (currentStart /= previousStart) $
+      vScrollToBeginning (viewportScroll VpTranscript)
   -- A new worker can reuse an ask ID while Brick still has its old offset.
   case (tsPendingAsk prev, tsPendingAsk next) of
     (Nothing, Just prompt) -> vScrollToBeginning (viewportScroll (VpApproval (ppId prompt)))
@@ -650,6 +684,7 @@ applyTransition runtime prev next actions = do
              || tsFocus final /= tsFocus prev
              || tsSelectedToolIndex final /= tsSelectedToolIndex prev
              || tsTranscriptScrollMode final /= tsTranscriptScrollMode prev
+             || tsHistoryWindowStart final /= tsHistoryWindowStart prev
              || tsStatus final /= tsStatus prev
   when changed (invalidateCacheEntry VpTranscriptCache)
 
@@ -660,6 +695,7 @@ handleBrickEvent runtime = \case
   MouseDown LatestButton Vty.BLeft [] _ -> dispatch (EvUserKey KeyLatest)
   VtyEvent (Vty.EvResize _ _) -> do
     invalidateCacheEntry VpTranscriptCache
+    modify (\state -> state { tsHistoryWindowOrigin = Nothing })
     state <- get
     when (tsShowHelp state) (vScrollToBeginning (viewportScroll VpHelp))
   event -> mapM_ (dispatch . EvUserKey) (brickToUserKey event)

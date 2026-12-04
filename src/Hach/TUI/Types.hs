@@ -49,6 +49,7 @@ module Hach.TUI.Types
   , RunState(..)
   , TranscriptScrollMode(..)
   , TranscriptViewport(..)
+  , TranscriptWindowOrigin(..)
   , TranscriptScrollEffect(..)
   , activeTuiGoal
   , initialTuiState
@@ -450,9 +451,14 @@ data TranscriptViewport = TranscriptViewport
   { tvTop           :: !Int
   , tvHeight        :: !Int
   , tvContentHeight :: !Int
+  , tvIncludesTail  :: !Bool
   } deriving (Show, Eq)
 
-data TranscriptScrollEffect = ScrollByRows !Int | ScrollFromEnd !Int | ScrollToEnd
+-- | A row offset relative to the first item of the previous rendered window.
+data TranscriptWindowOrigin = TranscriptWindowOrigin !Int !Int
+  deriving (Show, Eq)
+
+data TranscriptScrollEffect = ScrollByRows !Int | ScrollToEnd
   deriving (Show, Eq)
 
 -- | Full screen state for the TUI.
@@ -476,6 +482,8 @@ data TuiState = TuiState
   , tsTranscriptScroll   :: !Int
   , tsMouseReporting :: !Bool
   , tsTranscriptScrollMode :: !TranscriptScrollMode
+  , tsHistoryWindowStart :: !Int
+  , tsHistoryWindowOrigin :: !(Maybe TranscriptWindowOrigin)
   , tsSelectedToolIndex  :: !Int
   , tsShowHelp           :: !Bool
   , tsShouldQuit         :: !Bool
@@ -547,6 +555,8 @@ initialTuiState model maxTurns = TuiState
   , tsTranscriptScroll   = 0
   , tsMouseReporting = False
   , tsTranscriptScrollMode = FollowTail
+  , tsHistoryWindowStart = 0
+  , tsHistoryWindowOrigin = Nothing
   , tsSelectedToolIndex  = 0
   , tsShowHelp           = False
   , tsShouldQuit         = False

@@ -1082,23 +1082,19 @@ spec = do
           overflowing = baseState { tsTranscript = transcriptFromList (replicate 110 (TiUser "message")) }
 
       it "scrolls up from the tail into history when rows are above the viewport" $ do
-        resolve FollowTail (TranscriptViewport 30 20 50) (-2) baseState
+        resolve FollowTail (TranscriptViewport 30 20 50 True) (-2) baseState
           `shouldBe` (BrowseHistory, Just (ScrollByRows (-2)))
 
       it "keeps following the tail when scrolling up from the top of a transcript that fits" $ do
-        resolve FollowTail (TranscriptViewport 0 20 10) (-2) baseState
+        resolve FollowTail (TranscriptViewport 0 20 10 True) (-2) baseState
           `shouldBe` (FollowTail, Nothing)
 
-      it "scrolls up from the end of the full transcript when the tail window omitted items" $ do
-        resolve FollowTail (TranscriptViewport 280 20 300) (-2) overflowing
-          `shouldBe` (BrowseHistory, Just (ScrollFromEnd (-2)))
-
-      it "uses the viewport height for the tail window when taller than 100 rows" $ do
-        resolve FollowTail (TranscriptViewport 210 120 330) (-2) overflowing
-          `shouldBe` (BrowseHistory, Just (ScrollByRows (-2)))
+      it "keeps scrolling in history when a window ends before the live tail" $ do
+        resolve BrowseHistory (TranscriptViewport 28 20 50 False) 2 overflowing
+          `shouldBe` (BrowseHistory, Just (ScrollByRows 2))
 
       it "keeps following the tail when scrolling down at the end" $ do
-        resolve FollowTail (TranscriptViewport 30 20 50) 2 baseState
+        resolve FollowTail (TranscriptViewport 30 20 50 True) 2 baseState
           `shouldBe` (FollowTail, Nothing)
 
       it "resumes following at the bottom after inspecting a tool in a long transcript" $ do
@@ -1108,16 +1104,16 @@ spec = do
               { tsFocus = FocusTranscript
               , tsTranscript = transcriptFromList (messages ++ [TiToolCard card] ++ messages)
               }
-        resolve FollowSelectedTool (TranscriptViewport 278 20 300) 2 initial
+        resolve FollowSelectedTool (TranscriptViewport 278 20 300 True) 2 initial
           `shouldBe` (FollowTail, Just ScrollToEnd)
 
       it "follows the tail again when scrolling down reaches or passes the end of history" $ do
         forM_ [28, 29] $ \top ->
-          resolve BrowseHistory (TranscriptViewport top 20 50) 2 baseState
+          resolve BrowseHistory (TranscriptViewport top 20 50 True) 2 baseState
             `shouldBe` (FollowTail, Just ScrollToEnd)
 
       it "keeps browsing when scrolling down stays above the end of history" $ do
-        resolve BrowseHistory (TranscriptViewport 25 20 50) 2 baseState
+        resolve BrowseHistory (TranscriptViewport 25 20 50 True) 2 baseState
           `shouldBe` (BrowseHistory, Just (ScrollByRows 2))
 
     describe "Headless Render Tests" $ do

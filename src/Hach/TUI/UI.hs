@@ -11,8 +11,9 @@ module Hach.TUI.UI
   , tokenWarnAttr
   , tokenCritAttr
   , renderMaxTurns
-  , transcriptRenderWindow
-  , transcriptTailStart
+  , transcriptWindowStart
+  , transcriptWindowSize
+  , transcriptWindowStep
   , Name(..)
   , wideGlyphs
   , installWideGlyphWidths
@@ -317,56 +318,83 @@ renderTranscriptPanel state@TuiState{..} =
   in borderMod (withBorderStyle borderGlyph (hBorderWithLabel (txt headerText))) <=>
      (Widget Greedy Greedy $ do
        ctx <- getContext
-       let viewH = max 1 (ctx ^. availHeightL)
-           items = if transcriptNull tsTranscript && tsStatus /= StatusThinking
-                     then [padAll 1 (withAttr dimAttr (txtWrap "No dialogue yet. Type a prompt below and press Enter to start."))]
-                     else renderTranscriptItems viewH state
+       let viewH = ctx ^. availHeightL
+           size = transcriptWindowSize (ctx ^. windowHeightL)
+           start = transcriptWindowStart size state
+           end = min (start + size) (transcriptLength tsTranscript)
+           selected = selectedTranscriptItem state
+           items
+             | transcriptNull tsTranscript && tsStatus /= StatusThinking =
+                 [padAll 1 (withAttr dimAttr (txtWrap "No dialogue yet. Type a prompt below and press Enter to start."))]
+             | otherwise =
+                 renderTranscriptItems state selected start end
+                   ++ [renderThinkingLine | tsStatus == StatusThinking && end == transcriptLength tsTranscript]
            content = cached VpTranscriptCache (vBox items)
-       -- Brick drops visibility requests from cached results.
-       render $ viewport VpTranscript Vertical $
-         if tsTranscriptScrollMode == FollowTail then visibleTail viewH content else content)
+       previous <- unsafeLookupViewport VpTranscript
+       render $ viewport VpTranscript Vertical $ Widget Greedy Fixed $ do
+         result <- render content
+         let imageHeight = Vty.imageHeight (result ^. imageL)
+             top = maybe 0 (^. vpTop) previous
+             lastTop = max 0 (imageHeight - viewH)
+             pin row
+               | imageHeight <= 0 || viewH <= 0 = result
+               | otherwise = result & visibilityRequestsL .~
+                   [VR (Location (0, max 0 (min row lastTop))) (1, min imageHeight viewH)]
+         if tsTranscriptScrollMode == FollowTail
+           then pure (pin lastTop)
+           else case tsHistoryWindowOrigin of
+             Just (TranscriptWindowOrigin previousStart previousTop) -> do
+               let first = min start previousStart
+                   lastItem = max start previousStart
+               prefix <- render (vBox (renderTranscriptItems state Nothing first lastItem))
+               let height = Vty.imageHeight (prefix ^. imageL)
+                   offset = if start < previousStart then height else negate height
+               pure (pin (previousTop + offset))
+             Nothing
+               | top > lastTop && null (result ^. visibilityRequestsL) -> pure (pin lastTop)
+               | otherwise -> pure result)
 
-visibleTail :: Int -> Widget Name -> Widget Name
-visibleTail viewH widget = Widget (hSize widget) (vSize widget) $ do
-  result <- render widget
-  let imgH = Vty.imageHeight (result ^. imageL)
-      screenful = VR (Location (0, max 0 (imgH - viewH))) (1, min imgH viewH)
-  pure $ if imgH == 0 then result else result & visibilityRequestsL .~ [screenful]
+transcriptWindowStep :: Int
+transcriptWindowStep = 8
 
-transcriptRenderWindow :: Int
-transcriptRenderWindow = 100
+-- The overlap leaves room for a screenful after shifting either way.
+-- Terminal height is stable while the prompt changes height.
+transcriptWindowSize :: Int -> Int
+transcriptWindowSize terminalHeight = terminalHeight + 2 * transcriptWindowStep
 
-transcriptTailStart :: Int -> Int -> Int
-transcriptTailStart viewH totalItems = max 0 (totalItems - max transcriptRenderWindow viewH)
+transcriptWindowStart :: Int -> TuiState -> Int
+transcriptWindowStart size state
+  | tsTranscriptScrollMode state == FollowTail = tailStart
+  | Just selected <- selectedTranscriptItem state
+  , selected < start || selected >= start + size =
+      min tailStart (max 0 (selected - size `div` 2))
+  | otherwise = start
+  where
+    start = tsHistoryWindowStart state
+    tailStart = max 0 (transcriptLength (tsTranscript state) - size)
 
--- | Render the visible window of transcript items in chronological order.
-renderTranscriptItems :: Int -> TuiState -> [Widget Name]
-renderTranscriptItems viewH TuiState{..} =
-  let isFocused = tsFocus == FocusTranscript
-      followingTool = tsTranscriptScrollMode == FollowSelectedTool
-      totalItems = transcriptLength tsTranscript
-      mSelectedItemIdx =
-        if isFocused || followingTool
-          then transcriptToolItemIndex tsSelectedToolIndex tsTranscript
-          else Nothing
-      tailStart = transcriptTailStart viewH totalItems
-      (startIdx, endIdx) = case tsTranscriptScrollMode of
-        FollowTail -> (tailStart, totalItems)
-        BrowseHistory -> (0, totalItems)
-        FollowSelectedTool -> (0, totalItems)
-      visibleSlice = transcriptSlice startIdx endIdx tsTranscript
-      renderIndexed (itemIdx, item) = case item of
-        TiUser u      -> renderUser u
-        TiAssistant a -> renderAssistant a
-        TiSystem s    -> renderSystem s
-        TiNotice n    -> renderNotice n
-        TiToolCard tc ->
-          let selected = mSelectedItemIdx == Just itemIdx
-              card = renderToolCard (isFocused && selected) tc
-          in if selected && followingTool then visible card else card
-      widgets = intersperse (withAttr inactiveBorderAttr hBorder) (map renderIndexed visibleSlice)
-      thinkingWidget = [renderThinkingLine | tsStatus == StatusThinking]
-  in widgets ++ thinkingWidget
+selectedTranscriptItem :: TuiState -> Maybe Int
+selectedTranscriptItem state
+  | tsTranscriptScrollMode state == FollowSelectedTool =
+      transcriptToolItemIndex (tsSelectedToolIndex state) (tsTranscript state)
+  | otherwise = Nothing
+
+renderTranscriptItems :: TuiState -> Maybe Int -> Int -> Int -> [Widget Name]
+renderTranscriptItems TuiState{..} selected start end =
+  concatMap renderIndexed (transcriptSlice start end tsTranscript)
+  where
+    focusedItem
+      | tsFocus == FocusTranscript = transcriptToolItemIndex tsSelectedToolIndex tsTranscript
+      | otherwise = Nothing
+    renderIndexed (idx, item) =
+      let card = case item of
+            TiUser u -> renderUser u
+            TiAssistant a -> renderAssistant a
+            TiSystem s -> renderSystem s
+            TiNotice n -> renderNotice n
+            TiToolCard tc -> renderToolCard (focusedItem == Just idx) tc
+      in [if selected == Just idx then visible card else card]
+           ++ [withAttr inactiveBorderAttr hBorder | idx + 1 < transcriptLength tsTranscript]
 
 -- | Ephemeral thinking indicator drawn under the last transcript item
 -- while the Harness is waiting on the model.
