@@ -53,6 +53,26 @@ spec = describe "TUI on a pseudo-terminal" $ do
       withTui ws [] args $ \tui ->
         (BS.isInfixOf "\ESC[?1002h" <$> readIORef (tuiOutput tui)) `shouldReturn` True
 
+  it "preserves prompt editing and restores the keyboard mode in direct iTerm2" $
+    withSandbox $ \ws -> withInferenceFixture [completion "draft received"] $ \fx -> do
+      let args = ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"]
+      withTuiEnding AlreadyQuitTui ws [("TERM_PROGRAM", "iTerm.app"), ("TMUX", ""), ("STY", "")] args $ \tui -> do
+        (BS.isInfixOf "\ESC[>1u" <$> readIORef (tuiOutput tui)) `shouldReturn` True
+        sendKeys tui "\ESC[11~"
+        awaitText tui "Agent Keyboard Guide"
+        sendKeys tui "\ESC[27u"
+        sendKeys tui "discard this\ESC[117;5uWrite release notess"
+        awaitText tui "Write release notess"
+        sendKeys tui "\DEL\ESC[127;3unotes today\ESC[1;3D\ESC[127;3u"
+        submit tui "summaryx\DEL "
+        awaitText tui "draft received"
+        [req] <- fixtureRequests fx
+        lastUserPrompt req `shouldBe` Just "Write release summary today"
+        sendKeys tui "\ESC[113;5u"
+        awaitOutput tui "\ESC[<u"
+      withTui ws [("TERM_PROGRAM", "iTerm.app"), ("TMUX", "fixture")] args $ \tui ->
+        (BS.isInfixOf "\ESC[>1u" <$> readIORef (tuiOutput tui)) `shouldReturn` False
+
   it "uses the slimline prefix and sole bash schema in both normal and goal turns" $
     withSandbox $ \ws -> withInferenceFixture
       [completion "ordinary answer", completion "goal answer", completion "{\"ok\":true,\"reason\":\"observed\"}"] $ \fx -> do
@@ -567,7 +587,7 @@ data Tui = Tui
 withTui :: FilePath -> [(String, String)] -> [String] -> (Tui -> IO a) -> IO a
 withTui = withTuiEnding QuitTui
 
-data TuiEnding = QuitTui | KillTui
+data TuiEnding = QuitTui | AlreadyQuitTui | KillTui
 
 withTuiEnding :: TuiEnding -> FilePath -> [(String, String)] -> [String] -> (Tui -> IO a) -> IO a
 withTuiEnding ending ws extraEnv args action = do
@@ -599,14 +619,17 @@ withTuiEnding ending ws extraEnv args action = do
       case ending of
         QuitTui -> do
           sendKeys tui "\DC1"  -- Ctrl+Q
-          exited <- timeout 10000000 (awaitExit ph)
-          unless (isJust exited) (expectationFailure "hach did not exit after Ctrl+Q")
+          waitForQuit ph
+        AlreadyQuitTui -> waitForQuit ph
         KillTui -> do
           Just pid <- getPid ph
           signalProcess sigKILL pid
           timeout 10000000 (awaitExit ph) `shouldReturn` Just (ExitFailure (negate (fromIntegral sigKILL)))
       pure result
   where
+    waitForQuit ph = do
+      exited <- timeout 10000000 (awaitExit ph)
+      unless (isJust exited) (expectationFailure "hach did not exit after Ctrl+Q")
     stop masterH (_, _, _, ph) = do
       terminateProcess ph
       void (try (hClose masterH) :: IO (Either SomeException ()))
@@ -642,6 +665,15 @@ awaitScreen tui expected matches = do
       screen <- screenText tui
       unless (matches screen) (threadDelay 20000 >> loop)
     lastChars s = drop (length s - 3000) s
+
+awaitOutput :: Tui -> BS.ByteString -> IO ()
+awaitOutput tui bytes = do
+  found <- timeout 5000000 loop
+  found `shouldBe` Just ()
+  where
+    loop = do
+      rendered <- readIORef (tuiOutput tui)
+      unless (bytes `BS.isInfixOf` rendered) (threadDelay 20000 >> loop)
 
 -- | Drop CSI, OSC, and two-byte escape sequences.
 stripEscapes :: String -> String
