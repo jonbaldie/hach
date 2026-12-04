@@ -33,6 +33,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Map.Strict as Map
+import qualified Data.Sequence as Seq
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -164,18 +165,18 @@ spec = do
       forAll (listOf1 genNonEmptyTxt) $ \hist ->
       forAll (elements ['a'..'z']) $ \c ->
         let st0 = (initialTuiState "m" Nothing)
-                    { tsFocus = FocusInput, tsPromptHistory = hist }
+                    { tsFocus = FocusInput, tsPromptHistory = Seq.fromList hist }
             (st1, _) = updateTui (EvUserKey KeyUp) st0
             (st2, _) = updateTui (EvUserKey (KeyChar c)) st1
         in collect (length hist) $
              tsPromptHistoryIndex st1 == Just (length hist - 1)
              && tsPromptHistoryIndex st2 == Nothing
-             && tsInputBuffer st2 == tsInputBuffer st1 `T.snoc` c
+             && promptText (tsInputBuffer st2) == promptText (tsInputBuffer st1) `T.snoc` c
 
     it "backspace after Up also leaves browse mode" $ vigorous $
       forAll (listOf1 genNonEmptyTxt) $ \hist ->
         let st0 = (initialTuiState "m" Nothing)
-                    { tsFocus = FocusInput, tsPromptHistory = hist }
+                    { tsFocus = FocusInput, tsPromptHistory = Seq.fromList hist }
             (st1, _) = updateTui (EvUserKey KeyUp) st0
             (st2, _) = updateTui (EvUserKey KeyBackspace) st1
         in tsPromptHistoryIndex st2 === Nothing
@@ -183,7 +184,7 @@ spec = do
     it "reproducer: Up then 'x' then Down does not jump to another history entry" $ do
       let st0 = (initialTuiState "m" Nothing)
                   { tsFocus = FocusInput
-                  , tsPromptHistory = ["alpha", "beta"]
+                  , tsPromptHistory = Seq.fromList ["alpha", "beta"]
                   , tsInputBuffer = "draft"
                   }
           (st1, _) = updateTui (EvUserKey KeyUp) st0   -- beta

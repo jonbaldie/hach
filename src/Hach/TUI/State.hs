@@ -21,8 +21,9 @@ import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (parseSkillInvocations, skillName)
 import Hach.TUI.Conversation (compactVisibleConversation)
 import Hach.TUI.Grapheme (graphemes)
+import Hach.TUI.Prompt (caretFromEnd, editAtCaret, leftCharsReversed, moveCaretTo, promptLength, promptWidth, resizePrompt, rightChars, wrapPrompt)
 import Hach.TUI.Types
-import Hach.TUI.UI (formatTokens, transcriptTailStart)
+import Hach.TUI.UI (formatTokens)
 import Hach.Types
   ( AgentEvent(..)
   , GoalState(..)
@@ -47,6 +48,8 @@ import Data.Char (isAlphaNum)
 import qualified Data.Foldable as Foldable
 import Data.Maybe (fromMaybe, isJust, maybeToList)
 import qualified Data.Map.Strict as Map
+import Data.Sequence ((|>))
+import qualified Data.Sequence as Seq
 import qualified Data.Text as T
 import Text.Printf (printf)
 
@@ -233,12 +236,10 @@ appendNotice notice state = state { tsTranscript = appendTranscript [TiNotice no
 
 rememberPrompt :: T.Text -> TuiState -> TuiState
 rememberPrompt prompt state = state
-  { tsInputBuffer = ""
-  , tsInputCaretFromEnd = 0
-  , tsPromptHistory = tsPromptHistory state ++ [prompt]
+  { tsInputBuffer = wrapPrompt (promptWidth (tsInputBuffer state)) ""
+  , tsPromptHistory = tsPromptHistory state |> prompt
   , tsPromptHistoryIndex = Nothing
   , tsPromptDraft = ""
-  , tsPromptDraftCaretFromEnd = 0
   }
 
 startRun :: [TranscriptItem] -> T.Text -> TuiState -> (TuiState, [TuiAction])
@@ -534,7 +535,8 @@ handleUnaskedKey key state@TuiState{..} = case key of
   KeyTab ->
     case promptCompletion state of
       Just suffix | tsFocus == FocusInput ->
-        (editInputBuffer (tsInputBuffer <> suffix) "" 0 state, [])
+        (state { tsInputBuffer = editAtCaret 0 0 (T.unpack suffix) tsInputBuffer
+               , tsPromptHistoryIndex = Nothing }, [])
       _ -> changeFocus (nextFocus tsFocus)
 
   KeyBackTab -> changeFocus (prevFocus tsFocus)
@@ -568,30 +570,6 @@ scrollTranscript delta state@TuiState{..} =
      , [ActionScrollTranscript delta]
      )
 
--- | Apply a buffer edit and leave history browse mode. The offset counts
--- code points in the new right-hand text, before snapping to a boundary.
-editInputBuffer :: T.Text -> T.Text -> Int -> TuiState -> TuiState
-editInputBuffer before after offset state = state
-  { tsInputBuffer = buffer
-  , tsInputCaretFromEnd = caretFromEnd
-  , tsPromptHistoryIndex = Nothing
-  }
-  where
-    buffer = before <> after
-    -- Insertion or deletion can join text across the edit point. Segment
-    -- the edited prompt and place the caret at or after that point, never
-    -- inside the newly formed cluster. At either end or between two
-    -- printable ASCII code points the edit point is already a boundary.
-    caretFromEnd
-      | T.null before || T.null after = offset
-      | Just (_, l) <- T.unsnoc before
-      , Just (r, _) <- T.uncons after
-      , asciiBoundary l r = offset
-      | otherwise = offset - overshoot (T.length before) (graphemes buffer)
-    overshoot remaining _ | remaining <= 0 = negate remaining
-    overshoot remaining (cluster : rest) = overshoot (remaining - T.length cluster) rest
-    overshoot _ [] = 0
-
 -- | A boundary that needs no additional context. Restrict this shortcut
 -- to printable ASCII: CR/LF can join, and non-ASCII on either side can
 -- join with ASCII (e.g. Prepend on the left or Extend on the right).
@@ -621,21 +599,19 @@ isTranscriptAppendingEvent = \case
 handleInputKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
 handleInputKey key state@TuiState{..} = case key of
   KeyEnter ->
-    handleSubmitPrompt tsInputBuffer state
+    handleSubmitPrompt (promptText tsInputBuffer) state
 
   KeyUp
-    | null tsPromptHistory -> (state, [])
+    | Seq.null tsPromptHistory -> (state, [])
     | otherwise ->
-        let total = length tsPromptHistory
-            (newIdx, draft, draftCaret) = case tsPromptHistoryIndex of
-              Nothing  -> (total - 1, tsInputBuffer, tsInputCaretFromEnd)
-              Just idx -> (max 0 (idx - 1), tsPromptDraft, tsPromptDraftCaretFromEnd)
-            newBuffer = tsPromptHistory !! newIdx
+        let total = Seq.length tsPromptHistory
+            (newIdx, draft) = case tsPromptHistoryIndex of
+              Nothing  -> (total - 1, tsInputBuffer)
+              Just idx -> (max 0 (idx - 1), tsPromptDraft)
+            newBuffer = wrapPrompt (promptWidth tsInputBuffer) (Seq.index tsPromptHistory newIdx)
         in ( state { tsInputBuffer        = newBuffer
-                   , tsInputCaretFromEnd  = 0
                    , tsPromptHistoryIndex = Just newIdx
                    , tsPromptDraft        = draft
-                   , tsPromptDraftCaretFromEnd = draftCaret
                    }
            , []
            )
@@ -643,48 +619,48 @@ handleInputKey key state@TuiState{..} = case key of
   KeyDown -> case tsPromptHistoryIndex of
     Nothing -> (state, [])
     Just idx
-      | idx + 1 < length tsPromptHistory ->
+      | idx + 1 < Seq.length tsPromptHistory ->
           let newIdx = idx + 1
-              newBuffer = tsPromptHistory !! newIdx
+              newBuffer = wrapPrompt (promptWidth tsInputBuffer) (Seq.index tsPromptHistory newIdx)
           in ( state { tsInputBuffer        = newBuffer
-                     , tsInputCaretFromEnd  = 0
                      , tsPromptHistoryIndex = Just newIdx
                      }
              , []
              )
       | otherwise ->
           -- Reached past the newest prompt: restore draft buffer
-          ( state { tsInputBuffer        = tsPromptDraft
-                  , tsInputCaretFromEnd  = tsPromptDraftCaretFromEnd
+          ( state { tsInputBuffer        = resizePrompt (promptWidth tsInputBuffer) tsPromptDraft
                   , tsPromptHistoryIndex = Nothing
                   , tsPromptDraft        = ""
-                  , tsPromptDraftCaretFromEnd = 0
                   }
           , []
           )
 
-  KeyLeft -> moveCaret (tsInputCaretFromEnd + leftStep)
-  KeyRight -> moveCaret (tsInputCaretFromEnd - rightStep)
-  KeyWordLeft -> moveCaret (tsInputCaretFromEnd + wordStep leftClusters)
-  KeyWordRight -> moveCaret (tsInputCaretFromEnd - wordStep rightClusters)
-  KeyHome -> moveCaret (T.length tsInputBuffer)
+  KeyLeft -> moveCaret (offset + leftStep)
+  KeyRight -> moveCaret (offset - rightStep)
+  KeyWordLeft -> moveCaret (offset + wordStep leftClusters)
+  KeyWordRight -> moveCaret (offset - wordStep rightClusters)
+  KeyHome -> moveCaret inputLength
   KeyEnd -> moveCaret 0
 
-  KeyChar c -> edit (T.snoc before c) after tsInputCaretFromEnd
-  KeyBackspace | not (T.null before) -> backspace
-  KeyWordBackspace | not (T.null before) ->
-    edit (T.dropEnd (wordStep leftClusters) before) after tsInputCaretFromEnd
+  KeyChar c -> edit 0 0 [c]
+  KeyBackspace | offset < inputLength -> backspace
+  KeyWordBackspace | offset < inputLength -> edit (wordStep leftClusters) 0 []
   KeyDelete
-    | not (T.null after) -> edit before (T.drop rightStep after) (tsInputCaretFromEnd - rightStep)
+    | offset > 0 -> edit 0 rightStep []
     -- Preserve Delete as Backspace at the end of the prompt.
-    | not (T.null before) -> backspace
-  KeyCtrl 'u' -> edit "" "" 0
+    | offset < inputLength -> backspace
+  KeyCtrl 'u' ->
+    (state { tsInputBuffer = wrapPrompt (promptWidth tsInputBuffer) ""
+           , tsPromptHistoryIndex = Nothing }, [])
 
   _ ->
     (state, [])
   where
-    before = T.dropEnd tsInputCaretFromEnd tsInputBuffer
-    after = T.takeEnd tsInputCaretFromEnd tsInputBuffer
+    offset = caretFromEnd tsInputBuffer
+    inputLength = promptLength tsInputBuffer
+    before = T.pack (reverse (leftCharsReversed tsInputBuffer))
+    after = T.pack (rightChars tsInputBuffer)
     -- Every edit leaves the caret on a boundary, so each side can be
     -- segmented independently. Traverse whole clusters in either direction.
     leftClusters = reverse (graphemes before)
@@ -694,16 +670,32 @@ handleInputKey key state@TuiState{..} = case key of
         (separators, rest) = break isWord clusters
     isWord = T.any (\c -> isAlphaNum c || c == '_')
     leftStep
-      | Just (prefix, r) <- T.unsnoc before
-      , Just (_, l) <- T.unsnoc prefix
+      | inputLength - offset <= 1 = inputLength - offset
+      | r : l : _ <- leftCharsReversed tsInputBuffer
       , asciiBoundary l r = 1
       | otherwise = Foldable.foldl' (\_ cluster -> T.length cluster) 0 (graphemes before)
-    rightStep = clusterStep rightClusters
+    rightStep
+      | offset <= 1 = offset
+      | l : r : _ <- rightChars tsInputBuffer
+      , asciiBoundary l r = 1
+      | otherwise = clusterStep rightClusters
     clusterStep [] = 0
     clusterStep (cluster : _) = T.length cluster
-    moveCaret offset = (state { tsInputCaretFromEnd = offset }, [])
-    backspace = edit (T.dropEnd leftStep before) after tsInputCaretFromEnd
-    edit left right offset = (editInputBuffer left right offset state, [])
+    moveCaret count = (state { tsInputBuffer = moveCaretTo count tsInputBuffer }, [])
+    backspace = edit leftStep 0 []
+    edit removeLeft removeRight inserted =
+      (state { tsInputBuffer = snapped, tsPromptHistoryIndex = Nothing }, [])
+      where
+        edited = editAtCaret removeLeft removeRight inserted tsInputBuffer
+        snapped = case (rightChars edited, leftCharsReversed edited) of
+          (r : _, l : _) | not (asciiBoundary l r) ->
+            let skip = overshoot (promptLength edited - caretFromEnd edited) (graphemes (promptText edited))
+            in moveCaretTo (caretFromEnd edited - skip) edited
+          _ -> edited
+        -- The edit can join a cluster across the caret. Advance to its end.
+        overshoot remaining _ | remaining <= 0 = negate remaining
+        overshoot remaining (cluster : rest) = overshoot (remaining - T.length cluster) rest
+        overshoot _ [] = 0
 
 -- | Key handling when the unified transcript panel is focused.
 handleTranscriptKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
@@ -745,7 +737,6 @@ resolveTranscriptScroll :: Maybe TranscriptViewport -> Int -> TranscriptScrollMo
 resolveTranscriptScroll mViewport delta prevMode state
   | delta == 0 = (state, Nothing)
   | tsTranscriptScrollMode state == FollowSelectedTool = (state, scrollByRows)
-  | delta < 0 && prevMode == FollowTail && omittedPrefix = (browse, Just (ScrollFromEnd delta))
   | delta < 0 && prevMode == FollowTail && maybe False ((<= 0) . tvTop) mViewport = (follow, Nothing)
   | delta > 0 && prevMode == FollowTail = (follow, Nothing)
   | delta > 0 && maybe False reachesEnd mViewport = (follow, Just ScrollToEnd)
@@ -754,9 +745,9 @@ resolveTranscriptScroll mViewport delta prevMode state
     browse = state { tsTranscriptScrollMode = BrowseHistory }
     follow = state { tsTranscriptScrollMode = FollowTail }
     scrollByRows = Just (ScrollByRows delta)
-    omittedPrefix = transcriptTailStart (maybe 0 tvHeight mViewport) (transcriptLength (tsTranscript state)) > 0
     -- Returning to live output gives the button's row back to the viewport.
-    reachesEnd viewport = tvTop viewport + delta >= max 0 (tvContentHeight viewport - tvHeight viewport - 1)
+    reachesEnd viewport = tvIncludesTail viewport
+      && tvTop viewport + delta >= max 0 (tvContentHeight viewport - tvHeight viewport - 1)
 
 -- | Toggle the expanded state of a tool card.
 toggleToolExpanded :: Int -> TuiState -> TuiState

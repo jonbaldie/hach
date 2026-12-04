@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -144,6 +144,9 @@ class Pane:
         transcript = "\n".join(self.transcript)
         return all(marker in transcript for marker in markers)
 
+    def history_rows(self):
+        return [line for line in self.transcript if "↓ Latest" not in line]
+
     def bottom(self, marker):
         return any(marker in line for line in self.transcript[-3:])
 
@@ -261,7 +264,8 @@ class Suite:
     def run(self, name, story):
         workspace = self.root / name
         workspace.mkdir()
-        terminal = Terminal(self.binary, workspace, self.server.url, name)
+        url = self.server.url if self.server is not None else "http://127.0.0.1:1"
+        terminal = Terminal(self.binary, workspace, url, name)
         try:
             story(terminal)
         except (CheckError, OSError, subprocess.SubprocessError) as error:
@@ -486,6 +490,92 @@ class Suite:
             terminal.wait(lambda p: READY in p.text and p.shows("Finished after help"), "the original turn to finish")
             print("PASS Escape dismisses help without cancelling a turn", flush=True)
 
+    def traverse_history(self, terminal, above):
+        origin = previous = above.history_rows()
+        for key in ("PageUp", "PageDown"):
+            for _ in range(45):
+                terminal.key(key)
+                pane = terminal.wait(lambda p: p.history_rows() != previous, f"{key} in long history")
+                current = pane.history_rows()
+                overlap = current[5:] == previous[:-5] if key == "PageUp" else current[:-5] == previous[5:]
+                if not overlap or "↓ Latest" not in pane.text:
+                    raise CheckError(f"{key} skipped rows in long history")
+                previous = current
+        self.check("paging across history windows and back preserves every row", previous == origin, pane)
+
+    def resize(self, terminal, height):
+        terminal.tmux("resize-window", "-x", "90", "-y", str(height))
+        terminal.wait(lambda p: len(p.text.splitlines()) == height and p.prompt_row == height - 3
+                      and "↓ Latest" in p.text, f"history at terminal height {height}")
+        return terminal.after_keys()
+
+    def clear_browsing_draft(self, terminal):
+        draft = "wrapped draft " * 38 + "DRAFT-END"
+        terminal.type(draft)
+        terminal.key(*(["PageUp"] * 70))
+        terminal.after_keys()
+        terminal.key(*(["PageDown"] * 23))
+        for _ in range(21):
+            terminal.key("PageDown")
+            before = terminal.after_keys()
+            terminal.key("C-u")
+            after = terminal.wait(lambda p: "Type a task prompt" in p.text, "the draft to clear")
+            rows = before.history_rows()
+            if len(after.history_rows()) < len(rows) + 4 or after.history_rows()[:len(rows)] != rows:
+                self.check("clearing a tall draft keeps the history anchor", False, after)
+                return
+            terminal.type(draft)
+        terminal.key("C-u")
+        self.check("clearing a tall draft keeps the history anchor across paging boundaries", True, after)
+
+    def history_edges(self, terminal):
+        sessions = terminal.workspace / ".agents/sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "edges.meta.json").write_text(json.dumps({
+            "id": "edges", "created_at": "2026-12-04T00:00:00Z",
+            "model": "fixture", "turns": 56, "provider": "openrouter",
+        }))
+        with (sessions / "edges.jsonl").open("w") as output:
+            for n in range(1, 56):
+                print(json.dumps({"role": "user", "content": f"PROMPT {n:02d}"}), file=output)
+                print(json.dumps({"role": "assistant", "content": f"ANSWER {n:02d}"}), file=output)
+            for message in (
+                {"role": "user", "content": "Fetch the fixture"},
+                {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "fetch", "type": "function", "function": {"name": TOOL, "arguments": "{}"},
+                }]},
+                {"role": "tool", "tool_call_id": "fetch", "name": TOOL, "content": "fixture result"},
+                {"role": "assistant", "content": lines("TAIL")},
+            ):
+                print(json.dumps(message), file=output)
+
+        with terminal.open("--session-id", "edges", "--mouse"):
+            bottom = terminal.wait(lambda p: p.bottom("TAIL 32"), "the saved live tail")
+            terminal.type("x" * 450 + "DRAFT-END")
+            terminal.wait(lambda p: "DRAFT-END" in p.text and p.prompt_row == bottom.prompt_row - 5,
+                          "a six-row draft")
+            terminal.wheel(up=True)
+            before = terminal.wait(lambda p: "↓ Latest" in p.text, "one wheel notch above the tail")
+            terminal.key("C-u")
+            after = terminal.wait(lambda p: "Type a task prompt" in p.text, "the cleared draft")
+            rows = before.history_rows()
+            self.check("clearing six draft rows preserves the near-tail anchor "
+                       f"({rows[0].strip()} → {after.history_rows()[0].strip()})",
+                       after.prompt_row == bottom.prompt_row and after.history_rows()[:len(rows)] == rows
+                       and "↓ Latest" in after.text, after)
+
+            terminal.key("Tab", "End", "Up")
+            terminal.wait(lambda p: p.shows(TOOL, "↵ details"), "the selected collapsed tool")
+            for key, detail in (("Enter", "(expanded)"), ("Space", "↵ details")):
+                terminal.key(*(["Up"] * 600))
+                first = terminal.after_keys()
+                if not first.shows("PROMPT 01") or first.shows(TOOL):
+                    raise CheckError(f"{key} probe did not reach the first prompt with the tool offscreen")
+                terminal.key(key)
+                toggled = terminal.after_keys()
+                self.check(f"{key} reveals the offscreen selected tool with {detail}",
+                           toggled.shows(TOOL, detail), toggled)
+
     def boundary(self, terminal):
         with terminal.open("--mouse"):
             for n in range(1, 56):
@@ -499,6 +589,14 @@ class Suite:
             bottom_row, above_row = bottom.row(near_tail), above.row(near_tail)
             self.check("wheel-up with 110 items moves up locally from the bottom",
                        bottom_row is not None and above_row is not None and 1 <= above_row - bottom_row <= 5, above)
+            short = self.resize(terminal, 17)
+            rows = short.history_rows()
+            self.check("shrinking history preserves its top rows", rows == above.history_rows()[:len(rows)], short)
+            restored = self.resize(terminal, 24)
+            self.check("restoring terminal height preserves the original history", restored.transcript == above.transcript, restored)
+            terminal.key("Tab", "End", "Tab")
+            terminal.wheel(up=True)
+            self.traverse_history(terminal, terminal.after_keys())
             terminal.wheel(up=False)
             terminal.type("/status")
             pane = terminal.wait(lambda p: any("/status" in row for row in p.prompt), "the boundary /status prompt")
@@ -508,36 +606,63 @@ class Suite:
             pane = terminal.wait(lambda p: "Type a task prompt" in p.text, "the boundary /status submission")
             self.check("wheel-down with 110 items re-enables auto-scroll",
                        pane.bottom(STATUS), pane)
+            self.clear_browsing_draft(terminal)
+            terminal.key(*(["PageUp"] * 100 + ["PageDown"] * 10))
+            before = terminal.after_keys()
+            tall = self.resize(terminal, 350)
+            rows = before.history_rows()
+            self.check("enlarging history fills the new rows from the same anchor",
+                       tall.history_rows()[:len(rows)] == rows, tall)
+            self.resize(terminal, 24)
+            terminal.key("Tab", "End", "Tab")
             self.seed(terminal, "AFTER TOOL", tool=True)
             terminal.key("Tab", "Up")
             selected = terminal.wait(lambda p: p.shows(TOOL) and "↓ Latest" in p.text, "selected tool")
+            selected = self.resize(terminal, 17)
+            self.check("the selected tool stays visible after shrinking", selected.shows(TOOL), selected)
             terminal.wheel(up=True)
             above = terminal.after_keys()
             self.check("wheel above a selected tool keeps its place in long history",
-                       above.row(TOOL) == selected.row(TOOL) + 2, above)
+                       selected.shows(TOOL) and above.row(TOOL) == selected.row(TOOL) + 2, above)
+            terminal.key(*(["PageUp"] * 55))
+            earlier = terminal.after_keys()
+            self.check("paging back leaves the tool off screen", not earlier.shows(TOOL), earlier)
+            terminal.key("Up")
+            selected = terminal.after_keys()
+            self.check("selecting an offscreen tool brings its card back into view",
+                       selected.shows(TOOL) and "↓ Latest" in selected.text, selected)
+            terminal.key(*(["Up"] * 600))
+            first = terminal.after_keys()
+            self.check("repeated Up at the first tool reaches the beginning of history",
+                       first.shows("BOUNDARY PROMPT 01") and "↓ Latest" in first.text, first)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hach", type=Path, metavar="PATH_TO_HACH")
-    parser.add_argument("--narrow-help", action="store_true", help="run just the narrow keyboard guide story")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--narrow-help", dest="story", action="store_const", const="narrow-help",
+                         help="run just the narrow keyboard guide story")
+    selection.add_argument("--history-edges", dest="story", action="store_const", const="history-edges",
+                         help="run just the offline scroll-anchor and tool-toggle probes")
     args = parser.parse_args()
     binary = args.hach.resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"not an executable: {binary}")
 
     try:
-        with tempfile.TemporaryDirectory(prefix="hach-scroll-") as tmp, fixture() as server:
+        endpoint = nullcontext() if args.story == "history-edges" else fixture()
+        with tempfile.TemporaryDirectory(prefix="hach-scroll-") as tmp, endpoint as server:
             suite = Suite(str(binary), server, Path(tmp))
             stories = (
                 ("latest", suite.latest), ("new-prompt", suite.new_prompt), ("active", suite.active),
                 ("manual", suite.manual), ("pinned", suite.already_at_bottom),
                 ("continue", suite.resume), ("layout", suite.layout),
                 ("tab", suite.tab), ("boundary", suite.boundary),
-                ("narrow-help", suite.narrow_help),
+                ("narrow-help", suite.narrow_help), ("history-edges", suite.history_edges),
             )
             for name, story in stories:
-                if not args.narrow_help or name == "narrow-help":
+                if args.story is None or args.story == name:
                     suite.run(name, story)
             return int(suite.failed)
     except OSError as error:

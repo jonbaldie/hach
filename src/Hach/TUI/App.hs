@@ -39,6 +39,7 @@ import Hach.Git (getGitDiff)
 import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels)
 import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
+import qualified Data.Sequence as Seq
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
 import Hach.Sessions (buildSessionHistory, checkpointRunSession, loadSessionGoal, saveRunSession, saveSessionGoal)
 import Hach.Settings (goalUnavailable)
@@ -48,6 +49,7 @@ import Hach.TUI.Conversation
   , transcriptItemsToMessages
   )
 import Hach.Tools
+import Hach.TUI.Prompt (resizePrompt)
 import Hach.TUI.State
 import Hach.TUI.Terminal (buildTuiVty)
 import Hach.TUI.Types
@@ -77,7 +79,7 @@ import Control.Monad (forM_, forever, void, when)
 import System.IO.Error (tryIOError)
 import System.Timeout (timeout)
 import Control.Monad.IO.Class (liftIO)
-import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -235,12 +237,21 @@ data TuiWorker = TuiWorker
   { workerThread :: !(Async ())
   , workerPermission :: !PermissionGate
   , workerGoalDetached :: !(TVar Bool)
-  , workerCheckpointSaved :: !(TMVar (Either IOError ()))
+  , workerCheckpoint :: !Checkpoint
   }
+
+data Checkpoint = Checkpoint
+  { checkpointWrite :: !(TMVar (IO ()))
+  , checkpointResult :: !(TMVar (Either SomeException ()))
+  , checkpointApplied :: !(TMVar ())
+  }
+
+data PendingCheckpoint = PendingCheckpoint !Int ![Message] !Checkpoint
 
 data TuiRuntime = TuiRuntime
   { rtEvents :: !(BChan TuiEvent)
   , rtWorker :: !(TVar (Maybe TuiWorker))
+  , rtCheckpoint :: !(IORef (Maybe PendingCheckpoint))
   , rtEnv :: !IOEnv
   , rtSystemPrompt :: !Text
   , rtBudget :: !(Maybe Double)
@@ -311,13 +322,30 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
         forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime prevMode)
   ActionScrollTranscript delta -> do
     mViewport <- lookupViewport VpTranscript
-    let geometry vp = TranscriptViewport (vp ^. vpTop) (snd (vp ^. vpSize)) (snd (vp ^. vpContentSize))
+    current <- get
+    let window@(TranscriptWindow start size) = tsHistoryWindow current
+        total = transcriptLength (tsTranscript current)
+        geometry vp = TranscriptViewport (vp ^. vpTop) (snd (vp ^. vpSize)) (snd (vp ^. vpContentSize))
+          (start + size >= total)
+        scrollGeometry = geometry <$> mViewport
+        (state, effect) = resolveTranscriptScroll scrollGeometry delta prevMode current
         scroller = viewportScroll VpTranscript
-    (state, effect) <- resolveTranscriptScroll (geometry <$> mViewport) delta prevMode <$> get
     put state
     case effect of
-      Just (ScrollByRows rows) -> vScrollBy scroller rows
-      Just (ScrollFromEnd rows) -> vScrollToEnd scroller >> vScrollBy scroller rows
+      Just (ScrollByRows rows)
+        | Just vp <- scrollGeometry
+        , let target = tvTop vp + rows
+              -- Leave a full terminal of rows below the anchor for a shrinking draft.
+              lastTop = tvContentHeight vp - size `div` 2
+              newStart
+                | target < 0 = max 0 (start - transcriptWindowStep)
+                | rows > 0 && target > lastTop && not (tvIncludesTail vp) =
+                    start + transcriptWindowStep
+                | otherwise = start
+        , newStart /= start ->
+            put state { tsHistoryWindow = window { twStart = newStart }
+                      , tsHistoryWindowOrigin = Just (TranscriptWindowOrigin start target) }
+        | otherwise -> vScrollBy scroller rows
       Just ScrollToEnd -> vScrollToEnd scroller
       Nothing -> pure ()
   ActionScrollPermission askId delta ->
@@ -339,6 +367,7 @@ runTui :: Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Doub
 runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme activeSid mLoadedSession = do
   eventChan <- newBChan 100
   workerVar <- newTVarIO Nothing
+  checkpointRef <- newIORef Nothing
   activeWorkspace <- currentIOWorkspace ioEnv
   mRestoredCondition <- case mLoadedSession of
     Just _ -> loadSessionGoal activeWorkspace activeSid
@@ -377,7 +406,7 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
       (startingState, initialActions) = initialTuiLaunch initialPrompt readyState
       saveWith writer state = writer activeWorkspace activeSid (ioConnection ioEnv) (tsModelName state) (fmap fst mLoadedSession)
         (tsIncurredSpendUsd state) (tsConversation state)
-      runtime = TuiRuntime eventChan workerVar ioEnv sysPrompt mMaxBudgetUsd mAutoCompactLimit
+      runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv sysPrompt mMaxBudgetUsd mAutoCompactLimit
         (saveSessionGoal activeWorkspace activeSid) (saveWith checkpointRunSession)
 
       app :: App TuiState TuiEvent Name
@@ -387,8 +416,11 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
         , appHandleEvent  = handleBrickEvent runtime
         , appStartEvent   = do
             vty <- getVtyHandle
-            reporting <- liftIO $ Vty.getModeStatus (Vty.outputIface vty) Vty.Mouse
-            applyTransition runtime restoredState startingState { tsMouseReporting = reporting } initialActions
+            let output = Vty.outputIface vty
+            reporting <- liftIO $ Vty.getModeStatus output Vty.Mouse
+            (cols, _) <- liftIO $ Vty.displayBounds output
+            applyTransition runtime restoredState
+              (resizeInput cols startingState { tsMouseReporting = reporting }) initialActions
         , appAttrMap      = const tuiAttrMap
         }
 
@@ -462,12 +494,16 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
     takeWorker runtime >>= interruptWorker . fmap workerThread
     gate <- newPermissionGate
     detached <- newTVarIO False
-    saved <- newEmptyTMVarIO
+    checkpoint <- Checkpoint <$> newEmptyTMVarIO <*> newEmptyTMVarIO <*> newEmptyTMVarIO
     let post event = do
           writeBChan rtEvents (EvWorker runId event)
           case event of
             WorkerCheckpoint{} -> do
-              result <- atomically (takeTMVar saved)
+              save <- atomically (takeTMVar (checkpointWrite checkpoint))
+              result <- trySync save
+              atomically (putTMVar (checkpointResult checkpoint) result)
+              writeBChan rtEvents (EvWorker runId WorkerCheckpointWritten)
+              atomically (takeTMVar (checkpointApplied checkpoint))
               either (ioError . userError . ("Goal checkpoint failed: " <>) . show) pure result
             _ -> pure ()
         emit = post . WorkerAgent
@@ -494,7 +530,7 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
               Just gs -> do
                 cap <- goalBlockCap
                 runLiveGoal (ioToolProfile runEnv) post detached algebra config cap gs finalPrompt priorHistory
-    atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached saved))
+    atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached checkpoint))
 
 runLiveGoal
   :: ToolProfile -> (WorkerEvent -> IO ()) -> TVar Bool -> AgentAlgebra IO -> AgentConfig
@@ -637,34 +673,69 @@ applyTransition runtime prev next actions = do
     liftIO (rtSaveSession runtime next)
   when (oldGoal /= newGoal || interrupted) $
     liftIO (rtSaveGoal runtime newGoal)
-  put next
+  put next { tsHistoryWindowOrigin = Nothing }
+  let entering = tsTranscriptScrollMode prev == FollowTail && tsTranscriptScrollMode next /= FollowTail
+      selectedExpanded state = do
+        let transcript = tsTranscript state
+        index <- transcriptToolItemIndex (tsSelectedToolIndex state) transcript
+        TiToolCard card <- Seq.lookup index (trItems transcript)
+        pure (tcExpanded card)
+      toggled = trVersion (tsTranscript prev) /= trVersion (tsTranscript next)
+             && selectedExpanded prev /= selectedExpanded next
+      selecting = tsTranscriptScrollMode next == FollowSelectedTool &&
+        (tsTranscriptScrollMode prev /= FollowSelectedTool || tsSelectedToolIndex prev /= tsSelectedToolIndex next || toggled)
+  when (entering || selecting) $ do
+    vty <- getVtyHandle
+    (_, height) <- liftIO (Vty.displayBounds (Vty.outputIface vty))
+    let TranscriptWindow start previousSize = transcriptWindow height prev
+        -- Reserve space for worker output beyond the tail we just left.
+        size = if entering then 2 * previousSize else previousSize
+        window = revealSelectedToolWindow height next (TranscriptWindow start size)
+    modify (\state -> state { tsHistoryWindow = window })
+    when (twStart window /= start) $
+      vScrollToBeginning (viewportScroll VpTranscript)
   -- A new worker can reuse an ask ID while Brick still has its old offset.
   case (tsPendingAsk prev, tsPendingAsk next) of
     (Nothing, Just prompt) -> vScrollToBeginning (viewportScroll (VpApproval (ppId prompt)))
     _ -> pure ()
   when (tsShowHelp next && not (tsShowHelp prev)) $
     vScrollToBeginning (viewportScroll VpHelp)
-  forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime (tsTranscriptScrollMode prev))
+  let runAction action = case action of
+        ActionDetachGoal -> pure ()
+        ActionScrollTranscript _ | selecting -> pure () -- The selected card requests visibility.
+        _ -> runTuiAction runtime (tsTranscriptScrollMode prev) action
+  mapM_ runAction actions
   final <- get
   let transcriptChanged = trVersion (tsTranscript final) /= trVersion (tsTranscript prev)
       changed = transcriptChanged
              || tsFocus final /= tsFocus prev
              || tsSelectedToolIndex final /= tsSelectedToolIndex prev
              || tsTranscriptScrollMode final /= tsTranscriptScrollMode prev
+             || tsHistoryWindow final /= tsHistoryWindow prev
              || tsStatus final /= tsStatus prev
   when changed (invalidateCacheEntry VpTranscriptCache)
+
+resizeInput :: Int -> TuiState -> TuiState
+resizeInput cols state = state { tsInputBuffer = resizePrompt (promptWrapWidth cols) (tsInputBuffer state) }
 
 -- | Handle Brick UI events.
 handleBrickEvent :: TuiRuntime -> BrickEvent Name TuiEvent -> EventM Name TuiState ()
 handleBrickEvent runtime = \case
   AppEvent event -> dispatch event
   MouseDown LatestButton Vty.BLeft [] _ -> dispatch (EvUserKey KeyLatest)
-  VtyEvent (Vty.EvResize _ _) -> do
+  VtyEvent (Vty.EvResize cols height) -> do
     invalidateCacheEntry VpTranscriptCache
+    modify $ \state -> state
+      { tsHistoryWindowOrigin = Nothing, tsHistoryWindow = transcriptWindow height state }
     state <- get
+    put (resizeInput cols state)
     when (tsShowHelp state) (vScrollToBeginning (viewportScroll VpHelp))
   event -> mapM_ (dispatch . EvUserKey) (brickToUserKey event)
   where
+    dispatch (EvWorker runId WorkerCheckpointWritten) = do
+      pending <- liftIO (readIORef (rtCheckpoint runtime))
+      forM_ pending $ \checkpoint@(PendingCheckpoint generation _ _) ->
+        when (generation == runId) (finishCheckpoint checkpoint)
     dispatch event = do
       prev <- get
       (next, actions) <- case (event, activeTuiGoal prev) of
@@ -673,18 +744,38 @@ handleBrickEvent runtime = \case
         (_, Just goal) -> do
           now <- liftIO getMonotonicTime
           pure (updateTui event prev { tsGoalState = Just (goalStateAt now goal) })
-      case event of
-        EvWorker runId WorkerCheckpoint{} | tsRunState next == RunActive runId -> do
-          result <- liftIO (tryIOError (rtSaveSession runtime next))
-          case result of
-            Right () -> applyTransition runtime prev next actions
-            Left _ -> pure ()  -- The worker reports the failure; keep the acknowledged state.
-          liftIO $ do
-            worker <- atomically (readTVar (rtWorker runtime))
-            forM_ worker $ \w -> atomically (putTMVar (workerCheckpointSaved w) result)
+      pending <- liftIO (readIORef (rtCheckpoint runtime))
+      case (event, pending) of
+        (_, Just checkpoint) | ordersSession prev event actions ->
+          finishCheckpoint checkpoint >> dispatch event
+        (EvWorker runId (WorkerCheckpoint history), Nothing)
+          | tsRunState next == RunActive runId -> liftIO $ do
+              worker <- atomically (readTVar (rtWorker runtime))
+              forM_ worker $ \w -> do
+                let checkpoint = workerCheckpoint w
+                writeIORef (rtCheckpoint runtime) (Just (PendingCheckpoint runId history checkpoint))
+                atomically (putTMVar (checkpointWrite checkpoint) (rtSaveSession runtime next))
         _ | ActionDetachGoal `elem` actions, tsConversation prev /= tsConversation next -> do
               saved <- liftIO (tryIOError (rtSaveSession runtime next))
               case saved of
                 Right () -> applyTransition runtime prev next actions
                 Left err -> applyTransition runtime prev (appendNotice ("Goal checkpoint failed: " <> T.pack (show err)) prev) []
           | otherwise -> applyTransition runtime prev next actions
+
+    finishCheckpoint (PendingCheckpoint runId history Checkpoint{..}) = do
+      result <- liftIO (atomically (takeTMVar checkpointResult))
+      case result of
+        Right () -> do
+          prev <- get
+          let (next, actions) = updateTui (EvWorker runId (WorkerCheckpoint history)) prev
+          applyTransition runtime prev next actions
+        Left _ -> pure ()
+      liftIO $ do
+        writeIORef (rtCheckpoint runtime) Nothing
+        atomically (putTMVar checkpointApplied ())
+
+    -- Submissions can replace history or switch goals. Apply the checkpoint
+    -- first so they see the same history as they would after a synchronous save.
+    ordersSession state (EvUserKey KeyEnter) _ = tsFocus state == FocusInput
+    ordersSession _ EvSubmit{} _ = True
+    ordersSession _ _ actions = any (`elem` actions) [ActionCancelAgent, ActionQuit]

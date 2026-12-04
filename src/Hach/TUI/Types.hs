@@ -49,10 +49,15 @@ module Hach.TUI.Types
   , RunState(..)
   , TranscriptScrollMode(..)
   , TranscriptViewport(..)
+  , TranscriptWindow(..)
+  , TranscriptWindowOrigin(..)
   , TranscriptScrollEffect(..)
   , activeTuiGoal
   , initialTuiState
   , promptCompletion
+  , promptBuffer
+  , promptText
+  , tsInputCaretFromEnd
   , tsHistory
   , tsTools
   , tsHistoryScroll
@@ -75,6 +80,7 @@ module Hach.TUI.Types
 import Hach.Compaction (toolResultExcerpt)
 import Hach.Inference (CostPolicy(..))
 import Hach.Skills (SkillCatalog, inputSlashCompletion)
+import Hach.TUI.Prompt (PromptBuffer, promptBuffer, promptText, caretFromEnd, leftCharsReversed)
 import Hach.Types (AgentEvent, GoalState(..), GoalStatus(..), Message, PermissionMode (..), SessionTokenUsage, TokenUsage, ToolResult, initialSessionTokenUsage, modelContextLimit, toolResultToText)
 import Control.Applicative ((<|>))
 import Data.Foldable (toList)
@@ -450,9 +456,19 @@ data TranscriptViewport = TranscriptViewport
   { tvTop           :: !Int
   , tvHeight        :: !Int
   , tvContentHeight :: !Int
+  , tvIncludesTail  :: !Bool
   } deriving (Show, Eq)
 
-data TranscriptScrollEffect = ScrollByRows !Int | ScrollFromEnd !Int | ScrollToEnd
+data TranscriptWindow = TranscriptWindow
+  { twStart :: !Int
+  , twCapacity :: !Int
+  } deriving (Show, Eq)
+
+-- | A row offset relative to the first item of the previous rendered window.
+data TranscriptWindowOrigin = TranscriptWindowOrigin !Int !Int
+  deriving (Show, Eq)
+
+data TranscriptScrollEffect = ScrollByRows !Int | ScrollToEnd
   deriving (Show, Eq)
 
 -- | Full screen state for the TUI.
@@ -462,10 +478,7 @@ data TuiState = TuiState
   , tsMaxTurns           :: !(Maybe Int)
   , tsStatus             :: !TuiStatus
   , tsFocus              :: !FocusArea
-  , tsInputBuffer        :: !Text
-  , tsInputCaretFromEnd  :: !Int
-    -- ^ Code points to the right of the caret, which sits on a grapheme
-    -- boundary. Zero means the end of the prompt.
+  , tsInputBuffer        :: !PromptBuffer
   , tsTranscript         :: !Transcript
   , tsConversation       :: ![Message]
     -- ^ Canonical Core history for model calls and session persistence.
@@ -476,14 +489,15 @@ data TuiState = TuiState
   , tsTranscriptScroll   :: !Int
   , tsMouseReporting :: !Bool
   , tsTranscriptScrollMode :: !TranscriptScrollMode
+  , tsHistoryWindow :: !TranscriptWindow
+  , tsHistoryWindowOrigin :: !(Maybe TranscriptWindowOrigin)
   , tsSelectedToolIndex  :: !Int
   , tsShowHelp           :: !Bool
   , tsShouldQuit         :: !Bool
   , tsCancelRequested    :: !Bool
-  , tsPromptHistory      :: ![Text]
+  , tsPromptHistory      :: !(Seq Text)
   , tsPromptHistoryIndex :: !(Maybe Int)
-  , tsPromptDraft        :: !Text
-  , tsPromptDraftCaretFromEnd :: !Int
+  , tsPromptDraft        :: !PromptBuffer
   , tsContextTokens      :: !Int
   , tsTokenUsage         :: !(Maybe TokenUsage)
   , tsDisplayedSessionTokens :: !SessionTokenUsage
@@ -540,21 +554,21 @@ initialTuiState model maxTurns = TuiState
   , tsStatus             = StatusIdle
   , tsFocus              = FocusInput
   , tsInputBuffer        = ""
-  , tsInputCaretFromEnd  = 0
   , tsTranscript         = emptyTranscript
   , tsConversation       = []
   , tsIncurredSpendUsd   = 0
   , tsTranscriptScroll   = 0
   , tsMouseReporting = False
   , tsTranscriptScrollMode = FollowTail
+  , tsHistoryWindow = TranscriptWindow 0 0
+  , tsHistoryWindowOrigin = Nothing
   , tsSelectedToolIndex  = 0
   , tsShowHelp           = False
   , tsShouldQuit         = False
   , tsCancelRequested    = False
-  , tsPromptHistory      = []
+  , tsPromptHistory      = Seq.empty
   , tsPromptHistoryIndex = Nothing
   , tsPromptDraft        = ""
-  , tsPromptDraftCaretFromEnd = 0
   , tsContextTokens      = 0
   , tsTokenUsage         = Nothing
   , tsDisplayedSessionTokens = initialSessionTokenUsage
@@ -574,10 +588,19 @@ initialTuiState model maxTurns = TuiState
   , tsPlanModels         = Nothing
   }
 
+tsInputCaretFromEnd :: TuiState -> Int
+tsInputCaretFromEnd = caretFromEnd . tsInputBuffer
+
 promptCompletion :: TuiState -> Maybe Text
 promptCompletion TuiState{..}
-  | tsInputCaretFromEnd == 0 = inputSlashCompletion tsSkills builtinCommands tsInputBuffer
+  | caretFromEnd tsInputBuffer == 0 =
+      inputSlashCompletion tsSkills builtinCommands $
+        T.pack (reverse (take limit (leftCharsReversed tsInputBuffer)))
   | otherwise = Nothing
+  where
+    -- Keep one more character than the longest candidate. A truncated
+    -- token can only start at the cut if it is too long to complete.
+    limit = 1 + maximum (map T.length builtinCommands ++ map ((+ 1) . T.length) (Map.keys tsSkills))
 
 -- | Simplified user keystroke events abstracted from Vty.
 data UserKey
@@ -619,6 +642,7 @@ data TuiEvent
 data WorkerEvent
   = WorkerAgent !AgentEvent
   | WorkerCheckpoint ![Message]
+  | WorkerCheckpointWritten
   | WorkerGoalResolved !GoalState ![Message] ![AgentEvent]
   | WorkerFinished !(Maybe [Message]) !AgentEvent
   | WorkerGoalFinished ![AgentEvent] !(Maybe [Message]) !AgentEvent
