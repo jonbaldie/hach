@@ -98,7 +98,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
           submit tui "look around"
           awaitScreen tui "completion or terminal failure" (\s -> any (`isInfixOf` s) ["recovered-answer", "request failed"])
           rendered <- screenText tui
-          rendered `shouldSatisfy` ("retrying once" `isInfixOf`)
+          rendered `shouldSatisfy` ("retrying in 1s (1/3)" `isInfixOf`)
           rendered `shouldSatisfy` ("recovered-answer" `isInfixOf`)
           [_, interrupted, resumed] <- filter ((== "/v1/chat/completions") . crPath) <$> fixtureRequests fx
           crBody resumed `shouldBe` crBody interrupted
@@ -109,7 +109,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
       withTui ws (("OPENROUTER_API_KEY", "fixture") : trustedGoalEnv "2")
         ["--provider", "openrouter", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
           submit tui "/goal stamp receipt"
-          awaitText tui "retrying once"
+          awaitText tui "retrying in 1s (1/3)"
           submit tui "/goal clear"
           awaitText tui "Goal cleared: stamp receipt"
           awaitScreen tui "ready after clear" $ \s -> case T.breakOn "Goal cleared: stamp receipt" (T.pack s) of
@@ -120,15 +120,15 @@ spec = describe "TUI on a pseudo-terminal" $ do
           lastUserPrompt interrupted `shouldSatisfy` maybe False ("missing stamp" `T.isInfixOf`)
           contents fresh `shouldBe` contents kickoff ++ ["first receipt", "independent inquiry"]
 
-  it "stops after a second dropped OpenRouter connection" $
-    withSandbox $ \ws -> withInferenceFixture [Reply 200 [] "{}", Hangup, Hangup] $ \fx ->
+  it "stops after three retries of a dropped OpenRouter connection" $
+    withSandbox $ \ws -> withInferenceFixture (Reply 200 [] "{}" : replicate 4 Hangup) $ \fx ->
       withTui ws [("OPENROUTER_API_KEY", "fixture")]
         ["--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
           submit tui "look around"
-          awaitText tui "retrying once"
+          awaitText tui "retrying in 1s (1/3)"
           awaitText tui "NoResponseDataReceived"
-          [_, firstRequest, lastRequest] <- fixtureRequests fx
-          crBody lastRequest `shouldBe` crBody firstRequest
+          [_, firstRequest, retry1, retry2, retry3] <- fixtureRequests fx
+          map crBody [retry1, retry2, retry3] `shouldBe` replicate 3 (crBody firstRequest)
 
   it "shows a persisted TodoWrite checklist after restart through /tasks (#222)" $
     withSandbox $ \ws -> do

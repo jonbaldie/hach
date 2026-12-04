@@ -587,13 +587,37 @@ def exercise(plan, workspace, bin_dir):
             return answer("Recovered after reading.")
 
         pane = tui_turn([read_request, drop_after_read, resume_after_read], b"Recovered after reading.")
-        check(b"retrying once" in pane, "missing retry notice")
+        check(b"retrying in 1s (1/3)" in pane, "missing retry notice")
     check((workspace / "tool-runs").read_text().splitlines() == ["run"] * len(drops),
           "retry ran a completed tool again")
     print("PASS ChatGPT TUI retries the same tool result without a user bump", flush=True)
 
     pane = tui_turn([lambda _: CutBody(401, b'{', 500)], b"ChatGPT (HTTP 401)")
-    check(b"retrying once" not in pane, "retried after an HTTP rejection")
+    check(b"Connection interrupted; retrying" not in pane, "retried after an HTTP rejection")
+
+    for recover in (True, False):
+        attempts = []
+
+        def record(request):
+            attempts.append((time.monotonic(), request))
+            return answer("Recovered on retry three.") if recover and len(attempts) == 4 else None
+
+        expected = (b"Recovered on retry three." if recover else
+                    b"Could not complete the connection to ChatGPT.")
+        pane = tui_turn([record] * 4, expected)
+        check(len(attempts) == 4, f"expected four attempts, saw {len(attempts)}")
+        check(all(request == attempts[0][1] for _, request in attempts),
+              "backoff changed the pending Responses request")
+        gaps = [b[0] - a[0] for a, b in zip(attempts, attempts[1:])]
+        for index, (gap, seconds) in enumerate(zip(gaps, (1, 2, 4)), start=1):
+            check(gap >= seconds - 0.1, f"retry {index} arrived too early: {gap:.3f}s")
+            check(f"retrying in {seconds}s ({index}/3)".encode() in pane,
+                  f"missing notice for retry {index}")
+        result = "recovers" if recover else "stops"
+        print(f"PASS ChatGPT TUI {result} after three retries; gaps "
+              + ", ".join(f"{gap:.2f}s" for gap in gaps), flush=True)
+        if not recover:
+            print(pane.decode().rstrip(), flush=True)
     output("headless disconnect is not retried", [*select, *print_json, read_prompt],
            error="Could not complete the connection", replies=(lambda _: None,))
 

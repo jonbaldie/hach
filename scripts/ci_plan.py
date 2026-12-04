@@ -12,6 +12,7 @@ CLI = {
     'test-autocompact.py': (),
     'test-autocompact-tui.py': ('scripts/test-autocompact.py',),
     'repro-tui-scroll.py': (),
+    'test-inference-retry-tui.py': (),
     'test-approval-tui.py': ('scripts/repro-tui-scroll.py', 'scripts/test-autocompact.py'),
     'repro-305.py': (),
     'repro-288.py': (),
@@ -21,7 +22,7 @@ CLI = {
     'repro-301.py': (),
     'test-chatgpt-plan.sh': ('scripts/chatgpt-plan/',),
 }
-LINUX_ONLY = {'repro-tui-scroll.py', 'test-approval-tui.py', 'test-chatgpt-plan.sh'}
+LINUX_ONLY = {'repro-tui-scroll.py', 'test-approval-tui.py', 'test-inference-retry-tui.py', 'test-chatgpt-plan.sh'}
 SCRIPTS = {
     'test-release-homebrew.py': ('.github/workflows/release.yml',),
     'test-release-version.py': ('.github/workflows/release.yml', 'scripts/check-release-version.py'),
