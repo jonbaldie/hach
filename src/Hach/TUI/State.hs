@@ -672,6 +672,8 @@ handleInputKey key state@TuiState{..} = case key of
 
   KeyChar c -> edit (T.snoc before c) after tsInputCaretFromEnd
   KeyBackspace | not (T.null before) -> backspace
+  KeyWordBackspace | not (T.null before) ->
+    edit (T.dropEnd (wordStep leftClusters) before) after tsInputCaretFromEnd
   KeyDelete
     | not (T.null after) -> edit before (T.drop rightStep after) (tsInputCaretFromEnd - rightStep)
     -- Preserve Delete as Backspace at the end of the prompt.

@@ -96,6 +96,7 @@ vtyToUserKey = \case
   Vty.EvKey Vty.KBackTab _             -> Just KeyBackTab
   Vty.EvKey Vty.KEnter []              -> Just KeyEnter
   Vty.EvKey Vty.KBS []                 -> Just KeyBackspace
+  Vty.EvKey Vty.KBS [m] | m `elem` [Vty.MMeta, Vty.MAlt] -> Just KeyWordBackspace
   Vty.EvKey Vty.KDel []                -> Just KeyDelete
   Vty.EvKey Vty.KEsc []                -> Just KeyEsc
   Vty.EvKey Vty.KUp []                 -> Just KeyUp
