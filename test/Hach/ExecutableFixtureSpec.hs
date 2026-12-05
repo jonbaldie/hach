@@ -10,7 +10,8 @@ import System.Directory
   , removeDirectoryRecursive
   , removeFile
   )
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath (joinPath, takeDirectory, (</>))
+import System.Info (os)
 import System.IO (hClose, openTempFile)
 import Test.Hspec
 
@@ -34,6 +35,20 @@ spec = describe "Hach.ExecutableFixture" $ do
         "/repo/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/t/hach-test/noopt/build/hach-test/hach-test"
         `shouldBe`
         Just "/repo/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/noopt/build/hach/hach"
+
+    it "maps a test binary built with platform separators to the sibling opt exe" $
+      expectedHachExecutable
+        (joinPath ["C:", "repo", "dist-newstyle", "build", "x86_64-windows", "ghc-9.12.1", "hach-0.1.29.0", "t", "hach-test", "opt", "build", "hach-test", "hach-test.exe"])
+        `shouldBe`
+        Just (joinPath ["C:", "repo", "dist-newstyle", "build", "x86_64-windows", "ghc-9.12.1", "hach-0.1.29.0", "x", "hach", "opt", "build", "hach", "hach.exe"])
+
+    it "preserves a POSIX prefix component containing a literal backslash" $ do
+      if os == "mingw32"
+        then pendingWith "a literal backslash in a name is a separator on Windows"
+        else expectedHachExecutable
+          "/tmp/repo\\name/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/t/hach-test/opt/build/hach-test/hach-test"
+          `shouldBe`
+          Just "/tmp/repo\\name/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/opt/build/hach/hach"
 
     it "uses the .exe suffix when the test binary has one" $
       expectedHachExecutable
@@ -65,13 +80,19 @@ spec = describe "Hach.ExecutableFixture" $ do
         canonicalCustom <- canonicalizePath customExe
         resolved `shouldBe` canonicalCustom
 
-    it "fails naming the opt path when the sibling opt exe is absent" $
-      withFakeProfileLayout "opt" (False, False) $ \(testExe, customExe, _defaultExe) -> do
+    it "fails naming the opt path when the sibling opt exe is absent, even with a stale default exe present" $
+      withFakeProfileLayout "opt" (False, True) $ \(testExe, customExe, _defaultExe) -> do
         result <- try (resolveHachExecutable testExe) :: IO (Either SomeException FilePath)
         canonicalCustom <- canonicalizePath customExe
         case result of
           Left err -> show err `shouldContain` canonicalCustom
           Right path -> expectationFailure ("expected failure, resolved to " ++ path)
+
+    it "selects the sibling noopt exe for an unoptimized test binary, not a stale default-profile one" $
+      withFakeProfileLayout "noopt" (True, True) $ \(testExe, customExe, _defaultExe) -> do
+        resolved <- resolveHachExecutable testExe
+        canonicalCustom <- canonicalizePath customExe
+        resolved `shouldBe` canonicalCustom
 
 -- | Build a fake cabal layout under a fresh temporary directory:
 -- a custom-builddir test binary, optionally its sibling exe, and an
