@@ -12,7 +12,7 @@ import qualified Data.ByteString as BS
 import Data.Char (toLower)
 import Data.List (isPrefixOf)
 import Data.Text (Text)
-import Hach.UserData (privateChild)
+import Hach.UserData (privateChild, sessionStoreExclusion)
 import System.Directory (canonicalizePath, getHomeDirectory, removeFile, renameFile)
 import System.FilePath (isAbsolute, takeFileName, (</>))
 import System.IO (hClose, openBinaryTempFile)
@@ -42,7 +42,10 @@ recordPrefix = "\NULHACH-PRIVATE-v1\NUL"
 
 readContextBytes :: FilePath -> IO BS.ByteString
 readContextBytes path = do
-  bytes <- BS.readFile path
+  resolved <- canonicalizePath path
+  inSessionStore <- sessionStoreExclusion
+  when (inSessionStore resolved) (fail "Access denied: private Hach session store.")
+  bytes <- BS.readFile resolved
   when (recordPrefix `BS.isPrefixOf` bytes) (fail "Private Hach credential record.")
   pure bytes
 

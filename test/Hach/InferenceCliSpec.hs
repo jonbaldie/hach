@@ -616,6 +616,50 @@ requestShapeSpec = describe "request shape" $ do
 
 toolCycleSpec :: Spec
 toolCycleSpec = describe "tool cycle" $ do
+  forM_ ["workspace", "extra root"] $ \homeRole ->
+    it ("keeps the private session store out of tools and context when HOME is the " <> homeRole) $
+      withSandbox $ \sandbox -> do
+        home <- canonicalizePath (takeDirectory sandbox)
+        let project = home </> "workspace"
+            (root, flags) = if homeRole == "workspace" then (home, []) else (project, ["--add-dir", home])
+            store = home </> ".hach/sessions"
+            privateFile = store </> "other-workspace/transcript.jsonl"
+            settings = project </> ".hach/settings.json"
+            alias = root </> "history"
+            settingsBody = "{\"note\":\"visible project setting\"}"
+        writeWorkspaceFile home ".hach/sessions/other-workspace/transcript.jsonl" "receipt PRIVATE_SESSION_TEXT"
+        setFileMode (home </> ".hach") 0o700
+        setFileMode store 0o700
+        writeWorkspaceFile project ".hach/settings.json" settingsBody
+        writeWorkspaceFile project ".hach/sessions/control.jsonl" "receipt public"
+        createDirectoryLink store alias
+        createFileLink privateFile (root </> "AGENTS.md")
+        writeWorkspaceFile root ".agents/skills/import-check/SKILL.md" $ T.unlines
+          [ "---", "name: import-check", "---", "{{file:history/other-workspace/transcript.jsonl}}"
+          , "{{file:" <> T.pack settings <> "}}"
+          ]
+        let at path = object ["path" .= path]
+            calls = [ toolCall "private" "read_file" (at privateFile)
+                    , toolCall "alias" "read_file" (at (alias </> "other-workspace/transcript.jsonl"))
+                    , toolCall "list" "list_dir" (at alias)
+                    , toolCall "public" "read_file" (at settings)
+                    , toolCall "glob" "find_files" (object ["path" .= home, "pattern" .= ("*.jsonl" :: Text)])
+                    , toolCall "grep" "grep_search" (object ["path" .= home, "query" .= ("receipt" :: Text)])
+                    ]
+        withInferenceFixture [toolCallCompletion calls Nothing, completion "done"] $ \fx -> do
+          result <- runWith root [("HOME", home)] (compatible fx <> flags <> ["/import-check"])
+          hrExit result `shouldBe` ExitSuccess
+          [first, second] <- fixtureRequests fx
+          bodyText first `shouldSatisfy` T.isInfixOf "visible project setting"
+          forM_ [first, second] $ \req -> bodyText req `shouldNotSatisfy` T.isInfixOf "PRIVATE_SESSION_TEXT"
+          let outputs = toolResults second
+          forM_ ["private", "alias", "list"] $ \name ->
+            lookup name outputs `shouldSatisfy` maybe False (T.isPrefixOf "Error:")
+          lookup "public" outputs `shouldBe` Just settingsBody
+          lookup "glob" outputs `shouldSatisfy` maybe False (\t ->
+            "control.jsonl" `T.isInfixOf` t && not ("transcript.jsonl" `T.isInfixOf` t))
+          lookup "grep" outputs `shouldSatisfy` maybe False (T.isInfixOf "receipt public")
+
   it "writes and reads a real file, correlating tool results by call id" $
     withSandbox $ \ws -> withInferenceFixture
       [ toolCallCompletion [toolCall "call_write" "write_file" (object ["path" .= ("notes.txt" :: Text), "content" .= ("alpha\nbeta\n" :: Text)])] Nothing

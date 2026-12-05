@@ -1,12 +1,13 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 
-module Hach.UserData (privateChild, sessionStore) where
+module Hach.UserData (privateChild, sessionStore, sessionStoreExclusion) where
 
 import Control.Exception (bracket)
 import Control.Monad (unless, when)
+import Data.List (isPrefixOf)
 import System.Directory (canonicalizePath, doesPathExist, getHomeDirectory)
-import System.FilePath ((</>), isAbsolute, takeDirectory)
+import System.FilePath ((</>), isAbsolute, splitDirectories, takeDirectory)
 import System.IO.Error (catchIOError, isAlreadyExistsError)
 import qualified System.Posix.Directory as Posix
 import System.Posix.Files (fileMode, fileOwner, getFdStatus, getSymbolicLinkStatus, intersectFileModes, isDirectory)
@@ -16,6 +17,15 @@ import System.Posix.User (getEffectiveUserID)
 import Foreign.C.Types (CInt(..))
 foreign import ccall unsafe "hach_no_extended_acl" noExtendedACL :: CInt -> IO CInt
 #endif
+
+-- Both the store and candidate paths are canonical. Looking up this boundary
+-- must not create a session store just because a workspace was searched.
+sessionStoreExclusion :: IO (FilePath -> Bool)
+sessionStoreExclusion = do
+  home <- getHomeDirectory
+  store <- canonicalizePath (home </> ".hach" </> "sessions")
+  let root = splitDirectories store
+  pure (\path -> root `isPrefixOf` splitDirectories path)
 
 -- Parent is trusted; name is a constant component or a workspace digest.
 privateChild :: FilePath -> FilePath -> IO FilePath
