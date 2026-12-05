@@ -265,6 +265,7 @@ data TuiRuntime = TuiRuntime
   , rtAutoCompactLimit :: !(Maybe Int)
   , rtSaveGoal :: !(Maybe Text -> IO ())
   , rtSaveSession :: !(TuiState -> IO ())
+  , rtPersistSession :: !(TuiState -> IO ())
   , rtRotateSession :: !(TuiState -> IO ())
   }
 
@@ -428,7 +429,7 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
         newSid <- nextUniqueSessionId ssId
         writeIORef sessionSlotRef (TuiSessionSlot newSid Nothing (tsIncurredSpendUsd prevState))
       runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv sysPrompt mMaxBudgetUsd mAutoCompactLimit
-        saveGoalForSlot (saveWith checkpointRunSession) rotateSession
+        saveGoalForSlot (saveWith checkpointRunSession) (saveWith saveRunSession) rotateSession
 
       app :: App TuiState TuiEvent Name
       app = App
@@ -440,7 +441,7 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
             let output = Vty.outputIface vty
             reporting <- liftIO $ Vty.getModeStatus output Vty.Mouse
             (cols, _) <- liftIO $ Vty.displayBounds output
-            applyTransition runtime restoredState
+            applyTransition runtime False restoredState
               (resizeInput cols startingState { tsMouseReporting = reporting }) initialActions
         , appAttrMap      = const tuiAttrMap
         }
@@ -682,20 +683,29 @@ runOutcomeEvent outcome = case outcome of
   RunSucceeded ans -> EvDone ans
   _                -> EvError (renderRunOutcome outcome)
 
-applyTransition :: TuiRuntime -> TuiState -> TuiState -> [TuiAction] -> EventM Name TuiState ()
-applyTransition runtime prev next actions = do
+applyTransition :: TuiRuntime -> Bool -> TuiState -> TuiState -> [TuiAction] -> EventM Name TuiState ()
+applyTransition runtime alreadySaved prev next actions = do
   let oldGoal = gsCondition <$> activeTuiGoal prev
       newGoal = gsCondition <$> activeTuiGoal next
       cleared = tsSessionEpoch next /= tsSessionEpoch prev
       interrupted = ActionCancelAgent `elem` actions && oldGoal /= Nothing
       detached = ActionDetachGoal `elem` actions
       resolved = oldGoal /= Nothing && newGoal == Nothing && not interrupted && not detached
+      goalSaved = resolved || (interrupted && newGoal /= Nothing)
+      runEndedWithSpend =
+        case (tsRunState prev, tsRunState next) of
+          (RunActive _, RunIdle _) -> tsIncurredSpendUsd next > 0
+          _                        -> False
+      shouldPersist =
+        not alreadySaved && not goalSaved && (tsConversation next /= tsConversation prev || runEndedWithSpend)
   when detached (liftIO (detachWorkerGoal runtime))
   if cleared
     then liftIO (rtRotateSession runtime prev)
     else do
-      when (resolved || (interrupted && newGoal /= Nothing)) $
+      when goalSaved $
         liftIO (rtSaveSession runtime next)
+      when shouldPersist $
+        liftIO (rtPersistSession runtime next)
       when (oldGoal /= newGoal || interrupted) $
         liftIO (rtSaveGoal runtime newGoal)
   put next { tsHistoryWindowOrigin = Nothing }
@@ -783,9 +793,9 @@ handleBrickEvent runtime = \case
         _ | ActionDetachGoal `elem` actions, tsConversation prev /= tsConversation next -> do
               saved <- liftIO (tryIOError (rtSaveSession runtime next))
               case saved of
-                Right () -> applyTransition runtime prev next actions
-                Left err -> applyTransition runtime prev (appendNotice ("Goal checkpoint failed: " <> T.pack (show err)) prev) []
-          | otherwise -> applyTransition runtime prev next actions
+                Right () -> applyTransition runtime True prev next actions
+                Left err -> applyTransition runtime True prev (appendNotice ("Goal checkpoint failed: " <> T.pack (show err)) prev) []
+          | otherwise -> applyTransition runtime False prev next actions
 
     finishCheckpoint (PendingCheckpoint runId history Checkpoint{..}) = do
       result <- liftIO (atomically (takeTMVar checkpointResult))
@@ -793,7 +803,7 @@ handleBrickEvent runtime = \case
         Right () -> do
           prev <- get
           let (next, actions) = updateTui (EvWorker runId (WorkerCheckpoint history)) prev
-          applyTransition runtime prev next actions
+          applyTransition runtime True prev next actions
         Left _ -> pure ()
       liftIO $ do
         writeIORef (rtCheckpoint runtime) Nothing

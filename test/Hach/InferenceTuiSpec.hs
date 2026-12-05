@@ -648,6 +648,28 @@ spec = describe "TUI on a pseudo-terminal" $ do
           Just (afterClearInfo, afterClearMsgs) <- loadSession dir (siId initial)
           siTurns afterClearInfo `shouldBe` 1
           afterClearMsgs `shouldContain` [AssistantMsg (Just "MANGO-ONE") []]
+
+  it "persists completed TUI turns immediately so a killed TUI can be resumed with --continue (Issue #437)" $
+    withSandbox $ \ws ->
+      withInferenceFixture
+        [ completionWith "MANGO" (Just reportedUsage)
+        ] $ \fx -> do
+          let args = ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"]
+              sessions = sandboxSessionsDir ws >>= listSessions
+          withTuiEnding KillTui ws [] args $ \tui -> do
+            submit tui "Reply with exactly the word MANGO."
+            awaitText tui "MANGO"
+            threadDelay 200000
+          saved <- sessions
+          case saved of
+            [info] -> do
+              siTurns info `shouldBe` 1
+              dir <- sandboxSessionsDir ws
+              Just (_, msgs) <- loadSession dir (siId info)
+              msgs `shouldContain` [AssistantMsg (Just "MANGO") []]
+            other -> expectationFailure ("Expected 1 saved session after killed TUI turn, got " <> show (map siId other))
+          withTui ws [] (args ++ ["--continue"]) $ \tui ->
+            awaitText tui "MANGO"
   where
     field path req = requestJson req >>= jsonAt path
     messages req = case field ["messages"] req of
