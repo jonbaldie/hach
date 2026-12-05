@@ -1,0 +1,4 @@
+PASS four visible cards select 3 complete tool pairs, cost notice=False
+PASS four visible cards select 2 complete tool pairs, cost notice=True
+PASS reused tool IDs on the wire: hook=True, identical excerpt edges=False
+PASS reused tool IDs on the wire: hook=False, identical excerpt edges=True
