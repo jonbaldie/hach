@@ -31,6 +31,7 @@ SCRIPTS = {
     'test-ci-reuse.py': ('scripts/verified-pr-run.sh',),
     'test-ci-hspec.py': (),
     'test-ci-plan.py': (),
+    'test-nofollow.py': ('scripts/check_nofollow.py',),
 }
 
 
@@ -62,6 +63,8 @@ def plan(paths=None):
     specs, executable = (['*'], True) if full else haskell_impact(hs)
     if executable:
         cli.update(CLI)
+    if hs:
+        scripts.add('test-nofollow.py')
     if full:
         scripts.update(SCRIPTS)
     runners = [os_name for os_name in ('ubuntu-latest', 'macos-15')

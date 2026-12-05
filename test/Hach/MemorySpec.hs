@@ -6,7 +6,7 @@ import Hach.Memory
 import Hach.Permissions (matchGlob)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
-import System.Directory (createFileLink, createDirectoryIfMissing, getHomeDirectory, removeDirectoryRecursive)
+import System.Directory (createFileLink, createDirectoryIfMissing, doesFileExist, getHomeDirectory, removeDirectoryRecursive)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>))
 import qualified Data.Text.IO as TIO
@@ -123,6 +123,22 @@ spec = describe "Hach.Memory" $ do
         TIO.writeFile (testDir </> "CLAUDE.md") existing
         initializeWorkspaceInstructionsFile testDir `shouldReturn` ProjectAlreadyPresent
         TIO.readFile (testDir </> "CLAUDE.md") `shouldReturn` existing
+
+      it "does not create CLAUDE.md through a dangling symlink" $ do
+        -- Isolated from the shared sandbox: a leftover CLAUDE.md short-circuits
+        -- the open, so this example never sees the nofollow result.
+        let root = testDir </> "symlink-init"
+            outside = root </> "outside.md"
+        createDirectoryIfMissing True root
+        createFileLink outside (root </> "CLAUDE.md")
+        result <- initializeWorkspaceInstructionsFile root
+        -- Linux reports EEXIST for O_NOFOLLOW|O_CREAT|O_EXCL on a symlink,
+        -- which initialize maps to ProjectAlreadyPresent. Either result is
+        -- safe; creating the target is not.
+        case result of
+          ProjectInitialized -> expectationFailure "followed the symlink and created CLAUDE.md"
+          _ -> pure ()
+        doesFileExist outside `shouldReturn` False
 
       it "reports an invalid target when CLAUDE.md is a directory" $ do
         createDirectoryIfMissing True (testDir </> "CLAUDE.md")

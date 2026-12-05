@@ -97,7 +97,7 @@ initializeWorkspaceInstructionsFile workspace = do
 
     createExclusiveFile target = do
       bracket
-        (openFd target WriteOnly (defaultFileFlags { creat = Just 0o644, exclusive = True }) >>= fdToHandle)
+        (openFd target WriteOnly (defaultFileFlags { creat = Just 0o644, exclusive = True, nofollow = True }) >>= fdToHandle)
         hClose
         (\handle -> TIO.hPutStr handle claudeInstructionsTemplate)
 
