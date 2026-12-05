@@ -72,7 +72,7 @@ docker run --cpus=2 --memory=2g -it --rm \
   hach
 ```
 
-Hach saves conversations under the container user's home, `/home/hach`, not in `/workspace`. With `--rm` and no volume, they are lost when the container exits. To keep them for `--continue`, mount a volume at that home in any command above. Hach uses the home only if the container user (uid 1000) owns it and no other user can write to it. A new named volume meets both conditions. A host directory works only if it does too. Do not run the container with a different `--user`. The volume also holds Hach's other home data, including saved sign-in credentials, so protect it as you would `~/.hach`:
+Hach saves conversations under the container user's home, `/home/hach`, not in `/workspace`. With `--rm` and no volume, they are lost when the container exits. To keep them for `--continue`, mount a volume at that home in any command above. Hach uses the home only if it is a real directory (not a symlink) owned by the container user (uid 1000), no other user can write to it, it is not inside a Git checkout, and any existing `.hach` directory is private (mode 700). A new named volume meets these conditions. A bind-mounted host directory often does not. Do not run the container with a different `--user`. The volume also holds Hach's other home data, including saved sign-in credentials, so protect it as you would `~/.hach`:
 
 ```bash
 docker run --cpus=2 --memory=2g -it --rm \
@@ -148,7 +148,7 @@ To list every command-line option, run `hach --help`.
 
 Hach writes transcripts to `~/.hach/sessions/<workspace-key>/<session-id>.jsonl`. The key is a SHA-256 digest of the canonical workspace path and its filesystem device and inode numbers. Symlink aliases share history; a different path or a replacement directory with a different inode gets a separate history. A running session keeps saving under the workspace key it selected at startup. The adjacent `.meta.json` file records the model, provider and usage; `.goal.json` exists while a goal is active. These are private, **unencrypted** files and can contain prompts, replies and tool output. Delete the workspace-key directory with Hach closed to remove that workspace’s saved history.
 
-Run `hach --continue` from the original workspace to resume. If no matching home session exists, Hach still reads older transcripts from `.agents/sessions/` or `.agent/sessions/` in that workspace. New checkpoints go only to the home store. Hach neither deletes the old files nor imports old workspace goal sidecars as active instructions. Review and remove old copies yourself if they should no longer be resumable.
+Run `hach --continue` from the original workspace to resume. If no matching home session exists, Hach still reads older transcripts from `.agents/sessions/` or `.agent/sessions/` in that workspace. New checkpoints go only to the home store. If the home store cannot be used, for example because HOME is inside a Git checkout, `--continue` and `--session-id` also fall back to those workspace copies and print a warning, because a copy may be older than your latest session. Hach neither deletes the old files nor imports old workspace goal sidecars as active instructions. Review and remove old copies yourself if they should no longer be resumable.
 
 ## Configuration
 
