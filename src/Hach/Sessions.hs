@@ -36,7 +36,7 @@ import qualified System.Posix.Files as Posix
 import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
 import System.Posix.Types (Fd)
-import Hach.Inference (InferenceConnection(icInterface), InferenceInterface(InterfaceChatGPT), interfaceName)
+import Hach.Inference (InferenceConnection(icInterface), interfaceName)
 import Hach.Types
 import Control.Exception (Exception, IOException, bracket, bracketOnError, catch, finally, mask_, onException, throwIO, try)
 import Control.Applicative (empty, (<|>))
@@ -433,8 +433,7 @@ buildSessionHistory sysPrompt mPriorHistory prompt =
         Just msgs -> cleanHistoryForSession (filter (not . isSystemMsg) msgs)
   in SystemMsg sysPrompt : priorDialogue ++ [UserMsg prompt]
 
--- | Persist agent dialogue, billed spend, or a ChatGPT plan selection so a
--- failed first request can resume with the same provider and model.
+-- | Persist agent dialogue, billed spend, or an active goal.
 saveRunSession, checkpointRunSession
   :: SessionDestination
   -> Text
@@ -459,7 +458,7 @@ checkpointRunSession dest activeSid connection model mPrevInfo runSpendUsd final
            | otherwise -> ioError e
     Right st | Posix.isRegularFile st && Posix.linkCount st == 1 -> pure True
              | otherwise -> ioError (userError "Unsafe saved goal file.")
-  when (icInterface connection == InterfaceChatGPT || totalTurns > 0 || totalCost /= 0 || active) $ do
+  when (totalTurns > 0 || totalCost /= 0 || active) $ do
     timestamp <- currentTimestampIso8601
     let sessionInfo = SessionInfo
           { siId        = activeSid
