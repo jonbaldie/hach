@@ -346,7 +346,9 @@ resolveEnvConfig flags mDotEnvPath = do
 readDotEnv :: FilePath -> IO (Maybe Text)
 readDotEnv path = do
   exists <- doesFileExist path
-  if exists then Just . TE.decodeUtf8 <$> readContextBytes path else pure Nothing
+  if not exists then pure Nothing else do
+    bytes <- readContextBytes path
+    either (const (ioError (userError "Invalid UTF-8 in .env"))) (pure . Just) (TE.decodeUtf8' bytes)
 
 -- | Load configuration from the environment and a .env file, as the live
 -- integration executable does.
