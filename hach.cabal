@@ -58,6 +58,7 @@ library
         Hach.Permissions
         Hach.Settings
         Hach.Sessions
+        Hach.ShellGroup
         Hach.Hooks
         Hach.Subagents
         Hach.MCP

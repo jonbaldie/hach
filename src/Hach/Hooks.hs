@@ -8,6 +8,7 @@ module Hach.Hooks
   , executeHooks
   ) where
 
+import Hach.ShellGroup (runWorkspaceCommand)
 import Hach.Types
 import Hach.Tools (toolNameSpellings)
 import Control.Concurrent.Async (async)
@@ -26,7 +27,6 @@ import Network.HTTP.Client.TLS (newTlsManager)
 import Network.HTTP.Types.Header (hContentType)
 import Network.HTTP.Types.Status (statusCode, statusIsSuccessful)
 import System.Exit (ExitCode(..))
-import System.Process (CreateProcess(..), readCreateProcessWithExitCode, shell)
 
 -- | Filter hook handlers by checking whether their matcher matches the target tool.
 --
@@ -61,18 +61,17 @@ parseHookOutput _code err =
 runHookHandler :: FilePath -> Aeson.Value -> HookHandler -> IO HookResult
 runHookHandler root payload HookHandler{..} = case hhType of
   HookCommand cmd -> do
-    let inputStr = T.unpack (TE.decodeUtf8 (BSL.toStrict (Aeson.encode payload)))
-        procSpec = (shell (T.unpack cmd)) { cwd = Just root }
-    res <- trySync (readCreateProcessWithExitCode procSpec inputStr)
+    let input = TE.decodeUtf8 (BSL.toStrict (Aeson.encode payload))
+    res <- runWorkspaceCommand root cmd Nothing input
     case res of
-      Left ex -> pure defaultHookResult { hrError = Just ("Hook execution failed: " <> T.pack (show ex)) }
-      Right (ExitSuccess, out, _) -> pure (parseHookOutput 0 (T.pack out))
+      Left err -> pure defaultHookResult { hrError = Just err }
+      Right (ExitSuccess, out, _) -> pure (parseHookOutput 0 out)
       Right (ExitFailure 2, out, err) ->
-        let combined = if null out then err else out
-        in pure (parseHookOutput 2 (T.pack combined))
+        let combined = if T.null out then err else out
+        in pure (parseHookOutput 2 combined)
       Right (ExitFailure code, out, err) ->
-        let errMsg = if T.null (T.strip (T.pack err)) then out else err
-        in pure (parseHookOutput code (T.pack errMsg))
+        let errMsg = if T.null (T.strip err) then out else err
+        in pure (parseHookOutput code errMsg)
 
   -- The payload is POSTed as JSON. A 2xx body may carry the same JSON a
   -- command hook prints on exit 2; any other status is a non-blocking error.

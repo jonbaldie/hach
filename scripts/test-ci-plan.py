@@ -12,6 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Impact(unittest.TestCase):
+    def test_haskell_sources_run_the_shell_group_guard(self):
+        p = plan(['src/Hach/Skills.hs'])
+        self.assertIn('test-shell-groups.py', p['scripts'])
+
     def test_docs_need_no_runner(self):
         p = plan(['README.md', 'docs/agents/domain.md'])
         self.assertFalse(any(p.values()))
