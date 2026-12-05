@@ -65,6 +65,7 @@ class TLSServer(ThreadingHTTPServer):
         openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
                 "-CAcreateserial", "-extfile", "ext", "-days", "1", "-out", "server.pem")
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.minimum_version = ssl.TLSVersion.TLSv1_3
         self.context.load_cert_chain(root / "server.pem", root / "server.key")
         self.handshakes = 0
         self.reset_next = False
@@ -172,6 +173,9 @@ def journey(binary, provider, mode):
 
 
 if __name__ == "__main__":
+    if not ssl.HAS_TLSv1_3:
+        sys.exit(f"The TLS fixture requires Python with TLS 1.3; this interpreter uses {ssl.OPENSSL_VERSION}. "
+                 "On macOS use a Homebrew or python.org Python instead of /usr/bin/python3.")
     binary = str(Path(shutil.which(sys.argv[1])).resolve())
     for provider in ("openrouter", "openai-compatible"):
         for mode in ("recover", "exhaust", "cancel", "http-error", "untrusted-certificate", "tls-reset"):
