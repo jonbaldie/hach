@@ -25,7 +25,7 @@ import qualified Data.Text.Encoding.Error as TE
 import Network.Socket
 import System.Directory (canonicalizePath, doesFileExist, listDirectory, doesDirectoryExist, createDirectoryIfMissing, copyFile, createDirectory, createDirectoryLink, createFileLink, removeDirectory, removeDirectoryLink, removeFile, renameDirectory, renameFile)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>), dropExtension)
+import System.FilePath ((</>), dropExtension, takeDirectory)
 import System.Info (os)
 import System.Posix.Files (setFileMode)
 import Test.Hspec
@@ -267,7 +267,7 @@ shouldNotLeak secret r = output r `shouldNotSatisfy` (secret `isInfixOf`)
 
 savedArtifactsShouldNotContain :: FilePath -> String -> Expectation
 savedArtifactsShouldNotContain ws secret = do
-  files <- (++) <$> filesUnder (ws </> ".agents") <*> filesUnder (ws <> "-home")
+  files <- (++) <$> filesUnder (ws </> ".agents") <*> filesUnder (takeDirectory ws)
   forM_ files $ \path -> do
     contents <- BS.readFile path
     (path, BC.pack secret `BS.isInfixOf` contents) `shouldBe` (path, False)
@@ -308,7 +308,7 @@ precedenceSpec :: Spec
 precedenceSpec = describe "configuration precedence" $ do
   it "sends the model selected by user, project, local and flag in turn" $
     withSandbox $ \ws -> withInferenceFixture (replicate 4 (completion "ok")) $ \fx -> do
-      writeWorkspaceFile (ws <> "-home") ".config/hach/settings.json" $ TE.decodeUtf8 $ LBC.toStrict $ Aeson.encode $ object
+      writeWorkspaceFile (takeDirectory ws) ".config/hach/settings.json" $ TE.decodeUtf8 $ LBC.toStrict $ Aeson.encode $ object
         [ "llm_provider" .= ("openai-compatible" :: Text), "llm_base_url" .= fixtureBaseUrl fx, "model" .= ("user" :: Text) ]
       let send args = runWith ws [] (["--print", "hi"] ++ args) >>= (\r -> hrExit r `shouldBe` ExitSuccess)
       send []
@@ -330,7 +330,7 @@ precedenceSpec = describe "configuration precedence" $ do
 
   it "defaults to OpenRouter rather than importing legacy settings" $
     withSandbox $ \ws -> do
-      forM_ [ws, ws <> "-home"] $ \base -> do
+      forM_ [ws, takeDirectory ws] $ \base -> do
         writeWorkspaceFile base ".claude/settings.json" "{"
         writeWorkspaceFile base ".agents/settings.json" "{\"llm_provider\":\"chatgpt\",\"model\":\"sonnet\"}"
       result <- runWith ws [] []
@@ -1230,7 +1230,7 @@ goalTrustSpec = describe "persistent /goal trust" $ do
         denied before
         output before `shouldContain` "hach goal trust"
         shouldHaveNoRequests fx
-        doesDirectoryExist (store (ws <> "-home")) `shouldReturn` False
+        doesDirectoryExist (store (takeDirectory ws)) `shouldReturn` False
         approved <- approve ws [("HACH_PROVIDER", "bogus")]
         succeed approved
         hrStdout approved `shouldContain` root
@@ -1252,7 +1252,7 @@ goalTrustSpec = describe "persistent /goal trust" $ do
     withSandbox $ \ws -> withSandbox $ \sibling -> do
       let child = ws </> "child"
           alias = sibling </> "alias"
-          env = [("HOME", ws <> "-home")]
+          env = [("HOME", takeDirectory ws)]
           launch dir = runWith dir env ["--print", "--provider", "invalid", goal]
           pastGate dir = launch dir >>= (`shouldContain` "unknown provider") . output
       createDirectory child
@@ -1274,7 +1274,7 @@ goalTrustSpec = describe "persistent /goal trust" $ do
       writeWorkspaceFile ws ".hach/settings.json" "{}"
       approve ws [] >>= succeed
       launch [("HACH_GOAL_TRUST", "{\"/\":false}")] >>= denied
-      writeWorkspaceFile (ws <> "-home") ".config/hach/settings.json" "{\"disableAllHooks\":true}"
+      writeWorkspaceFile (takeDirectory ws) ".config/hach/settings.json" "{\"disableAllHooks\":true}"
       blocked <- launch []
       hrExit blocked `shouldBe` ExitFailure 1
       output blocked `shouldContain` "hooks are restricted"
@@ -1293,7 +1293,7 @@ goalTrustSpec = describe "persistent /goal trust" $ do
 
   it "rejects symlinked or group-readable storage and keeps clean workspaces usable" $
     withSandbox $ \ws -> do
-      let dir = store (ws <> "-home")
+      let dir = store (takeDirectory ws)
           actual = ws </> "untrusted-store"
           launch = runWith ws [] ["--print", "--provider", "invalid", goal]
           unsafe result = do
@@ -1315,7 +1315,7 @@ goalTrustSpec = describe "persistent /goal trust" $ do
 
   it "rejects an insecure or symlinked approval marker" $
     withSandbox $ \ws -> do
-      let dir = store (ws <> "-home")
+      let dir = store (takeDirectory ws)
           launch = runWith ws [] ["--print", "--provider", "invalid", goal]
           unsafe result = do
             hrExit result `shouldBe` ExitFailure 1
