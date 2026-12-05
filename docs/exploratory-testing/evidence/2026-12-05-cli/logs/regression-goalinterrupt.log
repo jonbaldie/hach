@@ -1,0 +1,6 @@
+judge saw receipt: yes; restored goal: yes; resumed agent has receipt: True
+judge: resumed with exact transcript and no duplicated evidence or spend; compaction=False
+after tool: resumed with exact transcript and no duplicated evidence or spend; compaction=False
+after not-met: resumed with exact transcript and no duplicated evidence or spend; compaction=False
+after not-met: resumed with exact transcript and no duplicated evidence or spend; compaction=True
+PASS resumed wire roles and content match except elapsed time, with and without compaction

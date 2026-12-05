@@ -1,0 +1,65 @@
+=== build start 2026-12-05T01:50:53Z HEAD b2bcb5c70813c8e518d57a5012b0fe86b465d9b8 ===
+Build profile: -w ghc-9.12.1 -O1
+In order, the following will be built (use -v for more details):
+ - hach-0.1.29.0 (lib) (first run)
+ - hach-0.1.29.0 (exe:hach) (first run)
+Configuring library for hach-0.1.29.0...
+Preprocessing library for hach-0.1.29.0...
+Building library for hach-0.1.29.0...
+[ 1 of 41] Compiling Hach.ChatGPT.Protocol ( src/Hach/ChatGPT/Protocol.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/ChatGPT/Protocol.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/ChatGPT/Protocol.dyn_o )
+[ 2 of 41] Compiling Hach.ChatGPT.Store ( src/Hach/ChatGPT/Store.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/ChatGPT/Store.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/ChatGPT/Store.dyn_o )
+[ 3 of 41] Compiling Hach.ChatGPT.Auth ( src/Hach/ChatGPT/Auth.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/ChatGPT/Auth.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/ChatGPT/Auth.dyn_o )
+[ 4 of 41] Compiling Hach.Clipboard   ( src/Hach/Clipboard.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Clipboard.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Clipboard.dyn_o )
+[ 5 of 41] Compiling Hach.Exception   ( src/Hach/Exception.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Exception.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Exception.dyn_o )
+[ 6 of 41] Compiling Hach.GoalTrust   ( src/Hach/GoalTrust.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/GoalTrust.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/GoalTrust.dyn_o )
+[ 7 of 41] Compiling Hach.Inference.Retry ( src/Hach/Inference/Retry.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Inference/Retry.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Inference/Retry.dyn_o )
+[ 8 of 41] Compiling Hach.Notifications ( src/Hach/Notifications.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Notifications.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Notifications.dyn_o )
+[ 9 of 41] Compiling Hach.Paths       ( src/Hach/Paths.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Paths.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Paths.dyn_o )
+[10 of 41] Compiling Hach.Skills      ( src/Hach/Skills.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Skills.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Skills.dyn_o )
+[11 of 41] Compiling Hach.Subagents   ( src/Hach/Subagents.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Subagents.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Subagents.dyn_o )
+[12 of 41] Compiling Hach.TUI.Grapheme ( src/Hach/TUI/Grapheme.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/Grapheme.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/Grapheme.dyn_o )
+[13 of 41] Compiling Hach.TUI.Prompt  ( src/Hach/TUI/Prompt.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/Prompt.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/Prompt.dyn_o )
+[14 of 41] Compiling Hach.TUI.Terminal ( src/Hach/TUI/Terminal.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/Terminal.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/Terminal.dyn_o )
+[15 of 41] Compiling Hach.Types       ( src/Hach/Types.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Types.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Types.dyn_o )
+[16 of 41] Compiling Hach.Tasks       ( src/Hach/Tasks.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Tasks.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Tasks.dyn_o )
+[17 of 41] Compiling Hach.MCP         ( src/Hach/MCP.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/MCP.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/MCP.dyn_o )
+[18 of 41] Compiling Hach.GoalCommand ( src/Hach/GoalCommand.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/GoalCommand.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/GoalCommand.dyn_o )
+[19 of 41] Compiling Hach.Git         ( src/Hach/Git.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Git.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Git.dyn_o )
+[20 of 41] Compiling Hach.WireTurn    ( src/Hach/WireTurn.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/WireTurn.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/WireTurn.dyn_o )
+[21 of 41] Compiling Hach.Compaction  ( src/Hach/Compaction.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Compaction.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Compaction.dyn_o )
+[22 of 41] Compiling Hach.ChatGPT.Responses ( src/Hach/ChatGPT/Responses.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/ChatGPT/Responses.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/ChatGPT/Responses.dyn_o )
+[23 of 41] Compiling Paths_hach       ( dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/autogen/Paths_hach.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Paths_hach.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Paths_hach.dyn_o )
+[24 of 41] Compiling Hach.Version     ( src/Hach/Version.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Version.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Version.dyn_o )
+[25 of 41] Compiling Hach.Tools       ( src/Hach/Tools.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Tools.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Tools.dyn_o )
+[26 of 41] Compiling Hach.Permissions ( src/Hach/Permissions.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Permissions.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Permissions.dyn_o )
+[27 of 41] Compiling Hach.Memory      ( src/Hach/Memory.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Memory.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Memory.dyn_o )
+[28 of 41] Compiling Hach.Hooks       ( src/Hach/Hooks.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Hooks.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Hooks.dyn_o )
+[29 of 41] Compiling Hach.Core        ( src/Hach/Core.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Core.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Core.dyn_o )
+src/Hach/Core.hs:810:59: warning: [GHC-63397] [-Wname-shadowing]
+    This binding for ‘mode’ shadows the existing binding
+      bound at src/Hach/Core.hs:813:7
+    |
+810 |                 | ToolPermissionDenied (HeadlessAskDenied mode authority) <- outcomes
+    |                                                           ^^^^
+
+[30 of 41] Compiling Hach.Interpreter.Pure ( src/Hach/Interpreter/Pure.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Interpreter/Pure.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Interpreter/Pure.dyn_o )
+[31 of 41] Compiling Hach.CLI         ( src/Hach/CLI.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/CLI.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/CLI.dyn_o )
+[32 of 41] Compiling Hach.Inference   ( src/Hach/Inference.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Inference.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Inference.dyn_o )
+[33 of 41] Compiling Hach.TUI.Types   ( src/Hach/TUI/Types.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/Types.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/Types.dyn_o )
+[34 of 41] Compiling Hach.TUI.UI      ( src/Hach/TUI/UI.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/UI.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/UI.dyn_o )
+[35 of 41] Compiling Hach.TUI.Conversation ( src/Hach/TUI/Conversation.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/Conversation.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/Conversation.dyn_o )
+[36 of 41] Compiling Hach.TUI.State   ( src/Hach/TUI/State.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/State.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/State.dyn_o )
+[37 of 41] Compiling Hach.Settings    ( src/Hach/Settings.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Settings.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Settings.dyn_o )
+[38 of 41] Compiling Hach.Sessions    ( src/Hach/Sessions.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Sessions.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Sessions.dyn_o )
+[39 of 41] Compiling Hach.Env         ( src/Hach/Env.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Env.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Env.dyn_o )
+[40 of 41] Compiling Hach.Interpreter.IO ( src/Hach/Interpreter/IO.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Interpreter/IO.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/Interpreter/IO.dyn_o )
+[41 of 41] Compiling Hach.TUI.App     ( src/Hach/TUI/App.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/App.o, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/build/Hach/TUI/App.dyn_o )
+Configuring executable 'hach' for hach-0.1.29.0...
+Preprocessing executable 'hach' for hach-0.1.29.0...
+Building executable 'hach' for hach-0.1.29.0...
+[1 of 2] Compiling Paths_hach       ( dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/build/hach/autogen/Paths_hach.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/build/hach/hach-tmp/Paths_hach.o )
+[2 of 2] Compiling Main             ( app/Main.hs, dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/build/hach/hach-tmp/Main.o )
+[3 of 3] Linking dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/build/hach/hach
+BUILD_EXIT:0
+/Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/build/hach/hach
+-rwxr-xr-x@ 1 jonathanbaldie  staff    88M Dec  5 01:51 /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/build/hach/hach
