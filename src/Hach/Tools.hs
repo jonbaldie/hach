@@ -138,6 +138,7 @@ module Hach.Tools
 
 import Hach.Git (createWorktree, isWorktreeDirectory)
 import Hach.Notifications (sendDesktopNotification)
+import Hach.CredentialStore (reservedCredentialName)
 import Hach.Paths
   ( Workspace(..)
   , isProtectedPath
@@ -1413,7 +1414,7 @@ workspaceFiles ws start consume done initial = walk start initial
     visit _ [] acc = pure acc
     visit _ _ acc | done acc = pure acc
     visit current (entry : entries) acc
-      | entry `elem` ignoredDirs = visit current entries acc
+      | reservedCredentialName entry || entry `elem` ignoredDirs = visit current entries acc
       | otherwise = do
           let full = current </> entry
           isSymlink <- pathIsSymbolicLink full

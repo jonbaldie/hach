@@ -14,6 +14,7 @@ module Hach.Paths
    , matchStarGlob
   ) where
 
+import Hach.CredentialStore (reservedCredentialName)
 import Control.Exception (SomeException, try)
 import Data.List (isInfixOf, isPrefixOf, maximumBy, nub)
 import Data.Ord (comparing)
@@ -138,7 +139,8 @@ resolveWorkspacePath ws rawPath = do
                     else rootCanon </> rawPath
       collapsed = collapseLogicalPath candidate
   finalPath <- canonicalizeCandidate collapsed
-  if any (`isUnderRootCanon` finalPath) roots
+  if reservedCredentialName finalPath then pure (Left "Access denied: private Hach credential.")
+  else if any (`isUnderRootCanon` finalPath) roots
     then pure (Right finalPath)
     else pure (Left ("Access denied: path '" <> rawPath <> "' escapes the workspace root."))
 

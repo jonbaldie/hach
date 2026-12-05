@@ -15,6 +15,7 @@ module Hach.Memory
   , loadFullMemory
   ) where
 
+import Hach.CredentialStore (publicFile)
 import Hach.Paths (resolveWorkspacePath, workspaceAt)
 import Hach.Permissions (matchGlob)
 import Control.Exception (SomeException, bracket, displayException, try)
@@ -211,7 +212,7 @@ findInstructionsFile workspace = go ["AGENTS.md", "AGENT.md", "CLAUDE.md"]
 
 readFileUtf8 :: FilePath -> IO (Maybe Text)
 readFileUtf8 fp = do
-  res <- try (BS.readFile fp) :: IO (Either SomeException BS.ByteString)
+  res <- try (publicFile fp >>= BS.readFile) :: IO (Either SomeException BS.ByteString)
   case res of
     Left _ -> pure Nothing
     Right bytes -> pure (Just (TE.decodeUtf8With (\_ _ -> Just ' ') bytes))
@@ -259,7 +260,7 @@ loadRules root activeFiles = do
               pure (catMaybes rules)
 
     loadOne fp = do
-      res <- try (BS.readFile fp) :: IO (Either SomeException BS.ByteString)
+      res <- try (publicFile fp >>= BS.readFile) :: IO (Either SomeException BS.ByteString)
       case res of
         Left _ -> pure Nothing
         Right bytes ->

@@ -155,13 +155,13 @@ Hach uses one inference provider per run:
 - `openrouter` is the default. It uses the OpenRouter API at `https://openrouter.ai/api/v1` and needs an OpenRouter API key.
 - `openai-compatible` sends requests to any API that implements the OpenAI Chat Completions interface. Examples include a hosted gateway, a self-hosted server with a bearer token, or an unauthenticated local server.
 
-Choose the provider with `--provider`, the `HACH_PROVIDER` environment variable, or `llm_provider` in `settings.json`. Each setting is resolved in this order: command-line flag, process environment, `.env` file, then `settings.json`. API keys are read only from the environment or `.env`. Hach never stores them in settings or sessions.
+Choose the provider with `--provider`, the `HACH_PROVIDER` environment variable, or `llm_provider` in `settings.json`. Each setting is resolved in this order: command-line flag, process environment, `.env` file, then `settings.json`. OpenRouter can also use a key saved by `hach auth login openrouter`. Hach never stores keys in settings or sessions.
 
 The API-key providers use separate variables. Hach does not fall back from one provider's key or model to the other's.
 
 | Setting | `openrouter` | `openai-compatible` |
 | --- | --- | --- |
-| API key | `OPENROUTER_API_KEY` (required) | `OPENAI_API_KEY` (optional; sent as a bearer token when set) |
+| API key | `OPENROUTER_API_KEY` or a saved OpenRouter login | `OPENAI_API_KEY` (optional; sent as a bearer token when set) |
 | Model | `--model`, `OPENROUTER_MODEL`, line 2 of `.env`, `model` in settings | `--model`, `OPENAI_MODEL`, `model` in settings |
 | API root | `--base-url`, else `https://openrouter.ai/api/v1` | `--base-url`, `OPENAI_BASE_URL`, `llm_base_url` in settings, else `https://api.openai.com/v1` |
 

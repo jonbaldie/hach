@@ -16,6 +16,7 @@ module Hach.Env
   , noInferenceFlags
   , inferenceEnvNames
   , resolveInferenceConfig
+  , resolveStoredInferenceConfig
   , resolveConfigWith
   , resolveConfigWithSettings
   , resolveEnvConfig
@@ -27,6 +28,7 @@ module Hach.Env
   , loadProfilePrompt
   ) where
 
+import Hach.CredentialStore (publicFile)
 import Hach.OpenRouterAuth (savedOpenRouterKey)
 import Hach.Memory (loadProjectInstructions, loadProjectInstructionsFile)
 import Hach.Settings
@@ -65,6 +67,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import System.Directory (doesFileExist)
+import System.IO.Error (tryIOError)
 import System.Environment (lookupEnv)
 
 -- | Parsed environment configuration for running the agent harness.
@@ -215,6 +218,10 @@ resolveInferenceConfig
 resolveInferenceConfig flags env content settings = runIdentity $ runExceptT $
   resolveWithSaved (pure Nothing) flags env content settings
 
+resolveStoredInferenceConfig :: InferenceFlags -> Map Text Text -> Maybe Text -> Settings -> IO (Either String EnvConfig)
+resolveStoredInferenceConfig flags env content settings = runExceptT $
+  resolveWithSaved (ExceptT (first T.unpack <$> savedOpenRouterKey)) flags env content settings
+
 resolveWithSaved :: Monad m => ExceptT String m (Maybe Text) -> InferenceFlags -> Map Text Text -> Maybe Text -> Settings -> ExceptT String m EnvConfig
 resolveWithSaved saved InferenceFlags{..} processEnv mDotEnvContent settings = do
   let rawProvider = flagProvider <|> fromProcess "HACH_PROVIDER"
@@ -333,14 +340,15 @@ resolveEnvConfig flags mDotEnvPath = do
   mDotEnvContent <- case mDotEnvPath of
     Just path -> do
       exists <- doesFileExist path
-      if exists then Just <$> TIO.readFile path else pure Nothing
+      if exists then do
+        target <- tryIOError (publicFile path)
+        traverse TIO.readFile (either (const Nothing) Just target)
+      else pure Nothing
     Nothing -> pure Nothing
   settingsRes <- loadLayeredSettings "."
   case settingsRes of
     Left err -> pure (Left (EnvSettingsInvalid err))
-    Right settings -> do
-      let saved = ExceptT (first T.unpack <$> savedOpenRouterKey)
-      first EnvConfigUnresolved <$> runExceptT (resolveWithSaved saved flags processEnv mDotEnvContent settings)
+    Right settings -> first EnvConfigUnresolved <$> resolveStoredInferenceConfig flags processEnv mDotEnvContent settings
 
 -- | Load configuration from the environment and a .env file, as the live
 -- integration executable does.

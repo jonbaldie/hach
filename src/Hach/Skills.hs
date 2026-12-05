@@ -20,6 +20,7 @@ module Hach.Skills
   , injectDynamicContext
   ) where
 
+import Hach.CredentialStore (publicFile)
 import Hach.Paths (resolveWorkspacePath, workspaceAt)
 import Control.Applicative ((<|>))
 import Control.Exception (try, SomeException)
@@ -161,7 +162,7 @@ discoverSkillsFromDir source dir = do
       if not fileOk
         then pure Nothing
         else do
-          contentRes <- try (BS.readFile skillFile) :: IO (Either SomeException BS.ByteString)
+          contentRes <- try (publicFile skillFile >>= BS.readFile) :: IO (Either SomeException BS.ByteString)
           case contentRes of
             Left _ -> pure Nothing
             Right bytes ->

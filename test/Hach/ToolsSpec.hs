@@ -365,6 +365,13 @@ spec = do
           ToolSuccess out -> "Skill 'review' content:\nReview the diff." `T.isInfixOf` out
           ToolError _ -> False
 
+      it "keeps private provider records out of reads and recursive searches" $ do
+        let name = ".hach-openrouter-key"
+            ws = workspaceAt testSandbox
+        writeFile (testSandbox </> name) "fixture only"
+        executeReadFile ws (ReadFileArgs name) `shouldReturn` ToolError "Access denied: private Hach credential."
+        executeGrepSearch ws (GrepSearchArgs "fixture only" "." True) `shouldReturn` ToolSuccess "No matches found."
+
       it "fails to replace text when target content is not found" $ do
         let targetFile = testSandbox </> "sample.txt"
         _ <- executeWriteFile (workspaceAt ".") (WriteFileArgs targetFile "foo bar baz")

@@ -6,7 +6,7 @@ import Hach.Memory
 import Hach.Permissions (matchGlob)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
-import System.Directory (createDirectoryIfMissing, getHomeDirectory, removeDirectoryRecursive)
+import System.Directory (createFileLink, createDirectoryIfMissing, getHomeDirectory, removeDirectoryRecursive)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>))
 import qualified Data.Text.IO as TIO
@@ -19,6 +19,11 @@ spec = describe "Hach.Memory" $ do
     createDirectoryIfMissing True testDir
     action
     removeDirectoryRecursive testDir) $ do
+
+    it "keeps credential records out of project instructions" $ do
+      writeFile (testDir </> ".hach-chatgpt-session") "fixture only"
+      createFileLink ".hach-chatgpt-session" (testDir </> "AGENTS.md")
+      loadProjectInstructionsFile testDir `shouldReturn` Nothing
 
     it "resolves @import directives recursively up to depth 4" $ do
       TIO.writeFile (testDir </> "base.md") "Base instructions\n@import sub.md\n"

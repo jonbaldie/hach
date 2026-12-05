@@ -1,15 +1,24 @@
-module Hach.CredentialStore (Credential(..), readRecord, writeRecord, accountHome) where
+{-# LANGUAGE CPP #-}
+{-# LANGUAGE ForeignFunctionInterface #-}
+
+module Hach.CredentialStore (Credential(..), readRecord, writeRecord, accountHome, reservedCredentialName, publicFile) where
 
 import Control.Exception (IOException, bracket, bracketOnError, onException, try)
 import Control.Monad (unless, when)
 import qualified Data.ByteString as BS
+import Data.Char (toLower)
+import Data.List (isPrefixOf)
 import Data.Text (Text)
 import System.Directory (canonicalizePath, getHomeDirectory, removeFile, renameFile)
-import System.FilePath (isAbsolute, (</>))
+import System.FilePath (isAbsolute, takeFileName, (</>))
 import System.IO (hClose, openBinaryTempFile)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (fileMode, fileOwner, getFdStatus, getFileStatus, isDirectory, intersectFileModes, isRegularFile, linkCount)
-import System.Posix.IO (OpenMode(ReadOnly), closeFd, cloexec, defaultFileFlags, fdToHandle, nofollow, nonBlock, openFd)
+import System.Posix.IO (OpenMode(ReadOnly), closeFd, cloexec, defaultFileFlags, fdToHandle, handleToFd, nofollow, nonBlock, openFd)
+import System.Posix.Types (Fd(..))
+#if defined(darwin_HOST_OS)
+import Foreign.C.Types (CInt(..))
+#endif
 import System.Posix.User (getEffectiveUserID, getUserEntryForID, homeDirectory)
 
 data Credential = OpenRouterKey | ChatGPTRecord
@@ -17,6 +26,27 @@ data Credential = OpenRouterKey | ChatGPTRecord
 filename :: Credential -> FilePath
 filename OpenRouterKey = ".hach-openrouter-key"
 filename ChatGPTRecord = ".hach-chatgpt-session"
+
+reservedCredentialName :: FilePath -> Bool
+reservedCredentialName path = name `elem` map filename [OpenRouterKey, ChatGPTRecord]
+  || ".hach-credential" `isPrefixOf` name
+  where name = map toLower (takeFileName path)
+
+publicFile :: FilePath -> IO FilePath
+publicFile path = do
+  target <- canonicalizePath path
+  when (reservedCredentialName target) (fail "Private Hach credentials are not workspace files.")
+  pure target
+
+checkACL :: Fd -> IO ()
+#if defined(darwin_HOST_OS)
+checkACL (Fd fd) = do
+  ok <- noExtendedACL fd
+  unless (ok == 1) $ fail "extended credential ACL"
+foreign import ccall unsafe "hach_no_extended_acl" noExtendedACL :: CInt -> IO CInt
+#else
+checkACL _ = pure ()
+#endif
 
 -- Sandboxes commonly redirect HOME. Never put a bearer in a checkout, or
 -- silently import the real user's credentials into a redirected environment.
@@ -56,6 +86,7 @@ readPrivateFile path = do
            | otherwise -> ioError e
     Right fd -> do
       handle <- (do
+        checkACL fd
         st <- getFdStatus fd
         unless (isRegularFile st && linkCount st == 1 && fileOwner st == uid && fileMode st `intersectFileModes` 0o077 == 0) $
           fail "unsafe credential file"
@@ -71,6 +102,7 @@ writeRecord credential bytes = privateIO $ do
   home <- accountHome
   bracketOnError (openBinaryTempFile home ".hach-credential.tmp")
     (\(tmp,h) -> hClose h >> removeFile tmp) $ \(tmp,h) -> do
-      BS.hPut h bytes
-      hClose h
+      fd <- handleToFd h
+      verified <- (checkACL fd >> fdToHandle fd) `onException` closeFd fd
+      bracket (pure verified) hClose (`BS.hPut` bytes)
       renameFile tmp (home </> filename credential)

@@ -290,7 +290,7 @@ class Endpoint(BaseHTTPRequestHandler):
                 return
             check((method, path) == ("POST", "/api/v1/chat/completions"), "unexpected OpenRouter route")
             check(self.headers.get("Authorization") == f"Bearer {plan.router_key}", "wrong saved bearer")
-            self.body()
+            check(not plan.has_credential(self.body()), "credential escaped into OpenRouter request body")
             self.payload(200, {"choices": [{"message": {"role": "assistant", "content": plan.router_reply},
                                             "finish_reason": "stop"}]})
             plan.router_reply = None
@@ -464,6 +464,8 @@ def exercise(plan, workspace, bin_dir):
         shell_env = {k: v for k, v in env.items() if k not in ("OPENROUTER_API_KEY", "OPENAI_API_KEY")}
         shell_env.update(PS1="demo$ ", HISTFILE="/dev/null", TERM="xterm", ENV="/dev/null")
         frames = []
+        recording = os.getenv("HACH_DEMO_FRAMES")
+        start = time.monotonic()
 
         def mux(*args, data=None):
             return subprocess.run([*base, *args], input=data, cwd=directory, env=shell_env,
@@ -475,15 +477,19 @@ def exercise(plan, workspace, bin_dir):
             while time.monotonic() < deadline:
                 pane = mux("capture-pane", "-p").decode().rstrip()
                 clean(pane.encode(), "auth demo pane")
-                if pane and (not frames or frames[-1] != pane):
-                    frames.append(pane)
+                if recording and pane and (not frames or frames[-1][1] != pane):
+                    frames.append((round(time.monotonic() - start, 3), pane))
                 if marker in pane:
+                    if recording:
+                        time.sleep(1)
                     return
                 time.sleep(.1)
             raise AssertionError(f"{provider} terminal did not show {marker!r}: {pane}")
 
         def command(text, expected):
             mux("send-keys", "-l", text)
+            if recording:
+                wait_for(text[-15:])
             mux("send-keys", "Enter")
             wait_for(expected)
 
@@ -510,7 +516,7 @@ def exercise(plan, workspace, bin_dir):
             finally:
                 mux("kill-server")
         check(not plan.replies and plan.router_reply is None, "demo did not reach provider")
-        if os.getenv("HACH_DEMO_FRAMES"):
+        if recording:
             print("TMUX_FRAMES " + json.dumps([provider, frames]), flush=True)
         print(f"PASS {provider} login once, two tmux servers and projects, no key env", flush=True)
 

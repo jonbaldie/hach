@@ -81,6 +81,8 @@ library
         Hach.Version
         Paths_hach
     autogen-modules:  Paths_hach
+    if os(osx)
+        c-sources: cbits/credential_acl.c
     c-sources:
         cbits/libgrapheme/src/character.c
         cbits/libgrapheme/src/utf8.c
