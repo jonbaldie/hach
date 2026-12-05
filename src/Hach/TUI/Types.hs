@@ -482,6 +482,9 @@ data TuiState = TuiState
   , tsTranscript         :: !Transcript
   , tsConversation       :: ![Message]
     -- ^ Canonical Core history for model calls and session persistence.
+  , tsSessionEpoch       :: !Int
+    -- ^ Incremented on @/clear@ (or unfocused @c@) so the TUI runtime rotates
+    -- to a fresh session id instead of overwriting the previous saved session.
   , tsIncurredSpendUsd   :: !Double
     -- ^ Reported cost of every billed request observed in this TUI, including
     -- requests of interrupted runs. Saved as the session's spend; @/cost reset@
@@ -559,6 +562,7 @@ initialTuiState model maxTurns = TuiState
   , tsInputBuffer        = ""
   , tsTranscript         = emptyTranscript
   , tsConversation       = []
+  , tsSessionEpoch       = 0
   , tsIncurredSpendUsd   = 0
   , tsTranscriptScroll   = 0
   , tsMouseReporting = False

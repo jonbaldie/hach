@@ -310,6 +310,7 @@ handleSubmitPrompt rawPrompt state
       in ( submitted
               { tsTranscript = emptyTranscript
               , tsConversation = []
+              , tsSessionEpoch = tsSessionEpoch state + 1
               , tsTranscriptScroll = 0
               , tsTranscriptScrollMode = FollowTail
               , tsSelectedToolIndex = 0
@@ -734,7 +735,7 @@ handleTranscriptKey key state@TuiState{..} = case key of
           (state, [])
       | otherwise ->
           -- Clear transcript and reset context window tokens when explicitly idle.
-          (state { tsTranscript = emptyTranscript, tsConversation = [], tsRunTranscriptStart = Nothing, tsTranscriptScroll = 0, tsTranscriptScrollMode = FollowTail, tsSelectedToolIndex = 0, tsContextTokens = 0, tsTokenUsage = Nothing, tsUsageStatus = UsageVerified }, [])
+          (state { tsTranscript = emptyTranscript, tsConversation = [], tsSessionEpoch = tsSessionEpoch + 1, tsGoalState = Nothing, tsLastAchievedGoal = Nothing, tsRunTranscriptStart = Nothing, tsTranscriptScroll = 0, tsTranscriptScrollMode = FollowTail, tsSelectedToolIndex = 0, tsContextTokens = 0, tsTokenUsage = Nothing, tsUsageStatus = UsageVerified }, [])
 
     _ ->
       (state, [])
