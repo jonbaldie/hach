@@ -3,17 +3,21 @@
 
 module Hach.CredentialStore (Credential(..), readRecord, writeRecord, accountHome, reservedCredentialName, readContextBytes) where
 
+import Control.Applicative ((<|>))
 import Control.Exception (IOException, bracket, bracketOnError, onException, try)
-import Control.Monad (unless, when)
+import Control.Monad (foldM, unless, when)
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Trans.Maybe (MaybeT(..))
 import qualified Data.ByteString as BS
 import Data.Char (toLower)
 import Data.List (isPrefixOf)
 import Data.Text (Text)
+import Hach.UserData (privateChild)
 import System.Directory (canonicalizePath, getHomeDirectory, removeFile, renameFile)
 import System.FilePath (isAbsolute, takeFileName, (</>))
 import System.IO (hClose, openBinaryTempFile)
 import System.IO.Error (isDoesNotExistError, tryIOError)
-import System.Posix.Files (fileMode, fileOwner, getFdStatus, getFileStatus, isDirectory, intersectFileModes, isRegularFile, linkCount)
+import System.Posix.Files (fileMode, fileOwner, getFdStatus, getFileStatus, getSymbolicLinkStatus, isDirectory, intersectFileModes, isRegularFile, linkCount)
 import System.Posix.IO (OpenMode(ReadOnly), closeFd, cloexec, defaultFileFlags, fdToHandle, handleToFd, nofollow, nonBlock, openFd)
 import System.Posix.Types (Fd(..))
 #if defined(darwin_HOST_OS)
@@ -60,10 +64,10 @@ credentialHome = do
   home <- getEffectiveUserID >>= fmap homeDirectory . getUserEntryForID
   actual <- canonicalizePath configured
   expected <- canonicalizePath home
-  pure $ if isAbsolute configured && actual == expected then Just home else Nothing
+  if isAbsolute configured && actual == expected then Just <$> validateHome home else pure Nothing
 
 accountHome :: IO FilePath
-accountHome = credentialHome >>= maybe (fail "redirected home") validateHome
+accountHome = credentialHome >>= maybe (fail "redirected home") pure
 
 validateHome :: FilePath -> IO FilePath
 validateHome home = do
@@ -76,19 +80,35 @@ validateHome home = do
 privateIO :: IO a -> IO (Either Text a)
 privateIO op = either (const (Left "Cannot access the private Hach credential file.")) Right <$> try @IOException op
 
+authComponents :: [FilePath]
+authComponents = [".hach", "auth"]
+
+ifPresent :: IO a -> IO (Maybe a)
+ifPresent action = tryIOError action >>= \case
+  Left err | isDoesNotExistError err -> pure Nothing
+           | otherwise -> ioError err
+  Right value -> pure (Just value)
+
+existingPrivateChild :: FilePath -> FilePath -> MaybeT IO FilePath
+existingPrivateChild parent name = do
+  _ <- MaybeT $ ifPresent (getSymbolicLinkStatus (parent </> name))
+  liftIO $ privateChild parent name
+
 readRecord :: Credential -> IO (Either Text (Maybe BS.ByteString))
-readRecord credential = privateIO $ credentialHome >>= maybe (pure Nothing) readFrom
-  where readFrom home = validateHome home >>= readPrivateFile . (</> filename credential)
+readRecord credential = privateIO $ runMaybeT $ do
+  home <- MaybeT credentialHome
+  let recordIn directory = MaybeT $ readPrivateFile (directory </> filename credential)
+      current = foldM existingPrivateChild home authComponents >>= recordIn
+  current <|> recordIn home
 
 readPrivateFile :: FilePath -> IO (Maybe BS.ByteString)
 readPrivateFile path = do
   uid <- getEffectiveUserID
-  opened <- tryIOError $ openFd path ReadOnly
+  opened <- ifPresent $ openFd path ReadOnly
     defaultFileFlags { nofollow = True, nonBlock = True, cloexec = True }
   case opened of
-    Left e | isDoesNotExistError e -> pure Nothing
-           | otherwise -> ioError e
-    Right fd -> do
+    Nothing -> pure Nothing
+    Just fd -> do
       handle <- (do
         checkACL fd
         st <- getFdStatus fd
@@ -106,9 +126,10 @@ writeRecord :: Credential -> BS.ByteString -> IO (Either Text ())
 writeRecord credential bytes = privateIO $ do
   when (BS.length bytes > 65536) $ fail "oversized credential record"
   home <- accountHome
-  bracketOnError (openBinaryTempFile home ".hach-credential.tmp")
+  auth <- foldM privateChild home authComponents
+  bracketOnError (openBinaryTempFile auth ".hach-credential.tmp")
     (\(tmp,h) -> hClose h >> removeFile tmp) $ \(tmp,h) -> do
       fd <- handleToFd h
       verified <- (checkACL fd >> fdToHandle fd) `onException` closeFd fd
       bracket (pure verified) hClose (`BS.hPut` (recordPrefix <> bytes))
-      renameFile tmp (home </> filename credential)
+      renameFile tmp (auth </> filename credential)
