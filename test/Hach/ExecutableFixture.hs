@@ -8,7 +8,7 @@ import Hach.InferenceFixture (sandboxEnvironment)
 import System.Directory (canonicalizePath, doesFileExist)
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..))
-import System.FilePath (joinPath, splitPath, takeExtension, (</>))
+import System.FilePath (joinPath, splitPath, takeExtension)
 import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
 import System.Timeout (timeout)
 
@@ -36,10 +36,17 @@ hachRun workspace args = HachRun args [] "" workspace
 -- > <builddir>/build/<plat>/ghc-<ver>/hach-<ver>/t/hach-test/build/hach-test/hach-test
 -- > <builddir>/build/<plat>/ghc-<ver>/hach-<ver>/x/hach/build/hach/hach
 --
+-- Cabal inserts a build-profile segment between the component directory and
+-- @build/@ for non-default optimization levels, mirrored by both components:
+-- @opt/@ for @--enable-optimization=2@ and @noopt/@ for
+-- @--enable-optimization=0@ (e.g. @.../t/hach-test/opt/build/hach-test/hach-test@
+-- pairs with @.../x/hach/opt/build/hach/hach@, issue #404).
+--
 -- Deriving the executable from the running test binary therefore honours a
--- custom @--builddir@ (and the matching build profile) automatically, unlike
+-- custom @--builddir@ and the matching build profile automatically, unlike
 -- a plain @cabal list-bin exe:hach@, which always queries the default build
--- directory and can silently select a stale binary there (issue #397).
+-- directory and default profile and can silently select a stale binary
+-- there (issues #397, #404).
 hachExecutable :: IO FilePath
 hachExecutable = getExecutablePath >>= resolveHachExecutable
 
@@ -52,8 +59,12 @@ expectedHachExecutable testExe =
       exeName = if takeExtension testExe == ".exe" then "hach.exe" else "hach"
   in case splitAt (length parts - 6) parts of
        (prefix, [packageDir, "t/", "hach-test/", "build/", "hach-test/", _testFile]) ->
-         Just (joinPath (prefix ++ [packageDir]) </> "x" </> "hach" </> "build" </> "hach" </> exeName)
-       _ -> Nothing
+         Just (joinPath (prefix ++ [packageDir, "x/", "hach/", "build/", "hach/", exeName]))
+       _ -> case splitAt (length parts - 7) parts of
+              (prefix, [packageDir, "t/", "hach-test/", profileDir, "build/", "hach-test/", _testFile])
+                | profileDir `elem` ["opt/", "noopt/"] ->
+                  Just (joinPath (prefix ++ [packageDir, "x/", "hach/", profileDir, "build/", "hach/", exeName]))
+              _ -> Nothing
 
 -- | Resolve the executable for the test binary at the given path.
 --
@@ -73,7 +84,7 @@ resolveHachExecutable testExe = do
         else fail
           ( "hachExecutable: expected the hach executable built for this test run at "
             <> expected
-            <> ", but it does not exist. Build it with the same Cabal build directory as the test run, e.g. cabal build exe:hach --builddir=<dir> together with cabal test ... --builddir=<dir>."
+            <> ", but it does not exist. Build it with the same Cabal build directory and build flags as the test run, e.g. cabal build exe:hach --builddir=<dir> (with the test run's --enable-optimization flag: =2 for an opt/ profile, =0 for noopt/) together with cabal test ... --builddir=<dir> using the same flags."
           )
     Nothing -> resolveViaListBin
   where
