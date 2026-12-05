@@ -1,3 +1,4 @@
+{-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 
@@ -37,8 +38,8 @@ import GHC.IO.Encoding (getFileSystemEncoding)
 import System.Posix.Types (Fd)
 import Hach.Inference (InferenceConnection(icInterface), InferenceInterface(InterfaceChatGPT), interfaceName)
 import Hach.Types
-import Control.Exception (Exception, bracket, bracketOnError, catch, finally, mask_, onException, throwIO)
-import Control.Applicative ((<|>))
+import Control.Exception (Exception, IOException, bracket, bracketOnError, catch, finally, mask_, onException, throwIO, try)
+import Control.Applicative (empty, (<|>))
 import Control.Monad (guard, join, unless, when)
 import Control.Monad.Trans.Maybe (MaybeT(..))
 import qualified Data.Aeson as Aeson
@@ -249,11 +250,16 @@ legacySessionsDir ws = ws </> ".agent" </> "sessions"
 
 findWorkspaceSession :: WorkspaceSessions -> (FilePath -> Fd -> IO (Maybe a)) -> IO (Maybe a)
 findWorkspaceSession WorkspaceSessions{..} readFrom = do
-  private <- privateSessionsDir destination
+  store <- try (privateSessionsDir destination)
   let legacy name = MaybeT $ join <$> withSessionSubdirectory workspaceFd [name, "sessions"]
         (readFrom (workspacePath </> name </> "sessions"))
-  runMaybeT $ MaybeT (withStoredDirectory private (readFrom private))
-    <|> legacy ".agents" <|> legacy ".agent"
+      stored = case store of
+        Right private -> MaybeT (withStoredDirectory private (readFrom private))
+        Left (_ :: IOException) -> empty
+  found <- runMaybeT $ stored <|> legacy ".agents" <|> legacy ".agent"
+  case (found, store) of
+    (Nothing, Left err) -> ioError err
+    _ -> pure found
 
 -- Private storage was just created or validated. Its disappearance is an error.
 withStoredDirectory :: FilePath -> (Fd -> IO a) -> IO a
