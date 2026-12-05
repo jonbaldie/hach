@@ -52,6 +52,11 @@ class HaskellImpact(unittest.TestCase):
         self.assertEqual(p['specs'], ['CliSpec', 'CoreSpec'])
         self.assertFalse(p['cli'] or p['build'])
 
+    def test_unparseable_registry_falls_back_to_full_run(self):
+        runner = self.root / 'test/Spec.hs'
+        runner.write_text('module Main where\nimport CoreSpec\nimport PureSpec\nimport CliSpec\nimport Helper')
+        self.assertEqual(plan(['src/Hach/Core.hs'])['specs'], ['*'])
+
     def test_unregistered_runner_helper_is_not_selectable(self):
         # Helper is imported by the runner but not registered as a spec:
         # selecting it would make the runner die with unknown modules.

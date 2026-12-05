@@ -78,6 +78,9 @@ def haskell_impact(paths: list[str]) -> tuple[list[str], bool]:
     # helper modules the runner imports (e.g. a fixture with no spec of
     # its own) would otherwise be rejected as unknown by the runner.
     registered = set(RUNNER_SPECS.findall(runner_source or ""))
+    if not registered:
+        # An unparseable registry must not silently select no specs.
+        return fallback
     spec_names = imports[RUNNER] & modules.keys() & registered
     if any(not modules[name].startswith("test/") for name in spec_names):
         return fallback
