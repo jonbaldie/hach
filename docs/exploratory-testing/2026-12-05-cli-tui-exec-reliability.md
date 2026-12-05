@@ -37,24 +37,30 @@ kept under one scratch directory created with
 `mktemp -d "$TMPDIR/et.XXXXXX"` (`…/et.QspHtx`). The
 scratch directory was removed after landing; only the
 files listed under `evidence/2026-12-05-cli/` survive in
-the repo. Logs that lived only in the scratch directory
-(`test-suite.log` for the fleet-TMPDIR run, `j2.log`,
-`j2-revised.log`, `j2-quit.log`, `j2-quit2.log`, and
-`scratch-path.txt`) were not copied out and no longer
-exist. Deviations, recorded as required:
+the repo. After the first publication these paragraphs
+initially claimed the fleet-TMPDIR diagnostics were
+"not preserved" because the original scratch had been
+removed; that was corrected by regenerating the failing
+run in a fresh scratch directory (`…/et.TWK6P6`) and
+publishing its log (see below). The remaining
+scratch-only logs (`j2.log`, `j2-revised.log`,
+`j2-quit.log`, `j2-quit2.log`, and `scratch-path.txt`)
+were not copied out and no longer exist. Deviations,
+recorded as required:
 
 - One path probe wrote `/tmp/hach-et-scratch.txt` outside
   the scratch directory. The file was removed immediately,
   the probe was rewritten to `scratch-path.txt` inside the
   scratch directory, and all affected drivers were rerun
   from inside the scratch directory.
-- Two further path probes after publication wrote
-  `/tmp/et-review-path.txt` and `$TMPDIR/fix-path.txt`
-  (the latter to the TMPDIR base, not inside the new
-  scratch directory). Both were removed immediately; the
-  paths are kept inside their scratch directories
-  (`et-review.d3mbcY/path.txt`, `et-fix.yV5dCH/path.txt`).
-  Neither file contained secrets.
+- Three further path probes after publication wrote
+  `/tmp/et-review-path.txt`, `$TMPDIR/fix-path.txt`, and
+  `/tmp/et-diag-path.txt` (the second to the TMPDIR base,
+  not inside the new scratch directory). All were removed
+  immediately; the paths are kept inside their scratch
+  directories (`et-review.d3mbcY/path.txt`,
+  `et-fix.yV5dCH/path.txt`, `et.TWK6P6/path.txt`). None
+  of the files contained secrets.
 - `cabal build exe:hach --frozen` was attempted first; this
   Cabal does not accept `--frozen` for `build`. The build
   used the checked-in `cabal.project.freeze` with
@@ -71,11 +77,13 @@ exist. Deviations, recorded as required:
   passed 1374 examples with 0 failures (2 pending).
   The fleet-`TMPDIR` failure is environmental (trust-store
   parent-permission checks reject the scratch layout),
-  not a product failure at this revision. The
-  fleet-TMPDIR full log was scratch-only and removed at
-  cleanup (not preserved); only `logs/test-suite-default.log`
-  (pass) is published. Journey evidence itself stayed in
-  the scratch directory throughout.
+  not a product failure at this revision. The fleet
+  diagnostic was regenerated in a fresh scratch
+  directory (same revision, same suite, same 10 `/goal`
+  failures, 175.5 s) and is preserved as
+  `logs/test-suite-fleet.log` (fail) alongside
+  `logs/test-suite-default.log` (pass). Journey evidence
+  itself stayed in the scratch directory throughout.
 - The first two TUI drivers used stale-screen waits
   (matching text left over from an earlier redraw) and
   submitted the next command while the `/help` overlay was
@@ -294,13 +302,14 @@ Under the fleet scratch `TMPDIR` the same run showed
 1374 examples with 10 failures, all in `/goal`
 trust-validation examples (workspace trust / goal trust
 store). The failing subset passes 12/12 with the
-standard temp directory. Only the passing run's full
-log is published (`logs/test-suite-default.log`); the
-fleet-TMPDIR full log was scratch-only and removed,
-so that failing outcome is summarized here, not
-preserved verbatim. The machine's performance was
-steady throughout (single suite run at a time); no
-resource pressure was observed.
+standard temp directory. Both full logs are published:
+`logs/test-suite-default.log` (pass: 149.7 s) and
+`logs/test-suite-fleet.log` (fail: 175.5 s, the same 10
+`/goal` failures regenerated in the fresh scratch
+directory `et.TWK6P6`, since the original fleet log had
+been removed with the first scratch). The machine's
+performance was steady throughout (single suite run at
+a time); no resource pressure was observed.
 
 ## Candidates considered and skipped
 
