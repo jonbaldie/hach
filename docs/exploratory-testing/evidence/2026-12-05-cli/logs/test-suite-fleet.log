@@ -1,0 +1,2566 @@
+Build profile: -w ghc-9.12.1 -O1
+In order, the following will be built (use -v for more details):
+ - hach-0.1.29.0 (test:hach-test) (first run)
+Preprocessing test suite 'hach-test' for hach-0.1.29.0...
+Building test suite 'hach-test' for hach-0.1.29.0...
+Running 1 test suites...
+Test suite hach-test: RUNNING...
+
+Hach.Env
+  resolveEffortLevel
+    leaves unset effort as Nothing [✔]
+    accepts a supported configured effort [✔]
+    normalizes case and surrounding whitespace [✔]
+    rejects unsupported values with a clear error [✔]
+    rejects empty effort_level [✔]
+  parseEnvContent
+    parses standard key-value pairs [✔]
+    ignores comments and empty lines [✔]
+    strips quotes from values [✔]
+    strips export prefix from keys [✔]
+    handles mixed export and non-export lines [✔]
+  parseLineTwoModel
+    extracts the model from line two of .env [✔]
+    handles whitespace and quotes on line two [✔]
+    handles bare model string on line two [✔]
+    returns Nothing if fewer than two lines [✔]
+  resolveMaxBudgetUsd
+    prefers the CLI flag over settings [✔]
+    uses settings when the flag is absent [✔]
+    ignores negative settings values [✔]
+  resolveAutoCompactLimit
+    uses the CLI limit ahead of the positive setting [✔]
+    disables compaction when the effective setting is absent or non-positive [✔]
+  resolveConfigWith
+    CLI flag overrides both OS env and .env for model [✔]
+    uses OS environment API key in preference to .env [✔]
+    falls back to .env when OS environment variables are missing [✔]
+    resolves config from .env with export-prefixed lines [✔]
+    uses OS environment model when no CLI flag given and .env missing [✔]
+    fails if API key is not in OS env or .env [✔]
+  buildSystemPrompt
+    returns default prompt when no project instructions exist [✔]
+    appends project guidelines when provided [✔]
+  buildSystemPromptWithAppend
+    returns base prompt when guidelines and append are Nothing [✔]
+    appends custom instructions when provided without project guidelines [✔]
+    combines project guidelines and custom appended instructions [✔]
+    ignores Nothing or whitespace-only appended instructions [✔]
+  loadProjectInstructions
+    returns Nothing when neither AGENT.md nor CLAUDE.md exists [✔]
+    loads AGENT.md when it exists [✔]
+    loads CLAUDE.md when AGENT.md does not exist [✔]
+    prefers AGENT.md over CLAUDE.md when both exist [✔]
+    loads AGENTS.md when it is the only instructions file [✔]
+    prefers AGENTS.md over AGENT.md and CLAUDE.md when all exist [✔]
+Hach.Core
+  typed headless approval outcomes (Issue #288)
+    ignores policy and hook denials as evidence of execution [✔]
+    does not let a read count as a mutation, but counts any executed mutation [✔]
+    does not report denied interactions as blocked writes [✔]
+    does not infer headless approval failures from diagnostic text [✔]
+  automatic context compaction
+    shortens a tool-heavy first turn at the threshold and preserves the final answer [✔]
+    publishes each raw result before its post-hook and compacts after the batch [✔]
+    leaves history intact below the threshold even when session usage crosses it, and when disabled [✔]
+    compacts multi-turn history for follow-up even when the threshold response is a final answer [✔]
+    keeps 4,096 characters and shortens a result one character longer [✔]
+    preserves already-short results and compacts longer ones only once [✔]
+      +++ OK, passed 100 tests.
+    preserves history on an inference error [✔]
+    does not add a model call or any spend when the tool response reaches the budget [✔]
+    uses main-model usage while preserving the active goal, evaluator evidence, and outcome [✔]
+    keeps the full resumed user prompt across evaluator continuations with identical guidance [✔]
+    shows fresh results to the model and retains evicted tool evidence for later goal checks [✔]
+    fills an evicted opening reply and keeps five read-only batches for the repeat guard [✔]
+  agentLoop with Pure Interpreter
+    completes immediately when model returns direct answer [✔]
+    executes a tool call and passes observation back to model in next turn [✔]
+    authorizes a read alias under its registry canonical name [✔]
+    authorizes interaction aliases under their registry canonical name [✔]
+    rejects unknown and unresolved calls before permissions and execution [✔]
+    supports writing files purely [✔]
+    propagates token usage metadata in EvLLMResponse [✔]
+    terminates when maximum turns are reached [✔]
+    aborts before any LLM call when the spending budget is 0 [✔]
+    stops before the next billable turn once reported spend meets the budget [✔]
+    does not enforce a budget when cfgMaxBudgetUsd is Nothing [✔]
+    reports the summed spend of every request in the run (Issue #253) [✔]
+    still stops on max turns when a budget is also configured [✔]
+    runs past the old default of 10 turns when cfgMaxTurns is Nothing (unlimited) [✔]
+    never terminates with AgentMaxTurnsReached when cfgMaxTurns is Nothing [✔]
+    terminates with AgentFailed when model returns an error [✔]
+    fails fast when the same read-only tool and arguments repeat with no intervening edit [✔]
+    does not flag repeated reads interleaved with edits [✔]
+    does not flag consecutive reads of different files [✔]
+    treats near-identical JSON arguments as the same call [✔]
+    treats registry aliases of the same read tool as one call [✔]
+    allows repeats just under the unproductive limit [✔]
+  prompt lifecycle hooks (issue #168)
+    dispatches user_prompt_submit before the model and stop after it [✔]
+    dispatches stop when the run fails [✔]
+    keeps the prompt from the model when user_prompt_submit denies it [✔]
+    appends user_prompt_submit context to the prompt the model sees [✔]
+    dispatches each event once across a multi-turn goal loop [✔]
+  goalBlockCap
+    defaults to eight and reads nonnegative integer overrides [✔]
+    rejects blank, fractional, negative, and non-finite overrides [✔]
+  goalLoop with Pure Interpreter
+    continues when evaluator says not yet met, then stops when met [✔]
+    stops and marks goal failed when evaluator says impossible [✔]
+    stops with block cap warning when agent makes no progress for consecutive turns [✔]
+    ends in a state the headless path maps to failure when evaluator always returns GoalNotYetMet with no progress (Issue #223) [✔]
+    resets no-progress counter when agent uses tools between completions [✔]
+    clears the goal only when an actual prompt failure is unrecoverable [✔]
+    evaluates a normal model answer that looks like a provider error [✔]
+    keeps the goal active without evaluating a transient prompt failure [✔]
+    keeps the goal active when a prompt hook rejects the submission [✔]
+    logs EvGoalSet when the goal loop starts [✔]
+    logs EvGoalEvaluated for each evaluation [✔]
+    logs EvGoalEvaluationUsage when evaluator reports token usage [✔]
+    pauses on evaluator errors without inventing a verdict or dropping usage [✔]
+    does not start an evaluator request after turn spend reaches the budget [✔]
+    stops with AgentBudgetExceeded when evaluator spend brings the total to the budget [✔]
+    reports turn and evaluator spend, including the final evaluation (Issue #253) [✔]
+    accumulates evaluator spend across several goal turns [✔]
+    injects evaluator reason as guidance for the next turn [✔]
+    resumes a paused goal without reinitializing its elapsed time or accounting [✔]
+    lets a zero block cap disable pauses without disabling the turn limit [✔]
+    does not queue guidance or report a pause when the turn limit is reached [✔]
+    does not let invalid negative usage reduce the goal token summary [✔]
+    runs past the old default of 20 turns when cfgMaxTurns is Nothing (unlimited) [✔]
+    never terminates with AgentMaxTurnsReached when cfgMaxTurns is Nothing in goalLoop [✔]
+    fails fast on unproductive repeated tool calls [✔]
+  GoalEvaluation JSON Parsing
+    parses a valid met verdict [✔]
+    parses a valid not_yet_met verdict [✔]
+    parses a valid impossible verdict [✔]
+    parses with a missing reason field [✔]
+    fails on an unknown verdict [✔]
+    ToJSON/FromJSON round-trips for GoalVerdict [✔]
+  Feature Gap Closure AgentF Operations
+    saves and loads session through AgentF [✔]
+    spawns agents and manages agent messaging [✔]
+    handles git status and worktrees purely [✔]
+    manages background tasks and output retrieval [✔]
+    records desktop notifications [✔]
+    invokes MCP tools and lists registered tools [✔]
+    loads memory and resolves imports purely [✔]
+    blocks tool execution when PreToolUse hook denies permission [✔]
+    blocks tool execution when permission policy check fails [✔]
+    authorizes Edit through its canonical workspace-write capability [✔]
+    executes exposed tool aliases (Bash, Edit, Glob, Grep, ListDir) in pureAlgebra [✔]
+    applies PreToolUse hrModifiedInput when executing tool in agentStep [✔]
+Hach.Tools
+  Tool argument parsing
+    parses valid read_file arguments [✔]
+    rejects read_file arguments missing 'path' [✔]
+    parses valid write_file arguments [✔]
+    parses valid replace_file_content arguments [✔]
+    rejects replace_file_content when missing old_content [✔]
+    parses valid find_files arguments [✔]
+    parses valid grep_search arguments [✔]
+    parses valid run_command arguments [✔]
+    parses list_dir with explicit path [✔]
+    parses list_dir defaulting to '.' [✔]
+    parses Edit tool arguments [✔]
+    parses Bash tool arguments with optional timeout [✔]
+    parses Glob tool arguments [✔]
+    parses Grep tool arguments [✔]
+    parses WebFetch arguments [✔]
+    parses WebSearch arguments [✔]
+    parses Agent arguments [✔]
+    parses TodoWrite arguments [✔]
+    parses Skill arguments [✔]
+    parses PushNotification arguments [✔]
+    parses Task arguments (Create, Get, Update, Stop) [✔]
+    parses AskUserQuestion arguments [✔]
+  allToolDefs
+    contains all seven coding tools [✔]
+  unified tool capability registry
+    resolves every registered name and alias through its definition, canonical authority, and target [✔]
+    rejects invalid and unknown calls before execution through the common seam [✔]
+  truncateToolOutput
+    leaves short output intact [✔]
+    truncates output exceeding max lines [✔]
+  matchPattern (find_files)
+    evaluates pathological wildcard pattern in linear time without backtracking [✔]
+    preserves wildcard semantics matching across directory separators [✔]
+    performs non-wildcard substring searches against name and full path [✔]
+  Tool Execution
+    replaces unique text in a file [✔]
+    refuses write_file through symlinks into protected directories [✔]
+    refuses Edit through a symlink into a protected directory [✔]
+    refuses writes through chained symlinks and dot-dot segments [✔]
+    preserves the workspace escape error for writes outside the root [✔]
+    allows ordinary writes when the workspace root is under a protected directory name [✔]
+    does not expand commands supplied to the Skill tool [✔]
+    refuses Skill tool invocation when disable-model-invocation is true [✔]
+    invokes the Skill tool when disable-model-invocation is false [✔]
+    fails to replace text when target content is not found [✔]
+    fails to replace text when target content occurs multiple times [✔]
+    refuses overlapping target matches and leaves the file unchanged [✔]
+    returns ToolError and does not crash when old_content is empty [✔]
+    finds files matching glob/extension pattern [✔]
+    does not match *.hs against files with .hs elsewhere in the name [✔]
+    evaluates pathological wildcard patterns without exponential backtracking in executeFindFiles [✔]
+    preserves find_files wildcard semantics across path separators in executeFindFiles [✔]
+    performs non-wildcard substring searches in executeFindFiles [✔]
+    does not follow directory symlinks in find_files or grep_search [✔]
+    terminates when a directory symlink points back to the workspace [✔]
+    enumerates nested and extra roots with one workspace-relative traversal contract [✔]
+    preserves filesystem order and the directory search limit [✔]
+    preserves binary, case-insensitive, no-match and direct-file search behavior [✔]
+    preserves a large unmatched line and the final unterminated match [✔]
+    preserves missing-path diagnostics and direct-file grep behavior [✔]
+    executes find_files via executeCodingTool and reports accurate error on parse failure [✔]
+    greps files for matching pattern and reports line number [✔]
+    executes Edit tool via executeCodingTool [✔]
+    runExecCommand runs the command in the workspace and returns its status [✔]
+    runExecCommand propagates a non-zero exit status [✔]
+    runExecCommand leniently decodes non-UTF-8 output and keeps the exit status (issue #240) [✔]
+    run_command returns leniently decoded non-UTF-8 output (issue #240) [✔]
+    executes Bash command via executeCodingTool [✔]
+    respects timeout in Bash tool calls via executeCodingTool [✔]
+    respects timeout in run_command tool calls via executeCodingTool [✔]
+    terminates the shell and its background children when a command times out [✔]
+    kills the process group when the calling thread is cancelled [✔]
+    executes Glob tool via executeCodingTool [✔]
+    executes EnterPlanMode and enter_plan_mode [✔]
+    executes ExitPlanMode and exit_plan_mode [✔]
+    returns ToolError for ExitWorktree and exit_worktree when not in a worktree [✔]
+    executes ListAgents and list_agents [✔]
+    executes EndConversation and end_conversation [✔]
+    manages tasks via TaskCreate and TaskList [✔]
+    writes todos via TodoWrite [✔]
+    returns ToolError when TodoWrite cannot write the workspace [✔]
+    returns ToolError when TodoWrite cannot write its todo file [✔]
+    collects public TaskCreate stdout/stderr in observed order and keeps final output for Monitor [✔]
+    cancels a large-output public TaskCreate without truncating collected output [✔]
+    manages background tasks with consistent IDs and error handling (BUG-6) [✔]
+ChatGPT authentication
+  ChatGPT OAuth authorization
+    computes the RFC 7636 S256 challenge [✔]
+    ignores a callback with missing, incorrect, or duplicate state [✔]
+    requires an issued client ID for registration and preserves it on reauthorization [✔]
+    fails closed after a valid state when consent was denied [✔]
+  ChatGPT credentials
+    requires a verified identity candidate and confirmed scopes after login [✔]
+    retains omitted refresh scopes and rejects an explicitly reduced grant [✔]
+    rejects a missing replacement token or a token with a header delimiter [✔]
+  ChatGPT identity verification
+    accepts a valid RS256 signature only for the expected issuer, client, nonce and lifetime [✔]
+  ChatGPT plan model discovery
+    preserves listed slugs and their order, and rejects an incomplete listed model [✔]
+ChatGPT Responses
+  ChatGPT plan Responses transport
+    sends developer guidance, a namespaced Hach tool, and a correlated result [✔]
+    omits tool settings and unsupported request fields for text-only goal checks [✔]
+    uses the completed output's text and call_id across split SSE chunks [✔]
+    reports plan quota from an SSE failure after streaming has started [✔]
+    retains usage when an incomplete reply cannot be used [✔]
+    requires response.completed even after receiving an output item [✔]
+    reports HTTP quota separately from an ordinary rate limit [✔]
+Hach.Inference
+  parseChatResponse
+    parses standard text assistant completion [✔]
+    parses tool call response envelope [✔]
+    parses object-typed tool arguments into callArgsRaw JSON [✔]
+    parses array-typed tool arguments into callArgsRaw JSON [✔]
+    parses array content by concatenating text parts [✔]
+    concatenates multiple array content text parts [✔]
+    extracts error message from API error envelope [✔]
+    extracts error details when error envelope lacks message field [✔]
+    surfaces metadata.raw when the provider message is generic [✔]
+    parses token usage metadata from response envelope [✔]
+    parses cached tokens and total_cost when present [✔]
+    parses cache_read_input_tokens and direct cost when present [✔]
+    parses actual cost from cost_details.upstream_inference_cost when cost is absent [✔]
+    parses actual cost from prompt and completion cost_details when cost is absent [✔]
+    parses root-level cost when usage object has no cost [✔]
+    parses root-level total_cost when usage object has no cost [✔]
+    sets respUsage to Nothing when usage field is absent [✔]
+    rejects empty JSON object as empty success [✔]
+    rejects arbitrary non-envelope JSON as empty success [✔]
+  ChatRequest serialization
+    keeps the source of goal guidance in sessions and sends it as a user message [✔]
+    omits tools when list is empty [✔]
+    includes reasoning.effort when high effort is configured [✔]
+    omits reasoning when effort is unset [✔]
+    emits reasoning.effort none rather than omitting the field [✔]
+Hach.Inference (executable acceptance)
+  hach against an inference fixture
+    ChatGPT subscription routing
+      rejects a base URL before loading credentials or sending a request [✔]
+      does not choose a billed provider's model from environment or dotenv [✔]
+    compatible text journey
+      sends one keyless request to <base>/chat/completions and prints the answer [✔]
+      sends the OPENAI_API_KEY as a bearer credential when one is set [✔]
+    configuration precedence
+      sends the model selected by user, project, local and flag in turn [✔]
+      names an invalid provider setting even when a flag would override it [✔]
+      defaults to OpenRouter rather than importing legacy settings [✔]
+      selects compatible mode, endpoint, model, and key from the process environment [✔]
+      reads compatible settings from named .env entries (provider first) [✔]
+      reads compatible settings from named .env entries (key first) [✔]
+      reads compatible settings from named .env entries (model first) [✔]
+      prefers flags over the process environment, and the process over .env [✔]
+      lets a nonblank .env key and model fill blank process values [✔]
+      reads llm_provider, llm_base_url, and model from layered settings [✔]
+      passes the model identifier unchanged and ignores OpenRouter model variables in compatible mode [✔]
+      requires a model in compatible mode and sends nothing without one [✔]
+      rejects an unknown effective provider without falling back [✔]
+      rejects an blank effective provider without falling back [✔]
+      lets valid flags supersede an invalid environment provider and base URL [✔]
+      fails closed on malformed provider settings even when a flag would override them [✔]
+      never uses OPENROUTER_API_KEY as a compatible credential or OPENAI_API_KEY for OpenRouter [✔]
+      ignores OPENAI_BASE_URL and llm_base_url when OpenRouter is selected [✔]
+      OpenRouter mode
+        keeps its key, model, attribution headers, and nested effort [✔]
+        keeps the legitimate legacy second-line model [✔]
+        never treats a second-line HACH_PROVIDER assignment as the model [✔]
+        never treats a second-line export HACH_PROVIDER assignment as the model [✔]
+        never treats a second-line OPENAI_API_KEY assignment as the model [✔]
+        never treats a second-line export OPENAI_API_KEY assignment as the model [✔]
+        never treats a second-line OPENAI_MODEL assignment as the model [✔]
+        never treats a second-line export OPENAI_MODEL assignment as the model [✔]
+        never treats a second-line OPENAI_BASE_URL assignment as the model [✔]
+        never treats a second-line export OPENAI_BASE_URL assignment as the model [✔]
+    base URL handling
+      posts "/v1" to /v1/chat/completions [✔]
+      posts "/v1///" to /v1/chat/completions [✔]
+      posts "" to /chat/completions [✔]
+      posts "/" to /chat/completions [✔]
+      posts "/gateway/openai/v1" to /gateway/openai/v1/chat/completions [✔]
+      posts "/team%20a/v1" to /team%20a/v1/chat/completions [✔]
+      preserves IPv6 hosts and ports in the endpoint [✔]
+      rejects "/v1/chat/completions" before any request [✔]
+      rejects "/v1/Chat/Completions/" before any request [✔]
+      rejects "/v1?x=1" before any request [✔]
+      rejects "/v1#frag" before any request [✔]
+      rejects "/v1/%zz" before any request [✔]
+      rejects "/v 1" before any request [✔]
+      rejects "ftp://example.com/v1" before any request [✔]
+      rejects "http://user:secret@127.0.0.1/v1" before any request [✔]
+      rejects "http:///v1" before any request [✔]
+      rejects "http://127.0.0.1:99999/v1" before any request [✔]
+      rejects "http://127.0.0.1:port/v1" before any request [✔]
+      rejects "localhost:8080/v1" before any request [✔]
+      rejects "   " before any request [✔]
+      rejects a credential-bearing base URL without echoing the credentials [✔]
+      rejects an API key containing a line break without echoing it [✔]
+    request shape
+      sends messages, function tools, and automatic tool choice without reasoning options [✔]
+      sends a configured effort as top-level reasoning_effort only [✔]
+      surfaces an endpoint's rejection of the effort without retrying or dropping it [✔]
+    tool cycle
+      writes and reads a real file, correlating tool results by call id [✔]
+      runs several tool calls from one completion [✔]
+      enforces a denied write through the same connection [✔]
+    --slimline
+      keeps a fresh prefix under 350 UTF-8 bytes even with a large instructions file [✔]
+      runs Bash syntax but rejects unoffered tools and shell aliases before they can write [✔]
+      still denies bash in plan mode [✔]
+    workspace checklist visibility (#222)
+      lists a freshly saved checklist [✔]
+      reads a saved checklist in a new process and keeps it workspace-local [✔]
+      preserves TodoWrite replacement and clearing semantics [✔]
+      keeps the empty message when the checklist is missing [✔]
+      reports an unreadable checklist without hiding background tasks: not-json [✔]
+      reports an unreadable checklist without hiding background tasks: {} [✔]
+      reports an unreadable checklist without hiding background tasks: [42] [✔]
+      shows distinct checklist and background states and preserves task control [✔]
+    response handling
+      accepts a completion without usage and reports usage without cost in verbose mode [✔]
+      tolerates object tool arguments and content-part arrays [✔]
+      fails rather than succeeding on an empty message [✔]
+      fails rather than succeeding on a usage-only body [✔]
+      fails rather than succeeding on a standalone message [✔]
+      fails rather than succeeding on a refusal-only message [✔]
+      fails rather than succeeding on a content-filtered empty completion [✔]
+      fails rather than succeeding on empty choices [✔]
+      keeps ordinary refusal text in content as a normal answer [✔]
+    failures
+      reports 401 structured once, safely, and without the key [✔]
+      reports 429 plain text once, safely, and without the key [✔]
+      reports 500 plain text once, safely, and without the key [✔]
+      reports 503 empty body once, safely, and without the key [✔]
+      reports 2xx error envelope once, safely, and without the key [✔]
+      reports non-2xx completion-shaped body once, safely, and without the key [✔]
+      reports malformed JSON once, safely, and without the key [✔]
+      reports non-UTF-8 body once, safely, and without the key [✔]
+      reports terminal control characters once, safely, and without the key [✔]
+      bounds an oversized error body and redacts a key straddling the excerpt boundary [✔]
+      still prints the ordinary JSON answer if its best-effort session save fails [✔]
+      emits valid inference-error JSON in JSON print mode [✔]
+      reports a connection failure against the selected endpoint [✔]
+      does not resend a request when a reused connection closes without answering [✔]
+      refuses a cross-origin redirect without contacting the target [✔]
+      refuses a same-origin redirect without a second request [✔]
+    goal evaluation
+      remembers an operator approval across launches without changing inference flags [✔]
+      evaluates a met goal through the same connection with medium effort and no tools [✔]
+      omits evaluator effort with an explicit none override without changing session effort [✔]
+      stops before the follow-up and preserves the last paid turn if a checkpoint cannot commit [✘]
+      reports an impossible goal as a failure with the evaluator's reason [✘]
+      continues after a not_yet_met verdict with another ordinary turn [✘]
+      pauses immediately on evaluator HTTP failure, without a transport retry [✘]
+      pauses at the no-tool cap, restores the condition on a normal prompt, then auto-clears [✘]
+      carries a previous evaluator's evidence into the next agent and judge requests [✘]
+      ignores and clears a damaged goal sidecar without losing the session [✘]
+      can clear a saved goal after an unreadable verdict without making another request [✘]
+    persistent /goal trust
+      lists the shell commands in the built-in help [✔]
+      saves approval before configuration and keeps the usual launch across fresh sessions until revoked [✔]
+      uses the canonical workspace only and revokes it independently of another approval [✔]
+      allows launcher denials and user hook restrictions to block saved approval [✔]
+      rejects relative or checkout-local HOME without creating a store [✔]
+      rejects symlinked or group-readable storage and keeps clean workspaces usable [✘]
+      rejects an insecure or symlinked approval marker [✔]
+    sessions
+      keeps --continue on the selected plan after initial model discovery fails [‐]
+        # PENDING: Uses an isolated Linux Secret Service bus
+      keeps a saved ChatGPT session off the configured OpenRouter endpoint [✔]
+      loads metadata without a provider using the current inference configuration [✔]
+      rejects a corrupt transcript without effects (#285): --continue {CORRUPTED private message [✔]
+      rejects a corrupt transcript without effects (#285): --continue {"role":"unknown-private-role"} [✔]
+      rejects a corrupt transcript without effects (#285): --resume {CORRUPTED private message [✔]
+      rejects a corrupt transcript without effects (#285): --resume {"role":"unknown-private-role"} [✔]
+      rejects a corrupt transcript without effects (#285): --session-id {CORRUPTED private message [✔]
+      rejects a corrupt transcript without effects (#285): --session-id {"role":"unknown-private-role"} [✔]
+      rejects a corrupt transcript without effects (#285): tui {CORRUPTED private message [✔]
+      rejects a corrupt transcript without effects (#285): tui {"role":"unknown-private-role"} [✔]
+      resumes valid tool history and empty lines (#285), legacy-only=False [✔]
+      resumes valid tool history and empty lines (#285), legacy-only=True [✔]
+      continues a saved session at a newly configured endpoint and key [✔]
+    budgets
+      sends no request under a zero budget [✔]
+      stops before the next request once a tool turn's reported cost crosses the budget [✔]
+      keeps a final answer whose reported cost crosses the budget [✔]
+      counts a goal evaluator's reported cost toward the budget [✘]
+    local-only intents
+      runs --help with invalid inference configuration [✔]
+      runs --version with invalid inference configuration [✔]
+      runs --exec echo local-ok with invalid inference configuration [✔]
+      runs --init with invalid inference configuration [✔]
+      runs --provider bogus --base-url nope --version with invalid inference configuration [✔]
+    goal evaluator model lookup
+      uses the session model immediately on an OpenRouter catalog miss [✔]
+      resolves a valid OpenRouter override even before the catalog has been cached [✔]
+      returns to the session connection after a compatible endpoint explicitly reports the model missing [✔]
+      recognizes a compatible model_not_found error object without a message [✔]
+      does not retry an evaluator override on 404 route not found [✔]
+      does not retry an evaluator override on 404 The model 'typo-model' does not exist or you do not have access to it. [✔]
+      does not retry an evaluator override on 500 model not found [✔]
+Hach.Inference (TUI acceptance)
+  TUI on a pseudo-terminal
+    reports mouse input by default and preserves native selection with --no-mouse [✔]
+    preserves prompt editing and restores the keyboard mode in direct iTerm2 [✔]
+    accepts the next prompt draft without switching focus after submission [✔]
+    uses the slimline prefix and sole bash schema in both normal and goal turns [✔]
+    continues a openrouter tool turn after a connection drops without another prompt [✔]
+    continues a openai-compatible tool turn after a connection drops without another prompt [✔]
+    does not retry a disconnected automatic follow-up after /goal clear [✔]
+    stops after three retries of a dropped OpenRouter connection [✔]
+    shows a persisted TodoWrite checklist after restart through /tasks (#222) [✔]
+    shows empty and malformed checklist results through /tasks (#222) [✔]
+    runs a turn with a Tool Card, switches model, reports unknown cost, and recovers from cancellation [✔]
+    follows the evaluator's not-met guidance automatically and reports the achieved goal through /goal [✔]
+    retains a completed tool exchange when /goal replaces a goal during its next model request [✔]
+    refuses an ordinary prompt for a saved goal after workspace trust is revoked [✔]
+    keeps a visible verdict when the user interrupts the Stop hook [✔]
+    restores an interrupted goal only on resume and evaluates the next ordinary prompt [✔]
+    resumes with the completed answer and evaluator guidance and exact spend after SIGKILL during the not-met follow-up [✔]
+    retires a stalled follow-up when clearing and quitting: [] [✔]
+    preserves the prior verdict when clearing a new goal before its first checkpoint: [] [✔]
+    does not publish a failed guidance checkpoint to a new TUI turn: [] [✔]
+    retires a stalled follow-up when clearing and quitting: ["--autocompact","6"] [✔]
+    preserves the prior verdict when clearing a new goal before its first checkpoint: ["--autocompact","6"] [✔]
+    does not publish a failed guidance checkpoint to a new TUI turn: ["--autocompact","6"] [✔]
+    does not prompt again after /goal clear at the not-met checkpoint [✔]
+    does not prompt again after /goal clear at the last pre-dispatch event [✔]
+    keeps a paused goal available for status and clear even when activation becomes restricted [✔]
+    replaces a goal during evaluation without losing the prior turn or showing its verdict [✔]
+    reports the cost and cached tokens the endpoint returns, without estimating [✔]
+    reports cost as not reported when the endpoint returns no usage at all [✔]
+    shows an inference failure without the key the endpoint echoed [✔]
+Hach.TUI (Pure Reducer Seam)
+  TUI Pure State Reducer (Pre-agreed Seam)
+    Text Input and Prompt Submission
+      accumulates characters typed by the user [✔]
+      handles backspace correctly [✔]
+      deletes the previous word with Option+Backspace [✔]
+      deletes separators and Unicode words before the caret [✔]
+      leaves the draft unchanged at the start and preserves plain Backspace [✔]
+      keeps Delete at the end equivalent to Backspace [✔]
+      keeps edits within the buffer at both ends [✔]
+      moves and deletes across a letter and its combining accent together [✔]
+      draws a mid-buffer edit like the same draft entered in order [✔]
+        +++ OK, passed 100 tests.
+      extended grapheme clusters (#350)
+        moves and deletes over an emoji with a skin tone as one character [✔]
+        moves and deletes over a flag as one character [✔]
+        moves and deletes over a ZWJ family as one character [✔]
+        steps across flags in pairs, leaving a trailing regional indicator alone [✔]
+        puts the caret after the cluster joined by an inserted ZWJ [✔]
+        puts the caret after a cluster when insertion joins with the right side at Home [✔]
+        puts the caret after a cluster formed across a deletion [✔]
+        keeps a prepended code point with the letter it belongs to during word motion [✔]
+      ASCII prompt editing (#350)
+        moves, inserts, and deletes inside a long prompt recalled from history [✔]
+        keeps repeated Left allocations bounded on a long restored draft [✔]
+        keeps repeated Backspace allocations bounded on a long restored draft [✔]
+        shares the long suffix when typing at Home (#399) [✔]
+        does not allocate grapheme scans for repeated ASCII edits in the middle [✔]
+        moves over CRLF and keeps it together when a deletion joins it [✔]
+        does not mistake printable ASCII next to a Prepend or combining mark for a boundary [✔]
+      jumps over separators and Unicode words without changing the draft [✔]
+      keeps a variation selector with its symbol during word motion [✔]
+      uses Home and End to edit both sides of a wide character [✔]
+      starts the next input at the end after clearing or submitting a slash command [✔]
+      handles Ctrl+U to clear the input buffer [✔]
+      submits prompt on Enter and emits ActionRunAgent [✔]
+      ignores empty prompt submissions [✔]
+    Long prompt visibility (Issue #89)
+      keeps a short prompt fully visible [✔]
+      keeps the typing position visible at a narrow 40-col terminal [✔]
+      keeps the typing position visible for an unbroken long token [✔]
+      keeps the typing position visible at an ordinary 80-col terminal [✔]
+      keeps the typing position visible when the prompt is several times the box width [✔]
+      keeps wide characters from pushing the cursor out of the input area [✔]
+      keeps combining characters attached while wrapping [✔]
+      submits the complete long message unchanged [✔]
+      corrects taxl to tail in a wrapped prompt and submits the whole buffer (#346) [✔]
+      shows the beginning of a tall prompt when Home moves the caret there [✔]
+      opens a continuation row for the caret when the last row is exactly full [✔]
+      keeps the typing position visible after backspacing across a wrap boundary [✔]
+      restores the placeholder after clearing a long prompt [✔]
+      keeps a recalled long prompt visible [✔]
+      keeps the typing position visible after a resize from 80 to 40 columns [✔]
+      shows and accepts the slash completion only at the prompt end [✔]
+    Focus Navigation
+      cycles focus with Tab between Input and Transcript [✔]
+      cycles backwards with BackTab between Input and Transcript [✔]
+    Cancellation and Quitting
+      quits on Ctrl+Q [✔]
+      quits on Ctrl+C when idle [✔]
+      cancels turn on Esc or Ctrl+C when busy [✔]
+      restores FocusInput and allows typing after cancelling turn with Esc [✔]
+      restores FocusInput and allows typing after cancelling turn with Ctrl+C when busy [✔]
+      allows submitting a new prompt after cancelling turn with Esc [✔]
+      resets cancellation when an approved goal starts [✔]
+    Help Overlay
+      toggles help on '?' when not typing in input [✔]
+      dismisses help on Esc, F1, and '?' (even from input focus) [✔]
+      ignores typing and submit while help is open [✔]
+      ignores focus switching while help is open [✔]
+    Agent Event Processing
+      updates status and turn counter on EvTurnStart [✔]
+      records LLM assistant text into history [✔]
+      yields assistant text followed by N Pending cards in order on EvLLMResponse [✔]
+      transitions Pending -> Running (with args replaced) on EvToolCall [✔]
+      keeps explicit tool selection when a later tool starts [✔]
+      transitions Running -> Finished on EvToolResult [✔]
+      denies the running occurrence when permission uses its canonical tool name [✔]
+      resets status to Thinking on EvPermissionDenied after EvToolCall [✔]
+      pauses a PermAsk on the pending tool and shows the reason (Issue #91) [✔]
+      approves a pending ask with y or Enter and denies with n (Issue #91) [✔]
+      scrolls the pending approval command without responding or moving the transcript [✔]
+      cancels a pending ask with Esc and drops stale y (Issue #91) [✔]
+      renders the approval overlay with tool, target, and reason (Issue #91) [✔]
+      approval display
+        renders TaskCreate's name and nonblank command for every spelling (#374) [✔]
+        keeps the name-only TaskCreate display for missing or blank commands (#374) [✔]
+        starts a long command at its visible head with the decision controls (#378) [✔]
+      transitions all unresolved (Pending or Running) cards -> Cancelled on cancel [✔]
+      interleaves text and tool cards across two turns in exact emission order [✔]
+      toggles tool expansion on Enter and Space when FocusTranscript is active [✔]
+      moves and clamps tool card selection on Up and Down in FocusTranscript [✔]
+      scrolls transcript one line on Up and Down in FocusTranscript when no tool cards exist [✔]
+      selects a tool on Up but stays live on Down at the tail [✔]
+      scrolls transcript 5 lines on PgUp and PgDn in FocusTranscript [✔]
+      clears transcript and resets context token counters on 'c' in FocusTranscript [✔]
+      does not clear transcript or context tokens on 'c' while the agent is busy [✔]
+      quits on 'q' when FocusTranscript is active and agent is idle [✔]
+      does not quit on 'q' when FocusTranscript is active but agent is busy [✔]
+      records final completion answer on EvDone [✔]
+      records error notice on EvError [✔]
+    Multi-Turn Dialogue User Flow
+      allows typing into input box after receiving assistant response to first user message [✔]
+      restores FocusInput on EvError so user can retry [✔]
+      accumulates full conversation history across multiple turns [✔]
+    Viewport Scrolling Actions
+      clears only tool following when returning to input after a completed run [✔]
+      clears only tool following when returning to input after a failed run [✔]
+      clears only tool following when returning to input after an interrupted run [✔]
+      handles wheel and page scrolling in either focus [✔]
+      keeps incoming output from undoing a wheel scroll while editing a prompt [✔]
+      does not force the selected tool card into view after wheel scrolling [✔]
+      resumes normal following after submitting a new prompt or clearing the transcript [✔]
+      preserves the tail when focusing the transcript after a tool turn [✔]
+      shows a new prompt and thinking indicator after an earlier tool turn [✔]
+      reveals the selected tool again when keyboard navigation resumes [✔]
+    resolveTranscriptScroll
+      scrolls up from the tail into history when rows are above the viewport [✔]
+      keeps following the tail when scrolling up from the top of a transcript that fits [✔]
+      keeps scrolling in history when a window ends before the live tail [✔]
+      keeps following the tail when scrolling down at the end [✔]
+      resumes following at the bottom after inspecting a tool in a long transcript [✔]
+      follows the tail again when scrolling down reaches or passes the end of history [✔]
+      keeps browsing when scrolling down stays above the end of history [✔]
+    Headless Render Tests
+      renders user text, assistant text and tool cards with strictly increasing row indices in transcript order [✔]
+      shows output when tool card is expanded and only summary when collapsed [✔]
+    Vty to UserKey Event Conversion
+      maps terminal caret navigation keys [✔]
+      maps Option arrows and the macOS terminal word shortcuts [✔]
+      maps Option+Backspace while preserving plain Backspace [✔]
+      scrolls on Brick mouse events over a viewport in either focus mode [✔]
+      converts mouse scroll wheel up to KeyScrollUp [✔]
+      converts mouse scroll wheel down to KeyScrollDown [✔]
+      converts Shift+Tab variations to KeyBackTab [✔]
+    Prompt History Navigation (Up/Down in FocusInput)
+      recalls at the end and restores the draft's caret when browsing finishes [✔]
+      recalls the previous prompt on KeyUp [✔]
+      recalls earlier prompts on subsequent KeyUps [✔]
+      stops at the oldest prompt on repeated KeyUps [✔]
+      moves forward in history with KeyDown and restores draft buffer [✔]
+      leaves history browse mode when the recalled prompt is edited [✔]
+      accepting Tab completion after Up leaves history browse mode [✔]
+      appends submitted prompt to tsPromptHistory on Enter and resets index [✔]
+    Context Window and Session Token Usage Tracking
+      initializes context tokens to 0, token usage to Nothing, and session tokens to 0 [✔]
+      updates context tokens and session tokens on EvLLMResponse [✔]
+      accumulates session tokens while context tokens tracks latest turn [✔]
+      accumulates prompt cache metrics and monetary cost across turns [✔]
+      marks UsageMissing when EvLLMResponse arrives without usage, preserving context count [✔]
+      accumulates goal evaluation tokens into session tokens without polluting context tokens [✔]
+      resets context tokens to 0 when history is cleared with 'c' while preserving session totals [✔]
+      resets context tokens to 0 on /clear while preserving session totals [✔]
+      resets session tokens to 0 on /cost reset [✔]
+      generates an informative breakdown with context, session, and capacity on /cost [✔]
+      reports cost as not reported when endpoint omits cost, without estimating [✔]
+    formatCompactLimit
+      formats zero and small numbers directly [✔]
+      formats thousands with k [✔]
+      formats millions with M [✔]
+    modelContextLimit and contextSaturationPercent
+      resolves context limits for known models and aliases from metadata [✔]
+      returns Nothing for unknown models or empty metadata [✔]
+      calculates context saturation percentage accurately with known limit [✔]
+      clamps context saturation percentage strictly between 0 and 100 [✔]
+      displays unknown context limit and no fabricated saturation percentage when metadata is absent [✔]
+      displays authoritative context limit when model metadata is present [✔]
+    OpenRouter /models metadata and caching
+      extracts /models endpoint for OpenRouter connections [✔]
+      returns Nothing for openai-compatible connections [✔]
+      parses OpenRouter /models response carrying context_length and aliases [✔]
+      persists and restores model limits cache on disk [✔]
+    formatTokens
+      formats small counts without commas [✔]
+      formats thousands and larger counts with commas [✔]
+      does not overflow on minBound (abs minBound == minBound in Int) [✔]
+      formats small negative counts [✔]
+    formatToolTarget
+      extracts clean targets for canonical snake_case tool names [✔]
+      extracts clean targets for alias tool names (Issue #71) [✔]
+      uses resolved command and web capability targets [✔]
+      still truncates raw args for unknown tool names [✔]
+      handles non-object or malformed args by returning raw text [✔]
+    renderMaxTurns
+      shows the infinity sign when turns are unlimited (Nothing) [✔]
+      shows the numeric limit when turns are capped [✔]
+      renders the full header turn display as 0/∞ for the unlimited default [✔]
+    Local Slash Commands and Skill Invocations
+      handles /clear locally by emptying dialogue history without running agent [✔]
+      cancels running agent turn when /clear is submitted while busy [✔]
+      drops stale EvDone after /clear while busy [✔]
+      drops stale EvToolCall after /clear while busy [✔]
+      drops stale EvError after /clear while busy [✔]
+      drops stale canonical conversation updates after /clear while busy [✔]
+      resets tsCancelRequested when user submits a new prompt [✔]
+      handles /help locally by toggling help dialog without running agent [✔]
+      handles /cost locally by appending token notice without running agent [✔]
+      handles /compact locally by appending compact notice without running agent [✔]
+      follows the tail and clamps tool selection to the retained cards after /compact [✔]
+      shortens only the result present at the trigger when IDs and edges repeat [✔]
+      keeps hook context on the completed card after selection changes and compaction [✔]
+      keeps the raw tool result when Esc interrupts its post-hook [✔]
+      does not compact display-only results abandoned by another worker [✔]
+      keeps later results on the right cards when /compact hides unresolved calls [✔]
+      does not let an uncommitted or repeated prompt displace the last completed reply [✔]
+      manually keeps three matching pairs from a ten-call batch followed by a final answer [✔]
+      invokes discovered skill when user types /skill-name [✔]
+      does not duplicate user message in dialogueToMessages when skills or notices are in history [✔]
+    Transcript Context Round-Tripping (Issue #24)
+      resumes a saved tool call as one card and one provider call with the current system prompt (Issue #231) [✔]
+      rebuilds messages from transcript with user text, assistant text, cards in every lifecycle state and notices [✔]
+      yields an assistant message with calls when tool cards stand alone with assistant text blank [✔]
+      produces placeholder tool message for unresolved cards and denial text for denied cards [✔]
+      never contains an assistant tool call without a following tool message with the same id (property test) [✔]
+        +++ OK, passed 100 tests.
+      builds context via dialogueToMessages for normal run and preserves prior tool results [✔]
+      builds goal context from canonical history, including context absent from the transcript [✔]
+      returns the final canonical history from a normal run [✔]
+      does not commit display-only tool cards if the worker throws after tool execution [✔]
+      saves a completed run's billed cost once (Issues #253, #275) [✔]
+      saves a completed goal run's response and evaluator cost once (Issues #253, #275) [✔]
+      keeps incurred spend when /clear interrupts a busy run (Issue #253) [✔]
+      saves the spend of an interrupted run's billed responses (Issue #275) [✔]
+      saves the cost of a billed response that arrives after Esc (Issue #275) [✔]
+      adds nothing to incurred spend for usage without a reported cost (Issue #275) [✔]
+      keeps incurred spend when /cost reset clears the displayed usage (Issue #275) [✔]
+    Transcript Auto-Scroll Policy and Thinking Indicator (Issue #25)
+      Auto-Scroll Policy (shouldAutoScroll)
+        follows appending events in either focus only in FollowTail [✔]
+        does not produce a scroll-to-end for non-appending events in either focus mode [✔]
+      Thinking Indicator Headless Render
+        renders the thinking line under the last item when status is thinking [✔]
+        does not render the thinking line when status is idle or finished [✔]
+        renders the thinking line even when transcript has no items yet [✔]
+    /goal command
+      runs the kickoff and shows the goal-set notice after approval [✔]
+      shows goal status when /goal is typed with no args [✔]
+      reports the last achievement after a later goal fails or is cleared (#334) [✔]
+      shows no goal set when /goal is typed with no active goal [✔]
+      clears the goal with /goal clear and shows confirmation [✔]
+      accepts mixed-case clear aliases with extra whitespace [✔]
+      prints no goal set when clearing with no active goal [✔]
+      clears the goal when /clear is used [✔]
+      counts UTF-16 characters and rejects an invalid replacement [✔]
+      treats a clear alias followed by more text as the new condition [✔]
+      shows elapsed time only while the goal is active [✔]
+    Goal Event Processing
+      keeps the goal and completed turn on Esc during evaluation [✔]
+      answers status and clears a busy goal without accepting its pending verdict [✔]
+      queues replacement until the current turn finishes and ignores its old verdict even for identical text [✔]
+    Skill Invocation Autocomplete (Tab accepts ghost text)
+      accepts the inline completion on Tab when a skill prefix is being typed [✔]
+      keeps focus on the input box when Tab accepts a completion [✔]
+      falls back to cycling focus on Tab when no completion is available [✔]
+      falls back to cycling focus on Tab when the slash-command is fully typed [✔]
+      falls back to cycling focus on Tab when the input buffer is empty [✔]
+      preserves leading prompt text when accepting a completion [✔]
+      cycles focus on Tab from non-input panels even with skills present [✔]
+      completes a built-in slash command with no skills present [✔]
+    Goal Execution Unlimited Turns in TUI (Bug Repro)
+      defaults cfgMaxTurns to Nothing (infinity) in goalAgentConfig [✔]
+      respects explicit turn cap when configured in goalAgentConfig [✔]
+      does not terminate with 'Maximum turns reached (20)' on turn 20 when default turn limit is infinity [✔]
+    runGoalWorker terminal event handling (Issues #49, #232)
+      reports an impossible goal separately from the assistant's completed turn [✔]
+      ends an achieved goal successfully with the assistant's answer [✔]
+      ends a goal run stopped by the turn limit in a stopped state, not done [✔]
+    Built-in Slash Commands
+      registers all standard built-in slash commands [✔]
+      handles /exit and /quit by emitting ActionQuit [✔]
+      handles /model query and /model switch [✔]
+      keeps the next agent run's model in sync with /model (Issue #61) [✔]
+      handles /config [✔]
+      handles /context [✔]
+      handles /plan mode [✔]
+      runs git for /diff instead of reporting a fabricated result (Issue #155) [✔]
+      reports the task_list tool's output for /tasks (Issue #155) [✔]
+      reports the configured theme for /theme (Issue #155) [✔]
+      points /resume at the CLI flags that actually resume a session (Issue #155) [✔]
+      handles /status [✔]
+      handles /memory and /init [✔]
+      handles /permissions and /fewer-permission-prompts [✔]
+      handles /doctor, /copy, /reload-skills, /mcp, and /plugin [✔]
+      re-reads the current workspace's skills for /reload-skills (Issue #273) [✔]
+      copies the last assistant response with /copy (Issue #155) [✔]
+    CLI Initial Prompt Launch (initialTuiLaunch)
+      checks availability before activating an initial /goal [✔]
+      dispatches no actions and updates UI when CLI initial prompt is /help [✔]
+      dispatches ActionQuit when CLI initial prompt is /quit [✔]
+      dispatches ActionRunAgent when CLI initial prompt is standard text [✔]
+      returns empty actions for Nothing or whitespace prompt [✔]
+    buildTuiSystemPrompt
+      builds base prompt when no guidelines or extra prompt [✔]
+      appends custom instructions when optAppendSystemPrompt is passed [✔]
+      combines AGENT.md guidelines and optAppendSystemPrompt [✔]
+    Long Transcript Indexing and Windowed Rendering (Issue #300)
+      preserves chronological order, lifecycle transitions, and indexed toggle on long transcripts [✔]
+      renders the tail in either focus and reveals explicitly selected middle cards [✔]
+      keeps event-update allocations linear and redraw allocations bounded in transcript length [✔]
+Hach.TUI (Layout / Border Alignment)
+  installWideGlyphWidths
+    gives the UI's wide glyphs their real two-column width [✔]
+    leaves other characters' widths alone [✔]
+  approval dialog
+    shows the full long shell command before approval at 80 columns [✔]
+    shows the full long shell command before approval at 140 columns [✔]
+    shows the full long shell command before approval at 240 columns [✔]
+    preserves quoted spaces and explicit newlines in approval commands [✔]
+    keeps approval controls and a scroll hint visible for a screen-sized command [✔]
+  session header
+    elides a long wide-character model ID before hiding telemetry [✔]
+    preserves metadata positions when status and usage change [✔]
+    keeps the model and populated telemetry readable at 80 columns [✔]
+    keeps a readable model when widening through the inline layout threshold [✔]
+    keeps status visible before optional metadata on narrow screens [✔]
+    does not append a clipped help hint to the session status [✔]
+  full-width transcript bands
+    draws edge-to-edge rules without side walls at 40 columns [✔]
+    draws edge-to-edge rules without side walls at 80 columns [✔]
+    draws edge-to-edge rules without side walls at 120 columns [✔]
+    draws edge-to-edge rules without side walls at 259 columns [✔]
+  help overlay
+    leaves the base layout visible around the box [✔]
+    wraps long lines instead of clipping them at narrow widths [✔]
+  approval overlay
+    leaves the base layout visible around the box [✔]
+  small terminals
+    keeps complete help and quit hints at 36 columns [✔]
+    keeps the active goal timer beside help and quit at 36 columns [✔]
+    does not drop the Send hint on widening from 47 to 48 columns [✔]
+    keeps the prompt input visible at 14 rows [✔]
+    keeps the prompt input visible at 10 rows [✔]
+  glyph inventory
+    renders no unclassified double-width glyph [✔]
+Hach.Property (CGPT & Fuzzing)
+  Property-Based Testing & Vulnerability Search
+    Security & Workspace Isolation (Path Traversal)
+      prevents reading files outside the workspace via ../ traversal [✔]
+      prevents reading files outside workspace via absolute paths [✔]
+      prevents writing files outside the workspace via ../ traversal [✔]
+    CLI Argument Parser Invariants (QuickCheck)
+      never crashes on arbitrary list of arguments [✔]
+        +++ OK, passed 2000 tests.
+      sets optNoTui for a standalone --no-tui among complete arguments [✔]
+        +++ OK, passed 2000 tests.
+    OpenRouter Error Handling
+      handles string error payloads without falling back to JSON parse failure [✔]
+    TUI State Machine Invariants under Fuzzing
+      preserves state invariants across arbitrary sequences of user keys [✔]
+        +++ OK, passed 100 tests.
+      quits on 'q' when Transcript panel is focused (User Story 19) [✔]
+      toggles help overlay on KeyF1 from any focus mode [✔]
+Hach.Regression (high-level laws)
+  High-level regression laws
+    startupIntent
+      prefers help, then version, then exec, then init, then headless [✔]
+        +++ OK, passed 100 tests.
+    parseEffortLevel
+      accepts the canonical name in any case with surrounding whitespace [✔]
+        +++ OK, passed 100 tests.
+      rejects a token that is not a supported effort name [✔]
+        +++ OK, passed 100 tests.
+    EffortLevel JSON
+      binds both codecs to effortLevelName [✔]
+        +++ OK, passed 100 tests.
+    addUsageToSession
+      sums two turns onto an empty session and counts evaluation tokens only when asked [✔]
+        +++ OK, passed 100 tests.
+    matchRule
+      does not apply a path-scoped rule when the call has no path [✔]
+        +++ OK, passed 100 tests.
+      matches a tool name case-insensitively and records that name in the decision [✔]
+        +++ OK, passed 100 tests.
+      lets a star or an omitted tool match any call [✔]
+        +++ OK, passed 100 tests.
+      does not match a different tool name [✔]
+        +++ OK, passed 100 tests.
+    mergeSettings
+      appends permission rules, later layer first [✔]
+        +++ OK, passed 100 tests.
+    isProtectedPath
+      protects a path exactly when one segment is .git, .claude, .agents, or .agent [✔]
+        +++ OK, passed 100 tests.
+    resolveWorkingDirs
+      drops empty directories and keeps the first spelling, flags before settings [✔]
+        +++ OK, passed 100 tests.
+    resolveMaxBudgetUsd
+      keeps the CLI ceiling, including a negative or infinite one [✔]
+        +++ OK, passed 100 tests.
+      keeps a NaN CLI ceiling instead of the settings value [✔]
+        +++ OK, passed 100 tests.
+      drops a negative or non-finite settings ceiling and keeps a finite non-negative one [✔]
+        +++ OK, passed 100 tests.
+    countOccurrencesUpToTwo
+      returns 0 for an empty needle [✔]
+        +++ OK, passed 100 tests.
+      never reports more than two matches [✔]
+        +++ OK, passed 100 tests.
+      agrees with a full count, capped at two, when the needle cannot overlap itself [✔]
+        +++ OK, passed 100 tests.
+    parsePorcelainStatus
+      records only the destination of a rename or copy [✔]
+        +++ OK, passed 100 tests.
+      strips quotes around a path that contains a space [✔]
+        +++ OK, passed 100 tests.
+Hach.GoalFuzz (CGPT /goal campaign)
+  CGPT: goalLoop invariants over random turn sequences
+    exercises a broad spread of goal-loop termination paths [✔]
+      +++ OK, passed 1000 tests:
+      37.7% "active/blocked"
+      21.6% "other"
+      20.4% "achieved"
+      20.3% "failed"
+    gsNoProgressCount never exceeds blockCap (cap >= 1) [✔]
+      +++ OK, passed 1000 tests.
+    gsTurnCount == number of EvGoalEvaluated events [✔]
+      +++ OK, passed 1000 tests.
+    GoalAchieved implies last verdict was GoalMet [✔]
+      +++ OK, passed 1000 tests; 3697 discarded.
+    only an impossible verdict fails a goal [✔]
+      +++ OK, passed 1000 tests.
+    history only ever grows from the initial prefix [✔]
+      +++ OK, passed 1000 tests.
+  CGPT: error-classification integration (realistic IO errors)
+    classifyError flags realistic unrecoverable errors [✔]
+      +++ OK, passed 1000 tests; 724 discarded.
+    classifyError classifies transient errors mentioning model as GoalErrTransient [✔]
+    classifyError classifies model unavailability errors as GoalErrUnrecoverable [✔]
+    goalLoop keeps goal active on transient error mentioning model [✔]
+    goalLoop clears the goal on a realistic unrecoverable API error [✔]
+      +++ OK, passed 1000 tests.
+  CGPT: disabled block cap
+    still respects the configured turn limit [✔]
+      +++ OK, passed 1000 tests.
+  CGPT: /goal clear-alias vs condition disambiguation
+    a bare alias (no trailing text) is a clear command [✔]
+      +++ OK, passed 1000 tests.
+    an alias followed by trailing text is NOT a clear command [✔]
+      +++ OK, passed 1000 tests.
+    an alias with only trailing whitespace is still a clear command [✔]
+      +++ OK, passed 1000 tests.
+    an alias with leading whitespace is still a clear command [✔]
+      +++ OK, passed 1000 tests.
+    an alias with leading and trailing whitespace is still a clear command [✔]
+      +++ OK, passed 1000 tests.
+    specifically: /goal stop the server is not a clear [✔]
+Hach.Campaign (CGPT coverage-guided campaign)
+  CGPT campaign: matchGlob directory-boundary **/ 
+    **/ never matches a suffix inside a single path segment [✔]
+      +++ OK, passed 2000 tests (100.00% "**/ vs flat-name").
+    **/suffix matches the bare suffix (zero directories) [✔]
+      +++ OK, passed 2000 tests.
+    **/suffix matches after a complete directory segment [✔]
+      +++ OK, passed 2000 tests.
+    single-star * never crosses a directory separator [✔]
+      +++ OK, passed 2000 tests.
+    literal patterns match only themselves [✔]
+      +++ OK, passed 2000 tests.
+    reproducers: **/c vs abc, **/bar.txt vs foobar.txt, src/**/secret.txt vs src/nonsecret.txt [✔]
+  CGPT campaign: permission tool-alias classification
+    Plan mode allows every read-only alias (incl. snake_case) [✔]
+      +++ OK, passed 2000 tests:
+       4.40% "task_list"
+       4.40% "tasklist"
+       4.35% "webfetch"
+       4.20% "grep_search"
+       4.10% "WebSearch"
+       4.10% "web_fetch"
+       4.00% "Monitor"
+       3.95% "find_files"
+       3.90% "listagents"
+       3.85% "listdir"
+       3.85% "taskget"
+       3.80% "list_agents"
+       3.80% "task_get"
+       3.75% "read_file"
+       3.70% "TaskGet"
+       3.60% "WebFetch"
+       3.55% "web_search"
+       3.50% "Grep"
+       3.45% "list_dir"
+       3.40% "ListAgents"
+       3.25% "Glob"
+       3.25% "ListDir"
+       3.25% "websearch"
+       3.20% "glob"
+       3.20% "grep"
+       3.15% "TaskList"
+       3.05% "monitor"
+    Default mode allows every read-only alias [✔]
+      +++ OK, passed 2000 tests.
+    AcceptEdits auto-approves every write alias [✔]
+      +++ OK, passed 2000 tests:
+       8.55% "taskupdate"
+       8.25% "task_update"
+       8.20% "TodoWrite"
+       8.05% "todo_write"
+       7.80% "taskcreate"
+       7.75% "Edit"
+       7.55% "TaskCreate"
+       7.50% "task_create"
+       7.45% "todowrite"
+       7.45% "write_file"
+       7.40% "replace_file_content"
+       7.35% "edit"
+       6.70% "TaskUpdate"
+    AcceptEdits asks for every command alias [✔]
+      +++ OK, passed 2000 tests:
+       9.05% "exitworktree"
+       9.05% "task_stop"
+       8.80% "taskstop"
+       8.65% "enterworktree"
+       8.55% "ExitWorktree"
+       8.35% "EnterWorktree"
+       8.30% "Bash"
+       8.20% "bash"
+       8.15% "enter_worktree"
+       7.90% "TaskStop"
+       7.85% "run_command"
+       7.15% "exit_worktree"
+    BypassPermissions allows any tool name [✔]
+      +++ OK, passed 2000 tests.
+    DontAsk allows any tool name [✔]
+      +++ OK, passed 2000 tests.
+    Plan mode denies write and command aliases [✔]
+      +++ OK, passed 2000 tests.
+    protected-path writes are denied in AcceptEdits [✔]
+      +++ OK, passed 2000 tests.
+    cyclePermissionMode is a 6-cycle covering every mode [✔]
+    reproducers: web_fetch / task_create snake_case aliases [✔]
+  CGPT campaign: parseSkillInvocations token integrity
+    cleaned words equal original words minus exact invoked slash-tokens [✔]
+      +++ OK, passed 2000 tests:
+      45.85% 0
+      37.00% 1
+      12.70% 2
+       3.75% 3
+       0.65% 4
+       0.05% 5
+    never activates a skill with skillUserInvocable = False [✔]
+      +++ OK, passed 2000 tests.
+    a prefix-sharing neighbour word is left intact when the skill is invoked [✔]
+    non-invocable skills are ignored even when the slash token is present [✔]
+  CGPT campaign: worktree name flag-injection safety
+    accepted names never have surrounding whitespace [✔]
+      +++ OK, passed 2000 tests.
+    accepted names never start with a dash after stripping [✔]
+      +++ OK, passed 2000 tests.
+    whitespace-prefixed flag names are always rejected [✔]
+      +++ OK, passed 2000 tests:
+      18.10% "-B"
+      17.80% "--detach"
+      16.35% "-b"
+      16.10% "--force"
+      15.95% "-f"
+      15.70% "--orphan"
+    well-formed names are accepted [✔]
+      +++ OK, passed 2000 tests.
+    path separators, colon, and '..' are rejected [✔]
+      +++ OK, passed 2000 tests.
+    reproducers: " --force" and " -b" are rejected [✔]
+  CGPT campaign: dialogueToMessages role alternation
+    never emits two consecutive AssistantMsg [✔]
+      +++ OK, passed 2000 tests:
+      10.15% 1
+       9.25% 2
+       9.00% 0
+       7.40% 3
+       7.25% 4
+       6.15% 5
+       5.20% 7
+       5.15% 6
+       4.35% 9
+       4.15% 8
+       3.80% 10
+       2.90% 15
+       2.85% 13
+       2.75% 12
+       2.65% 14
+       2.30% 11
+       2.20% 16
+       1.95% 17
+       1.85% 19
+       1.40% 18
+       1.25% 23
+       1.05% 20
+       1.05% 21
+       0.90% 25
+       0.85% 22
+       0.75% 26
+       0.50% 24
+       0.30% 27
+       0.25% 28
+       0.25% 29
+       0.10% 30
+       0.05% 31
+    always starts with SystemMsg and ends with a UserMsg carrying the current prompt [✔]
+      +++ OK, passed 2000 tests.
+    reproducer: consecutive DiAssistant items collapse instead of adjoining [✔]
+  CGPT campaign: CLI parser invariants
+    never crashes on arbitrary argument lists [✔]
+      +++ OK, passed 2000 tests.
+    --max-turns N (N>0) is always captured [✔]
+      +++ OK, passed 2000 tests.
+    --max-turns=N (N>0) is always captured [✔]
+      +++ OK, passed 2000 tests.
+    non-positive --max-turns is rejected [✔]
+      +++ OK, passed 2000 tests.
+    sets optNoTui for a standalone --no-tui among complete arguments [✔]
+      +++ OK, passed 2000 tests.
+    CLI model override wins over OS env and .env [✔]
+      +++ OK, passed 2000 tests.
+  CGPT campaign: JSON codec round-trips
+    Message [✔]
+      +++ OK, passed 2000 tests.
+    ToolCall [✔]
+      +++ OK, passed 2000 tests.
+    ToolResult [✔]
+      +++ OK, passed 2000 tests.
+    PermissionMode [✔]
+      +++ OK, passed 2000 tests.
+    PermissionDecision [✔]
+      +++ OK, passed 2000 tests.
+    GoalVerdict [✔]
+      +++ OK, passed 2000 tests.
+    HookEvent [✔]
+      +++ OK, passed 2000 tests.
+    OutputStyle (non-reserved custom) [✔]
+      +++ OK, passed 2000 tests.
+    PermissionRule [✔]
+      +++ OK, passed 2000 tests.
+  CGPT campaign: token accounting & saturation
+    contextSaturationPercent is always in 0..100 [✔]
+      +++ OK, passed 2000 tests.
+    addUsageToSession is monotonic in every token counter [✔]
+      +++ OK, passed 2000 tests.
+    classifyCompletion without the [API Error] prefix is GoalNoError [✔]
+      +++ OK, passed 2000 tests.
+    goalArgIsClear is true iff the stripped first word is a bare alias [✔]
+      +++ OK, passed 2000 tests.
+  CGPT campaign: settings merge & AppleScript escape
+    mergeSettings later Maybe-fields win [✔]
+      +++ OK, passed 2000 tests.
+    escapeAppleScript leaves no raw unescaped double-quote [✔]
+      +++ OK, passed 2000 tests:
+       5.80% 0
+       3.85% 1
+       3.50% 3
+       3.35% 2
+       3.15% 4
+       3.00% 5
+       2.80% 7
+       2.75% 9
+       2.70% 16
+       2.35% 13
+       2.25% 8
+       2.20% 11
+       2.20% 12
+       2.05% 14
+       2.00% 6
+       1.90% 10
+       1.75% 18
+       1.70% 15
+       1.65% 21
+       1.60% 17
+       1.60% 28
+       1.55% 20
+       1.55% 22
+       1.55% 25
+       1.50% 26
+       1.40% 29
+       1.35% 19
+       1.35% 35
+       1.30% 47
+       1.20% 32
+       1.10% 24
+       1.05% 30
+       1.05% 37
+       1.00% 23
+       1.00% 31
+       1.00% 55
+       0.95% 27
+       0.95% 50
+       0.90% 33
+       0.90% 38
+       0.90% 39
+       0.90% 40
+       0.90% 43
+       0.90% 44
+       0.90% 49
+       0.85% 34
+       0.80% 36
+       0.80% 41
+       0.80% 46
+       0.75% 45
+       0.70% 42
+       0.70% 51
+       0.70% 53
+       0.65% 48
+       0.60% 57
+       0.55% 59
+       0.50% 54
+       0.50% 56
+       0.50% 63
+       0.45% 52
+       0.40% 58
+       0.40% 60
+       0.40% 62
+       0.40% 68
+       0.40% 71
+       0.40% 73
+       0.40% 79
+       0.35% 61
+       0.35% 67
+       0.35% 72
+       0.35% 76
+       0.30% 64
+       0.30% 66
+       0.30% 78
+       0.30% 83
+       0.25% 65
+       0.25% 70
+       0.25% 75
+       0.25% 77
+       0.25% 80
+       0.25% 81
+       0.25% 85
+       0.25% 86
+       0.20% 74
+       0.20% 82
+       0.15% 84
+       0.15% 87
+       0.15% 88
+       0.10% 90
+       0.10% 93
+       0.10% 94
+       0.10% 95
+       0.05% 69
+       0.05% 92
+       0.05% 96
+       0.05% 98
+  CGPT campaign: task store & memory rules
+    createTask then getTask returns the created title [✔]
+      +++ OK, passed 2000 tests.
+    updateTask changes only the named task's status [✔]
+      +++ OK, passed 2000 tests.
+    a rule with no patterns matches every file list [✔]
+      +++ OK, passed 2000 tests.
+    a rule with a literal pattern matches only that exact path [✔]
+      +++ OK, passed 2000 tests.
+  CGPT campaign: porcelain status & co-author trailer
+    appendCoAuthor is idempotent [✔]
+      +++ OK, passed 2000 tests.
+    branch names containing dots survive porcelain parsing [✔]
+      +++ OK, passed 2000 tests.
+    empty porcelain body is a clean tree on the default branch [✔]
+  CGPT campaign: focus cycle & tool-output truncation
+    nextFocus . prevFocus = id [✔]
+    truncateToolOutput never grows a short input [✔]
+      +++ OK, passed 2000 tests.
+Hach.Campaign2 (CGPT wave-2 containment & identity)
+  CGPT wave-2: MCP tool-name invertibility
+    format/parse is an inverse for delimiter-free parts [✔]
+      +++ OK, passed 2000 tests:
+      58.75% "underscore"
+      32.65% "numeric-server"
+       8.60% "plain"
+    names with extra __ segments do not parse as a server/tool pair [✔]
+      +++ OK, passed 2000 tests.
+    reproducer: mcp__my__server__query is rejected rather than split early [✔]
+    reproducer: mcp__sqlite__query still round-trips [✔]
+    a server name ending in _ or a tool name starting with _ fuses the delimiter and is rejected [✔]
+  CGPT wave-2: task-id uniqueness
+    createTask never overwrites an existing custom id [✔]
+      +++ OK, passed 2000 tests:
+      94.95% "occupies-generated-namespace"
+       5.05% "custom-only"
+    reproducer: custom task-2 then createTask keeps the original [✔]
+  CGPT wave-2: dialogueToMessages user-role alternation
+    never emits two consecutive UserMsg [✔]
+      +++ OK, passed 2000 tests:
+      17.30% 1
+      12.80% 2
+       9.35% 3
+       8.80% 4
+       7.20% 5
+       6.50% 6
+       6.10% 7
+       4.50% 9
+       4.05% 8
+       4.00% 10
+       3.40% 11
+       3.10% 13
+       3.00% 12
+       2.45% 14
+       1.50% 16
+       1.35% 15
+       1.20% 17
+       1.15% 18
+       0.65% 19
+       0.60% 20
+       0.50% 21
+       0.20% 23
+       0.15% 22
+       0.15% 24
+    reproducer: adjacent DiUser items collapse instead of adjoining [✔]
+  CGPT wave-2: collapseLogicalPath
+    collapsing a path twice is identity [✔]
+      +++ OK, passed 2000 tests.
+    a trailing /.. drops the last non-root segment [✔]
+      +++ OK, passed 2000 tests.
+    reproducer: /workspace/../etc/passwd collapses to /etc/passwd [✔]
+  CGPT wave-2: CLI -- terminator
+    --no-tui before -- sets the flag; after -- it is a prompt word [✔]
+      +++ OK, passed 2000 tests.
+    --no-tui after -- is not a flag [✔]
+  CGPT wave-2: hooks and subagent bounds
+    canSpawnSubagent is false at or above either bound [✔]
+      +++ OK, passed 2000 tests:
+      63.45% "blocked"
+      36.55% "allowed"
+    wildcard hook matchers always match [✔]
+      +++ OK, passed 2000 tests.
+    parseHookOutput 0 is always the default pass [✔]
+      +++ OK, passed 2000 tests.
+    TokenUsage JSON round-trips for finite fields [✔]
+      +++ OK, passed 2000 tests.
+  CGPT wave-2: agentLoop history is monotone
+    final history is at least as long as the initial history [✔]
+      +++ OK, passed 2000 tests.
+  CGPT wave-2: memory @import workspace containment
+    relative imports inside the sandbox still expand [✔]
+    absolute imports outside the sandbox are denied [✔]
+    ../ traversal that leaves the sandbox is denied [✔]
+  CGPT wave-2: skill {{file:}} workspace containment
+    relative file placeholders inside the sandbox still expand [✔]
+    absolute file placeholders outside the sandbox are left intact [✔]
+    ../ traversal that leaves the sandbox is left intact [✔]
+    resolveWorkspacePath rejects absolute and escaping relative paths [✔]
+Hach.Campaign3 (CGPT wave-3 cost, completion, TUI)
+  CGPT wave-3: slash-command completion
+    a proper prefix of a built-in completes to a built-in [✔]
+      +++ OK, passed 2000 tests:
+       4.70% "/c"
+       3.95% "/co"
+       3.00% "/m"
+       1.80% "/d"
+       1.65% "/p"
+       1.60% "/t"
+       1.50% "/pl"
+       1.30% "/mc"
+       1.25% "/he"
+       1.20% "/con"
+       1.20% "/mcp"
+       1.10% "/dif"
+       1.10% "/diff"
+       1.10% "/plugin"
+       1.10% "/qui"
+       1.05% "/cos"
+       1.05% "/doct"
+       1.05% "/ex"
+       1.05% "/exi"
+       1.05% "/i"
+       1.05% "/pla"
+       1.00% "/g"
+       1.00% "/init"
+       1.00% "/mode"
+       1.00% "/plan"
+       0.95% "/compact"
+       0.95% "/goa"
+       0.95% "/goal"
+       0.95% "/help"
+       0.95% "/r"
+       0.95% "/th"
+       0.90% "/clear"
+       0.90% "/copy"
+       0.90% "/cost"
+       0.90% "/e"
+       0.90% "/ini"
+       0.90% "/model"
+       0.90% "/status"
+       0.90% "/them"
+       0.85% "/di"
+       0.85% "/memory"
+       0.85% "/qu"
+       0.85% "/re"
+       0.85% "/st"
+       0.85% "/tasks"
+       0.80% "/cle"
+       0.80% "/com"
+       0.80% "/conf"
+       0.80% "/go"
+       0.80% "/h"
+       0.80% "/mod"
+       0.80% "/quit"
+       0.75% "/cl"
+       0.75% "/comp"
+       0.75% "/cop"
+       0.75% "/doc"
+       0.75% "/in"
+       0.75% "/me"
+       0.75% "/plu"
+       0.75% "/stat"
+       0.75% "/statu"
+       0.75% "/tas"
+       0.70% "/config"
+       0.70% "/cont"
+       0.70% "/docto"
+       0.70% "/mem"
+       0.70% "/memo"
+       0.70% "/sta"
+       0.70% "/ta"
+       0.70% "/theme"
+       0.65% "/conte"
+       0.65% "/memor"
+       0.65% "/mo"
+       0.65% "/q"
+       0.65% "/resum"
+       0.60% "/clea"
+       0.60% "/contex"
+       0.60% "/context"
+       0.60% "/perm"
+       0.60% "/permissi"
+       0.60% "/permissio"
+       0.60% "/resu"
+       0.60% "/resume"
+       0.60% "/s"
+       0.55% "/compac"
+       0.55% "/exit"
+       0.55% "/permi"
+       0.55% "/plug"
+       0.55% "/res"
+       0.50% "/compa"
+       0.50% "/doctor"
+       0.50% "/hel"
+       0.50% "/permiss"
+       0.50% "/rel"
+       0.50% "/task"
+       0.50% "/the"
+       0.45% "/confi"
+       0.45% "/per"
+       0.45% "/reloa"
+       0.45% "/reload"
+       0.45% "/reload-skills"
+       0.40% "/do"
+       0.40% "/fewer-per"
+       0.40% "/pe"
+       0.40% "/reload-"
+       0.40% "/reload-sk"
+       0.35% "/permis"
+       0.35% "/permission"
+       0.35% "/plugi"
+       0.35% "/reload-skill"
+       0.30% "/fewer-permi"
+       0.30% "/fewer-permission"
+       0.30% "/permissions"
+       0.30% "/relo"
+       0.25% "/f"
+       0.25% "/few"
+       0.20% "/fewer"
+       0.20% "/fewer-pe"
+       0.20% "/fewer-perm"
+       0.20% "/fewer-permission-p"
+       0.20% "/fewer-permission-prom"
+       0.20% "/reload-s"
+       0.20% "/reload-skil"
+       0.15% "/fewer-"
+       0.15% "/fewer-p"
+       0.15% "/fewer-permiss"
+       0.15% "/fewer-permissio"
+       0.15% "/fewer-permission-"
+       0.15% "/fewer-permission-pro"
+       0.15% "/fewer-permission-prompt"
+       0.15% "/reload-ski"
+       0.10% "/fe"
+       0.10% "/fewer-permis"
+       0.10% "/fewer-permission-pr"
+       0.10% "/fewer-permission-promp"
+       0.10% "/fewer-permission-prompts"
+       0.05% "/fewe"
+       0.05% "/fewer-permissi"
+    completed text is always a known candidate (builtin or invocable skill) [✔]
+      +++ OK, passed 2000 tests.
+    non-invocable skills never contribute a completion [✔]
+      +++ OK, passed 2000 tests; 756 discarded.
+    reproducer: /cle completes to /clear with an empty skill catalog [✔]
+    reproducer: /co completes to the lex-least builtin (/compact) [✔]
+  CGPT wave-3: auto-scroll covers every appending constructor
+    appending harness events follow the tail in either focus [✔]
+      +++ OK, passed 2000 tests:
+      11.10% "tool-result"
+      10.35% "perm"
+      10.20% "hook"
+      10.15% "notice"
+      10.15% "session"
+       9.70% "goal-notice"
+       9.65% "done"
+       9.60% "error"
+       9.55% "llm"
+       9.55% "tool-call"
+    appending harness events respect history browsing and tool navigation [✔]
+      +++ OK, passed 2000 tests.
+    reproducer: EvHookTriggered / EvSessionSaved / EvNotificationSent / EvToolResult append [✔]
+  CGPT wave-3: prompt-history browse is abandoned on edit
+    typing after Up clears the history index and keeps the edited buffer [✔]
+      +++ OK, passed 2000 tests:
+       6.70% 1
+       4.10% 2
+       3.80% 4
+       3.25% 3
+       3.25% 5
+       2.90% 8
+       2.85% 6
+       2.60% 10
+       2.50% 17
+       2.45% 9
+       2.20% 13
+       2.20% 14
+       2.05% 12
+       2.00% 15
+       1.95% 11
+       1.95% 7
+       1.85% 19
+       1.70% 29
+       1.65% 16
+       1.65% 18
+       1.60% 21
+       1.55% 22
+       1.55% 23
+       1.40% 26
+       1.40% 27
+       1.35% 30
+       1.35% 36
+       1.30% 20
+       1.25% 33
+       1.25% 48
+       1.05% 24
+       1.05% 25
+       1.05% 31
+       1.05% 38
+       1.00% 56
+       0.95% 28
+       0.95% 40
+       0.95% 45
+       0.95% 51
+       0.90% 32
+       0.90% 34
+       0.90% 39
+       0.90% 44
+       0.90% 47
+       0.85% 35
+       0.85% 41
+       0.85% 50
+       0.80% 37
+       0.80% 42
+       0.75% 46
+       0.75% 49
+       0.70% 43
+       0.70% 52
+       0.65% 54
+       0.60% 58
+       0.50% 55
+       0.50% 60
+       0.45% 57
+       0.45% 59
+       0.40% 63
+       0.40% 64
+       0.40% 69
+       0.40% 72
+       0.40% 74
+       0.35% 53
+       0.35% 61
+       0.35% 62
+       0.35% 73
+       0.35% 77
+       0.35% 80
+       0.30% 67
+       0.30% 68
+       0.30% 81
+       0.30% 84
+       0.25% 65
+       0.25% 66
+       0.25% 71
+       0.25% 76
+       0.25% 78
+       0.25% 86
+       0.25% 87
+       0.20% 75
+       0.20% 79
+       0.20% 82
+       0.20% 83
+       0.15% 85
+       0.15% 89
+       0.10% 91
+       0.10% 95
+       0.10% 96
+       0.05% 70
+       0.05% 88
+       0.05% 93
+       0.05% 94
+       0.05% 97
+    backspace after Up also leaves browse mode [✔]
+      +++ OK, passed 2000 tests.
+    reproducer: Up then 'x' then Down does not jump to another history entry [✔]
+  CGPT wave-3: CLI print/exec/permission-mode
+    --print always implies --no-tui and optPrint [✔]
+      +++ OK, passed 2000 tests.
+    --exec CMD implies --no-tui and records the command [✔]
+      +++ OK, passed 2000 tests.
+    --permission-mode accepts every documented alias [✔]
+      +++ OK, passed 2000 tests.
+  CGPT wave-3: remaining JSON codecs
+    SessionInfo round-trips [✔]
+      +++ OK, passed 2000 tests.
+    Settings with empty collections round-trip [✔]
+    GitStatusInfo round-trips [✔]
+      +++ OK, passed 2000 tests.
+    HookResult round-trips [✔]
+      +++ OK, passed 2000 tests.
+  CGPT wave-3: hooks, env files, porcelain
+    parseHookOutput 2 with a JSON deny is a PermDeny [✔]
+      +++ OK, passed 2000 tests.
+    parseHookOutput 2 with non-JSON text is a deny of that text [✔]
+      +++ OK, passed 2000 tests.
+    parseEnvContent then lookup recovers every simple KEY=value pair [✔]
+      +++ OK, passed 2000 tests:
+       6.75% 1
+       4.05% 2
+       3.75% 4
+       3.30% 3
+       3.25% 5
+       2.95% 8
+       2.85% 6
+       2.65% 10
+       2.45% 17
+       2.40% 9
+       2.20% 13
+       2.20% 14
+       2.05% 12
+       2.00% 15
+       1.95% 7
+       1.90% 11
+       1.80% 19
+       1.70% 16
+       1.70% 18
+       1.70% 29
+       1.60% 21
+       1.55% 22
+       1.55% 23
+       1.45% 26
+       1.35% 27
+       1.35% 30
+       1.35% 36
+       1.30% 20
+       1.25% 33
+       1.20% 48
+       1.10% 31
+       1.05% 24
+       1.05% 25
+       1.05% 38
+       1.00% 45
+       1.00% 51
+       0.95% 28
+       0.95% 40
+       0.95% 47
+       0.95% 56
+       0.90% 34
+       0.90% 39
+       0.90% 44
+       0.85% 32
+       0.85% 35
+       0.85% 41
+       0.85% 50
+       0.80% 37
+       0.80% 42
+       0.75% 49
+       0.70% 43
+       0.70% 46
+       0.65% 52
+       0.65% 54
+       0.60% 58
+       0.55% 55
+       0.50% 60
+       0.45% 57
+       0.45% 59
+       0.40% 63
+       0.40% 64
+       0.40% 69
+       0.40% 72
+       0.40% 74
+       0.35% 53
+       0.35% 61
+       0.35% 62
+       0.35% 73
+       0.35% 80
+       0.30% 67
+       0.30% 68
+       0.30% 76
+       0.30% 77
+       0.30% 84
+       0.25% 65
+       0.25% 66
+       0.25% 71
+       0.25% 78
+       0.25% 79
+       0.25% 81
+       0.25% 86
+       0.25% 87
+       0.20% 75
+       0.20% 82
+       0.20% 83
+       0.15% 85
+       0.15% 89
+       0.10% 91
+       0.10% 95
+       0.10% 96
+       0.05% 70
+       0.05% 88
+       0.05% 93
+       0.05% 94
+       0.05% 97
+    porcelain entries are partitioned into modified XOR untracked [✔]
+      +++ OK, passed 2000 tests.
+    extractPathArg reads path/file/target/filePath and nothing else [✔]
+      +++ OK, passed 2000 tests.
+  CGPT wave-3: OpenRouter error envelopes never succeed
+    a top-level string error is reported, not parsed as a completion [✔]
+      +++ OK, passed 2000 tests.
+    empty choices is a Left [✔]
+  CGPT wave-3: skill / settings / compaction identities
+    mergeSkills: workspace name wins [✔]
+      +++ OK, passed 2000 tests.
+    injectSkillsIntoPrompt is identity on an empty skill list [✔]
+      +++ OK, passed 2000 tests.
+    formatHistoryForCompaction contains every user turn [✔]
+      +++ OK, passed 2000 tests.
+    makeCompactedHistory is SystemMsg? ++ one UserMsg summary [✔]
+      +++ OK, passed 2000 tests.
+    parseSkillFile requires a name and preserves user-invocable=false [✔]
+Hach.PerfFuzz (performance-feedback campaign)
+  PerfFuzz: matchGlob polynomial bound
+    agrees with the naive backtracker on inputs that stay in budget [✔]
+      +++ OK, passed 2000 tests:
+      38.00% "literal steps<\"16\""
+      13.60% "bare-** steps<\"16\""
+      12.80% "**/ vs nested steps<\"16\""
+      10.45% "**/ vs flat steps<\"16\""
+       4.50% "*-glob vs nested steps<\"16\""
+       4.05% "*-glob vs flat steps<\"16\""
+       2.80% "empty/empty steps<\"16\""
+       1.90% "bare-** steps<\"256\""
+       1.45% "*-glob vs nested steps<\"64\""
+       1.20% "bare-** steps<\"64\""
+       1.10% "bare-** steps<\"1k\""
+       1.05% "*-glob vs nested steps<\"256\""
+       0.95% "**/ vs nested steps<\"256\""
+       0.90% "**/ vs nested steps<\"1k\""
+       0.85% "**/ vs nested steps<\"64\""
+       0.75% "*-glob vs flat steps<\"64\""
+       0.60% "**/ vs flat steps<\"256\""
+       0.55% "**/ vs nested steps<\"4k\""
+       0.55% "bare-** steps<\"4k+\""
+       0.50% "**/ vs nested steps<\"4k+\""
+       0.40% "bare-** steps<\"4k\""
+       0.35% "**/ vs flat steps<\"64\""
+       0.20% "*-glob vs flat steps<\"256\""
+       0.20% "naive-timeout/**/ vs nested"
+       0.10% "**/ vs flat steps<\"4k\""
+       0.10% "naive-timeout/bare-**"
+       0.05% "**/ vs flat steps<\"1k\""
+       0.05% "**/ vs flat steps<\"4k+\""
+    reproducers: directory-boundary semantics are unchanged [✔]
+    naive backtracker explodes on *a*a*...*b vs aaaa...; production stays correct [✔]
+      +++ OK, passed 100 tests:
+      16% "k=11"
+      13% "k=13"
+      13% "k=14"
+      12% "k=12"
+      11% "k=15"
+      11% "k=8"
+      10% "k=10"
+       8% "k=16"
+       6% "k=9"
+    headline: k=12 starred glob is False and does not require a budget [✔]
+  PerfFuzz: matchStarGlob (find_files) linear bound
+    agrees with the naive backtracker on inputs that stay in budget [✔]
+      +++ OK, passed 2000 tests:
+      45.45% "literal steps<\"16\""
+      25.75% "star vs slash steps<\"16\""
+      10.45% "star steps<\"16\""
+       4.80% "star vs slash steps<\"64\""
+       4.45% "star vs slash steps<\"256\""
+       3.25% "many-stars steps<\"16\""
+       1.15% "star vs slash steps<\"4k\""
+       1.05% "star steps<\"64\""
+       0.80% "many-stars steps<\"64\""
+       0.75% "star vs slash steps<\"1k\""
+       0.55% "many-stars steps<\"256\""
+       0.45% "many-stars steps<\"1k\""
+       0.40% "many-stars steps<\"4k+\""
+       0.40% "many-stars steps<\"4k\""
+       0.15% "naive-timeout/many-stars"
+       0.10% "star steps<\"256\""
+       0.05% "star vs slash steps<\"4k+\""
+    reproducers: '*' crosses '/', trailing stars match anything [✔]
+    naive backtracker explodes on *a*a*...*b; production stays correct [✔]
+      +++ OK, passed 100 tests:
+      16% "k=11"
+      13% "k=13"
+      13% "k=14"
+      12% "k=12"
+      11% "k=15"
+      11% "k=8"
+      10% "k=10"
+       8% "k=16"
+       6% "k=9"
+    headline: k=12 find_files glob is False and the naive replica times out [✔]
+  PerfFuzz: transcript collapse is linear in total text
+    n adjacent assistant items become one intercalated AssistantMsg [✔]
+      +++ OK, passed 2000 tests:
+      37.90% "medium-run"
+      30.70% "short-run"
+      23.55% "long-run"
+       7.85% "tiny-run"
+    n adjacent user items become one intercalated UserMsg [✔]
+      +++ OK, passed 2000 tests.
+    naive left-fold concat is superlinear; production still agrees [✔]
+      +++ OK, passed 100 tests:
+      51% "long-run"
+      34% "medium-run"
+      15% "short-run"
+    headline: 500 adjacent assistant items collapse correctly [✔]
+    headline: 10000 adjacent assistant items collapse correctly in linear time [✔]
+    headline: 10000 adjacent user items collapse correctly in linear time [✔]
+    mixed transcript items collapse adjacent same-role items across notices [✔]
+    dialogueToMessages strictly maintains role alternation on long mixed transcripts [✔]
+  PerfFuzz: settings allowlist unique is order-preserving
+    later layer wins; first occurrence of each name is kept [✔]
+      +++ OK, passed 2000 tests:
+      79.35% "long-list"
+      15.20% "short-list"
+       5.45% "tiny-list"
+    working directories follow the same first-wins unique [✔]
+      +++ OK, passed 2000 tests.
+    reproducer: duplicates across layers keep the later-layer order [✔]
+Hach.Skills
+  Hach.Skills
+    parseSkillFile
+      parses valid frontmatter and markdown body [✔]
+      strips quotes from frontmatter values [✔]
+      fails when frontmatter is missing name [✔]
+      fails when frontmatter closing delimiter is missing [✔]
+    mergeSkills (Precedence)
+      overrides global skill with workspace skill of the same name [✔]
+      includes distinct skills from both global and workspace [✔]
+    discoverSkillsFromDir
+      discovers skills in subdirectories with valid SKILL.md [✔]
+    discoverSkills
+      discovers user skills below CLAUDE_CONFIG_DIR [✔]
+      falls back to HOME when CLAUDE_CONFIG_DIR is unset [✔]
+    parseSkillInvocations
+      extracts a leading skill invocation and returns cleaned prompt [✔]
+      extracts skill invocation without extra prompt [✔]
+      preserves multiline formatting when extracting skill invocation [✔]
+      preserves leading indentation and whitespace when extracting skill invocation (minimised) [✔]
+      preserves leading indentation and whitespace in code blocks (issue #48) [✔]
+      preserves indentation when skill invocation is on its own line before indented code [✔]
+      preserves interior formatting and tables on lines without skill invocations [✔]
+      extracts skill invocation located anywhere in prompt [✔]
+      deduplicates skill invocations when the same skill is mentioned multiple times [✔]
+      leaves input untouched if slash token is not in catalog [✔]
+    injectSkillsIntoPrompt
+      returns original prompt when skills list is empty [✔]
+      wraps skill instructions into context tags prepended to prompt [✔]
+    slash invocation expansion (issue #63)
+      substitutes leftover prompt text for $ARGUMENTS [✔]
+      expands {{file:path}} in slash-invoked skill content [✔]
+      executes !command lines in slash-invoked skill content [✔]
+      does not expand commands supplied through $ARGUMENTS [✔]
+      does not expand file placeholders supplied through $ARGUMENTS [✔]
+      leaves prompts without slash skills unchanged [✔]
+      expands slash-invoked skills even when disable-model-invocation is true [✔]
+    slash invocation reads the current workspace catalog (issue #273)
+      expands a skill's current content after its file changes [✔]
+      expands a skill added after an earlier invocation [✔]
+      resolves a name the same way as the Skill tool after an edit [✔]
+    skillInvocationCompletion
+      completes a partial slash-command to the matching skill name [✔]
+      completes when the partial uniquely extends to a longer skill [✔]
+      completes to the lexicographically smallest match when ambiguous [✔]
+      extends an exact match to a longer skill when one shares the prefix [✔]
+      offers no completion when the partial exactly matches the only matching skill [✔]
+      offers no completion when the partial matches no skill [✔]
+      offers no completion for input that is not a slash-command [✔]
+      offers no completion when the trailing word is finished (trailing space) [✔]
+      offers no completion for a bare slash with no following text [✔]
+      completes only the trailing word, preserving leading prompt text [✔]
+      offers no completion once the slash-command is followed by arguments [✔]
+    extended frontmatter fields
+      parses all extended frontmatter metadata [✔]
+    substituteArguments
+      replaces $ARGUMENTS with supplied argument text [✔]
+      leaves content unchanged when $ARGUMENTS is absent [✔]
+    injectDynamicContext
+      expands {{file:path}} placeholders with file contents [✔]
+      executes !command lines and replaces with stdout [✔]
+Hach.Permissions
+  Hach.Permissions
+    Default mode
+      allows read-only tools [✔]
+      asks for file write tools [✔]
+      asks for command execution, including skills whose expansion can run commands [✔]
+    AcceptEdits mode
+      auto-approves file writes and edits [✔]
+      still asks for command execution including bash and Bash [✔]
+      denies protected path writes when called via edit tool alias [✔]
+      defaults to ask for unknown or unspecified tools in AcceptEdits mode [✔]
+    Plan mode
+      allows read operations [✔]
+      denies write and command execution [✔]
+      allows ExitPlanMode, AskUserQuestion, EndConversation, and Monitor [✔]
+    DontAsk and BypassPermissions modes
+      auto-approves all actions in DontAsk [✔]
+      auto-approves all actions in BypassPermissions [✔]
+    Protected paths
+      denies writes to .git directory [✔]
+      denies writes to .claude directory [✔]
+      denies edits to Hach settings in a project or home workspace [✔]
+      denies writes to .agents directory [✔]
+      allows writes to standard repository files like .gitignore, .gitattributes, and .github (BUG-3) [✔]
+    Glob matching (BUG-4)
+      matches zero or more directories with **/ [✔]
+    Explicit rules
+      allow rule overrides default ask [✔]
+      deny rule blocks tool [✔]
+      deny glob secrets.txt denies ./secrets.txt [✔]
+      deny glob **/secrets.txt denies SECRETS.TXT [✔]
+      deny glob **/secrets.txt still denies sub/../secrets.txt [✔]
+      allow glob secrets.txt matches ./secrets.txt and SECRETS.TXT [✔]
+    registry-backed command and web authorization
+      uses the canonical command name for every command alias [✔]
+      classifies every web alias as read authority [✔]
+    TaskCreate with a command (issue #110)
+      asks for command approval in acceptEdits mode [✔]
+      asks for approval in auto mode [✔]
+      asks for approval in default mode [✔]
+      is denied in plan mode with or without a command [✔]
+      is allowed in dontAsk and bypassPermissions modes [✔]
+      stays a write tool without a non-blank command [✔]
+    Interaction authority (issue #191)
+      allows registered interaction tools and aliases in coordination modes [✔]
+      uses authority for a new interaction without a name list [✔]
+      keeps explicit deny rules ahead of interaction authority [✔]
+      keeps auto mode approval for interactions [✔]
+    Coordination tools (issue #125)
+      allows AskUserQuestion, EndConversation, EnterPlanMode, ExitPlanMode, and Monitor without asking [✔]
+Hach.Settings
+  Hach.Settings
+    JSON deserialization
+      parses complete settings object [✔]
+    Layered merging
+      overrides earlier layers with later layers [✔]
+      unions keybindings preferring later layer [✔]
+    Loading files that fail to decode (Issue #165)
+      reports the file and the reason instead of discarding it [✔]
+      names a non-regular settings file without waiting for input [✔]
+      treats a missing file as absent, not as a failure [✔]
+      fails the layered load rather than dropping the layer's rules [✔]
+      ignores malformed legacy user, project and local settings [✔]
+      still merges layers that all decode [✔]
+    Hooks block (Issue #166)
+      loads the object form keyed by event name [✔]
+      rejects bad native rule in user settings [✔]
+      rejects unknown event in user settings [✔]
+      rejects native handler in Claude event in user settings [✔]
+      still rejects Claude groups in project .hach/settings.json [✔]
+      still rejects Claude groups in project .hach/settings.local.json [✔]
+      still loads the older array-of-pairs form [✔]
+      names an unknown event instead of failing as a generic map error [✔]
+      rejects mcp hook handlers as unsupported [✔]
+      encodes hooks as an object and round-trips [✔]
+    /goal availability
+      allows an undecided checkout with only ordinary instructions and session data [✔]
+      explains how to approve a reviewed directory without a Hach checkout [✔]
+      requires approval for project resources, even when the project declares itself trusted [✔]
+      requires approval for .claude/hooks at the checkout root [✔]
+      requires approval for .agents/rules at the checkout root [✔]
+      requires approval for .pi/extensions at the checkout root [✔]
+      requires approval for .mcp.json at the checkout root [✔]
+      requires approval for CLAUDE.local.md at the checkout root [✔]
+      stops the Claude-shaped config scan at the Git root but checks ancestor .agents skills [✔]
+      finds the nearest explicit approval or denial by canonical directory [✔]
+      does not inherit an approval through a symlink out of the approved directory [✔]
+      fails closed when operator approval is malformed [✔]
+      honors the user hook restriction before trust and cannot be reset by project or local settings [✔]
+      ignores CLAUDE_CONFIG_DIR for /goal [✔]
+      honors checkout-root local restrictions from an approved subdirectory [✔]
+      honors linked worktree local restrictions only via a reciprocal Git link [✔]
+      does not load a checkout-local settings file owned by another user [✔]
+      does not load an owned local settings file from another user's settings directory [‐]
+        # PENDING: Creating a differently owned directory requires root
+      ignores legacy project policy and honors Hach local policy [✔]
+      ignores allowManagedHooksOnly in ordinary settings [✔]
+      gives managed disableAllHooks priority over trust and ordinary settings [✔]
+      gives managed allowManagedHooksOnly priority over trust and ordinary settings [✔]
+      merges visible managed JSON drop-ins in filename order after the base file [✔]
+      orders alphabetic managed drop-ins without putting uppercase before lowercase filenames [✔]
+      fails closed on an invalid managed policy rather than falling through [✔]
+      fails closed on selected invalid settings instead of falling back to .agents [✔]
+Hach.Sessions
+  Hach.Sessions
+    uses protected .agents directory instead of .agent for session persistence in ioAlgebra [✔]
+Session save error: dist-newstyle/test-sessions/blocked-workspace/.agents/sessions: createDirectory: inappropriate type (Not a directory)
+    keeps the interpreter alive when session persistence fails [✔]
+    saves and reloads a session transcript faithfully [✔]
+    propagates UserInterrupt during transcript encoding without publishing new spend [✔]
+    lists recorded sessions ordered by recency [✔]
+    Compaction
+      replaces history with summary while preserving system prompt [✔]
+    Workspace session management (Issue #151)
+      resolves session target from CLI flags correctly [✔]
+      reports failure when continuing without stored sessions in workspace [✔]
+      reports failure when loading non-existent specific session ID [✔]
+      saves and loads workspace sessions end-to-end [✔]
+      builds session history combining system prompt, prior turns, and new prompt [✔]
+      drops trailing non-assistant messages from prior history when building new turn [✔]
+      resumes a session that ended on unresolved tool_calls without a user following them [✔]
+      keeps matching tool results when saving a run that stopped after tool execution [✔]
+      saves a mid-tool-call stop so resume does not follow tool_calls with a user message [✔]
+      saved session cost (Issue #253)
+        records the run's reported spend for a new session [✔]
+        persists interrupted-only TUI spend with empty history (Issue #278) [✔]
+        does not create an unused zero-spend session (Issue #278) [✔]
+        continues with the ChatGPT provider and model before and after a failed first turn [✔]
+        adds a resumed run's spend to the saved total [✔]
+Hach.Hooks
+  Hach.Hooks
+    Matcher filtering
+      selects matching handlers for a tool [✔]
+      includes wildcard matcher for any tool [✔]
+    Registry aliases
+      matches a canonical matcher against every alias of that tool [✔]
+      matches an alias matcher against the canonical name [✔]
+      matches aliases case-insensitively [✔]
+      still rejects a matcher naming a different tool [✔]
+      leaves unregistered tool names matched by exact spelling only [✔]
+    Exit code protocol parsing
+      exit code 0 returns pass with no modifications [✔]
+      exit code 2 parses structured JSON decision, context, and modified input [✔]
+      non-0/2 exit code returns non-blocking error [✔]
+      captures stdout in hrError when command exits non-zero and stderr is empty [✔]
+    Hook runtime (issue #167)
+      blocks a run_command hook when the model calls the Bash alias [✔]
+      blocks a run_command hook when the model calls run_command [✔]
+      fires a post_tool_use run_command hook for the Bash alias [✔]
+      leaves an unrelated tool alone [✔]
+    HTTP handlers (issue #168)
+      propagates worker cancellation during a stalled HTTP hook [✔]
+      POSTs the hook payload as JSON to the configured URL [✔]
+      applies a decision returned in the response body [✔]
+      reports a non-2xx response as a non-blocking error [✔]
+      reports an unreachable URL as a non-blocking error [✔]
+Hach.Subagents
+  Hach.Subagents
+    Built-in agents
+      provides built-in Explore agent [✔]
+      provides built-in Plan agent [✔]
+    Agent definition frontmatter parsing
+      parses custom agent markdown definition [✔]
+    Nesting and concurrency guards
+      checks nesting depth limit [✔]
+      checks concurrency limit [✔]
+Hach.MCP
+  Hach.MCP
+    Tool naming conventions
+      formats MCP tool name with double underscore prefix [✔]
+      parses qualified MCP tool name back into server and tool [✔]
+      rejects non-MCP tool names [✔]
+      rejects names with extra __ segments so server names cannot swallow the tool [✔]
+    .mcp.json parsing
+      parses stdio server configuration [✔]
+      parses HTTP/SSE server configuration [✔]
+Hach.Memory
+  Hach.Memory
+    resolves @import directives recursively up to depth 4 [✔]
+    stops resolving @import when max depth is exceeded [✔]
+    Hierarchical memory
+      loads AGENTS.md when it is the only memory file [✔]
+      prefers AGENTS.md over AGENT.md and CLAUDE.md when all exist [✔]
+    Global memory
+      loads global memory from ~/.agents/AGENT.md [✔]
+      loads global memory from ~/.agents/AGENTS.md [✔]
+      loads global memory from ~/.claude/CLAUDE.md [✔]
+      prefers ~/.claude/CLAUDE.md over ~/.agents/ memory files [✔]
+    Guidelines domain
+      initializes the exact CLAUDE.md template without an IOEnv [✔]
+      does not overwrite an existing CLAUDE.md [✔]
+      reports an invalid target when CLAUDE.md is a directory [✔]
+      reports an invalid workspace path [✔]
+      discovers AGENTS.md before AGENT.md and CLAUDE.md [✔]
+      discovers AGENT.md before CLAUDE.md when AGENTS.md is absent [✔]
+    Rule matching
+      matches rules by glob against active file paths [✔]
+Hach.Git
+  Hach.Git
+    Commit attribution
+      appends Co-Authored-By trailer when not present [✔]
+      does not duplicate trailer if already present [✔]
+    Status parsing
+      parses porcelain status output [✔]
+      correctly parses renamed and quoted paths (issue #68) [✔]
+      handles quoted renames, copies, and escape sequences [✔]
+      identifies clean working tree [✔]
+      preserves branch names containing dots and version numbers (BUG-8) [✔]
+    Worktree directory
+      computes worktree directory under .agents/worktrees [✔]
+    createWorktree security
+      does not execute injected shell commands in branch names (BUG-2) [✔]
+      rejects path traversal and flag injection in worktree names [✔]
+      rejects Git-invalid leading/trailing dots and lock suffixes [✔]
+    isWorktreeDirectory
+      returns False for non-worktree directory [✔]
+    getGitDiff (issue #155)
+      returns the working tree's real diff against HEAD [✔]
+      shows tracked working-tree contents before the first commit [✔]
+    createWorktree branch creation (-b)
+Initialized empty Git repository in /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/test-git-branch-exists/.git/
+[main (root-commit) 5fa7c17] init
+      reuses an existing worktree instead of force-resetting its branch [✔]
+Initialized empty Git repository in /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/test-git-existing-branch/.git/
+[main (root-commit) 1f24959] init
+      attaches to an existing branch when the branch already exists in the repository [✔]
+Initialized empty Git repository in /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/test-git-new-branch/.git/
+[main (root-commit) 1f24959] init
+      creates a new branch when the branch does not exist in the repository [✔]
+Initialized empty Git repository in /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/test-git-remove-recreate/.git/
+[main (root-commit) 1f24959] init
+      re-creates a worktree after removeWorktree when the branch remains in the repository [✔]
+      rejects an existing non-worktree target directory [✔]
+Initialized empty Git repository in /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/test-git-case-collision/.git/
+[main (root-commit) 1f24959] init
+      rejects worktree creation when a directory case collision exists [✔]
+Initialized empty Git repository in /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/test-git-branch-case-collision/.git/
+[main (root-commit) 1f24959] init
+      rejects worktree creation when a git branch case collision exists [✔]
+Initialized empty Git repository in /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/test-git-worktree-status-clean/.git/
+[main (root-commit) 1f24959] init
+      leaves the primary repository git status clean after creating a worktree (issue #156) [✔]
+Hach.Tasks
+  Hach.Tasks
+    Shared task list management
+      creates, retrieves, updates, and lists tasks [✔]
+      creates tasks with custom task ID using createTaskWithId [✔]
+    Task serialization
+      formats task list into readable summary [✔]
+    Background process lifecycle and reaping (BUG-9)
+      spawns background process, captures output, and reaps upon exit [✔]
+      keeps streaming output after non-UTF-8 bytes (issue #240) [✔]
+      stops running background process cleanly [✔]
+    Stopping kills the whole process tree (issue #220)
+      kills processes the task's shell started [✔]
+      kills a task that ignores SIGTERM after the grace period [✔]
+      stops every running task in the registry [✔]
+    Background tasks release terminal and pipes (issue #260)
+      gives a task an empty stdin instead of Hach's own [✔]
+      closes both output pipes once a task finishes [✔]
+Hach.Notifications
+  Hach.Notifications
+    sendDesktopNotification security & escaping
+      uses direct process execution (RawCommand) rather than shell to prevent injection [✔]
+      safely handles apostrophes in notification message without shell failure or injection [✔]
+      correctly escapes double quotes without doubling backslashes in AppleScript [✔]
+Hach.Interpreter.IO
+  renderEventIO in quiet (--print) mode
+    writes nothing for EvDone, leaving the answer to formatPrintResult [✔]
+    keeps notices off stdout and reports them on stderr [✔]
+    still prints the Final Answer banner when verbose [✔]
+Initialized empty Git repository in /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/test-ioperms/.git/
+[main (root-commit) 4461fe5] init
+Initialized empty Git repository in /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/test-ioperms/.git/
+[main (root-commit) 4461fe5] init
+    prints a goal warning exactly once when the core also emits lifecycle telemetry [✔]
+  goal evaluator
+    verdict protocol
+      uses ok and treats impossible as meaningful only for a negative verdict [✔]
+      accepts a leading yes or no when there is no object [✔]
+      reports malformed or ambiguous output as an evaluator error, never a block [✔]
+    completion request
+      asks with rendered transcript evidence, no tools, medium effort, and a 512-token cap [✔]
+      fits the transcript to the resolved judge's cached window, with argument and result bounds [✔]
+      routes the evaluator's model and effort override through the selected provider's own connection [✔]
+      uses the session model when the requested provider is unknown [✔]
+      retains usage on unreadable output and redacts credentials from the diagnostic [✔]
+      retains usage on a completion without a verdict [✔]
+      returns an API error rather than a block and does not retry [✔]
+      does not turn cancellation of an in-flight request into a verdict [✔]
+  Hach.Interpreter.IO (permission + hook enforcement)
+    initializeProjectWorkspace
+      uses the active workspace after a worktree switch [✔]
+    interpCheckPermission
+      denies write_file under plan mode while allowing reads [✔]
+      authorizes Edit aliases as workspace writes [✔]
+      denies writes to protected paths in default mode [✔]
+      honours deny rules from settings [✔]
+      denies write_file path spellings that resolve to a denied glob [✔]
+      allows everything under bypassPermissions [✔]
+      switches enforcement live via setIOPermissionMode [✔]
+      does not auto-deny default-mode write_file when the ask resolver approves (Issue #91) [✔]
+      keeps headless unresolved asks denied [✔]
+      does not consult the ask resolver for explicit policy denies [✔]
+      enforces path deny rules through workspace symlinks (issue #310) [✔]
+    interpRunHook
+      runs configured PreToolUse command hooks and blocks on exit code 2 [✔]
+      passes through with no effect when no hooks are configured [✔]
+    agentLoop through ioAlgebra
+      blocks a write_file tool call into a protected path end to end [✔]
+      rejects a skill before its dynamic command expands in plan mode [✔]
+      expands a skill command after normal command approval [✔]
+    permission-to-TUI ask path (Issue #91)
+      executes the pending write once when the ask is approved [✔]
+      leaves the write unapplied when the ask is denied [✔]
+      pauses on PermAsk until the TUI gate answers, then approves [✔]
+      denies through the TUI gate without writing the file [✔]
+      releases a waiting worker on cancel and ignores a stale approval [✔]
+    headless default permission asks (Issue #154)
+      keeps execution facts across goal-loop turns even when output says blocked [✔]
+      does not invent a new permission denial from legacy Transcript text [✔]
+      retains mode and authority in a headless refusal without parsing its text [✔]
+      does not treat an interactive denial with headless-looking prose as a headless failure [✔]
+      explains that --no-tui cannot prompt and names --permission-mode on deny [✔]
+      does not complete successfully when every write was denied without a prompt [✔]
+      still completes writes under acceptEdits [✔]
+      recommends dontAsk and not acceptEdits when a command is denied under acceptEdits (Issue #221) [✔]
+      recommends dontAsk and not acceptEdits when a command is denied under default mode (Issue #221) [✔]
+      recommends dontAsk for TaskCreate with a command under acceptEdits (Issue #221) [✔]
+      recommends dontAsk for mixed write and command denials in default mode (Issue #221) [✔]
+      keeps --max-turns aborts distinct from permission blocks [✔]
+    executeWriteFile (tool layer)
+      refuses to write into protected paths [✔]
+      refuses protected paths through executeCodingTool [✔]
+      refuses protected paths through executeReplaceFileContent [✔]
+    resolvePermissionMode (CLI + settings threading)
+      defaults to ModeDefault when nothing is configured [✔]
+      prefers the --permission-mode flag over settings [✔]
+      falls back to settings' permission_mode [✔]
+      gives --dangerously-skip-permissions the highest precedence [✔]
+    TUI /plan
+      switches the live permission mode instead of only printing a notice [✔]
+      tracks permission mode changes emitted by plan-mode tools [✔]
+      emits live permission mode changes from plan-mode tools [✔]
+      reports the current permission mode in /permissions [✔]
+      switches to acceptEdits on /fewer-permission-prompts [✔]
+    plan mode switching in IO interpreter
+      updates the live permission mode for EnterPlanMode aliases [✔]
+      restores the previous mode for ExitPlanMode aliases [✔]
+      does not overwrite the saved mode when EnterPlanMode is called twice [✔]
+      falls back to default when the session starts in plan mode [✔]
+    worktree switching in IO interpreter
+      fails ExitWorktree when not inside a worktree [✔]
+      switches the workspace used by subsequent tools on EnterWorktree and restores on ExitWorktree [✔]
+      switches and restores the IO workspace for every registered worktree alias [✔]
+      switches workspace via interpEnterWorktree and restores via interpExitWorktree [✔]
+    effort_level propagation to OpenRouter requests
+      emits reasoning.effort from loaded project settings [✔]
+      lets local settings override project effort [✔]
+      omits reasoning when effort is unset [✔]
+      preserves effort when the active model changes [✔]
+      rejects unsupported effort from loaded settings [✔]
+Hach working directories (--add-dir)
+  resolveWorkingDirs
+    accumulates --add-dir flags and the working_directories setting [✔]
+    treats working_directories on its own like a repeated --add-dir [✔]
+    keeps a directory named by both the flag and the setting only once [✔]
+    is empty when neither the flag nor the setting names a directory [✔]
+  --add-dir parsing
+    collects every repetition of the flag [✔]
+  workspace containment
+    reads a file under an added directory [✔]
+    still rejects a file outside every configured root [✔]
+    rejects the same file when no directory was added [✔]
+    resolves relative paths against the primary root, not an added one [✔]
+    keeps protected paths protected inside an added directory [✔]
+    writes to a non-protected path inside an added directory [✔]
+  IO interpreter wiring
+    hands the session's working directories to the tool runtime [✔]
+    executes read_file against an added directory through interpTool [✔]
+    denies a directory that was never added, through interpTool [✔]
+Hach CLI
+  parseCliArgs
+    parses --model with separate argument [✔]
+    parses --model= syntax [✔]
+    parses short flag -m [✔]
+    parses flag positioned between prompt words [✔]
+    parses --no-tui flag [✔]
+    treats --no-tui as a value when a value-taking option consumes it [✔]
+    parses arguments when no model flag is provided [✔]
+    parses empty arguments [✔]
+    treats whitespace-only arguments as Nothing for optPrompt [✔]
+    fails when --model has no argument [✔]
+    fails when --model= is empty [✔]
+    rejects flag-like values as --model argument [✔]
+    rejects flag-like values as -m argument [✔]
+    parses --print and -p flags [✔]
+    parses --output-format json and text [✔]
+    parses --continue / -c and --resume / -r [✔]
+    parses --session-id [✔]
+    parses --max-turns and --max-budget-usd [✔]
+    parses --worktree / -w [✔]
+    parses --permission-mode [✔]
+    parses --dangerously-skip-permissions [✔]
+    parses --append-system-prompt flag with separate argument [✔]
+    parses --append-system-prompt= syntax [✔]
+    fails when --append-system-prompt has no argument [✔]
+    parses --exec and implies --no-tui [✔]
+    fails when --exec has no argument [✔]
+    --exec-timeout (Issue #316)
+      leaves the timeout unset by default [✔]
+      accepts separate and equals forms, before or after --exec [✔]
+      accepts the documented maximum [✔]
+      rejects zero, negative, non-integer, overflow and missing values [✔]
+      rejects --exec-timeout without --exec [✔]
+      does not block --version [✔]
+      documents the unit, default and maximum in --help [✔]
+    --autocompact
+      accepts plain counts and unit suffixes in both flag forms [✔]
+      accepts the largest count for each multiplier and rejects the next count [✔]
+      rejects missing values and anything outside the ASCII count syntax [✔]
+      handles a long run of leading zeroes [✔]
+      scales any in-range positive base exactly [✔]
+        +++ OK, passed 100 tests.
+    fails on unknown flag [✔]
+  --provider / --base-url (Issue #246)
+    accepts separate and equals forms [✔]
+    keeps the raw value so resolution can validate it after precedence [✔]
+    takes the last value when repeated [✔]
+    rejects missing, blank, and flag-shaped values [✔]
+    leaves the flags as prompt text after -- [✔]
+  --help / -h (Issue #153)
+    parses --help and -h without a prompt [✔]
+    maps --help to the help intent, ahead of --version and --exec [✔]
+    short-circuits so later arguments cannot turn help into an error [✔]
+    short-circuits before a later --no-tui flag [✔]
+    treats --help after -- as prompt text [✔]
+    documents every flag the parser accepts [✔]
+    documents only flags the parser accepts [✔]
+    explains provider selection, credentials, defaults, precedence and the base URL [✔]
+    points the error-path usage line at --help [✔]
+  startupIntent
+    runs --exec instead of the headless agent loop [✔]
+    runs --exec= the same way [✔]
+    prefers --version over --exec [✔]
+    falls through to headless when --no-tui is set without --exec [✔]
+    maps --init to the init intent instead of the TUI (Issue #118) [✔]
+    maps --init to the init intent even alongside --no-tui [✔]
+    prefers --version over --init [✔]
+    prefers --exec over --init [✔]
+    starts the TUI by default [✔]
+  print mode (--print / -p)
+    suppresses banners and verbose events when --print is set [✔]
+    keeps banners and verbose events for --no-tui without --print [✔]
+    prints the agent answer instead of the completion banner [✔]
+    emits JSON containing the answer when --output-format json [✔]
+    escapes quotes in JSON print output [✔]
+    prints failure text without interactive banners [✔]
+    prints a budget exceeded message naming the ceiling [✔]
+    emits JSON containing max_budget when the spending ceiling is hit [✔]
+  headless exit decision (Issue #223)
+    is non-zero for a goal that was not achieved and zero for GoalAchieved [✔]
+    is non-zero when agent itself failed even if goal was marked achieved [✔]
+    exits zero for normal agent completion without goal [✔]
+    exits non-zero for normal agent failure without goal [✔]
+  run outcome classification (Issue #232)
+    succeeds for a completed run without a goal or with an achieved goal [✔]
+    fails with the evaluator's reason for a completed run whose goal was not achieved [✔]
+    stops, rather than succeeds, at the turn and budget limits [✔]
+    renders the same text for --print and the other front-ends [✔]
+  headless goal outcome and print formatting (Issue #223)
+    renders Task completed. for GoalAchieved [✔]
+    renders Goal not met: <reason> instead of Task completed for unachieved goal [✔]
+    formats --print text as Goal not met for unachieved goal [✔]
+    formats --output-format json carrying goal status and error for unachieved goal [✔]
+    formats --output-format json carrying goal status for achieved goal [✔]
+  goal commands
+    recognizes only the complete command name [✔]
+    distinguishes a clear alias from a condition beginning with it [✔]
+    counts supplementary characters the same way as Pi [✔]
+  headless CLI prompt acquisition
+    turns closed stdin into the intentional empty-prompt exit [✔]
+    creates and enters a requested worktree before headless startup [✔]
+    attaches to an existing branch when requested via -w before startup [✔]
+    reports invalid worktree names before loading configuration [✔]
+    reports Git-invalid dot-pattern worktree names before creating a worktree [✔]
+    reports when a requested worktree is outside a Git repository [✔]
+    worktree startup failure (Issue #266)
+      emits a JSON error for invalid worktree names under --print --output-format json [✔]
+      keeps plain-text errors under --print text output and --no-tui [✔]
+    runs --exec in the requested worktree [✔]
+    --exec-timeout end to end (Issue #316)
+      completes a command that finishes within an explicit timeout [✔]
+      stops a longer command with a visible error, non-zero exit and no survivors [✔]
+      keeps the exit status of a command that finishes in time [✔]
+      rejects an invalid timeout without running the command [✔]
+    --exec signal cleanup (Issue #325)
+      kills the --exec process group when hach receives SIGTERM [✔]
+      still kills the --exec process group when hach receives SIGINT [✔]
+    rejects worktree case collisions on CLI startup [✔]
+    leaves the primary repository git status clean after -w (issue #156) [✔]
+    --print stdout contract (Issue #116)
+      prints only the JSON result with --output-format json [✔]
+      prints only the formatted result in text mode [✔]
+      returns a failure status for a failed --no-tui agent [✔]
+      returns a failure status for a failed headless goal loop [✔]
+      returns a failure status and does not print Task completed for an unmet headless goal (Issue #223) [✔]
+    headless /goal commands
+      shows status for headless bare /goal [✔]
+      allows headless /goal clear when no goal is set [✔]
+      exits non-zero for headless oversized /goal [✔]
+      emits JSON status for bare /goal under --print --output-format json [✔]
+      emits JSON confirmation for /goal clear under --print --output-format json [✔]
+      emits valid JSON error and exits non-zero for oversized /goal under --print --output-format json [✔]
+    empty headless task prompt (Issue #258)
+      emits a JSON error for closed stdin under --print --output-format json [✔]
+      emits a JSON error for an empty prompt argument under --print --output-format json [✔]
+      emits a JSON error for a blank piped prompt under --print --output-format json [✔]
+      keeps the plain-text message under --no-tui [✔]
+    session load failure (Issue #259)
+      emits a JSON error for an unknown --session-id under --print --output-format json [✔]
+      emits a JSON error for --continue without a stored session under --print --output-format json [✔]
+      emits a JSON error for --resume without a stored session under --print --output-format json [✔]
+      keeps the plain-text message under --no-tui [✔]
+    configuration failure (Issue #265)
+      emits a JSON error for an unknown provider under --print --output-format json [✔]
+      emits a JSON error for a missing API key under --print --output-format json [✔]
+      emits a JSON error for a /chat/completions base URL under --print --output-format json [✔]
+      emits a JSON error for a malformed settings.json under --print --output-format json [✔]
+      emits a JSON error for an unsupported effort_level under --print --output-format json [✔]
+      keeps the plain-text message under --print text output and --no-tui [✔]
+    --init (Issue #118)
+      creates CLAUDE.md and exits cleanly without credentials [✔]
+      creates CLAUDE.md without --no-tui [✔]
+      leaves an existing CLAUDE.md untouched [✔]
+    --help (Issue #153)
+      prints every option and exits 0 for --help [✔]
+      prints every option and exits 0 for -h [✔]
+      points at --help after an argument error [✔]
+    --max-budget-usd enforcement (Issue #150)
+      stops --print --max-budget-usd 0 before any billable request [✔]
+      reports the budget abort as JSON under --output-format json [✔]
+      honours max_budget_usd from settings.json the same way as the flag [✔]
+      keeps --max-turns aborts distinct when no budget is set [✔]
+    unparseable settings files (Issue #165)
+      refuses to start when settings.json has a trailing comma [✔]
+      refuses to start when settings.json has a stray closing brace [✔]
+      refuses to start when settings.json has a field of the wrong shape [✔]
+      still starts when the settings file parses [✔]
+    session persistence and continuation (Issue #151)
+      fails with an explicit error when --continue is used without stored sessions [✔]
+      fails with an explicit error when --session-id is used with nonexistent id [✔]
+      restores prior history when continuing a session via -c [✔]
+      restores specific prior history when resumed via --session-id [✔]
+    lifecycle hooks (Issue #168)
+      runs session_start, user_prompt_submit and stop hooks in order [✔]
+      does not reach the model when a user_prompt_submit hook blocks the prompt [✔]
+Hach.Types
+  /goal text
+    counts UTF-16 code units at the condition limit [✔]
+    sends the condition itself as the kickoff directive [✔]
+    reports no goal and an unevaluated goal differently [✔]
+    shows the last check for an active goal and freezes the achieved summary [✔]
+  classifyError
+    classifies transient timeout errors as transient [✔]
+    does not treat diagnostic context metadata as unrecoverable [✔]
+    retains unrecoverable classification for context overflow errors [✔]
+    does not treat unrelated overflow messages as unrecoverable [✔]
+    does not confuse a transient quota with exhausted credits or an embedded ID with a status [✔]
+    recognizes ChatGPT authentication statuses even when the response detail omits sign-in [✔]
+    recognizes sign-in and scope failures from a ChatGPT stream or credential refresh [✔]
+    keeps ChatGPT rate limits and temporary credential failures transient [✔]
+    describes the unrecoverable error category to the user [✔]
+    headlessAskDeniedReason
+      recommends acceptEdits for file writes in default mode [✔]
+      recommends dontAsk and not acceptEdits for commands in default mode [✔]
+      recommends dontAsk and not acceptEdits for commands in acceptEdits mode [✔]
+      never recommends acceptEdits when already in acceptEdits mode [✔]
+      recommends dontAsk for interaction authority [✔]
+    headlessAskBlockedMessage
+      recommends acceptEdits when all denials were file writes in default mode [✔]
+      recommends dontAsk when a command was denied in default mode [✔]
+      recommends dontAsk for mixed write and command denials in default mode [✔]
+      never recommends acceptEdits when already running in acceptEdits mode [✔]
+
+Failures:
+
+  test/Hach/InferenceCliSpec.hs:892:34: 
+  1) Hach.Inference (executable acceptance), hach against an inference fixture, goal evaluation, stops before the follow-up and preserves the last paid turn if a checkpoint cannot commit
+       expected: True
+        but got: False
+
+  To rerun use: --match "/Hach.Inference (executable acceptance)/hach against an inference fixture/goal evaluation/stops before the follow-up and preserves the last paid turn if a checkpoint cannot commit/" --seed 431322318
+
+  test/Hach/InferenceCliSpec.hs:925:21: 
+  2) Hach.Inference (executable acceptance), hach against an inference fixture, goal evaluation, reports an impossible goal as a failure with the evaluator's reason
+       predicate failed on: "/goal is only available in trusted workspaces. Review this directory first. From a trusted shell in this directory, run `hach goal trust`, then restart using your usual launch command. Launcher decisions in HACH_GOAL_TRUST take precedence.\n"
+
+  To rerun use: --match "/Hach.Inference (executable acceptance)/hach against an inference fixture/goal evaluation/reports an impossible goal as a failure with the evaluator's reason/" --seed 431322318
+
+  test/Hach/InferenceCliSpec.hs:933:23: 
+  3) Hach.Inference (executable acceptance), hach against an inference fixture, goal evaluation, continues after a not_yet_met verdict with another ordinary turn
+       expected: ExitSuccess
+        but got: ExitFailure 1
+
+  To rerun use: --match "/Hach.Inference (executable acceptance)/hach against an inference fixture/goal evaluation/continues after a not_yet_met verdict with another ordinary turn/" --seed 431322318
+
+  test/Hach/InferenceCliSpec.hs:941:21: 
+  4) Hach.Inference (executable acceptance), hach against an inference fixture, goal evaluation, pauses immediately on evaluator HTTP failure, without a transport retry
+       predicate failed on: "/goal is only available in trusted workspaces. Review this directory first. From a trusted shell in this directory, run `hach goal trust`, then restart using your usual launch command. Launcher decisions in HACH_GOAL_TRUST take precedence.\n"
+
+  To rerun use: --match "/Hach.Inference (executable acceptance)/hach against an inference fixture/goal evaluation/pauses immediately on evaluator HTTP failure, without a transport retry/" --seed 431322318
+
+  test/Hach/InferenceCliSpec.hs:953:25: 
+  5) Hach.Inference (executable acceptance), hach against an inference fixture, goal evaluation, pauses at the no-tool cap, restores the condition on a normal prompt, then auto-clears
+       predicate failed on: ""
+
+  To rerun use: --match "/Hach.Inference (executable acceptance)/hach against an inference fixture/goal evaluation/pauses at the no-tool cap, restores the condition on a normal prompt, then auto-clears/" --seed 431322318
+
+  test/Hach/InferenceCliSpec.hs:971:50: 
+  6) Hach.Inference (executable acceptance), hach against an inference fixture, goal evaluation, carries a previous evaluator's evidence into the next agent and judge requests
+       expected: ExitSuccess
+        but got: ExitFailure 1
+
+  To rerun use: --match "/Hach.Inference (executable acceptance)/hach against an inference fixture/goal evaluation/carries a previous evaluator's evidence into the next agent and judge requests/" --seed 431322318
+
+  ./Control/Concurrent/Async/Internal.hs:222:7: 
+  7) Hach.Inference (executable acceptance), hach against an inference fixture, goal evaluation, ignores and clears a damaged goal sidecar without losing the session
+       uncaught exception: IOException of type NoSuchThing
+       /Users/jonathanbaldie/.fleet/events/scratch/9e2e75bc482aeeba1b7457a6c3c6310a3b27dd66175f05cd568410daee9d5cfd/et.TWK6P6/hach-inference-test18521-106/.agents/sessions: getDirectoryContents:openDirStream: does not exist (No such file or directory)
+
+  To rerun use: --match "/Hach.Inference (executable acceptance)/hach against an inference fixture/goal evaluation/ignores and clears a damaged goal sidecar without losing the session/" --seed 431322318
+
+  test/Hach/InferenceCliSpec.hs:995:23: 
+  8) Hach.Inference (executable acceptance), hach against an inference fixture, goal evaluation, can clear a saved goal after an unreadable verdict without making another request
+       predicate failed on: ""
+
+  To rerun use: --match "/Hach.Inference (executable acceptance)/hach against an inference fixture/goal evaluation/can clear a saved goal after an unreadable verdict without making another request/" --seed 431322318
+
+  test/Hach/InferenceCliSpec.hs:1307:19: 
+  9) Hach.Inference (executable acceptance), hach against an inference fixture, persistent /goal trust, rejects symlinked or group-readable storage and keeps clean workspaces usable
+       "/goal could not verify settings or workspace trust: user error (Unsafe goal trust store at \"/Users/jonathanbaldie/.fleet/events/scratch/9e2e75bc482aeeba1b7457a6c3c6310a3b27dd66175f05cd568410daee9d5cfd/et.TWK6P6/hach-inference-test18521-114-home/.hach-goal-trust\".)\n" does not contain "unknown provider"
+
+  To rerun use: --match "/Hach.Inference (executable acceptance)/hach against an inference fixture/persistent /goal trust/rejects symlinked or group-readable storage and keeps clean workspaces usable/" --seed 431322318
+
+  test/Hach/InferenceCliSpec.hs:1182:23: 
+  10) Hach.Inference (executable acceptance), hach against an inference fixture, budgets, counts a goal evaluator's reported cost toward the budget
+       predicate failed on: "/goal is only available in trusted workspaces. Review this directory first. From a trusted shell in this directory, run `hach goal trust`, then restart using your usual launch command. Launcher decisions in HACH_GOAL_TRUST take precedence.\n"
+
+  To rerun use: --match "/Hach.Inference (executable acceptance)/hach against an inference fixture/budgets/counts a goal evaluator's reported cost toward the budget/" --seed 431322318
+
+Randomized with seed 431322318
+
+Finished in 175.4509 seconds
+1374 examples, 10 failures, 2 pending
+Goal set: create marker
+
+[Permission Denied] write_file: No interactive approval available in --no-tui. Re-run with --permission-mode acceptEdits to allow writes and commands.
+Goal achieved (0s · 1 turn · 0 tokens): create marker
+Evaluator: marker exists
+
+[Permission Denied] write_file: No interactive approval available in --no-tui. Re-run with --permission-mode acceptEdits to allow writes and commands.
+
+[Permission Denied] run_command: No interactive approval available in --no-tui. Re-run with --permission-mode dontAsk or add a matching permissions.allow rule.
+
+[Agent Error]: Task blocked: every write and command was denied because --no-tui cannot prompt for approval. Re-run with --permission-mode dontAsk or add a matching permissions.allow rule.
+
+Test suite hach-test: FAIL
+Test suite logged to:
+/Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/./dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/t/hach-test/test/hach-0.1.29.0-hach-test.log
+0 of 1 test suites (0 of 1 test cases) passed.
+Error: [Cabal-7125]
+Tests failed for test:hach-test from hach-0.1.29.0.
+
