@@ -134,6 +134,12 @@ commands the agent runs.
 
 To list every command-line option, run `hach --help`.
 
+## Saved conversations
+
+Hach writes transcripts to `~/.hach/sessions/<workspace-key>/<session-id>.jsonl`. The key is the SHA-256 digest of the canonical workspace path: symlink aliases share history, but different checkouts (even with the same name) do not. The adjacent `.meta.json` file records the model, provider and usage; `.goal.json` exists while a goal is active. These are private, **unencrypted** files and can contain prompts, replies and tool output. Delete the workspace-key directory with Hach closed to remove that workspace’s saved history.
+
+Run `hach --continue` from the original workspace to resume. If no matching home session exists, Hach still reads older transcripts from `.agents/sessions/` or `.agent/sessions/` in that workspace. New checkpoints go only to the home store. Hach neither deletes the old files nor imports old workspace goal sidecars as active instructions. Review and remove old copies yourself if they should no longer be resumable.
+
 ## Configuration
 
 **Before upgrading from 0.1.26 or earlier:** move your Hach settings and policy first. The new binary does not import, edit, or warn about settings in `.claude` or `.agents`. Rules left only there will no longer protect Hach.

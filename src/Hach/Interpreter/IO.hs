@@ -601,16 +601,11 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
       executeHooks currentWs prtHooks ev mTool payloadVal
   , interpSaveSession = \sinfo -> do
       currentWs <- readIORef ioCurrentWorkspace
-      Sessions.saveSession (currentWs </> ".agents" </> "sessions") sinfo []
+      Sessions.saveWorkspaceSession currentWs sinfo []
       pure (siId sinfo)
   , interpLoadSession = \sid -> do
       currentWs <- readIORef ioCurrentWorkspace
-      mRes <- Sessions.loadSession (currentWs </> ".agents" </> "sessions") sid
-      case mRes of
-        Just _  -> pure (fmap fst mRes)
-        Nothing -> do
-          mResLegacy <- Sessions.loadSession (currentWs </> ".agent" </> "sessions") sid
-          pure (fmap fst mResLegacy)
+      fmap fst <$> Sessions.loadWorkspaceSession currentWs sid
   , interpSpawnAgent = \role _desc -> pure (AgentId ("agent_" <> role))
   , interpSendMessage = \aid msg -> pure ("Sent to " <> unAgentId aid <> ": " <> msg)
   , interpListAgents = pure
