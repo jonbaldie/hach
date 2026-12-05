@@ -417,6 +417,15 @@ spec = do
               expectationFailure $ "typing position is not at the visible end of the input\n" <> dump
             extra packed dump
 
+      it "keeps hard breaks distinct from soft wraps at the caret" $ do
+        let fullRow = T.replicate 18 "你"
+            draft = promptState (fullRow <> "\nfoo")
+            visible = map T.strip . inputRows . fst . screenFor 40
+            beforeBreak = pressKeys draft (replicate 4 KeyLeft)
+        visible beforeBreak `shouldBe` ["❯ " <> fullRow, "", "foo"]
+        visible (pressKeys beforeBreak [KeyRight]) `shouldBe` ["❯ " <> fullRow, "foo"]
+        visible (promptState "\na\n\n") `shouldBe` ["❯", "a", "", ""]
+
       it "keeps a short prompt fully visible" $
         assertPromptVisible 40 (longPrompt 0) $ \packed dump ->
           unless (headMarker `T.isInfixOf` packed) $ expectationFailure dump

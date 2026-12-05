@@ -90,6 +90,7 @@ import Lens.Micro ((^.))
 -- | Convert Vty events to abstracted 'UserKey's.
 vtyToUserKey :: Vty.Event -> Maybe UserKey
 vtyToUserKey = \case
+  Vty.EvKey (Vty.KChar 'j') [Vty.MCtrl] -> Just (KeyChar '\n')
   Vty.EvKey (Vty.KChar 'q') [Vty.MCtrl] -> Just (KeyCtrl 'q')
   Vty.EvKey (Vty.KChar 'c') [Vty.MCtrl] -> Just (KeyCtrl 'c')
   Vty.EvKey (Vty.KChar 'u') [Vty.MCtrl] -> Just (KeyCtrl 'u')
