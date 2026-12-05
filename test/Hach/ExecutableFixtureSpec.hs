@@ -42,8 +42,9 @@ spec = describe "Hach.ExecutableFixture" $ do
     it "fails naming the expected path when the sibling exe is absent" $
       withFakeLayout (False, False) $ \(testExe, customExe, _defaultExe) -> do
         result <- try (resolveHachExecutable testExe) :: IO (Either SomeException FilePath)
+        canonicalCustom <- canonicalizePath customExe
         case result of
-          Left err -> show err `shouldContain` customExe
+          Left err -> show err `shouldContain` canonicalCustom
           Right path -> expectationFailure ("expected failure, resolved to " ++ path)
 
 -- | Build a fake cabal layout under a fresh temporary directory:
