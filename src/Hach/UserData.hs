@@ -43,9 +43,8 @@ privateChild parent name = do
 #endif
   pure path
 
-sessionStore :: IO FilePath
-sessionStore = do
-  home <- getHomeDirectory
+sessionStore :: FilePath -> IO FilePath
+sessionStore home = do
   uid <- getEffectiveUserID
   st <- getSymbolicLinkStatus home
   unless (isAbsolute home && isDirectory st && fileOwner st == uid && fileMode st `intersectFileModes` 0o022 == 0) $

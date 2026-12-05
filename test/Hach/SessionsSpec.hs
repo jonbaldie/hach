@@ -160,8 +160,8 @@ spec = describe "Hach.Sessions" $ do
         loadRes <- resolveSessionLoad wsDir SessionContinue
         case loadRes of
           Left err -> expectationFailure ("Failed to load session: " <> err)
-          Right Nothing -> expectationFailure "Expected Just session"
-          Right (Just (loadedInfo, loadedMsgs)) -> do
+          Right (_, Nothing) -> expectationFailure "Expected Just session"
+          Right (_, Just (loadedInfo, loadedMsgs)) -> do
             siId loadedInfo `shouldBe` "ws-sess-1"
             loadedMsgs `shouldBe` msgs
 
@@ -196,6 +196,7 @@ spec = describe "Hach.Sessions" $ do
         openaiToolCallContractHolds built `shouldBe` True
 
       it "keeps matching tool results when saving a run that stopped after tool execution" $ \wsDir -> do
+        Right (dest, _) <- resolveSessionLoad wsDir SessionNone
         let call = ToolCall "call_abc" "read_file" "{\"path\":\"README.md\"}"
             history =
               [ SystemMsg "sys"
@@ -203,7 +204,7 @@ spec = describe "Hach.Sessions" $ do
               , AssistantMsg (Just "I'll read it.") [call]
               , ToolMsg "call_abc" "read_file" "hello"
               ]
-        saveRunSession wsDir "sess-164-tools" connection "test-model" Nothing 0 history
+        saveRunSession dest "sess-164-tools" connection "test-model" Nothing 0 history
         mLoaded <- loadWorkspaceSession wsDir "sess-164-tools"
         case mLoaded of
           Nothing -> expectationFailure "Expected saved session"
@@ -213,13 +214,14 @@ spec = describe "Hach.Sessions" $ do
             openaiToolCallContractHolds resumed `shouldBe` True
 
       it "saves a mid-tool-call stop so resume does not follow tool_calls with a user message" $ \wsDir -> do
+        Right (dest, _) <- resolveSessionLoad wsDir SessionNone
         let danglingCall = ToolCall "call_abc" "read_file" "{\"path\":\"README.md\"}"
             history =
               [ SystemMsg "sys"
               , UserMsg "Use the read_file tool to read README.md"
               , AssistantMsg (Just "I'll read it.") [danglingCall]
               ]
-        saveRunSession wsDir "sess-164-dangling" connection "test-model" Nothing 0 history
+        saveRunSession dest "sess-164-dangling" connection "test-model" Nothing 0 history
         mLoaded <- loadWorkspaceSession wsDir "sess-164-dangling"
         case mLoaded of
           Nothing -> expectationFailure "Expected saved session"
@@ -232,11 +234,13 @@ spec = describe "Hach.Sessions" $ do
       let history = [SystemMsg "sys", UserMsg "Reply OK", AssistantMsg (Just "OK") []]
 
       it "records the run's reported spend for a new session" $ \wsDir -> do
-        saveRunSession wsDir "sess-253-new" connection "test-model" Nothing 0.25 history
+        Right (dest, _) <- resolveSessionLoad wsDir SessionNone
+        saveRunSession dest "sess-253-new" connection "test-model" Nothing 0.25 history
         fmap (siCostUsd . fst) <$> loadWorkspaceSession wsDir "sess-253-new"
           `shouldReturn` Just 0.25
 
       it "persists interrupted-only TUI spend with empty history (Issue #278)" $ \wsDir -> do
+        Right (dest, _) <- resolveSessionLoad wsDir SessionNone
         let usage c = (mkTokenUsage 10 5 15) { tuCost = Just c }
             s0 = (initialTuiState "test-model" Nothing) { tsStatus = StatusThinking }
             (s1, _) = updateTui (EvHarness (EvLLMResponse Nothing [ToolCall "c1" "read_file" "{}"] (Just (usage 0.25)))) s0
@@ -245,11 +249,11 @@ spec = describe "Hach.Sessions" $ do
             sid = "sess-278-interrupted"
         tsConversation interrupted `shouldBe` []
         tsIncurredSpendUsd interrupted `shouldBe` 0.75
-        saveRunSession wsDir sid connection "test-model" Nothing
+        saveRunSession dest sid connection "test-model" Nothing
           (tsIncurredSpendUsd interrupted) (tsConversation interrupted)
         loaded <- resolveSessionLoad wsDir (SessionSpecific sid)
         case loaded of
-          Right (Just (info, messages)) -> do
+          Right (_, Just (info, messages)) -> do
             siTurns info `shouldBe` 0
             siCostUsd info `shouldBe` 0.75
             messages `shouldBe` []
@@ -260,42 +264,45 @@ spec = describe "Hach.Sessions" $ do
             -- its history must retain the loaded cost without counting it twice.
             let (cleared, _) = updateTui (EvSubmit "/clear")
                   ((initialTuiState "test-model" Nothing) { tsConversation = messages })
-            saveRunSession wsDir sid connection "test-model" (Just info)
+            saveRunSession dest sid connection "test-model" (Just info)
               (tsIncurredSpendUsd cleared) (tsConversation cleared)
             unchanged <- loadWorkspaceSession wsDir sid
             fmap (\(i, ms) -> (siId i, siTurns i, siCostUsd i, ms)) unchanged
               `shouldBe` Just (sid, 0, 0.75, [])
-            saveRunSession wsDir sid connection "test-model" (Just info) 0.25 []
+            saveRunSession dest sid connection "test-model" (Just info) 0.25 []
             reloaded <- loadWorkspaceSession wsDir sid
             fmap (\(i, ms) -> (siTurns i, siCostUsd i, ms)) reloaded
               `shouldBe` Just (0, 1.0, [])
           _ -> expectationFailure ("Expected saved zero-turn session, got " <> show loaded)
 
       it "does not create an unused zero-spend session (Issue #278)" $ \wsDir -> do
-        saveRunSession wsDir "sess-278-unused" connection "test-model" Nothing 0 []
+        Right (dest, _) <- resolveSessionLoad wsDir SessionNone
+        saveRunSession dest "sess-278-unused" connection "test-model" Nothing 0 []
         loadWorkspaceSession wsDir "sess-278-unused" `shouldReturn` Nothing
         dir <- defaultSessionsDir wsDir
         listDirectory dir `shouldReturn` []
         listDirectory wsDir `shouldReturn` []
 
       it "continues with the ChatGPT provider and model before and after a failed first turn" $ \wsDir -> do
+        Right (dest, _) <- resolveSessionLoad wsDir SessionNone
         Right plan <- pure (mkInferenceConnection InterfaceChatGPT openAIBaseUrl Nothing)
         let sid = "plan"
             expectPlan messages = do
-              Right (Just (info, saved)) <- resolveSessionLoad wsDir SessionContinue
+              Right (_, Just (info, saved)) <- resolveSessionLoad wsDir SessionContinue
               (siId info, siProvider info, siModel info) `shouldBe` (sid, Just "chatgpt", "plan-model")
               (siTurns info, siCostUsd info, saved) `shouldBe` (0, 0, messages)
         saveWorkspaceSession wsDir (SessionInfo "older" "2020-01-01" "billed-model" 1 0.25 (Just "openrouter")) history
-        checkpointRunSession wsDir sid plan "plan-model" Nothing 0 []
+        checkpointRunSession dest sid plan "plan-model" Nothing 0 []
         expectPlan []
-        saveRunSession wsDir sid plan "plan-model" Nothing 0 [SystemMsg "sys", UserMsg "unanswered"]
+        saveRunSession dest sid plan "plan-model" Nothing 0 [SystemMsg "sys", UserMsg "unanswered"]
         expectPlan [SystemMsg "sys"]
 
       it "adds a resumed run's spend to the saved total" $ \wsDir -> do
-        saveRunSession wsDir "sess-253-resume" connection "test-model" Nothing 0.25 history
+        Right (dest, _) <- resolveSessionLoad wsDir SessionNone
+        saveRunSession dest "sess-253-resume" connection "test-model" Nothing 0.25 history
         mFirst <- loadWorkspaceSession wsDir "sess-253-resume"
         let resumedHistory = history ++ [UserMsg "Again", AssistantMsg (Just "OK") []]
-        saveRunSession wsDir "sess-253-resume" connection "test-model" (fmap fst mFirst) 0.5 resumedHistory
+        saveRunSession dest "sess-253-resume" connection "test-model" (fmap fst mFirst) 0.5 resumedHistory
         fmap (siCostUsd . fst) <$> loadWorkspaceSession wsDir "sess-253-resume"
           `shouldReturn` Just 0.75
 

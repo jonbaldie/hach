@@ -18,6 +18,7 @@ module Hach.Sessions
   , saveSessionGoal
   , getLatestWorkspaceSessionId
   , currentTimestampIso8601
+  , SessionDestination
   , SessionTarget(..)
   , resolveSessionTarget
   , resolveSessionLoad
@@ -54,6 +55,7 @@ import Data.Time.Format.ISO8601 (iso8601Show)
 import Numeric (showHex)
 import System.Directory
   ( canonicalizePath
+  , getHomeDirectory
   , createDirectoryIfMissing
   , removeFile
   , renameFile
@@ -209,33 +211,47 @@ validSessionId sid = not (T.null sid) && sid /= "." && sid /= ".." &&
 validateSessionId :: Text -> IO ()
 validateSessionId sid = unless (validSessionId sid) $ ioError (userError "Invalid session ID.")
 
-withWorkspace :: FilePath -> (FilePath -> Fd -> IO a) -> IO a
+-- The digest names this workspace for the whole run. Validate the private
+-- directories at each access, including when saving after a long idle period.
+data SessionDestination = SessionDestination !FilePath !(Digest SHA256)
+  deriving (Eq, Show)
+
+data WorkspaceSessions = WorkspaceSessions
+  { workspacePath :: !FilePath
+  , workspaceFd :: !Fd
+  , destination :: !SessionDestination
+  }
+
+withWorkspace :: FilePath -> (WorkspaceSessions -> IO a) -> IO a
 withWorkspace ws use = do
   path <- canonicalizePath ws
   let (root, relative) = splitDrive path
-  opened <- withSessionDirectory root (splitDirectories relative) (use path)
+  opened <- withSessionDirectory root (splitDirectories relative) $ \fd -> do
+    home <- getHomeDirectory
+    encoding <- getFileSystemEncoding
+    bytes <- GHC.withCStringLen encoding path BS.packCStringLen
+    st <- Posix.getFdStatus fd
+    let identity = show (Posix.deviceID st) <> ":" <> show (Posix.fileID st)
+        key = hash (bytes <> "\NUL" <> BC.pack identity)
+    use (WorkspaceSessions path fd (SessionDestination home key))
   maybe (ioError (userError "Missing workspace directory.")) pure opened
 
 defaultSessionsDir :: FilePath -> IO FilePath
-defaultSessionsDir ws = withWorkspace ws privateSessionsDir
+defaultSessionsDir ws = withWorkspace ws (privateSessionsDir . destination)
 
-privateSessionsDir :: FilePath -> Fd -> IO FilePath
-privateSessionsDir workspace fd = do
-  root <- sessionStore
-  encoding <- getFileSystemEncoding
-  bytes <- GHC.withCStringLen encoding workspace BS.packCStringLen
-  st <- Posix.getFdStatus fd
-  let identity = show (Posix.deviceID st) <> ":" <> show (Posix.fileID st)
-  privateChild root (show (hash (bytes <> "\NUL" <> BC.pack identity) :: Digest SHA256))
+privateSessionsDir :: SessionDestination -> IO FilePath
+privateSessionsDir (SessionDestination home key) = do
+  root <- sessionStore home
+  privateChild root (show key)
 
 legacySessionsDir :: FilePath -> FilePath
 legacySessionsDir ws = ws </> ".agent" </> "sessions"
 
-findWorkspaceSession :: FilePath -> (FilePath -> Fd -> IO (Maybe a)) -> IO (Maybe a)
-findWorkspaceSession ws readFrom = withWorkspace ws $ \workspace workspaceFd -> do
-  private <- privateSessionsDir workspace workspaceFd
+findWorkspaceSession :: WorkspaceSessions -> (FilePath -> Fd -> IO (Maybe a)) -> IO (Maybe a)
+findWorkspaceSession WorkspaceSessions{..} readFrom = do
+  private <- privateSessionsDir destination
   let legacy name = MaybeT $ join <$> withSessionSubdirectory workspaceFd [name, "sessions"]
-        (readFrom (workspace </> name </> "sessions"))
+        (readFrom (workspacePath </> name </> "sessions"))
   runMaybeT $ MaybeT (withStoredDirectory private (readFrom private))
     <|> legacy ".agents" <|> legacy ".agent"
 
@@ -254,21 +270,24 @@ saveWorkspaceSession ws info msgs =
     hPutStrLn stderr ("Session save error: " <> show err)
 
 loadWorkspaceSession :: FilePath -> Text -> IO (Maybe (SessionInfo, [Message]))
-loadWorkspaceSession ws sid = do
+loadWorkspaceSession path sid = withWorkspace path (loadById sid)
+
+loadById :: Text -> WorkspaceSessions -> IO (Maybe (SessionInfo, [Message]))
+loadById sid ws = do
   validateSessionId sid
   findWorkspaceSession ws (loadSessionAt sid)
 
 -- Store only the active condition. Runtime counters and achieved summaries
 -- belong to the current process, not a resumed session.
-goalPath :: FilePath -> Text -> IO FilePath
-goalPath ws sid = do
+goalPath :: SessionDestination -> Text -> IO FilePath
+goalPath dest sid = do
   validateSessionId sid
-  dir <- defaultSessionsDir ws
+  dir <- privateSessionsDir dest
   pure (dir </> (T.unpack sid <.> "goal.json"))
 
-loadSessionGoal :: FilePath -> Text -> IO (Maybe Text)
-loadSessionGoal ws sid = do
-  path <- goalPath ws sid
+loadSessionGoal :: SessionDestination -> Text -> IO (Maybe Text)
+loadSessionGoal dest sid = do
+  path <- goalPath dest sid
   readStoredFile path >>= \case
     Nothing -> pure Nothing
     Just bytes -> case Aeson.decodeStrict bytes of
@@ -277,9 +296,9 @@ loadSessionGoal ws sid = do
         hPutStrLn stderr "Ignoring invalid saved goal condition."
         pure Nothing
 
-saveSessionGoal :: FilePath -> Text -> Maybe Text -> IO ()
-saveSessionGoal ws sid active = do
-  path <- goalPath ws sid
+saveSessionGoal :: SessionDestination -> Text -> Maybe Text -> IO ()
+saveSessionGoal dest sid active = do
+  path <- goalPath dest sid
   case active of
     Nothing -> removeFile path `catchIOError` \e ->
       if isDoesNotExistError e then pure () else ioError e
@@ -293,7 +312,10 @@ saveSessionGoal ws sid active = do
 
 -- | Get ID of the most recently created session in the workspace.
 getLatestWorkspaceSessionId :: FilePath -> IO (Maybe Text)
-getLatestWorkspaceSessionId ws = findWorkspaceSession ws $ \_ fd ->
+getLatestWorkspaceSessionId path = withWorkspace path latestSessionId
+
+latestSessionId :: WorkspaceSessions -> IO (Maybe Text)
+latestSessionId ws = findWorkspaceSession ws $ \_ fd ->
   fmap siId . listToMaybe <$> listSessionsAt fd
 
 -- | ISO-8601 formatted current timestamp.
@@ -318,31 +340,26 @@ resolveSessionTarget optContinue optResume optSessionId =
       | optContinue || optResume -> SessionContinue
       | otherwise                -> SessionNone
 
--- | Resolve and load session from workspace according to session target.
+-- | Select history and its private destination using one open workspace.
 resolveSessionLoad
   :: FilePath
   -> SessionTarget
-  -> IO (Either String (Maybe (SessionInfo, [Message])))
+  -> IO (Either String (SessionDestination, Maybe (SessionInfo, [Message])))
 resolveSessionLoad workspace target =
-  (resolve target `catch` \(SessionLoadError err) -> pure (Left err))
+  (Right <$> withWorkspace workspace start)
+    `catch` (\(SessionLoadError err) -> pure (Left err))
     `catchIOError` (const (pure (Left "Cannot access private session storage.")))
   where
-  resolve = \case
-    SessionNone -> pure (Right Nothing)
-    SessionContinue -> do
-      mLatestId <- getLatestWorkspaceSessionId workspace
-      case mLatestId of
-        Nothing -> pure (Left "No stored session found in workspace.")
-        Just sid -> do
-          mSession <- loadWorkspaceSession workspace sid
-          case mSession of
-            Just sess -> pure (Right (Just sess))
-            Nothing   -> pure (Left ("No stored session found in workspace (failed to load " <> T.unpack sid <> ")."))
-    SessionSpecific sid -> do
-      mSession <- loadWorkspaceSession workspace sid
-      case mSession of
-        Just sess -> pure (Right (Just sess))
-        Nothing   -> pure (Left ("No stored session found for session ID: " <> T.unpack sid))
+    start ws = do
+      loaded <- case target of
+        SessionNone -> pure Nothing
+        SessionContinue -> latestSessionId ws >>= \case
+          Nothing -> missing "No stored session found in workspace."
+          Just sid -> requireSession ws sid ("No stored session found in workspace (failed to load " <> T.unpack sid <> ").")
+        SessionSpecific sid -> requireSession ws sid ("No stored session found for session ID: " <> T.unpack sid)
+      pure (destination ws, loaded)
+    requireSession ws sid err = loadById sid ws >>= maybe (missing err) (pure . Just)
+    missing = throwIO . SessionLoadError
 
 isSystemMsg :: Message -> Bool
 isSystemMsg (SystemMsg _) = True
@@ -393,7 +410,7 @@ buildSessionHistory sysPrompt mPriorHistory prompt =
 -- | Persist agent dialogue, billed spend, or a ChatGPT plan selection so a
 -- failed first request can resume with the same provider and model.
 saveRunSession, checkpointRunSession
-  :: FilePath
+  :: SessionDestination
   -> Text
   -> InferenceConnection
   -> Text
@@ -401,15 +418,15 @@ saveRunSession, checkpointRunSession
   -> Double          -- ^ reported spend of this run, in USD
   -> [Message]
   -> IO ()
-saveRunSession workspace sid connection model previous spend history =
-  checkpointRunSession workspace sid connection model previous spend history `catchIOError` \err ->
+saveRunSession dest sid connection model previous spend history =
+  checkpointRunSession dest sid connection model previous spend history `catchIOError` \err ->
     hPutStrLn stderr ("Session save error: " <> show err)
 
-checkpointRunSession workspace activeSid connection model mPrevInfo runSpendUsd finalHistory = do
+checkpointRunSession dest activeSid connection model mPrevInfo runSpendUsd finalHistory = do
   let cleanHistory = cleanHistoryForSession finalHistory
       totalTurns = length [() | AssistantMsg _ _ <- cleanHistory]
       totalCost = maybe 0.0 siCostUsd mPrevInfo + runSpendUsd
-  path <- goalPath workspace activeSid
+  path <- goalPath dest activeSid
   goalStatus <- tryIOError (Posix.getSymbolicLinkStatus path)
   active <- case goalStatus of
     Left e | isDoesNotExistError e -> pure False

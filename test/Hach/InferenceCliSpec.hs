@@ -1060,6 +1060,23 @@ sessionSpec = describe "sessions" $ do
           hrExit result `shouldNotBe` ExitSuccess
         shouldHaveNoRequests fx
 
+  it "saves a resumed CLI turn to its startup session after live workspace replacement" $
+    withSandbox $ \ws -> do
+      (_, transcript) <- createSession ws
+      release <- newEmptyMVar
+      withInferenceFixture [After release (completion "finished inventory")] $ \fx -> do
+        withAsync (runWith ws [] (compatible fx <> ["--continue", "finish inventory"])) $ \run -> do
+          awaitRequestCount fx 1 `shouldReturn` True
+          renameDirectory ws (ws <> "-previous")
+          createDirectory ws
+          putMVar release ()
+          hrExit <$> wait run `shouldReturn` ExitSuccess
+      BS.readFile transcript >>= (`shouldSatisfy` BS.isInfixOf "finished inventory")
+      status <- runWith ws [] ["--print", "--continue", "/goal"]
+      hrExit status `shouldBe` ExitFailure 1
+      output status `shouldContain` "No stored session found in workspace."
+      sandboxSessionsDir ws >>= listDirectory >>= (`shouldBe` [])
+
   it "rejects an unsafe goal sidecar before inference with a JSON diagnostic" $
     withSandbox $ \ws -> do
       (sid, transcript) <- createSession ws

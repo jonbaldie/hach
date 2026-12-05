@@ -20,7 +20,7 @@ import Data.Maybe (isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Conc (atomically, newTVarIO, writeTVar)
-import System.Directory (renameDirectory, removeFile)
+import System.Directory (createDirectory, listDirectory, removeDirectory, renameDirectory, removeFile)
 import System.Exit (ExitCode(..))
 import System.IO (Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering, BufferMode (..))
 import System.Posix.IO (fdToHandle)
@@ -278,6 +278,27 @@ spec = describe "TUI on a pseudo-terminal" $ do
           exchange (messages replacement) `shouldSatisfy` (retained `isPrefixOf`)
           lastUserPrompt replacement `shouldSatisfy` maybe False (T.isInfixOf "condition: \"file the receipt\"")
           lastUserPrompt judge `shouldSatisfy` maybe False (T.isSuffixOf "Condition: file the receipt")
+
+  it "keeps goal checkpoints and the final TUI save together after live workspace replacement" $
+    withSandbox $ \ws -> do
+      let original = ws <> "-previous"
+      withInferenceFixture
+        [ completion "inventory counted"
+        , completion "{\"ok\":false,\"reason\":\"awaiting receipt\"}"
+        ] $ \fx -> withTui ws goalEnv (goalArgs fx) $ \tui -> do
+          renameDirectory ws original
+          createDirectory ws
+          submit tui "/goal finish inventory"
+          awaitText tui "Goal paused after 1 turns"
+      status <- runHach (hachRun ws ["--print", "--continue", "/goal"])
+      hrExit status `shouldBe` ExitFailure 1
+      hrStdout status `shouldContain` "No stored session found in workspace."
+      sandboxSessionsDir ws >>= listDirectory >>= (`shouldBe` [])
+      removeDirectory ws
+      renameDirectory original ws
+      withInferenceFixture [] $ \fx -> withTui ws goalEnv (goalArgs fx ++ ["--continue"]) $ \tui -> do
+        awaitText tui "inventory counted"
+        awaitText tui "Goal restored: finish inventory"
 
   it "refuses an ordinary prompt for a saved goal after workspace trust is revoked" $
     withSandbox $ \ws -> do

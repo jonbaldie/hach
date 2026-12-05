@@ -41,7 +41,7 @@ import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
-import Hach.Sessions (buildSessionHistory, checkpointRunSession, saveRunSession, saveSessionGoal)
+import Hach.Sessions (SessionDestination, buildSessionHistory, checkpointRunSession, saveRunSession, saveSessionGoal)
 import Hach.Settings (goalUnavailable)
 import Hach.TUI.Conversation
   ( cancelledToolCallPlaceholder
@@ -364,8 +364,8 @@ buildTuiSystemPrompt :: FilePath -> Maybe Text -> IO Text
 buildTuiSystemPrompt workspace extra = fst <$> loadProfilePrompt StandardTools workspace extra
 
 -- | Run the full modern TUI application.
-runTui :: Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> Maybe Text -> IO ()
-runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme activeSid mLoadedSession mRestoredCondition = do
+runTui :: Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> SessionDestination -> Text -> Maybe (SessionInfo, [Message]) -> Maybe Text -> IO ()
+runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme destination activeSid mLoadedSession mRestoredCondition = do
   eventChan <- newBChan 100
   workerVar <- newTVarIO Nothing
   checkpointRef <- newIORef Nothing
@@ -402,10 +402,10 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
         Nothing -> restoredState
         Just _ -> appendNotice "Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage" restoredState
       (startingState, initialActions) = initialTuiLaunch initialPrompt readyState
-      saveWith writer state = writer activeWorkspace activeSid (ioConnection ioEnv) (tsModelName state) (fmap fst mLoadedSession)
+      saveWith writer state = writer destination activeSid (ioConnection ioEnv) (tsModelName state) (fmap fst mLoadedSession)
         (tsIncurredSpendUsd state) (tsConversation state)
       runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv sysPrompt mMaxBudgetUsd mAutoCompactLimit
-        (saveSessionGoal activeWorkspace activeSid) (saveWith checkpointRunSession)
+        (saveSessionGoal destination activeSid) (saveWith checkpointRunSession)
 
       app :: App TuiState TuiEvent Name
       app = App
