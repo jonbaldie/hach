@@ -17,7 +17,7 @@ fi
 docker build --build-arg "UBUNTU_VERSION=$ubuntu_version" --tag "$image" "$scripts/chatgpt-plan"
 docker run --rm --init --network none --dns 127.0.0.1 --cpus=2 --memory=2g \
   -e HACH_DEMO_FRAMES --read-only --security-opt no-new-privileges \
-  --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE \
+  --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add KILL \
   --cap-add SETUID --cap-add SETGID --cap-add NET_BIND_SERVICE \
   --add-host auth.openai.com:127.0.0.1 \
   --add-host api.openai.com:127.0.0.1 \

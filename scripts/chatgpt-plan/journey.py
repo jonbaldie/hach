@@ -404,7 +404,7 @@ def exercise(plan, workspace, bin_dir):
     hach = ["hach"]
     print_json = ["-p", "--output-format", "json", "--max-turns", "5",
                   "--permission-mode", "acceptEdits"]
-    select = ["--provider", "chatgpt", "--model", MODEL]
+    chatgpt_args = ["--provider", "chatgpt", "--model", MODEL]
 
     def clean(data, label):
         check(not plan.has_credential(data),
@@ -673,7 +673,7 @@ def exercise(plan, workspace, bin_dir):
         tui = dict(cwd=workspace, env=env, user=UID, group=GID, extra_groups=(),
                    capture_output=True, check=True, timeout=15)
         subprocess.run([*tmux, "new-session", "-d", "-x", "140", "-y", "40",
-                        *hach, *select, read_prompt], **tui)
+                        *hach, *chatgpt_args, read_prompt], **tui)
         try:
             deadline = time.monotonic() + 20
             while True:
@@ -736,10 +736,10 @@ def exercise(plan, workspace, bin_dir):
               + ", ".join(f"{gap:.2f}s" for gap in gaps), flush=True)
         if not recover:
             print(pane.decode().rstrip(), flush=True)
-    output("headless disconnect is not retried", [*select, *print_json, read_prompt],
+    output("headless disconnect is not retried", [*chatgpt_args, *print_json, read_prompt],
            error="Could not complete the connection", replies=(lambda _: None,))
 
-    output("read tool and correlated result", [*select, *print_json, read_prompt],
+    output("read tool and correlated result", [*chatgpt_args, *print_json, read_prompt],
            expected={"answer": read_ack}, replies=(read_request, read_result))
     output("rejected model override preserves the saved selection", [
         "--continue", "--model", "fixture-hidden", *print_json, "Say hello.",
@@ -759,7 +759,7 @@ def exercise(plan, workspace, bin_dir):
         def fail(_):
             return status, {"error": {"code": code, "message": plan.error_canary}}
 
-        output(label, [*select, *print_json, "Report the plan error."],
+        output(label, [*chatgpt_args, *print_json, "Report the plan error."],
                error=message, replies=(fail,))
 
     plan.lifetime = 1
