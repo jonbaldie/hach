@@ -41,7 +41,7 @@ import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
-import Hach.Sessions (buildSessionHistory, checkpointRunSession, loadSessionGoal, saveRunSession, saveSessionGoal)
+import Hach.Sessions (buildSessionHistory, checkpointRunSession, saveRunSession, saveSessionGoal)
 import Hach.Settings (goalUnavailable)
 import Hach.TUI.Conversation
   ( cancelledToolCallPlaceholder
@@ -364,15 +364,12 @@ buildTuiSystemPrompt :: FilePath -> Maybe Text -> IO Text
 buildTuiSystemPrompt workspace extra = fst <$> loadProfilePrompt StandardTools workspace extra
 
 -- | Run the full modern TUI application.
-runTui :: Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> IO ()
-runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme activeSid mLoadedSession = do
+runTui :: Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> Text -> Maybe (SessionInfo, [Message]) -> Maybe Text -> IO ()
+runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme activeSid mLoadedSession mRestoredCondition = do
   eventChan <- newBChan 100
   workerVar <- newTVarIO Nothing
   checkpointRef <- newIORef Nothing
   activeWorkspace <- currentIOWorkspace ioEnv
-  mRestoredCondition <- case mLoadedSession of
-    Just _ -> loadSessionGoal activeWorkspace activeSid
-    Nothing -> pure Nothing
   skills <- discoverSkills activeWorkspace
   (sysPrompt, instructions) <- loadProfilePrompt (ioToolProfile ioEnv) activeWorkspace mAppendPrompt
   initialMode <- currentIOPermissionMode ioEnv

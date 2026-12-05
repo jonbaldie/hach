@@ -122,9 +122,12 @@ runHach = do
   let mPrevInfo = fmap fst mLoadedSession
       mLoadedHistory = fmap snd mLoadedSession
 
+  restored <- if isJust mLoadedSession then
+    loadSessionGoal activeWorkspace activeSid `catchIOError` \_ -> failConfiguration "Cannot restore the saved session goal."
+    else pure Nothing
+
   headlessTurn <- case intent of
     IntentHeadless -> do
-      restored <- if isJust mLoadedSession then loadSessionGoal activeWorkspace activeSid else pure Nothing
       mapM_ (TIO.hPutStrLn stderr . ("Goal restored: " <>)) restored
       Just <$> prepareHeadlessTurn opts cwd activeWorkspace activeSid restored
     _ -> pure Nothing
@@ -176,7 +179,7 @@ runHach = do
       autoCompactLimit = resolveAutoCompactLimit optAutoCompactLimit envSettings
 
   case headlessTurn of
-    Nothing -> runTui optMouse ioEnv planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) activeSid mLoadedSession
+    Nothing -> runTui optMouse ioEnv planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) activeSid mLoadedSession restored
     Just turn -> do
       currentWorkspace <- currentIOWorkspace ioEnv
       when (headlessEmitsBanners opts) $ do

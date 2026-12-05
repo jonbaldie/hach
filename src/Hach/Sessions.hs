@@ -28,6 +28,8 @@ module Hach.Sessions
 
 import Hach.UserData (privateChild, sessionStore)
 import Crypto.Hash (Digest, SHA256, hash)
+import qualified Data.ByteString.Char8 as BC
+import qualified System.Posix.Files as Posix
 import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
 import System.Posix.Files (getSymbolicLinkStatus, isRegularFile, linkCount)
@@ -220,7 +222,9 @@ defaultSessionsDir ws = do
   root <- sessionStore
   encoding <- getFileSystemEncoding
   bytes <- GHC.withCStringLen encoding workspace BS.packCStringLen
-  privateChild root (show (hash bytes :: Digest SHA256))
+  st <- Posix.getFileStatus workspace
+  let identity = show (Posix.deviceID st) <> ":" <> show (Posix.fileID st)
+  privateChild root (show (hash (bytes <> "\NUL" <> BC.pack identity) :: Digest SHA256))
 
 legacySessionsDir :: FilePath -> FilePath
 legacySessionsDir ws = ws </> ".agent" </> "sessions"
