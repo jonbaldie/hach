@@ -8,7 +8,7 @@ module Hach.InferenceCliSpec (spec) where
 
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar)
-import Control.Monad (forM_, when)
+import Control.Monad (forM_)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
@@ -1014,7 +1014,7 @@ sessionSpec = describe "sessions" $ do
                     , ("OPENROUTER_MODEL", "billed-model")]
       failed <- runWith ws envVars ["--print", "--provider", "chatgpt", "--model", "plan-model", "first"]
       hrExit failed `shouldNotBe` ExitSuccess
-      output failed `shouldSatisfy` (\s -> any (`isInfixOf` s) ["credential store", "Sign in with ChatGPT"])
+      output failed `shouldSatisfy` (\s -> any (`isInfixOf` s) ["credential lock", "Sign in with ChatGPT"])
       resumed <- runWith ws envVars ["--print", "--continue", "--base-url", T.unpack (fixtureBaseUrl fx), "next"]
       hrExit resumed `shouldNotBe` ExitSuccess
       output resumed `shouldSatisfy` isInfixOf "--base-url cannot be used with the ChatGPT plan"

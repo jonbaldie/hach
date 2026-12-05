@@ -2,6 +2,7 @@ module Hach.OpenRouterAuth (loginOpenRouter, savedOpenRouterKey) where
 
 import Control.Exception (bracket, IOException, try)
 import Control.Monad (unless)
+import qualified Data.ByteString.Char8 as B8
 import qualified Data.ByteString as BS
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
@@ -25,7 +26,7 @@ loginOpenRouter = do
     bracket (hGetEcho stdin) (hSetEcho stdin) $ \_ -> do
       hSetEcho stdin False
       hPutStr stderr "OpenRouter API key (hidden): " >> hFlush stderr
-      key <- BS.hGetLine stdin
+      key <- B8.hGetLine stdin
       hPutStrLn stderr ""
       pure key
   case input of

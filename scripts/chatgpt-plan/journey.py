@@ -11,6 +11,9 @@ import json
 import os
 from pathlib import Path
 import platform
+import pty
+import select
+import termios
 import secrets
 import shutil
 import signal
@@ -522,14 +525,49 @@ def exercise(plan, workspace, bin_dir):
         stdout, stderr = run(label, *args, exit_code=1)
         check(fragment in stdout + stderr, f"{label}: wrong diagnostic")
 
+    def refused_login(label, entered, environment, expected):
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen(["hach", "auth", "login", "openrouter"], stdin=slave, stdout=slave,
+                                  stderr=slave, cwd=workspace, env=environment, user=UID, group=GID,
+                                  extra_groups=()) as child:
+                try:
+                    transcript = b""
+                    while b"(hidden):" not in transcript:
+                        check(select.select([master], [], [], 5)[0], f"{label}: prompt timeout")
+                        transcript += os.read(master, 4096)
+                    check(not termios.tcgetattr(slave)[3] & termios.ECHO, f"{label}: key echoed")
+                    os.write(master, entered + b"\n")
+                    check(child.wait(timeout=5) == 1, f"{label}: accepted invalid login")
+                    while select.select([master], [], [], 0)[0]:
+                        transcript += os.read(master, 4096)
+                    clean(transcript, label)
+                    check(expected in transcript, f"{label}: wrong diagnostic")
+                    check(termios.tcgetattr(slave)[3] & termios.ECHO, f"{label}: echo not restored")
+                finally:
+                    child.kill()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    for entry in (b"", b"invalid " + router_key.encode()):
+        refused_login("invalid key", entry, env, b"Expected a nonempty OpenRouter key")
+    refused_login("checkout HOME", router_key.encode(), dict(env, HOME=str(workspace)),
+                  b"private Hach credential")
+    check(not (workspace / router_record.name).exists(), "login put a key in the checkout")
+    check(router_record.read_bytes() == router_key.encode(), "a failed login replaced the saved key")
     reject("noninteractive login", ["hach", "auth", "login", "openrouter"], "interactive terminal")
     reject("custom endpoint", no_key + ["--base-url", RESOURCE, "hello"], "OPENROUTER_API_KEY is missing")
-    router_record.chmod(0o644)
+    run("change key permissions as owner", "chmod", "644", str(router_record))
     reject("public credential file", no_key + ["hello"], "private Hach credential")
     router_record.unlink()
     router_record.symlink_to(OPENER_PID)
     reject("symlink credential", no_key + ["hello"], "private Hach credential")
     router_record.unlink()
+    os.mkfifo(router_record)
+    reject("FIFO credential", no_key + ["hello"], "private Hach credential")
+    router_record.unlink()
+    print("PASS blank, whitespace, redirected HOME, hidden input, echo restoration, FIFO")
     print("PASS noninteractive, custom endpoint, public file and symlink rejected", flush=True)
 
     run("cancelled browser sign-in", "env", "HACH_FIXTURE_CANCEL_LOGIN=1", *hach, *LOGIN,

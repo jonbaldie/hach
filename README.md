@@ -189,7 +189,7 @@ This integration is for local use. See OpenAI's [ChatGPT plan usage guide](https
 
 Run `hach auth login openrouter` in a terminal and enter your key at the hidden prompt. Then run `hach --model MODEL` from any project. The saved key is used only for the default OpenRouter endpoint. An explicit process key takes precedence, followed by the project's `.env` key, then the saved key.
 
-Both providers store **unencrypted credentials** in owner-only files in your home directory. Other processes running as you, or backups of these files, can read them. To forget a login locally, remove `~/.hach-openrouter-key` or `~/.hach-chatgpt-session` while Hach is closed. Removal does not revoke access at the provider.
+Both providers store **unencrypted credentials** in owner-only files in your home directory. Other processes running as you, or backups of these files, can read them. To forget a login locally, remove `~/.hach-openrouter-key` or `~/.hach-chatgpt-session` while Hach is closed. Removal does not revoke access at the provider. Hach does not load these credentials or save new ones when `HOME` points away from your OS account home.
 
 Alternatively, set the key and model as environment variables:
 
