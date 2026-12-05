@@ -79,6 +79,8 @@ rowText :: Row -> Text
 rowText (Row _ _ _ contents) = contents
 
 appendChar :: Int -> Seq Row -> Char -> Seq Row
+-- Keep the hard break in the new row for text reconstruction and editing.
+appendChar _ rows '\n' = (if Seq.null rows then Seq.singleton (mkRow 0 0 []) else rows) |> mkRow 1 0 "\n"
 appendChar width rows c = case Seq.viewr rows of
   prefix :> Row n w chars _
     | cols == 0 || w + cols <= width -> prefix |> mkRow (n + 1) (w + cols) (c : chars)
@@ -124,7 +126,7 @@ moveCaretTo offset p
 -- whether a caret on a wrap boundary belongs on the next line.
 promptWindow :: Int -> Int -> PromptBuffer -> (Int, (Int, Int), [Text])
 promptWindow width height prompt =
-  (start, (caretRow - start, caretCol), map rowText (Foldable.toList visible))
+  (start, (caretRow - start, caretCol), map (T.dropWhile (== '\n') . rowText) (Foldable.toList visible))
   where
     p = resizePrompt width prompt
     prefix = leftRows p
@@ -136,8 +138,11 @@ promptWindow width height prompt =
       EmptyR -> (0, 0)
       _ :> Row n cols _ _ -> case Seq.index rows (rowCount - 1) of
         Row finalLen _ _ _
-          | finalLen == n && (cols >= width || Seq.length rows > rowCount) -> (rowCount, 0)
+          | finalLen == n && (cols >= width || softContinuation) -> (rowCount, 0)
           | otherwise -> (rowCount - 1, cols)
+    softContinuation = case Seq.lookup rowCount rows of
+      Just row -> not ("\n" `T.isPrefixOf` rowText row)
+      Nothing -> False
     laidOut
       | caretRow == Seq.length rows = rows |> mkRow 0 0 []
       | otherwise = rows

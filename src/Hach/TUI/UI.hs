@@ -773,6 +773,7 @@ helpSections =
     )
   , ( "Task Input:"
     , [ ("Enter", "Submit prompt to the autonomous agent")
+      , ("Ctrl+J", "Insert a newline in the prompt")
       , ("Left / Right", "Move caret (hold Option for words)")
       , ("Option+Backspace", "Delete the previous word")
       , ("Home / End", "Jump to the start / end of the prompt")

@@ -17,7 +17,8 @@ buildTuiVty mouseEnabled = mask_ $ do
   let directITerm = program == Just "iTerm.app"
         && all (maybe True null) multiplexers
         && all (\prefix -> maybe True (not . isPrefixOf prefix) term) ["screen", "tmux"]
-      config = Vty.defaultConfig { Vty.configInputMap = if directITerm then enhancedInput else [] }
+      config = Vty.defaultConfig { Vty.configInputMap = (Nothing, "\n", Vty.EvKey (Vty.KChar 'j') [Vty.MCtrl])
+            : if directITerm then enhancedInput else [] }
   vty <- VtyCross.mkVty config
   let output = Vty.outputIface vty
       send = Vty.outputByteBuffer output
@@ -68,7 +69,6 @@ enhancedInput =
       (Vty.KEnter, [Vty.MShift]) -> plain Vty.KEnter
       (Vty.KChar 'h', [Vty.MCtrl]) -> plain Vty.KBS
       (Vty.KChar 'i', [Vty.MCtrl]) -> plain (Vty.KChar '\t')
-      (Vty.KChar 'j', [Vty.MCtrl]) -> plain Vty.KEnter
       (Vty.KChar 'm', [Vty.MCtrl]) -> plain Vty.KEnter
       (Vty.KChar '[', [Vty.MCtrl]) -> plain Vty.KEsc
       _ -> Vty.EvKey key modifiers
