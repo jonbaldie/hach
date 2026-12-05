@@ -180,9 +180,11 @@ formatHistoryForCompaction = T.unlines . map msgText
             toolTxt = if null tc then "" else " [Called tools: " <> T.intercalate ", " (map functionName tc) <> "]"
         in mainTxt <> toolTxt
       ToolMsg cid name c -> "[Tool Result " <> name <> " (" <> cid <> ")]: " <> T.take 300 c
-      ToolErrorMsg cid name c -> "[Tool Error " <> name <> " (" <> cid <> ")]: " <> T.take 300 c
-      ToolDeniedMsg cid name c -> "[Tool Denied " <> name <> " (" <> cid <> ")]: " <> T.take 300 c
-      ToolCancelledMsg cid name c -> "[Tool Cancelled " <> name <> " (" <> cid <> ")]: " <> T.take 300 c
+      ToolOutcomeMsg outcome cid name c -> "[" <> outcomeTag outcome <> " " <> name <> " (" <> cid <> ")]: " <> T.take 300 c
+    outcomeTag = \case
+      ToolOutcomeError     -> "Tool Error"
+      ToolOutcomeDenied    -> "Tool Denied"
+      ToolOutcomeCancelled -> "Tool Cancelled"
 
 -- | System prompt for LLM-based context compaction.
 compactionSystemPrompt :: Text
@@ -390,17 +392,13 @@ dropTrailingUnansweredUser = reverse . dropWhile isUserMsg . reverse
     isUserMsg _ = False
 
 isToolMsg :: Message -> Bool
-isToolMsg ToolMsg{}          = True
-isToolMsg ToolErrorMsg{}     = True
-isToolMsg ToolDeniedMsg{}    = True
-isToolMsg ToolCancelledMsg{} = True
-isToolMsg _                  = False
+isToolMsg ToolMsg{}        = True
+isToolMsg ToolOutcomeMsg{} = True
+isToolMsg _                = False
 
 toolMsgCallId :: Message -> Maybe Text
 toolMsgCallId (ToolMsg cid _ _)          = Just cid
-toolMsgCallId (ToolErrorMsg cid _ _)     = Just cid
-toolMsgCallId (ToolDeniedMsg cid _ _)    = Just cid
-toolMsgCallId (ToolCancelledMsg cid _ _) = Just cid
+toolMsgCallId (ToolOutcomeMsg _ cid _ _) = Just cid
 toolMsgCallId _                          = Nothing
 
 -- | Strip assistant tool_calls that have no matching tool results, and drop
