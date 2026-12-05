@@ -72,6 +72,16 @@ docker run --cpus=2 --memory=2g -it --rm \
   hach
 ```
 
+Hach saves conversations under the container user's home, `/home/hach`, not in `/workspace`. With `--rm` and no volume, they are lost when the container exits. To keep them for `--continue`, add a named volume for that home to any command above. Use a named volume rather than a host directory, because Hach accepts the store only when the container user owns the home directory:
+
+```bash
+docker run --cpus=2 --memory=2g -it --rm \
+  -e OPENROUTER_API_KEY="$OPENROUTER_API_KEY" \
+  -v hach-home:/home/hach \
+  -v "$(pwd)":/workspace \
+  hach
+```
+
 ### Development container
 
 Build the development Docker image:

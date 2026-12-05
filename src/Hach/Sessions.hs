@@ -294,9 +294,9 @@ goalPath dest sid = do
 loadSessionGoal :: SessionDestination -> Text -> IO (Maybe Text)
 loadSessionGoal dest sid = do
   validateSessionId sid
-  try (privateSessionsDir dest) >>= \case
+  try (goalPath dest sid) >>= \case
     Left (_ :: IOException) -> pure Nothing
-    Right dir -> readStoredFile (dir </> (T.unpack sid <.> "goal.json")) >>= \case
+    Right path -> readStoredFile path >>= \case
       Nothing -> pure Nothing
       Just bytes -> case Aeson.decodeStrict bytes of
         Just condition | not (T.null (T.strip condition)) && goalLength condition <= maxGoalConditionLength -> pure (Just condition)
