@@ -507,6 +507,9 @@ data TuiState = TuiState
   , tsGoalState          :: !(Maybe GoalState)
   , tsLastAchievedGoal   :: !(Maybe GoalState)
   , tsRunState           :: !RunState
+  , tsRunTranscriptStart :: !(Maybe Int)
+    -- ^ Transcript index where the active run began, so interrupting before
+    -- the worker commits can preserve the cancelled turn in 'tsConversation'.
   , tsRunUsesGoal        :: !Bool
   , tsQueuedGoal         :: !Bool
   , tsPermissionMode     :: !PermissionMode
@@ -577,6 +580,7 @@ initialTuiState model maxTurns = TuiState
   , tsGoalState          = Nothing
   , tsLastAchievedGoal   = Nothing
   , tsRunState           = RunIdle 0
+  , tsRunTranscriptStart = Nothing
   , tsRunUsesGoal        = False
   , tsQueuedGoal         = False
   , tsPermissionMode     = ModeDefault

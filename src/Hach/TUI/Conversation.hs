@@ -6,6 +6,8 @@ module Hach.TUI.Conversation
   , transcriptItemsToMessages
   , compactVisibleConversation
   , cancelledToolCallPlaceholder
+  , cancelledTurnAssistantNotice
+  , commitInterruptedTurn
   ) where
 
 import Hach.TUI.Types
@@ -102,6 +104,10 @@ compactVisibleConversation :: TuiState -> TuiState
 compactVisibleConversation state = state
   { tsTranscript = display
   , tsConversation = maybe history rebuild selected
+  , tsRunTranscriptStart = case (selected, tsRunTranscriptStart state) of
+      (Nothing, start) -> start
+      (Just _, Nothing) -> Nothing
+      (Just _, Just _) -> Just (transcriptLength display)
   , tsTranscriptScrollMode = FollowTail
   , tsSelectedToolIndex = min (tsSelectedToolIndex state) (max 0 (transcriptToolCount display - 1))
   }
@@ -112,6 +118,25 @@ compactVisibleConversation state = state
     rebuild visible = activeSystem ++ transcriptItemsToMessages (filter (not . isSystem) visible)
     isSystem TiSystem{} = True
     isSystem _ = False
+
+-- | Assistant marker closing a user prompt cancelled before the model replied,
+-- so the cancelled prompt survives session cleaning and is not dropped as an
+-- unanswered trailing user turn.
+cancelledTurnAssistantNotice :: Text
+cancelledTurnAssistantNotice = "[Turn cancelled by user.]"
+
+-- | Commit an interrupted run's visible transcript items (from the run's start
+-- index) into the canonical conversation history so the model and saved session
+-- stay aligned with the transcript the user sees on screen.
+commitInterruptedTurn :: Maybe Int -> Transcript -> [Message] -> [Message]
+commitInterruptedTurn Nothing _ history = history
+commitInterruptedTurn (Just startIdx) transcript history =
+  let slice = map snd (transcriptSlice startIdx (transcriptLength transcript) transcript)
+      turnMessages = transcriptItemsToMessages slice
+      closedTurn = case reverse turnMessages of
+        UserMsg{} : _ -> turnMessages ++ [AssistantMsg (Just cancelledTurnAssistantNotice) []]
+        _ -> turnMessages
+  in if null closedTurn then history else history ++ closedTurn
 
 cardToToolCall :: ToolCard -> ToolCall
 cardToToolCall card = ToolCall

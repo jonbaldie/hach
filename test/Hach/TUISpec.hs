@@ -1855,6 +1855,47 @@ spec = do
             let reqJson = Aeson.encode (encodeChatRequest InterfaceOpenRouter (ChatRequest "test-model" reloaded [] Nothing Nothing))
             BSL8.toStrict reqJson `shouldNotSatisfy` ("hach_tool_denied" `BS.isInfixOf`)
 
+      it "preserves an Esc-cancelled prompt and cancelled tool call in model history and saved session (Issue #439)" $ do
+        let firstPrompt = "Create a file named note.txt containing the word kumquat."
+            secondPrompt = "Quote my first message in this session word for word."
+            writeCall = ToolCall "call_write_1" "write_file" "{\"path\":\"note.txt\",\"content\":\"kumquat\"}"
+            (s1, _) = updateTui (EvSubmit firstPrompt) baseState
+            (s2, _) = updateTui (EvWorker 1 (WorkerAgent (EvLLMResponse Nothing [writeCall] Nothing))) s1
+            (s3, _) = updateTui (EvWorker 1 (WorkerAgent (EvToolCall "write_file" (callArgsRaw writeCall)))) s2
+            (s4, _) = updateTui (EvWorker 1 (WorkerAgent (EvPermissionAsk 1 "write_file" (callArgsRaw writeCall) "Approval required"))) s3
+            (cancelled, cancelActions) = updateTui (EvUserKey KeyEsc) s4
+            nextHistory = buildSessionHistory "sys" (Just (tsConversation cancelled)) secondPrompt
+        cancelActions `shouldBe` [ActionCancelAgent]
+        tsConversation cancelled `shouldSatisfy` (UserMsg firstPrompt `elem`)
+        nextHistory `shouldBe`
+          [ SystemMsg "sys"
+          , UserMsg firstPrompt
+          , AssistantMsg Nothing [writeCall]
+          , ToolMsg "call_write_1" "write_file" cancelledToolCallPlaceholder
+          , UserMsg secondPrompt
+          ]
+
+      it "preserves an Esc-cancelled prompt when cancelled before any model response arrives (Issue #439)" $ do
+        let firstPrompt = "Create a file named note.txt containing the word kumquat."
+            secondPrompt = "Quote my first message in this session word for word."
+            (s1, _) = updateTui (EvSubmit firstPrompt) baseState
+            (cancelled, cancelActions) = updateTui (EvUserKey KeyEsc) s1
+            nextHistory = buildSessionHistory "sys" (Just (tsConversation cancelled)) secondPrompt
+        cancelActions `shouldBe` [ActionCancelAgent]
+        tsConversation cancelled `shouldSatisfy` (UserMsg firstPrompt `elem`)
+        nextHistory `shouldSatisfy` (UserMsg firstPrompt `elem`)
+        last nextHistory `shouldBe` UserMsg secondPrompt
+
+      it "does not duplicate an interrupted turn when /compact runs during the run before Esc (Issue #439)" $ do
+        let firstPrompt = "Run five reads"
+            calls = [ToolCall (T.pack ("c" <> show i)) "read_file" "{}" | i <- [1 .. 5 :: Int]]
+            (s1, _) = updateTui (EvSubmit firstPrompt) baseState
+            (s2, _) = updateTui (EvWorker 1 (WorkerAgent (EvLLMResponse Nothing calls Nothing))) s1
+            (s3, _) = updateTui (EvSubmit "/compact") s2
+            (cancelled, _) = updateTui (EvUserKey KeyEsc) s3
+            callIds = [callId c | AssistantMsg _ cs <- tsConversation cancelled, c <- cs]
+        callIds `shouldBe` ["c2", "c3", "c4", "c5"]
+
       it "rebuilds messages from transcript with user text, assistant text, cards in every lifecycle state and notices" $ do
         let cFinished = ToolCard "call_1" "read_file" "{\"path\":\"foo.txt\"}" (Finished (ToolSuccess "file contents")) False
             cDenied   = ToolCard "call_2" "write_file" "{\"path\":\"bar.txt\"}" (Denied "Permission denied by policy") False
