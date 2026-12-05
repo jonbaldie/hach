@@ -20,7 +20,7 @@ import Data.Maybe (isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Conc (atomically, newTVarIO, writeTVar)
-import System.Directory (renameDirectory, removeFile)
+import System.Directory (createDirectory, listDirectory, removeDirectory, renameDirectory, removeFile)
 import System.Exit (ExitCode(..))
 import System.IO (Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering, BufferMode (..))
 import System.Posix.IO (fdToHandle)
@@ -35,7 +35,7 @@ import Hach.Core (AgentAlgebra(..))
 import Hach.ExecutableFixture
 import Hach.InferenceFixture
 import Hach.Interpreter.IO (ioAlgebra, newIOEnv)
-import Hach.Sessions (defaultSessionsDir, listSessions)
+import Hach.Sessions (listSessions)
 import Hach.TUI.App (goalAgentConfig, runLiveGoal)
 import Hach.TUI.State (activateGoal, updateTui)
 import Hach.TUI.Types (RunState(..), TuiAction(..), TuiEvent(..), TuiStatus(..), WorkerEvent(..), activeTuiGoal, initialTuiState, tsConversation, tsRunState, tsStatus)
@@ -279,6 +279,27 @@ spec = describe "TUI on a pseudo-terminal" $ do
           lastUserPrompt replacement `shouldSatisfy` maybe False (T.isInfixOf "condition: \"file the receipt\"")
           lastUserPrompt judge `shouldSatisfy` maybe False (T.isSuffixOf "Condition: file the receipt")
 
+  it "keeps goal checkpoints and the final TUI save together after live workspace replacement" $
+    withSandbox $ \ws -> do
+      let original = ws <> "-previous"
+      withInferenceFixture
+        [ completion "inventory counted"
+        , completion "{\"ok\":false,\"reason\":\"awaiting receipt\"}"
+        ] $ \fx -> withTui ws goalEnv (goalArgs fx) $ \tui -> do
+          renameDirectory ws original
+          createDirectory ws
+          submit tui "/goal finish inventory"
+          awaitText tui "Goal paused after 1 turns"
+      status <- runHach (hachRun ws ["--print", "--continue", "/goal"])
+      hrExit status `shouldBe` ExitFailure 1
+      hrStdout status `shouldContain` "No stored session found in workspace."
+      sandboxSessionsDir ws >>= listDirectory >>= (`shouldBe` [])
+      removeDirectory ws
+      renameDirectory original ws
+      withInferenceFixture [] $ \fx -> withTui ws goalEnv (goalArgs fx ++ ["--continue"]) $ \tui -> do
+        awaitText tui "inventory counted"
+        awaitText tui "Goal restored: finish inventory"
+
   it "refuses an ordinary prompt for a saved goal after workspace trust is revoked" $
     withSandbox $ \ws -> do
       withInferenceFixture
@@ -352,7 +373,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
   it "resumes with the completed answer and evaluator guidance and exact spend after SIGKILL during the not-met follow-up" $
     withSandbox $ \ws -> do
       let billed cost text = completionWith text (Just (usage 4 2 (Just cost)))
-          sessions = listSessions (defaultSessionsDir ws)
+          sessions = sandboxSessionsDir ws >>= listSessions
           spend = map siCostUsd <$> sessions
           user text = object ["role" .= ("user" :: Text), "content" .= (text :: Text)]
           answer = object ["role" .= ("assistant" :: Text), "content" .= ("TUI receipt H-504" :: Text)]
@@ -426,8 +447,8 @@ spec = describe "TUI on a pseudo-terminal" $ do
           withTui ws (trustedGoalEnv "2") (goalArgs fx ++ args) $ \tui -> do
             submit tui "/goal stamp receipt"
             awaitRequestCount fx 2 `shouldReturn` True
-            let dir = defaultSessionsDir ws
-                saved = dir ++ ".saved"
+            dir <- sandboxSessionsDir ws
+            let saved = dir ++ ".saved"
             bracket (renameDirectory dir saved >> writeFile dir "not a directory")
               (\_ -> removeFile dir >> renameDirectory saved dir) $ \_ -> do
                 putMVar release ()

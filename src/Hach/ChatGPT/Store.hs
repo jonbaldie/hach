@@ -23,10 +23,10 @@ import System.Timeout (timeout)
 withCredentialLock :: IO (Either Text a) -> IO (Either Text a)
 withCredentialLock action = safeStorage $ do
   uid <- getEffectiveUserID
-  home <- accountHome
+  auth <- authDirectory
   let mode = ownerReadMode `unionFileModes` ownerWriteMode
       flags = defaultFileFlags { creat = Just mode, nofollow = True, cloexec = True, nonBlock = True }
-  bracket (openFd (home </> ".hach-chatgpt.lock") ReadWrite flags) closeFd $ \fd -> do
+  bracket (openFd (auth </> ".hach-chatgpt.lock") ReadWrite flags) closeFd $ \fd -> do
     status <- getFdStatus fd
     if not (isRegularFile status) || fileOwner status /= uid || linkCount status /= 1
       || fileMode status `intersectFileModes` 0o077 /= nullFileMode

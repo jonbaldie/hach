@@ -52,11 +52,13 @@ def main():
     thread.start()
     try:
         with tempfile.TemporaryDirectory(prefix="hach-305-", dir=os.environ.get("TMPDIR")) as tmp:
+            workspace = Path(tmp) / "workspace"
+            workspace.mkdir()
             env.update(HOME=tmp, XDG_CACHE_HOME=tmp, CLAUDE_CONFIG_DIR=tmp, TERM="xterm-256color")
             master, slave = pty.openpty()
             proc = subprocess.Popen([binary, "--provider", "openrouter", "--base-url",
                 f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture"],
-                cwd=tmp, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+                cwd=workspace, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
             os.close(slave)
             try:
                 for _ in range(100):
@@ -71,7 +73,7 @@ def main():
             result = subprocess.run([binary, "-p", "--provider", "openrouter", "--base-url",
                 f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",
                 "--permission-mode", "dontAsk", "--max-turns", "4", "Fetch the URL."],
-                cwd=tmp, env=env, capture_output=True, text=True, timeout=30)
+                cwd=workspace, env=env, capture_output=True, text=True, timeout=30)
             assert result.returncode == 0, (result.stdout, result.stderr)
         errors = []
         for path in ("/v1/models", "/fetch"):

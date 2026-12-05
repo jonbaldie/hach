@@ -104,11 +104,13 @@ def journey(binary, provider, mode):
                    OPENROUTER_API_KEY="fixture")
         if mode == "tls-reset":
             env["SSL_CERT_FILE"] = cert
+        workspace = Path(home) / "workspace"
+        workspace.mkdir()
         socket = str(Path(home) / "tmux.sock")
 
         def tmux(*args, check=True):
             return subprocess.run(["tmux", "-S", socket, "-f", "/dev/null", "-u", *args],
-                                  cwd=home, env=env, check=check, capture_output=True,
+                                  cwd=workspace, env=env, check=check, capture_output=True,
                                   encoding="utf-8", timeout=5).stdout
 
         def wait(text):

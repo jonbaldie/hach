@@ -1,11 +1,11 @@
 module Hach.CLISpec (spec) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, bracket, finally, try)
+import Control.Exception (SomeException, bracket, try)
 import Hach.CLI
 import Hach.GoalCommand
 import Hach.ExecutableFixture (hachExecutable)
-import Hach.InferenceFixture (FixtureReply, fixtureBaseUrl, fixtureRequests, replyJson, withInferenceFixture)
+import Hach.InferenceFixture (FixtureReply, fixtureBaseUrl, fixtureRequests, replyJson, withInferenceFixture, withSandbox)
 import Hach.Core
 import Hach.Types
 import Control.Monad (forM_, when)
@@ -16,20 +16,15 @@ import Data.Aeson (object, (.=))
 import Data.Either (isLeft, isRight)
 import Data.List (intercalate, isPrefixOf, isSuffixOf)
 import System.Directory
-  ( createDirectory
-  , createDirectoryIfMissing
+  ( createDirectoryIfMissing
   , canonicalizePath
   , doesDirectoryExist
   , doesFileExist
-  , getTemporaryDirectory
   , listDirectory
-  , removeDirectoryRecursive
-  , removeFile
   )
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.IO (hClose, openTempFile)
-import System.FilePath ((</>))
+import System.FilePath ((</>), takeDirectory)
 import System.Posix.Signals (sigINT, sigTERM, signalProcess)
 import System.Process
   ( CreateProcess (..)
@@ -1006,7 +1001,7 @@ isolatedEnvironment workspace = do
   pure $ limitHachRts $
     ("OPENROUTER_API_KEY", "test")
       : ("OPENROUTER_MODEL", "test-model")
-      : ("HOME", workspace)
+      : ("HOME", takeDirectory workspace)
       : filter (not . overridden . fst) environment
   where
     overridden name =
@@ -1040,13 +1035,7 @@ limitHachRts environment =
   ("GHCRTS", "-N2") : filter ((/= "GHCRTS") . fst) environment
 
 withTemporaryWorkspace :: (FilePath -> IO a) -> IO a
-withTemporaryWorkspace action = do
-  temporaryDirectory <- getTemporaryDirectory
-  (workspace, handle) <- openTempFile temporaryDirectory "hach-cli-test"
-  hClose handle
-  removeFile workspace
-  createDirectory workspace
-  action workspace `finally` removeDirectoryRecursive workspace
+withTemporaryWorkspace = withSandbox
 
 withTemporaryGitWorkspace :: (FilePath -> IO a) -> IO a
 withTemporaryGitWorkspace action =

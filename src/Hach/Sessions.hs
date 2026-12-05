@@ -18,6 +18,7 @@ module Hach.Sessions
   , saveSessionGoal
   , getLatestWorkspaceSessionId
   , currentTimestampIso8601
+  , SessionDestination
   , SessionTarget(..)
   , resolveSessionTarget
   , resolveSessionLoad
@@ -26,15 +27,25 @@ module Hach.Sessions
   , checkpointRunSession
   ) where
 
+import Hach.SessionFiles (listSessionFiles, readSessionFile, withSessionDirectory, withSessionSubdirectory)
+import Hach.UserData (privateChild, sessionStore)
+import Crypto.Hash (Digest, SHA256, hash)
+import qualified Data.ByteString.Char8 as BC
+import qualified System.Posix.Files as Posix
+import qualified GHC.Foreign as GHC
+import GHC.IO.Encoding (getFileSystemEncoding)
+import System.Posix.Types (Fd)
 import Hach.Inference (InferenceConnection(icInterface), InferenceInterface(InterfaceChatGPT), interfaceName)
 import Hach.Types
-import Control.Exception (Exception, SomeException, bracket, bracketOnError, catch, finally, mask_, onException, throwIO, try)
-import Control.Monad (when)
+import Control.Exception (Exception, bracket, bracketOnError, catch, finally, mask_, onException, throwIO)
+import Control.Applicative ((<|>))
+import Control.Monad (guard, join, unless, when)
+import Control.Monad.Trans.Maybe (MaybeT(..))
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
-import Data.List (sortBy)
-import Data.Maybe (catMaybes)
+import Data.List (isSuffixOf, sortBy)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
 import Data.Ord (Down(..), comparing)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -43,14 +54,13 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Numeric (showHex)
 import System.Directory
-  ( createDirectoryIfMissing
-  , doesDirectoryExist
-  , doesFileExist
-  , listDirectory
+  ( canonicalizePath
+  , getHomeDirectory
+  , createDirectoryIfMissing
   , removeFile
   , renameFile
   )
-import System.FilePath ((</>), (<.>), takeFileName)
+import System.FilePath ((</>), (<.>), splitDirectories, splitDrive, takeDirectory, takeFileName)
 import System.IO (hClose, hPutStrLn, openBinaryTempFile, stderr)
 import System.IO.Error (catchIOError, isDoesNotExistError, tryIOError)
 
@@ -65,6 +75,7 @@ saveSession dir info msgs = writeSession dir info msgs `catchIOError` \err ->
 -- is not crash-atomic and successful return does not imply an fsync.
 writeSession :: FilePath -> SessionInfo -> [Message] -> IO ()
 writeSession dir info msgs = do
+  validateSessionId (siId info)
   createDirectoryIfMissing True dir
   let base = dir </> T.unpack (siId info)
       meta = base <.> "meta.json"
@@ -75,11 +86,10 @@ writeSession dir info msgs = do
         renameFile newTranscript transcript `onException` rollback
   withStaged dir (Aeson.encode info) $ \newMeta ->
     withStaged dir jsonl $ \newTranscript -> do
-      previous <- tryIOError (BS.readFile meta)
+      previous <- readStoredFile meta
       case previous of
-        Left err | isDoesNotExistError err -> publish newMeta newTranscript (removeFile meta)
-                 | otherwise -> ioError err
-        Right bytes -> withStaged dir (BSL.fromStrict bytes) $ \backup ->
+        Nothing -> publish newMeta newTranscript (removeFile meta)
+        Just bytes -> withStaged dir (BSL.fromStrict bytes) $ \backup ->
           publish newMeta newTranscript (renameFile backup meta)
 
 withStaged :: FilePath -> BSL.ByteString -> (FilePath -> IO a) -> IO a
@@ -90,7 +100,7 @@ withStaged dir bytes use = bracket (openBinaryTempFile dir "session.tmp") cleanu
   where
     cleanup (path, h) = hClose h `finally` removeTemp path
     removeTemp path = removeFile path `catchIOError` \err ->
-      when (not (isDoesNotExistError err)) $
+      unless (isDoesNotExistError err) $
         hPutStrLn stderr ("Session temp cleanup error: " <> show err)
 
 -- | A selected transcript is not an absent session. Keep this failure distinct
@@ -106,56 +116,52 @@ instance Exception SessionLoadError
 -- which may contain private messages.
 loadSession :: FilePath -> Text -> IO (Maybe (SessionInfo, [Message]))
 loadSession dir sid = do
-  let sidStr = T.unpack sid
-      metaFile = dir </> (sidStr <.> "meta.json")
-      jsonlFile = dir </> (sidStr <.> "jsonl")
-  metaOk <- doesFileExist metaFile
-  jsonlOk <- doesFileExist jsonlFile
-  if not (metaOk && jsonlOk)
-    then pure Nothing
-    else do
-      metaBytes <- BS.readFile metaFile
-      jsonlBytes <- BS.readFile jsonlFile
-      case Aeson.decodeStrict metaBytes of
-        Nothing -> pure Nothing
-        Just info -> do
-          let numberedLines = zip [1 :: Int ..] (BS.split 10 jsonlBytes)
-              decodeLine (lineNumber, bytes) = case Aeson.decodeStrict bytes of
-                Just msg -> pure msg
-                Nothing -> throwIO $ SessionLoadError
-                  ("Session load error: " <> jsonlFile <> ": line " <> show lineNumber
-                    <> ": invalid message in transcript.")
-          parsedMsgs <- mapM decodeLine (filter (not . BS.null . snd) numberedLines)
-          pure (Just (info, parsedMsgs))
+  validateSessionId sid
+  join <$> withSessionDirectory dir [] (loadSessionAt sid dir)
+
+loadSessionAt :: Text -> FilePath -> Fd -> IO (Maybe (SessionInfo, [Message]))
+loadSessionAt sid dir fd = do
+  let name = T.unpack sid
+      transcript = name <.> "jsonl"
+  meta <- readSessionFile fd (name <.> "meta.json")
+  history <- readSessionFile fd transcript
+  case (meta, history) of
+    (Nothing, Nothing) -> pure Nothing
+    (Just bytes, Just jsonl) -> do
+      info <- maybe (throwIO (SessionLoadError "Invalid saved session metadata.")) pure
+        (decodeMetadata (name <.> "meta.json") bytes)
+      let numberedLines = zip [1 :: Int ..] (BS.split 10 jsonl)
+          decodeLine (lineNumber, line) = case Aeson.decodeStrict line of
+            Just msg -> pure msg
+            Nothing -> throwIO $ SessionLoadError
+              ("Session load error: " <> (dir </> transcript) <> ": line " <> show lineNumber
+                <> ": invalid message in transcript.")
+      messages <- mapM decodeLine (filter (not . BS.null . snd) numberedLines)
+      pure (Just (info, messages))
+    _ -> throwIO (SessionLoadError "Incomplete saved session.")
+
+decodeMetadata :: FilePath -> BS.ByteString -> Maybe SessionInfo
+decodeMetadata filename bytes = do
+  info <- Aeson.decodeStrict bytes
+  guard (validSessionId (siId info) && T.unpack (siId info) <.> "meta.json" == filename)
+  pure info
 
 -- | List all sessions in the directory, sorted by creation date descending.
 listSessions :: FilePath -> IO [SessionInfo]
-listSessions dir = do
-  exists <- doesDirectoryExist dir
-  if not exists
-    then pure []
-    else do
-      entriesRes <- try (listDirectory dir) :: IO (Either SomeException [FilePath])
-      case entriesRes of
-        Left _ -> pure []
-        Right entries -> do
-          let metaFiles = [ dir </> e | e <- entries, ".meta.json" `T.isSuffixOf` T.pack e ]
-          infos <- mapM readMeta metaFiles
-          pure (sortBy (comparing (Down . siCreatedAt)) (catMaybes infos))
-  where
-    readMeta fp = do
-      res <- try (BS.readFile fp) :: IO (Either SomeException BS.ByteString)
-      case res of
-        Left _      -> pure Nothing
-        Right bytes -> pure (Aeson.decodeStrict bytes)
+listSessions dir = fromMaybe [] <$> withSessionDirectory dir [] listSessionsAt
+
+listSessionsAt :: Fd -> IO [SessionInfo]
+listSessionsAt fd = do
+  entries <- listSessionFiles fd
+  let readMeta name = do
+        bytes <- readSessionFile fd name
+        pure (bytes >>= decodeMetadata name)
+  infos <- mapM readMeta (filter (".meta.json" `isSuffixOf`) entries)
+  pure (sortBy (comparing (Down . siCreatedAt)) (catMaybes infos))
 
 -- | Get the ID of the most recently created session.
 getLatestSessionId :: FilePath -> IO (Maybe Text)
-getLatestSessionId dir = do
-  sessions <- listSessions dir
-  pure $ case sessions of
-    (latest : _) -> Just (siId latest)
-    []           -> Nothing
+getLatestSessionId dir = fmap siId . listToMaybe <$> listSessions dir
 
 -- | Format history into human-readable text suitable for LLM compaction prompt.
 formatHistoryForCompaction :: [Message] -> Text
@@ -198,56 +204,106 @@ generateSessionId = do
       hex = showHex nanos ""
   pure ("sess-" <> T.pack hex)
 
--- | Default sessions directory inside a workspace root.
-defaultSessionsDir :: FilePath -> FilePath
-defaultSessionsDir ws = ws </> ".agents" </> "sessions"
+validSessionId :: Text -> Bool
+validSessionId sid = not (T.null sid) && sid /= "." && sid /= ".." &&
+  T.all (`notElem` ("/\\\NUL" :: String)) sid
 
--- | Legacy sessions directory used by earlier versions.
+validateSessionId :: Text -> IO ()
+validateSessionId sid = unless (validSessionId sid) $ ioError (userError "Invalid session ID.")
+
+-- The digest names this workspace for the whole run. Validate the private
+-- directories at each access, including when saving after a long idle period.
+data SessionDestination = SessionDestination !FilePath !(Digest SHA256)
+  deriving (Eq, Show)
+
+data WorkspaceSessions = WorkspaceSessions
+  { workspacePath :: !FilePath
+  , workspaceFd :: !Fd
+  , destination :: !SessionDestination
+  }
+
+withWorkspace :: FilePath -> (WorkspaceSessions -> IO a) -> IO a
+withWorkspace ws use = do
+  path <- canonicalizePath ws
+  let (root, relative) = splitDrive path
+  opened <- withSessionDirectory root (splitDirectories relative) $ \fd -> do
+    home <- getHomeDirectory
+    encoding <- getFileSystemEncoding
+    bytes <- GHC.withCStringLen encoding path BS.packCStringLen
+    st <- Posix.getFdStatus fd
+    let identity = show (Posix.deviceID st) <> ":" <> show (Posix.fileID st)
+        key = hash (bytes <> "\NUL" <> BC.pack identity)
+    use (WorkspaceSessions path fd (SessionDestination home key))
+  maybe (ioError (userError "Missing workspace directory.")) pure opened
+
+defaultSessionsDir :: FilePath -> IO FilePath
+defaultSessionsDir ws = withWorkspace ws (privateSessionsDir . destination)
+
+privateSessionsDir :: SessionDestination -> IO FilePath
+privateSessionsDir (SessionDestination home key) = do
+  root <- sessionStore home
+  privateChild root (show key)
+
 legacySessionsDir :: FilePath -> FilePath
 legacySessionsDir ws = ws </> ".agent" </> "sessions"
 
--- | Save session to workspace default sessions directory.
-saveWorkspaceSession :: FilePath -> SessionInfo -> [Message] -> IO ()
-saveWorkspaceSession ws sinfo msgs =
-  saveSession (defaultSessionsDir ws) sinfo msgs
+findWorkspaceSession :: WorkspaceSessions -> (FilePath -> Fd -> IO (Maybe a)) -> IO (Maybe a)
+findWorkspaceSession WorkspaceSessions{..} readFrom = do
+  private <- privateSessionsDir destination
+  let legacy name = MaybeT $ join <$> withSessionSubdirectory workspaceFd [name, "sessions"]
+        (readFrom (workspacePath </> name </> "sessions"))
+  runMaybeT $ MaybeT (withStoredDirectory private (readFrom private))
+    <|> legacy ".agents" <|> legacy ".agent"
 
--- | Load session from workspace, checking canonical .agents and falling back to legacy .agent.
+-- Private storage was just created or validated. Its disappearance is an error.
+withStoredDirectory :: FilePath -> (Fd -> IO a) -> IO a
+withStoredDirectory dir action = withSessionDirectory dir [] action >>=
+  maybe (ioError (userError "Missing session storage directory.")) pure
+
+readStoredFile :: FilePath -> IO (Maybe BS.ByteString)
+readStoredFile path = withStoredDirectory (takeDirectory path) $ \fd ->
+  readSessionFile fd (takeFileName path)
+
+saveWorkspaceSession :: FilePath -> SessionInfo -> [Message] -> IO ()
+saveWorkspaceSession ws info msgs =
+  (defaultSessionsDir ws >>= \dir -> writeSession dir info msgs) `catchIOError` \err ->
+    hPutStrLn stderr ("Session save error: " <> show err)
+
 loadWorkspaceSession :: FilePath -> Text -> IO (Maybe (SessionInfo, [Message]))
-loadWorkspaceSession ws sid = do
-  mRes <- loadSession (defaultSessionsDir ws) sid
-  case mRes of
-    Just _  -> pure mRes
-    Nothing -> loadSession (legacySessionsDir ws) sid
+loadWorkspaceSession path sid = withWorkspace path (loadById sid)
+
+loadById :: Text -> WorkspaceSessions -> IO (Maybe (SessionInfo, [Message]))
+loadById sid ws = do
+  validateSessionId sid
+  findWorkspaceSession ws (loadSessionAt sid)
 
 -- Store only the active condition. Runtime counters and achieved summaries
 -- belong to the current process, not a resumed session.
-goalPath :: FilePath -> Text -> IO FilePath
-goalPath ws sid
-  | T.null sid || takeFileName name /= name = ioError (userError "Invalid goal session ID")
-  | otherwise = pure (defaultSessionsDir ws </> (name <.> "goal.json"))
-  where name = T.unpack sid
+goalPath :: SessionDestination -> Text -> IO FilePath
+goalPath dest sid = do
+  validateSessionId sid
+  dir <- privateSessionsDir dest
+  pure (dir </> (T.unpack sid <.> "goal.json"))
 
-loadSessionGoal :: FilePath -> Text -> IO (Maybe Text)
-loadSessionGoal ws sid = do
-  path <- goalPath ws sid
-  exists <- doesFileExist path
-  if not exists then pure Nothing else do
-    bytes <- BS.readFile path
-    case Aeson.decodeStrict bytes of
+loadSessionGoal :: SessionDestination -> Text -> IO (Maybe Text)
+loadSessionGoal dest sid = do
+  path <- goalPath dest sid
+  readStoredFile path >>= \case
+    Nothing -> pure Nothing
+    Just bytes -> case Aeson.decodeStrict bytes of
       Just condition | not (T.null (T.strip condition)) && goalLength condition <= maxGoalConditionLength -> pure (Just condition)
       _ -> do
         hPutStrLn stderr "Ignoring invalid saved goal condition."
         pure Nothing
 
-saveSessionGoal :: FilePath -> Text -> Maybe Text -> IO ()
-saveSessionGoal ws sid active = do
-  path <- goalPath ws sid
+saveSessionGoal :: SessionDestination -> Text -> Maybe Text -> IO ()
+saveSessionGoal dest sid active = do
+  path <- goalPath dest sid
   case active of
     Nothing -> removeFile path `catchIOError` \e ->
       if isDoesNotExistError e then pure () else ioError e
     Just condition -> do
-      let dir = defaultSessionsDir ws
-      createDirectoryIfMissing True dir
+      let dir = takeDirectory path
       bracketOnError (openBinaryTempFile dir "goal.tmp")
         (\(tmp, h) -> hClose h >> removeFile tmp) $ \(tmp, h) -> do
           BSL.hPut h (Aeson.encode condition)
@@ -256,11 +312,11 @@ saveSessionGoal ws sid active = do
 
 -- | Get ID of the most recently created session in the workspace.
 getLatestWorkspaceSessionId :: FilePath -> IO (Maybe Text)
-getLatestWorkspaceSessionId ws = do
-  mLatest <- getLatestSessionId (defaultSessionsDir ws)
-  case mLatest of
-    Just sid -> pure (Just sid)
-    Nothing  -> getLatestSessionId (legacySessionsDir ws)
+getLatestWorkspaceSessionId path = withWorkspace path latestSessionId
+
+latestSessionId :: WorkspaceSessions -> IO (Maybe Text)
+latestSessionId ws = findWorkspaceSession ws $ \_ fd ->
+  fmap siId . listToMaybe <$> listSessionsAt fd
 
 -- | ISO-8601 formatted current timestamp.
 currentTimestampIso8601 :: IO Text
@@ -284,30 +340,26 @@ resolveSessionTarget optContinue optResume optSessionId =
       | optContinue || optResume -> SessionContinue
       | otherwise                -> SessionNone
 
--- | Resolve and load session from workspace according to session target.
+-- | Select history and its private destination using one open workspace.
 resolveSessionLoad
   :: FilePath
   -> SessionTarget
-  -> IO (Either String (Maybe (SessionInfo, [Message])))
+  -> IO (Either String (SessionDestination, Maybe (SessionInfo, [Message])))
 resolveSessionLoad workspace target =
-  resolve target `catch` \(SessionLoadError err) -> pure (Left err)
+  (Right <$> withWorkspace workspace start)
+    `catch` (\(SessionLoadError err) -> pure (Left err))
+    `catchIOError` (const (pure (Left "Cannot access private session storage.")))
   where
-  resolve = \case
-    SessionNone -> pure (Right Nothing)
-    SessionContinue -> do
-      mLatestId <- getLatestWorkspaceSessionId workspace
-      case mLatestId of
-        Nothing -> pure (Left "No stored session found in workspace.")
-        Just sid -> do
-          mSession <- loadWorkspaceSession workspace sid
-          case mSession of
-            Just sess -> pure (Right (Just sess))
-            Nothing   -> pure (Left ("No stored session found in workspace (failed to load " <> T.unpack sid <> ")."))
-    SessionSpecific sid -> do
-      mSession <- loadWorkspaceSession workspace sid
-      case mSession of
-        Just sess -> pure (Right (Just sess))
-        Nothing   -> pure (Left ("No stored session found for session ID: " <> T.unpack sid))
+    start ws = do
+      loaded <- case target of
+        SessionNone -> pure Nothing
+        SessionContinue -> latestSessionId ws >>= \case
+          Nothing -> missing "No stored session found in workspace."
+          Just sid -> requireSession ws sid ("No stored session found in workspace (failed to load " <> T.unpack sid <> ").")
+        SessionSpecific sid -> requireSession ws sid ("No stored session found for session ID: " <> T.unpack sid)
+      pure (destination ws, loaded)
+    requireSession ws sid err = loadById sid ws >>= maybe (missing err) (pure . Just)
+    missing = throwIO . SessionLoadError
 
 isSystemMsg :: Message -> Bool
 isSystemMsg (SystemMsg _) = True
@@ -358,7 +410,7 @@ buildSessionHistory sysPrompt mPriorHistory prompt =
 -- | Persist agent dialogue, billed spend, or a ChatGPT plan selection so a
 -- failed first request can resume with the same provider and model.
 saveRunSession, checkpointRunSession
-  :: FilePath
+  :: SessionDestination
   -> Text
   -> InferenceConnection
   -> Text
@@ -366,16 +418,21 @@ saveRunSession, checkpointRunSession
   -> Double          -- ^ reported spend of this run, in USD
   -> [Message]
   -> IO ()
-saveRunSession workspace sid connection model previous spend history =
-  checkpointRunSession workspace sid connection model previous spend history `catchIOError` \err ->
+saveRunSession dest sid connection model previous spend history =
+  checkpointRunSession dest sid connection model previous spend history `catchIOError` \err ->
     hPutStrLn stderr ("Session save error: " <> show err)
 
-checkpointRunSession workspace activeSid connection model mPrevInfo runSpendUsd finalHistory = do
+checkpointRunSession dest activeSid connection model mPrevInfo runSpendUsd finalHistory = do
   let cleanHistory = cleanHistoryForSession finalHistory
       totalTurns = length [() | AssistantMsg _ _ <- cleanHistory]
       totalCost = maybe 0.0 siCostUsd mPrevInfo + runSpendUsd
-  path <- goalPath workspace activeSid
-  active <- doesFileExist path
+  path <- goalPath dest activeSid
+  goalStatus <- tryIOError (Posix.getSymbolicLinkStatus path)
+  active <- case goalStatus of
+    Left e | isDoesNotExistError e -> pure False
+           | otherwise -> ioError e
+    Right st | Posix.isRegularFile st && Posix.linkCount st == 1 -> pure True
+             | otherwise -> ioError (userError "Unsafe saved goal file.")
   when (icInterface connection == InterfaceChatGPT || totalTurns > 0 || totalCost /= 0 || active) $ do
     timestamp <- currentTimestampIso8601
     let sessionInfo = SessionInfo
@@ -386,5 +443,5 @@ checkpointRunSession workspace activeSid connection model mPrevInfo runSpendUsd 
           , siCostUsd   = totalCost
           , siProvider  = Just (interfaceName (icInterface connection))
           }
-    writeSession (defaultSessionsDir workspace) sessionInfo cleanHistory
+    writeSession (takeDirectory path) sessionInfo cleanHistory
 

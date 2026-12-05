@@ -134,6 +134,12 @@ commands the agent runs.
 
 To list every command-line option, run `hach --help`.
 
+## Saved conversations
+
+Hach writes transcripts to `~/.hach/sessions/<workspace-key>/<session-id>.jsonl`. The key is a SHA-256 digest of the canonical workspace path and its filesystem device and inode numbers. Symlink aliases share history; a different path or a replacement directory with a different inode gets a separate history. A running session keeps saving under the workspace key it selected at startup. The adjacent `.meta.json` file records the model, provider and usage; `.goal.json` exists while a goal is active. These are private, **unencrypted** files and can contain prompts, replies and tool output. Delete the workspace-key directory with Hach closed to remove that workspace’s saved history.
+
+Run `hach --continue` from the original workspace to resume. If no matching home session exists, Hach still reads older transcripts from `.agents/sessions/` or `.agent/sessions/` in that workspace. New checkpoints go only to the home store. Hach neither deletes the old files nor imports old workspace goal sidecars as active instructions. Review and remove old copies yourself if they should no longer be resumable.
+
 ## Configuration
 
 **Before upgrading from 0.1.26 or earlier:** move your Hach settings and policy first. The new binary does not import, edit, or warn about settings in `.claude` or `.agents`. Rules left only there will no longer protect Hach.
@@ -181,7 +187,7 @@ hach --provider chatgpt --model MODEL_FROM_LIST
 
 The same options work with `--print` and `--no-tui`. In the TUI, `/model` lists your plan models. `/model NAME` switches between them. A resumed ChatGPT session stays on the plan, including its `/goal` checks. Tool approval and hooks remain Hach's responsibility.
 
-Sign-in requires a local browser. Hach stores the OAuth session in `~/.hach-chatgpt-session` and refreshes it without opening an OS keychain. If you signed in with the old keychain-backed version, run `hach auth login chatgpt` once more. Hach does not read or delete the old entry. Hach does not import Codex credentials or read an API key for this provider. It uses a fixed OpenAI endpoint and does not fall back to billed inference. If access expires, sign in again. If quota runs out, [manage ChatGPT usage](https://chatgpt.com/settings/usage).
+Sign-in requires a local browser. Hach refreshes the saved OAuth session without opening an OS keychain. If you signed in with the old keychain-backed version, run `hach auth login chatgpt` once more. Hach does not read or delete the old entry. Hach does not import Codex credentials or read an API key for this provider. It uses a fixed OpenAI endpoint and does not fall back to billed inference. If access expires, sign in again. If quota runs out, [manage ChatGPT usage](https://chatgpt.com/settings/usage).
 
 This integration is for local use. See OpenAI's [ChatGPT plan usage guide](https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt) for eligibility and restrictions.
 
@@ -189,7 +195,7 @@ This integration is for local use. See OpenAI's [ChatGPT plan usage guide](https
 
 Run `hach auth login openrouter` in a terminal and enter your key at the hidden prompt. Then run `hach --model MODEL` from any project. The saved key is used only for the default OpenRouter endpoint. An explicit process key takes precedence, followed by the project's `.env` key, then the saved key.
 
-Both providers store **unencrypted credentials** in owner-only files in your home directory. Other processes running as you, or backups of these files, can read them. To forget a login locally, remove `~/.hach-openrouter-key` or `~/.hach-chatgpt-session` while Hach is closed. Removal does not revoke access at the provider. Hach does not load these credentials or save new ones when `HOME` points away from your OS account home.
+Hach saves your OpenRouter key in `~/.hach/auth/.hach-openrouter-key` and your ChatGPT session in `~/.hach/auth/.hach-chatgpt-session`. These owner-only files contain **unencrypted credentials**. Other processes running as you can read them, as can anyone with access to a backup of the files. When the file for a provider is absent, Hach can still read a private credential file of the same name directly under `~`. New logins and token refreshes write to `~/.hach/auth/` and leave the old file intact. To forget a login locally, close Hach and remove that provider's file from both locations if present. This leaves access at the provider active. When `HOME` points away from your OS account home, Hach skips saved credentials and refuses to save new ones.
 
 Alternatively, set the key and model as environment variables:
 

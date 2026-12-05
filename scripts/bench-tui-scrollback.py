@@ -66,8 +66,8 @@ def run(binary, size, saved_only, profile=None):
     endpoint = nullcontext() if saved_only else fixture()
     with tempfile.TemporaryDirectory(prefix="hach-398-") as tmp, endpoint as server:
         home = Path(tmp)
-        save_fixture(home, size)
         terminal = Terminal(str(binary), home, server.url if server else "http://127.0.0.1:1", "bench")
+        save_fixture(terminal.workspace, size)
         with terminal.open("--session-id", "bench", "--mouse"):
             terminal.tmux("resize-window", "-x", "100", "-y", "30")
             bottom = terminal.wait(lambda p: p.bottom(LAST) and len(p.text.splitlines()) == 30, LAST)

@@ -34,14 +34,16 @@ module Hach.InferenceFixture
     -- * Sandbox
   , withSandbox
   , sandboxEnvironment
+  , sandboxSessionsDir
   , writeWorkspaceFile
   ) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, cancel, withAsync)
 import Control.Concurrent.MVar
-import Control.Exception (SomeException, bracket, finally, try)
-import Control.Monad (forM_, forever, void, when)
+import Control.Exception (bracket, finally)
+import Control.Monad (forM_, forever, when)
+import Crypto.Hash (Digest, SHA256, hash)
 import Data.Aeson (Value, object, (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
@@ -54,15 +56,17 @@ import Data.IORef
 import Data.List (isPrefixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory
-  ( createDirectory, createDirectoryIfMissing, getTemporaryDirectory
-  , removeDirectoryRecursive, removeFile
+  ( canonicalizePath, createDirectory, createDirectoryIfMissing, getTemporaryDirectory
+  , removeDirectoryRecursive
   )
 import System.Environment (getEnvironment)
 import System.FilePath ((</>), takeDirectory)
-import System.IO (hClose, openTempFile)
+import qualified System.Posix.Files as Posix
+import System.Posix.Temp (mkdtemp)
 import System.Timeout (timeout)
 
 --------------------------------------------------------------------------------
@@ -320,15 +324,21 @@ sandboxEnvironment workspace extra = do
 -- afterwards.
 withSandbox :: (FilePath -> IO a) -> IO a
 withSandbox action = do
-  tmp <- getTemporaryDirectory
-  (wrapper, handle) <- openTempFile tmp "hach-inference-test"
-  hClose handle
-  removeFile wrapper
-  createDirectory wrapper
-  let workspace = wrapper </> "workspace"
-  createDirectory workspace
-  action workspace `finally`
-    void (try (removeDirectoryRecursive wrapper) :: IO (Either SomeException ()))
+  tmp <- getTemporaryDirectory >>= canonicalizePath
+  bracket (mkdtemp (tmp </> "hach-inference-test")) removeDirectoryRecursive $ \home -> do
+    let workspace = home </> "workspace"
+    createDirectory workspace
+    action workspace
+
+-- The path expected on disk for a process launched by sandboxEnvironment.
+sandboxSessionsDir :: FilePath -> IO FilePath
+sandboxSessionsDir workspace = do
+  canonical <- canonicalizePath workspace
+  home <- canonicalizePath (takeDirectory workspace)
+  st <- Posix.getFileStatus canonical
+  let identity = show (Posix.deviceID st) <> ":" <> show (Posix.fileID st)
+      project = hash (TE.encodeUtf8 (T.pack (canonical <> "\NUL" <> identity))) :: Digest SHA256
+  pure (home </> ".hach" </> "sessions" </> show project)
 
 writeWorkspaceFile :: FilePath -> FilePath -> Text -> IO ()
 writeWorkspaceFile workspace relative contents = do

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import platform
 import pty
+import pwd
 import select
 import termios
 import secrets
@@ -34,7 +35,8 @@ ISSUER = f"https://{AUTH}"
 RESOURCE = f"https://{API}/v1"
 CA = Path("/etc/ssl/certs/ca-certificates.crt")
 HOME = Path("/home/hach-fixture")
-RECORD = HOME / ".hach-chatgpt-session"
+AUTH_DIR = HOME / ".hach" / "auth"
+RECORD = AUTH_DIR / ".hach-chatgpt-session"
 OPENER_PID = HOME / ".fixture-opener-pid"
 UID = GID = 10001
 CLIENT = "offline-hach-fixture-client"
@@ -540,7 +542,11 @@ def exercise(plan, workspace, bin_dir):
     router_key = plan.credential("saved-router")
     plan.router_key = router_key
     demo("openrouter", router_key)
-    router_record = HOME / ".hach-openrouter-key"
+    router_record = AUTH_DIR / ".hach-openrouter-key"
+    legacy_router = HOME / router_record.name
+    for directory in (AUTH_DIR.parent, AUTH_DIR):
+        check(directory.stat().st_mode & 0o777 == 0o700, f"{directory} is not private")
+    check(not legacy_router.exists(), "login wrote a legacy key")
     check(router_record.stat().st_mode & 0o777 == 0o600, "OpenRouter key is not private")
     saved_record = router_record.read_bytes()
     no_key = ["env", "-u", "OPENROUTER_API_KEY", "hach", "-p", "--model", "fixture-router"]
@@ -575,12 +581,45 @@ def exercise(plan, workspace, bin_dir):
 
     for entry in (b"", b"invalid " + router_key.encode()):
         refused_login("invalid key", entry, env, b"Expected a nonempty OpenRouter key")
-    refused_login("checkout HOME", router_key.encode(), dict(env, HOME=str(workspace)),
+    redirected = workspace / "redirected-home"
+    redirected_auth = redirected / ".hach" / "auth"
+    run("create redirected home", "mkdir", "-m", "700", redirected)
+    replacement_key = plan.credential("refused-router").encode()
+    refused_login("redirected HOME", replacement_key, dict(env, HOME=str(redirected)),
                   b"private Hach credential")
-    check(not (workspace / router_record.name).exists(), "login put a key in the checkout")
+    check(not (redirected_auth / router_record.name).exists()
+          and not (redirected / router_record.name).exists(), "login wrote a redirected key")
     check(router_record.read_bytes() == saved_record, "a failed login replaced the saved key")
+    for directory in (AUTH_DIR.parent, AUTH_DIR):
+        marker = directory / ".git"
+        run("stage nested checkout", "mkdir", marker)
+        try:
+            refused_login("nested checkout login", replacement_key, env, b"private Hach credential")
+            check(router_record.read_bytes() == saved_record, "login replaced a key in a checkout")
+        finally:
+            marker.rmdir()
+    run("create redirected auth directories", "install", "-d", "-m", "700", redirected_auth.parent,
+        redirected_auth)
+    for directory in (redirected_auth, redirected):
+        run("stage redirected fixture key", "cp", "-p", router_record, directory)
+    reject("redirected HOME lookup", ["env", f"HOME={redirected}", *no_key, "hello"],
+           "OPENROUTER_API_KEY is missing")
+    shutil.rmtree(redirected)
     reject("noninteractive login", ["hach", "auth", "login", "openrouter"], "interactive terminal")
     reject("custom endpoint", no_key + ["--base-url", RESOURCE, "hello"], "OPENROUTER_API_KEY is missing")
+    run("stage legacy key", "cp", "-p", router_record, legacy_router)
+    directory_backup = AUTH_DIR.with_name("fixture-auth")
+    AUTH_DIR.rename(directory_backup)
+    AUTH_DIR.symlink_to(directory_backup, target_is_directory=True)
+    reject("symlink auth directory", no_key + ["hello"], "private Hach credential")
+    refused_login("save through symlink auth directory", replacement_key, env,
+                  b"private Hach credential")
+    AUTH_DIR.unlink()
+    directory_backup.rename(AUTH_DIR)
+    check(router_record.read_bytes() == saved_record, "login replaced the key through a symlink")
+    run("set auth_dir mode as owner", "chmod", "755", AUTH_DIR)
+    reject("public auth directory", no_key + ["hello"], "private Hach credential")
+    run("set auth_dir mode as owner", "chmod", "700", AUTH_DIR)
     run("change key permissions as owner", "chmod", "644", str(router_record))
     reject("public credential file", no_key + ["hello"], "private Hach credential")
     router_record.unlink()
@@ -590,6 +629,17 @@ def exercise(plan, workspace, bin_dir):
     os.mkfifo(router_record)
     reject("FIFO credential", no_key + ["hello"], "private Hach credential")
     router_record.unlink()
+    run("set legacy_router mode as owner", "chmod", "644", legacy_router)
+    reject("public legacy credential", no_key + ["hello"], "private Hach credential")
+    run("set legacy_router mode as owner", "chmod", "600", legacy_router)
+    AUTH_DIR.rename(directory_backup)
+    plan.router_reply = "Legacy key accepted."
+    stdout, _ = run("read legacy key", *no_key, "hello")
+    check("Legacy key accepted." in stdout and plan.router_reply is None, "legacy key was not used")
+    check(legacy_router.read_bytes() == saved_record and not AUTH_DIR.exists(),
+          "reading the legacy key modified credential storage")
+    directory_backup.rename(AUTH_DIR)
+    legacy_router.unlink()
     print("PASS blank, whitespace, redirected HOME, hidden input, echo restoration, FIFO")
     print("PASS noninteractive, custom endpoint, public file and symlink rejected", flush=True)
 
@@ -791,6 +841,10 @@ def exercise(plan, workspace, bin_dir):
 
     plan.lifetime = 1
     run("short-lived sign-in", *hach, *LOGIN)
+    legacy_chatgpt = HOME / RECORD.name
+    check(not legacy_chatgpt.exists(), "sign-in wrote a legacy ChatGPT session")
+    RECORD.rename(legacy_chatgpt)
+    legacy_bytes = legacy_chatgpt.read_bytes()
     time.sleep(max(0, plan.issued + 1.2 - time.monotonic()))
     plan.lifetime = 3600
     old_access = plan.access
@@ -800,7 +854,10 @@ def exercise(plan, workspace, bin_dir):
         check(catalog.splitlines() == [MODEL], "rotated credentials could not list models")
     check(plan.access != old_access and plan.refresh_count == before + 1,
           "CLI did not reuse the credential rotated after expiry")
-    print("PASS expired access refreshes and persists rotation", flush=True)
+    check(RECORD.is_file() and legacy_chatgpt.read_bytes() == legacy_bytes,
+          "refresh failed to preserve the legacy session and save its replacement under auth")
+    legacy_chatgpt.unlink()
+    print("PASS expired legacy session refreshes once and persists rotation under auth", flush=True)
 
     plan.lifetime = 1
     run("sign-in before invalid refresh", *hach, *LOGIN)
@@ -832,6 +889,51 @@ def exercise(plan, workspace, bin_dir):
     print("PASS no billed requests or fixture credential leaks", flush=True)
 
 
+def numeric_uid_turn(root, binary):
+    uid = 32123
+    try:
+        pwd.getpwuid(uid)
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("numeric fixture UID has an account entry")
+    home = root / "numeric-home"
+    home.mkdir(mode=0o700)
+    os.chown(home, uid, uid)
+    workspace = root / "numeric-workspace"
+    workspace.mkdir()
+    (workspace / ".env").write_text("OPENAI_MODEL=fixture-numeric\n")
+
+    class Reply(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            check(request["model"] == "fixture-numeric", "did not load workspace .env")
+            body = json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"},
+                                            "finish_reason": "stop"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Reply) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            result = subprocess.run([binary, "--print", "--provider", "openai-compatible",
+                                     "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "hello"],
+                                    user=uid, group=uid, extra_groups=(), env={"HOME": str(home),
+                                    "PATH": os.defpath}, cwd=workspace, capture_output=True, timeout=20)
+            check(result.returncode == 0 and result.stdout.strip() == b"ok",
+                  "ordinary workspace read failed for a UID without an account entry")
+        finally:
+            server.shutdown()
+            thread.join()
+    print("PASS workspace .env and inference without a passwd entry", flush=True)
+
+
 def main():
     check(platform.system() == "Linux" and os.geteuid() == 0 and Path("/input/hach").is_file(),
           "use scripts/test-chatgpt-plan.sh with a staged Linux hach")
@@ -849,6 +951,7 @@ def main():
         binary = bin_dir / "hach"
         shutil.copyfile("/input/hach", binary)
         binary.chmod(0o755)
+        numeric_uid_turn(root, binary)
         workspace = root / "workspace"
         workspace.mkdir()
         settings = workspace / ".hach"

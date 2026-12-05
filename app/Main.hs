@@ -15,7 +15,8 @@ import Hach.Inference (InferenceConnection(..), InferenceInterface(..), interfac
 import qualified Hach.Git as Git
 import Hach.Interpreter.IO
 import Hach.Sessions
-  ( buildSessionHistory
+  ( SessionDestination
+  , buildSessionHistory
   , checkpointRunSession
   , generateSessionId
   , loadSessionGoal
@@ -117,16 +118,19 @@ runHach = do
 
   let sessionTarget = resolveSessionTarget optContinue optResume optSessionId
   sessionRes <- resolveSessionLoad activeWorkspace sessionTarget
-  mLoadedSession <- either failConfiguration pure sessionRes
+  (destination, mLoadedSession) <- either failConfiguration pure sessionRes
   activeSid <- maybe generateSessionId (pure . siId . fst) mLoadedSession
   let mPrevInfo = fmap fst mLoadedSession
       mLoadedHistory = fmap snd mLoadedSession
 
+  restored <- if isJust mLoadedSession then
+    loadSessionGoal destination activeSid `catchIOError` \_ -> failConfiguration "Cannot restore the saved session goal."
+    else pure Nothing
+
   headlessTurn <- case intent of
     IntentHeadless -> do
-      restored <- if isJust mLoadedSession then loadSessionGoal activeWorkspace activeSid else pure Nothing
       mapM_ (TIO.hPutStrLn stderr . ("Goal restored: " <>)) restored
-      Just <$> prepareHeadlessTurn opts cwd activeWorkspace activeSid restored
+      Just <$> prepareHeadlessTurn opts cwd activeWorkspace destination activeSid restored
     _ -> pure Nothing
 
   flags <- case mPrevInfo of
@@ -144,7 +148,7 @@ runHach = do
   planModels <- if icInterface envConnection /= InterfaceChatGPT then pure Nothing else do
     -- Discovery can fail before either the headless loop or the TUI gets to save.
     when ((mPrevInfo >>= siProvider) /= Just "chatgpt") $
-      checkpointRunSession activeWorkspace activeSid envConnection envModel mPrevInfo 0
+      checkpointRunSession destination activeSid envConnection envModel mPrevInfo 0
         (fromMaybe [] mLoadedHistory) `catchIOError` \err ->
           failConfiguration ("Could not save ChatGPT session before model discovery: " <> show err)
     available <- chatGPTModels >>= either (failConfiguration . T.unpack) pure
@@ -176,7 +180,7 @@ runHach = do
       autoCompactLimit = resolveAutoCompactLimit optAutoCompactLimit envSettings
 
   case headlessTurn of
-    Nothing -> runTui optMouse ioEnv planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) activeSid mLoadedSession
+    Nothing -> runTui optMouse ioEnv planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) destination activeSid mLoadedSession restored
     Just turn -> do
       currentWorkspace <- currentIOWorkspace ioEnv
       when (headlessEmitsBanners opts) $ do
@@ -202,8 +206,8 @@ runHach = do
           initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
           goalCheckpoint action = action `catchIOError` \err ->
             failConfiguration ("Goal checkpoint failed: " <> show err)
-          save spent history = goalCheckpoint (checkpointRunSession currentWorkspace activeSid envConnection envModel mPrevInfo spent history)
-          saveGoal condition = goalCheckpoint (saveSessionGoal currentWorkspace activeSid condition)
+          save spent history = goalCheckpoint (checkpointRunSession destination activeSid envConnection envModel mPrevInfo spent history)
+          saveGoal condition = goalCheckpoint (saveSessionGoal destination activeSid condition)
 
       let goalRun = case turn of
             NewGoal c -> Just (goalLoop agentConfig tools c)
@@ -238,7 +242,7 @@ runHach = do
           when (not optPrint) $
             putStrLn ("\nStarting agent loop for task: " <> T.unpack prompt)
           (result, finalHistory, spentUsd) <- runIO ioEnv (agentLoop agentConfig tools initialHistory)
-          saveRunSession currentWorkspace activeSid envConnection envModel mPrevInfo spentUsd finalHistory
+          saveRunSession destination activeSid envConnection envModel mPrevInfo spentUsd finalHistory
 
           if optPrint
             then TIO.putStrLn (formatPrintResult optOutputFormat result)
@@ -263,8 +267,8 @@ data HeadlessTurn = NewGoal T.Text | UserTurn T.Text (Maybe T.Text)
 
 -- Status and clear are session commands, not inference requests. They also
 -- work without a configured model or credential.
-prepareHeadlessTurn :: CliOptions -> FilePath -> FilePath -> T.Text -> Maybe T.Text -> IO HeadlessTurn
-prepareHeadlessTurn CliOptions{..} startup workspace sid restored = do
+prepareHeadlessTurn :: CliOptions -> FilePath -> FilePath -> SessionDestination -> T.Text -> Maybe T.Text -> IO HeadlessTurn
+prepareHeadlessTurn CliOptions{..} startup workspace destination sid restored = do
   input <- case optPrompt of
     Just p -> pure p
     Nothing -> do
@@ -284,7 +288,7 @@ prepareHeadlessTurn CliOptions{..} startup workspace sid restored = do
   case parseGoalCommand input of
     Just GoalStatusQuery -> report (AgentCompleted (goalStatusText (initialGoalState <$> restored)))
     Just ClearGoal -> do
-      saveSessionGoal workspace sid Nothing
+      saveSessionGoal destination sid Nothing
       report (AgentCompleted (maybe "No goal set" ("Goal cleared: " <>) restored))
     Just (InvalidGoal err) -> report (AgentFailed err)
     Just (SetGoal condition) -> do

@@ -8,6 +8,7 @@ module Hach.InferenceCliSpec (spec) where
 
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar)
+import Control.Exception (bracket_)
 import Control.Monad (forM_)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson as Aeson
@@ -25,8 +26,9 @@ import qualified Data.Text.Encoding.Error as TE
 import Network.Socket
 import System.Directory (canonicalizePath, doesFileExist, listDirectory, doesDirectoryExist, createDirectoryIfMissing, copyFile, createDirectory, createDirectoryLink, createFileLink, removeDirectory, removeDirectoryLink, removeFile, renameDirectory, renameFile)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>), dropExtension, takeDirectory)
+import System.FilePath ((</>), dropExtension, takeDirectory, takeFileName)
 import System.Posix.Files (setFileMode)
+import System.Posix.User (getEffectiveUserID, getUserEntryForID, homeDirectory)
 import Test.Hspec
 
 import Hach.ExecutableFixture
@@ -616,6 +618,63 @@ requestShapeSpec = describe "request shape" $ do
 
 toolCycleSpec :: Spec
 toolCycleSpec = describe "tool cycle" $ do
+  forM_ ["workspace", "extra root"] $ \homeRole ->
+    it ("keeps the private session store out of tools and context when HOME is the " <> homeRole) $
+      withSandbox $ \sandbox -> do
+        home <- canonicalizePath (takeDirectory sandbox)
+        let project = home </> "workspace"
+            (root, flags) = if homeRole == "workspace" then (home, []) else (project, ["--add-dir", home])
+            store = home </> ".hach/sessions"
+            privateFile = store </> "other-workspace/transcript.jsonl"
+            settings = project </> ".hach/settings.json"
+            alias = root </> "history"
+            settingsBody = "{\"note\":\"visible project setting\"}"
+        writeWorkspaceFile home ".hach/sessions/other-workspace/transcript.jsonl" "receipt PRIVATE_SESSION_TEXT"
+        setFileMode (home </> ".hach") 0o700
+        setFileMode store 0o700
+        writeWorkspaceFile project ".hach/settings.json" settingsBody
+        writeWorkspaceFile project ".hach/sessions/control.jsonl" "receipt public"
+        createDirectoryLink store alias
+        createFileLink privateFile (root </> "AGENTS.md")
+        writeWorkspaceFile root ".agents/skills/import-check/SKILL.md" $ T.unlines
+          [ "---", "name: import-check", "---", "{{file:history/other-workspace/transcript.jsonl}}"
+          , "{{file:" <> T.pack settings <> "}}"
+          ]
+        let at path = object ["path" .= path]
+            calls = [ toolCall "private" "read_file" (at privateFile)
+                    , toolCall "alias" "read_file" (at (alias </> "other-workspace/transcript.jsonl"))
+                    , toolCall "list" "list_dir" (at alias)
+                    , toolCall "public" "read_file" (at settings)
+                    , toolCall "glob" "find_files" (object ["path" .= home, "pattern" .= ("*.jsonl" :: Text)])
+                    , toolCall "grep" "grep_search" (object ["path" .= home, "query" .= ("receipt" :: Text)])
+                    ]
+        withInferenceFixture [toolCallCompletion calls Nothing, completion "done"] $ \fx -> do
+          result <- runWith root [("HOME", home)] (compatible fx <> flags <> ["/import-check"])
+          hrExit result `shouldBe` ExitSuccess
+          [first, second] <- fixtureRequests fx
+          bodyText first `shouldSatisfy` T.isInfixOf "visible project setting"
+          forM_ [first, second] $ \req -> bodyText req `shouldNotSatisfy` T.isInfixOf "PRIVATE_SESSION_TEXT"
+          let outputs = toolResults second
+          forM_ ["private", "alias", "list"] $ \name ->
+            lookup name outputs `shouldSatisfy` maybe False (T.isPrefixOf "Error:")
+          lookup "public" outputs `shouldBe` Just settingsBody
+          lookup "glob" outputs `shouldSatisfy` maybe False (\t ->
+            "control.jsonl" `T.isInfixOf` t && not ("transcript.jsonl" `T.isInfixOf` t))
+          lookup "grep" outputs `shouldSatisfy` maybe False (T.isInfixOf "receipt public")
+
+  it "denies search under the account session store when HOME is redirected" $
+    withSandbox $ \ws -> do
+      account <- homeDirectory <$> (getEffectiveUserID >>= getUserEntryForID)
+      -- A missing leaf distinguishes a privacy denial from an ordinary failed
+      -- lookup without reading, writing or enumerating the developer's sessions.
+      let target = account </> ".hach/sessions" </> takeFileName (takeDirectory ws)
+          search = toolCall "grep" "grep_search" (object ["path" .= target, "query" .= ("receipt" :: Text)])
+      withInferenceFixture [toolCallCompletion [search] Nothing, completion "done"] $ \fx -> do
+        result <- runWith ws [] (compatible fx <> ["--add-dir", account, "check the receipt"])
+        hrExit result `shouldBe` ExitSuccess
+        [_, second] <- fixtureRequests fx
+        lookup "grep" (toolResults second) `shouldSatisfy` maybe False (T.isInfixOf "private Hach session store")
+
   it "writes and reads a real file, correlating tool results by call id" $
     withSandbox $ \ws -> withInferenceFixture
       [ toolCallCompletion [toolCall "call_write" "write_file" (object ["path" .= ("notes.txt" :: Text), "content" .= ("alpha\nbeta\n" :: Text)])] Nothing
@@ -765,7 +824,7 @@ failureSpec = describe "failures" $ do
 
   it "still prints the ordinary JSON answer if its best-effort session save fails" $
     withSandbox $ \ws -> withInferenceFixture [completion "paid answer"] $ \fx -> do
-      writeWorkspaceFile ws ".agents/sessions" "not a directory"
+      writeWorkspaceFile (takeDirectory ws) ".hach" "not a directory"
       result <- runWith ws [] (compatible fx <> ["--output-format", "json", "hi"])
       hrExit result `shouldBe` ExitSuccess
       Aeson.decodeStrict (BC.pack (hrStdout result)) `shouldBe` Just (object ["answer" .= ("paid answer" :: Text)])
@@ -886,7 +945,7 @@ goalSpec = describe "goal evaluation" $ do
                    , paid "resumed answer" 0.125, evaluatorReply "met" "finished" ]
       withInferenceFixture script $ \fx -> do
         let args = compatible fx <> ["--output-format", "json", "/goal finish"]
-            dir = ws </> ".agents/sessions"
+        dir <- sandboxSessionsDir ws
         withAsync (runWith ws [] args) $ \run -> do
           awaitRequestCount fx 2 `shouldReturn` True
           [name] <- filter (T.isSuffixOf ".jsonl" . T.pack) <$> listDirectory dir
@@ -977,7 +1036,7 @@ goalSpec = describe "goal evaluation" $ do
   it "ignores and clears a damaged goal sidecar without losing the session" $
     withSandbox $ \ws -> withInferenceFixture [completion "attempt", completion "???"] $ \fx -> do
       _ <- runWith ws [] (compatible fx <> ["/goal finish"])
-      let dir = ws </> ".agents/sessions"
+      dir <- sandboxSessionsDir ws
       [sidecar] <- filter (T.isSuffixOf ".goal.json" . T.pack) <$> listDirectory dir
       writeFile (dir </> sidecar) "{broken"
       status <- runWith ws [] ["--print", "--output-format", "json", "--continue", "/goal"]
@@ -1005,6 +1064,114 @@ goalSpec = describe "goal evaluation" $ do
 
 sessionSpec :: Spec
 sessionSpec = describe "sessions" $ do
+  it "starts and resumes in a checkout below a traversal-only ancestor" $
+    withSandbox $ \ws -> do
+      let parent = ws </> "traverse"
+          project = parent </> "checkout"
+          env = [("HOME", takeDirectory ws)]
+      createDirectoryIfMissing True (project </> ".git")
+      bracket_ (setFileMode parent 0o100) (setFileMode parent 0o700) $ do
+        fresh <- runWith project env ["--print", "/goal"]
+        hrExit fresh `shouldBe` ExitSuccess
+        hrStdout fresh `shouldContain` "No goal set"
+        withInferenceFixture [completion "saved", completion "resumed"] $ \fx -> do
+          first <- runWith project env (compatible fx <> ["remember the receipt"])
+          hrExit first `shouldBe` ExitSuccess
+          next <- runWith project env (compatible fx <> ["--continue", "continue"])
+          hrExit next `shouldBe` ExitSuccess
+          [_, second] <- fixtureRequests fx
+          bodyText second `shouldSatisfy` T.isInfixOf "remember the receipt"
+
+  forM_ (zip [0..] ["home", ".hach", "sessions", "workspace digest"]) $ \(depth, boundary) ->
+    it ("keeps session data outside a checkout rooted at " <> boundary) $
+      withSandbox $ \ws -> do
+        dest <- sandboxSessionsDir ws
+        let home = takeDirectory ws
+            dirs = [home, home </> ".hach", takeDirectory dest, dest]
+            checkout = dirs !! depth
+        forM_ (take depth (tail dirs)) $ \dir -> createDirectory dir >> setFileMode dir 0o700
+        -- Worktrees have a .git file, ordinary checkouts have a directory.
+        if boundary == "sessions"
+          then writeFile (checkout </> ".git") "gitdir: elsewhere\n"
+          else createDirectory (checkout </> ".git")
+        originalEntries <- listDirectory checkout
+        withInferenceFixture [completion "done"] $ \fx -> do
+          result <- runWith ws [] (compatible fx <> ["remember the receipt"])
+          output result `shouldSatisfy` isInfixOf "Git checkout"
+          listDirectory checkout >>= (`shouldMatchList` originalEntries)
+
+  it "does not resume a different checkout that replaces the original directory" $
+    withSandbox $ \ws -> do
+      (sid, _) <- createSession ws
+      renameDirectory ws (ws <> "-previous")
+      createDirectory ws
+      withInferenceFixture [] $ \fx -> do
+        forM_ [["--continue"], ["--session-id", sid]] $ \selector -> do
+          result <- runWith ws [] (compatible fx <> selector <> ["continue"])
+          hrExit result `shouldNotBe` ExitSuccess
+        shouldHaveNoRequests fx
+
+  it "saves a resumed CLI turn to its startup session after live workspace replacement" $
+    withSandbox $ \ws -> do
+      (_, transcript) <- createSession ws
+      release <- newEmptyMVar
+      withInferenceFixture [After release (completion "finished inventory")] $ \fx -> do
+        withAsync (runWith ws [] (compatible fx <> ["--continue", "finish inventory"])) $ \run -> do
+          awaitRequestCount fx 1 `shouldReturn` True
+          renameDirectory ws (ws <> "-previous")
+          createDirectory ws
+          putMVar release ()
+          hrExit <$> wait run `shouldReturn` ExitSuccess
+      BS.readFile transcript >>= (`shouldSatisfy` BS.isInfixOf "finished inventory")
+      status <- runWith ws [] ["--print", "--continue", "/goal"]
+      hrExit status `shouldBe` ExitFailure 1
+      output status `shouldContain` "No stored session found in workspace."
+      sandboxSessionsDir ws >>= listDirectory >>= (`shouldBe` [])
+
+  it "rejects an unsafe goal sidecar before inference with a JSON diagnostic" $
+    withSandbox $ \ws -> do
+      (sid, transcript) <- createSession ws
+      createFileLink transcript (takeDirectory transcript </> sid <> ".goal.json")
+      withInferenceFixture [] $ \fx -> do
+        result <- runWith ws [] (compatible fx <> ["--continue", "--output-format", "json", "go"])
+        hrExit result `shouldNotBe` ExitSuccess
+        let response = Aeson.decodeStrict (BC.pack (hrStdout result)) :: Maybe Value
+        (response >>= jsonAt ["error"]) `shouldSatisfy` isJust
+        shouldHaveNoRequests fx
+
+  it "isolates projects sharing a HOME and refuses session IDs outside the project" $
+    withSandbox $ \ws -> do
+      (sid, transcript) <- createSession ws
+      let sibling = takeDirectory ws </> "other-project"
+          project = takeFileName (takeDirectory transcript)
+      createDirectory sibling
+      original <- BS.readFile transcript
+      withInferenceFixture [completion "unexpected"] $ \fx -> do
+        forM_ [["--continue"], ["--session-id", sid], ["--session-id", "../" </> project </> sid]] $ \selector -> do
+          result <- runWith sibling [] (compatible fx <> selector <> ["continue"])
+          hrExit result `shouldNotBe` ExitSuccess
+        shouldHaveNoRequests fx
+      BS.readFile transcript `shouldReturn` original
+      listDirectory sibling `shouldReturn` []
+
+  forM_ [".agent", ".agents"] $ \root ->
+    it ("does not activate legacy goal instructions or modify " <> root) $
+      withSandbox $ \ws -> do
+        let dir = ws </> root </> "sessions"
+            run command = runWith ws [] ["--print", "--session-id", "old", command]
+        writeWorkspaceFile dir "old.meta.json" "{\"id\":\"old\",\"created_at\":\"2020-01-01\",\"model\":\"fixture\"}"
+        writeWorkspaceFile dir "old.jsonl" "{\"role\":\"assistant\",\"content\":\"saved answer\"}\n"
+        writeWorkspaceFile dir "old.goal.json" "\"finish the receipt\""
+        paths <- filesUnder ws
+        before <- mapM BS.readFile paths
+        let expect command message = do
+              result <- run command
+              hrExit result `shouldBe` ExitSuccess
+              hrStdout result `shouldContain` message
+        expect "/goal" "No goal set"
+        filesUnder ws >>= (`shouldMatchList` paths)
+        mapM BS.readFile paths `shouldReturn` before
+
   it "keeps --continue on the selected plan after initial model discovery fails" $ do
     withSandbox $ \ws -> withInferenceFixture [completion "unexpected billed reply"] $ \fx -> do
       writeWorkspaceFile ws ".agents/sessions/older.meta.json"
@@ -1049,7 +1216,8 @@ sessionSpec = describe "sessions" $ do
       req <- singleRequest fx
       bodyText req `shouldSatisfy` T.isInfixOf "legacy answer"
       field ["model"] req `shouldBe` Just (String "local-model")
-      bytes <- BS.readFile (ws </> ".agents/sessions/legacy.meta.json")
+      dir <- sandboxSessionsDir ws
+      bytes <- BS.readFile (dir </> "legacy.meta.json")
       let metadata = Aeson.decodeStrict bytes >>= jsonAt ["provider"]
       metadata `shouldBe` Just (String "openai-compatible")
 
@@ -1059,8 +1227,8 @@ sessionSpec = describe "sessions" $ do
         withSandbox $ \ws -> do
           (sid, transcript) <- createSession ws
           -- A valid same-ID legacy copy must not mask canonical corruption.
-          let canonical = ws </> ".agents/sessions"
-              legacy = ws </> ".agent/sessions"
+          canonical <- sandboxSessionsDir ws
+          let legacy = ws </> ".agent/sessions"
           createDirectoryIfMissing True legacy
           names <- listDirectory canonical
           forM_ names $ \name -> copyFile (canonical </> name) (legacy </> name)
@@ -1070,7 +1238,7 @@ sessionSpec = describe "sessions" $ do
               damaged = BC.unlines $ map (\line -> if isTarget line then bad else line) lines'
               lineNumbers = [n | (n, line) <- zip [1 :: Int ..] lines', isTarget line]
           BS.writeFile transcript damaged
-          files <- (++) <$> filesUnder (ws </> ".agents") <*> filesUnder (ws </> ".agent")
+          files <- (++) <$> filesUnder canonical <*> filesUnder legacy
           before <- mapM BS.readFile files
           withInferenceFixture [completion "must not run"] $ \fx -> do
             let selector = if selection == "--session-id" then [selection, sid]
@@ -1090,16 +1258,18 @@ sessionSpec = describe "sessions" $ do
               (json >>= jsonAt ["error"]) `shouldSatisfy` isJust
               (json >>= jsonAt ["answer"]) `shouldBe` Nothing
 
-  forM_ [False, True] $ \legacyOnly ->
-    it ("resumes valid tool history and empty lines (#285), legacy-only=" <> show legacyOnly) $
+  forM_ [Nothing, Just ".agents", Just ".agent"] $ \legacyRoot ->
+    it ("resumes tool history with empty lines and saves new turns privately: " <> show legacyRoot) $
       withSandbox $ \ws -> do
         (_, transcript) <- createSession ws
+        listDirectory ws `shouldReturn` []
         original <- BS.readFile transcript
         BS.writeFile transcript ("\n" <> original <> "\n")
-        if legacyOnly then do
-          createDirectoryIfMissing True (ws </> ".agent")
-          renameDirectory (ws </> ".agents/sessions") (ws </> ".agent/sessions")
-        else pure ()
+        forM_ legacyRoot $ \root -> do
+          createDirectory (ws </> root)
+          renameDirectory (takeDirectory transcript) (ws </> root </> "sessions")
+        paths <- filesUnder ws
+        before <- mapM BS.readFile paths
         withInferenceFixture [completion "resumed"] $ \fx -> do
           result <- runWith ws [] (compatible fx <> ["--continue", "continue"])
           hrExit result `shouldBe` ExitSuccess
@@ -1107,6 +1277,9 @@ sessionSpec = describe "sessions" $ do
           bodyText req `shouldSatisfy` T.isInfixOf "remember private requirement"
           toolResults req `shouldSatisfy` (not . null)
           bodyText req `shouldSatisfy` T.isInfixOf "call_saved"
+          BS.readFile transcript >>= (`shouldSatisfy` BS.isInfixOf "resumed")
+          filesUnder ws >>= (`shouldMatchList` paths)
+          mapM BS.readFile paths `shouldReturn` before
   it "continues a saved session at a newly configured endpoint and key" $
     withSandbox $ \ws ->
       withInferenceFixture [completion "noted the zebra"] $ \old ->
@@ -1136,7 +1309,7 @@ createSession ws = do
       result <- runWith ws [] (compatible fx <> ["--permission-mode", "dontAsk", "remember private requirement"])
       hrExit result `shouldBe` ExitSuccess
       length <$> fixtureRequests fx `shouldReturn` 2
-  let dir = ws </> ".agents/sessions"
+  dir <- sandboxSessionsDir ws
   names <- filter (isInfixOf ".jsonl") <$> listDirectory dir
   case names of
     [name] -> pure (dropExtension name, dir </> name)

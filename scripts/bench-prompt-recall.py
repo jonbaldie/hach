@@ -14,10 +14,10 @@ from pathlib import Path
 class Terminal:
     def __init__(self, binary, work, rts_stats):
         env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL', 'TMPDIR') if k in os.environ}
-        env.update(HOME=str(work), XDG_CACHE_HOME=str(work / 'cache'),
+        env.update(HOME=str(work.parent), XDG_CACHE_HOME=str(work / 'cache'),
                    CLAUDE_CONFIG_DIR=str(work / 'config'), OPENROUTER_API_KEY='fixture',
                    TERM='xterm-256color')
-        self.tmux = ['tmux', '-S', str(work / 'tmux.sock'), '-f', '/dev/null', '-u']
+        self.tmux = ['tmux', '-S', str(work.parent / 'tmux.sock'), '-f', '/dev/null', '-u']
         self.proc = subprocess.Popen(
             [*self.tmux, '-C', 'new-session', '-x', '90', '-y', '24',
              '/usr/bin/env', 'GHCRTS=-N2', str(binary), '--provider', 'openrouter', '--base-url', 'http://127.0.0.1:1/v1',
@@ -102,7 +102,8 @@ class Terminal:
 
 def run(binary, count, pairs, rts_stats, seed_only):
     with tempfile.TemporaryDirectory(prefix='h401-') as directory:
-        work = Path(directory)
+        work = Path(directory) / "workspace"
+        work.mkdir()
         terminal = Terminal(binary, work, rts_stats)
         try:
             terminal.response()

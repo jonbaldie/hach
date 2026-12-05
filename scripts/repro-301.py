@@ -57,7 +57,8 @@ thread = threading.Thread(target=server.serve_forever, daemon=True)
 thread.start()
 try:
     with tempfile.TemporaryDirectory() as tmp:
-        workspace = Path(tmp)
+        workspace = Path(tmp) / "workspace"
+        workspace.mkdir()
         data = workspace / "data"
         data.mkdir()
         for name in ("a", "b"):
@@ -67,7 +68,7 @@ try:
         with (data / later).open("wb") as handle:
             handle.truncate(256 * 1024 * 1024)
         env = os.environ.copy()
-        env.update(GHCRTS="-N2", HOME=str(workspace), CLAUDE_CONFIG_DIR=str(workspace))
+        env.update(GHCRTS="-N2", HOME=tmp, CLAUDE_CONFIG_DIR=tmp)
         process = subprocess.run(
             [binary, "--provider", "openai-compatible", "--base-url",
              f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",

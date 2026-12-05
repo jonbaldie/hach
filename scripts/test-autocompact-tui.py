@@ -39,7 +39,7 @@ def batch_tui(root, binary, replies, args):
         thread.start()
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 130, 0, 0))
-        env = dict(PATH=os.environ['PATH'], HOME=str(root), CLAUDE_CONFIG_DIR=str(root),
+        env = dict(PATH=os.environ['PATH'], HOME=str(root.parent), CLAUDE_CONFIG_DIR=str(root.parent),
                    TERM='xterm-256color', GHCRTS='-N2', LC_ALL='C.UTF-8')
         cmd = [binary, '--provider', 'openai-compatible', '--model', 'fixture', '--base-url',
                f'http://127.0.0.1:{server.server_port}/v1', '--permission-mode', 'dontAsk', *args, 'check the files']
@@ -79,7 +79,8 @@ def follow_up(submit, requests):
 
 def verify(binary, hooks, edges):
     with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
+        root = Path(d) / "workspace"
+        root.mkdir()
         if hooks:
             settings = root / '.hach' / 'settings.json'
             settings.parent.mkdir()
@@ -108,7 +109,8 @@ def verify(binary, hooks, edges):
 def verify_selection(binary, notice):
     ids = [f'read-{i}' for i in range(10)]
     with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
+        root = Path(d) / "workspace"
+        root.mkdir()
         (root / 'sample.txt').write_text('file contents')
         with batch_tui(root, binary, [wire.calls(*ids)], ['--slimline']) as (submit, requests):
             if notice:

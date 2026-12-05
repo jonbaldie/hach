@@ -166,6 +166,7 @@ import Hach.Tasks
   , signalGroup
   )
 import Hach.Types
+import Hach.UserData (sessionStoreExclusion)
 import Hach.Version (userAgent)
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
@@ -1401,33 +1402,36 @@ executeFindFiles ws (FindFilesArgs pat searchPath) = do
 -- Walk in filesystem order, stopping as soon as the consumer has enough.
 -- Ignored names, symlinks and unreadable directories retain their old behavior.
 workspaceFiles :: Workspace -> FilePath -> (a -> (FilePath, FilePath) -> IO a) -> (a -> Bool) -> a -> IO a
-workspaceFiles ws start consume done initial = walk start initial
+workspaceFiles ws start consume done initial = do
+  inSessionStore <- sessionStoreExclusion
+  walk inSessionStore start initial
   where
     ignoredDirs = [".git", "dist-newstyle", ".env", ".cabal-sandbox", "node_modules"]
 
-    walk current acc = do
+    walk inSessionStore current acc = do
       entriesRes <- try (listDirectory current) :: IO (Either SomeException [FilePath])
       case entriesRes of
         Left _ -> pure acc
-        Right entries -> visit current entries acc
+        Right entries -> visit inSessionStore current entries acc
 
-    visit _ [] acc = pure acc
-    visit _ _ acc | done acc = pure acc
-    visit current (entry : entries) acc
-      | reservedCredentialName entry || entry `elem` ignoredDirs = visit current entries acc
+    visit _ _ [] acc = pure acc
+    visit _ _ _ acc | done acc = pure acc
+    visit inSessionStore current (entry : entries) acc
+      | reservedCredentialName entry || entry `elem` ignoredDirs || inSessionStore full =
+          visit inSessionStore current entries acc
       | otherwise = do
-          let full = current </> entry
           isSymlink <- pathIsSymbolicLink full
           next <- if isSymlink
             then pure acc
             else do
               isDir <- doesDirectoryExist full
               if isDir
-                then walk full acc
+                then walk inSessionStore full acc
                 else do
                   rel <- relativeToWorkspace ws full
                   consume acc (rel, full)
-          visit current entries next
+          visit inSessionStore current entries next
+      where full = current </> entry
 
 lengthAtLeast :: Int -> [a] -> Bool
 lengthAtLeast n = (>= n) . length

@@ -158,9 +158,10 @@ class Pane:
 
 
 class Terminal:
-    def __init__(self, binary, workspace, url, name, permission_mode="dontAsk"):
+    def __init__(self, binary, home, url, name, permission_mode="dontAsk"):
         self.command = ["tmux", "-L", f"hach-scroll-{os.getpid()}-{name}", "-f", "/dev/null", "-u"]
-        self.workspace = workspace
+        self.workspace = home / "workspace"
+        self.workspace.mkdir(exist_ok=True)
         self.argv = [
             binary, "--provider", "openrouter", "--base-url", url + "/v1",
             "--model", "fixture", "--permission-mode", permission_mode,
@@ -170,8 +171,8 @@ class Terminal:
             if key in os.environ
         }
         self.env.update(
-            GHCRTS="-N2", OPENROUTER_API_KEY="fixture", HOME=str(workspace),
-            XDG_CACHE_HOME=str(workspace / "cache"), CLAUDE_CONFIG_DIR=str(workspace / "config"),
+            GHCRTS="-N2", OPENROUTER_API_KEY="fixture", HOME=str(home),
+            XDG_CACHE_HOME=str(home / "cache"), CLAUDE_CONFIG_DIR=str(home / "config"),
             TERM="xterm-256color",
         )
         self.last = Pane("")
@@ -262,10 +263,10 @@ class Suite:
             print(pane.excerpt() or "(transcript pane unavailable)", flush=True)
 
     def run(self, name, story):
-        workspace = self.root / name
-        workspace.mkdir()
+        home = self.root / name
+        home.mkdir(mode=0o700)
         url = self.server.url if self.server is not None else "http://127.0.0.1:1"
-        terminal = Terminal(self.binary, workspace, url, name)
+        terminal = Terminal(self.binary, home, url, name)
         try:
             story(terminal)
         except (CheckError, OSError, subprocess.SubprocessError) as error:

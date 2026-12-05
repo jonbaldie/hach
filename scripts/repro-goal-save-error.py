@@ -10,7 +10,10 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def replay(binary, workspace):
+def replay(binary, home):
+    workspace = home / 'workspace'
+    workspace.mkdir()
+    sessions = home / '.hach' / 'sessions'
     calls = []
     permissions = []
     receipt = 'Receipt F19'
@@ -23,11 +26,11 @@ def replay(binary, workspace):
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             calls.append(request)
             if len(calls) == 2:
-                transcript, = workspace.rglob('*.jsonl')
-                meta, = workspace.rglob('*.meta.json')
+                transcript, = sessions.glob('*/*.jsonl')
+                meta, = sessions.glob('*/*.meta.json')
                 for path in [transcript, meta, transcript.parent]:
                     permissions.append((path, path.stat().st_mode))
-                    path.chmod(0o555 if path.is_dir() else 0o444)
+                    path.chmod(0o500 if path.is_dir() else 0o400)
             replies = [receipt, '{"ok":false,"reason":"stamp missing"}', 'Stamped', '{"ok":true}']
             if len(calls) > len(replies):
                 self.send_error(400, 'unexpected request')
@@ -45,7 +48,7 @@ def replay(binary, workspace):
         try:
             cmd = [binary, '--print', '--provider', 'openai-compatible', '--base-url',
                    f'http://127.0.0.1:{server.server_port}/v1', '--model', 'fixture']
-            env = dict(PATH=os.environ['PATH'], HOME=str(workspace), GHCRTS='-N2', LC_ALL='C')
+            env = dict(PATH=os.environ['PATH'], HOME=str(home), GHCRTS='-N2', LC_ALL='C')
             def run(*args):
                 return subprocess.run(cmd + list(args), cwd=workspace, env=env,
                                       capture_output=True, encoding='utf-8', timeout=15)
