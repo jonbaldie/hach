@@ -8,6 +8,8 @@ import Data.List (isPrefixOf)
 import qualified Graphics.Vty as Vty
 import qualified Graphics.Vty.CrossPlatform as VtyCross
 import System.Environment (lookupEnv)
+import System.Posix.IO (stdInput)
+import System.Posix.Terminal
 
 buildTuiVty :: Bool -> IO Vty.Vty
 buildTuiVty mouseEnabled = mask_ $ do
@@ -17,19 +19,23 @@ buildTuiVty mouseEnabled = mask_ $ do
   let directITerm = program == Just "iTerm.app"
         && all (maybe True null) multiplexers
         && all (\prefix -> maybe True (not . isPrefixOf prefix) term) ["screen", "tmux"]
-      config = Vty.defaultConfig { Vty.configInputMap = if directITerm then enhancedInput else [] }
-  vty <- VtyCross.mkVty config
+      config = Vty.defaultConfig { Vty.configInputMap = ctrlJ : if directITerm then enhancedInput else [] }
+      ctrlJ = (Nothing, "\r", Vty.EvKey (Vty.KChar 'j') [Vty.MCtrl])
+  -- Vty sets ICRNL on startup and again on resize/resume. Set INLCR
+  -- before it snapshots the tty: Return becomes LF (Vty Enter), Ctrl+J CR.
+  original <- getTerminalAttributes stdInput
+  let set attrs = setTerminalAttributes stdInput attrs Immediately
+  set (withMode original MapLFtoCR)
+  vty <- VtyCross.mkVty config `onException` set original
   let output = Vty.outputIface vty
       send = Vty.outputByteBuffer output
+      close = Vty.shutdown vty `finally` set original
       shutdown = mask_ $ do
         closed <- Vty.isShutdown vty
-        unless closed $ send "\ESC[<u" `finally` Vty.shutdown vty
-  when mouseEnabled (Vty.setMode output Vty.Mouse True) `onException` Vty.shutdown vty
-  if directITerm
-    then do
-      send "\ESC[>1u" `onException` Vty.shutdown vty
-      pure vty { Vty.shutdown = shutdown }
-    else pure vty
+        unless closed $ when directITerm (send "\ESC[<u") `finally` close
+  (do when mouseEnabled (Vty.setMode output Vty.Mouse True)
+      when directITerm (send "\ESC[>1u")) `onException` close
+  pure vty { Vty.shutdown = shutdown }
 
 -- Disambiguation leaves normal text and navigation in their legacy forms,
 -- but reports Escape and modified keys as CSI-u rather than raw control bytes.
@@ -68,7 +74,6 @@ enhancedInput =
       (Vty.KEnter, [Vty.MShift]) -> plain Vty.KEnter
       (Vty.KChar 'h', [Vty.MCtrl]) -> plain Vty.KBS
       (Vty.KChar 'i', [Vty.MCtrl]) -> plain (Vty.KChar '\t')
-      (Vty.KChar 'j', [Vty.MCtrl]) -> plain Vty.KEnter
       (Vty.KChar 'm', [Vty.MCtrl]) -> plain Vty.KEnter
       (Vty.KChar '[', [Vty.MCtrl]) -> plain Vty.KEsc
       _ -> Vty.EvKey key modifiers

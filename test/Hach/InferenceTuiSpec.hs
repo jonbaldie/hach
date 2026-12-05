@@ -61,7 +61,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
         sendKeys tui "\ESC[11~"
         awaitText tui "Agent Keyboard Guide"
         sendKeys tui "\ESC[91;5u"
-        sendKeys tui "Keypad \ESC[57399u\ESC[57400u\ESC[57409u\ESC[106;5u"
+        sendKeys tui "Keypad \ESC[57399u\ESC[57400u\ESC[57409u\ESC[106;5usecond line\r"
         awaitText tui "keypad draft received"
         sendKeys tui "discard this\ESC[117;5uWrite release notess"
         awaitText tui "Write release notess"
@@ -69,7 +69,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
         sendKeys tui "summaryxx\ESC[104;5u\DEL\ESC[12~\ESC[13~\ESC[14~ \ESC[57414u"
         awaitText tui "edited draft received"
         requests <- fixtureRequests fx
-        map lastUserPrompt requests `shouldBe` [Just "Keypad 01.", Just "Write release summary today"]
+        map lastUserPrompt requests `shouldBe` [Just "Keypad 01.\nsecond line", Just "Write release summary today"]
         sendKeys tui "\ESC[113;69u"
         awaitOutput tui "\ESC[<u"
       withTui ws [("TERM_PROGRAM", "iTerm.app"), ("TMUX", "fixture")] args $ \tui ->
@@ -82,15 +82,15 @@ spec = describe "TUI on a pseudo-terminal" $ do
         withTui ws [] ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
           submit tui "first task"
           awaitRequestCount fx 1 `shouldReturn` True
-          sendKeys tui "follow-up draft"
-          awaitText tui "follow-up draft"
+          sendKeys tui "follow-up\ndraft"
+          awaitText tui "draft"
           length <$> fixtureRequests fx `shouldReturn` 1
           putMVar release ()
           awaitText tui "ready"
           sendKeys tui "\r"
           awaitText tui "second answer"
           [_, followup] <- fixtureRequests fx
-          lastUserPrompt followup `shouldBe` Just "follow-up draft"
+          lastUserPrompt followup `shouldBe` Just "follow-up\ndraft"
 
   it "uses the slimline prefix and sole bash schema in both normal and goal turns" $
     withSandbox $ \ws -> withInferenceFixture
