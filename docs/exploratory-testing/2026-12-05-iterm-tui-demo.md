@@ -100,7 +100,7 @@ Limitations:
 
 ## Follow-up: bug-fix campaign
 
-The confirmed bugs were then fixed in one integration branch, `fix/iterm-et-2026-12-05`. Hach 0.1.30 did the fixing, running in `--slimline` mode with OpenRouter `google/gemini-4-neon` under the `/diagnosing-bugs` skill. The same tmux and iTerm2 method drove it: a tmux pane attached in an iTerm2 window, with `drive.py` typing each brief and waiting for the `● idle` or `✔ ready` status. Each fix commit records the hypothesis that proved correct.
+All eight confirmed bugs ([#434](https://github.com/jonbaldie/hach/issues/434)–[#441](https://github.com/jonbaldie/hach/issues/441)) were fixed on one integration branch, `fix/iterm-et-2026-12-05`. Issues #434, #438, #439, and #441 were fixed by Hach 0.1.30 running in `--slimline` mode with OpenRouter `google/gemini-4-neon` under `/diagnosing-bugs`, driven with the same tmux + iTerm2 method (`drive.py` typing each brief and waiting for `● idle` or `✔ ready`); #440 was drafted by that operator and verified directly, and #436, #437, #435, plus a `ToolOutcomeMsg` consolidation refactor were completed directly. Each fix commit records the confirmed hypothesis (#441's hypotheses were written up retrospectively).
 
 Two further bugs were confirmed by replay during the campaign:
 
