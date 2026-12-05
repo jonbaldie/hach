@@ -22,6 +22,18 @@ import Test.Hspec
 
 spec :: Spec
 spec = do
+  describe "search tool contracts" $ do
+    it "names every directory find_files skips" $ do
+      let desc = toolDescription findFilesToolDef
+      forM_ workspaceIgnoredDirs $ \name ->
+        desc `shouldSatisfy` (T.pack name `T.isInfixOf`)
+
+    it "describes grep as a substring search" $
+      forM_ [grepToolDef, grepSearchToolDef] $ \def -> do
+        let desc = T.toLower (toolDescription def)
+        desc `shouldNotSatisfy` ("regex" `T.isInfixOf`)
+        desc `shouldSatisfy` ("substring" `T.isInfixOf`)
+
   describe "Tool argument parsing" $ do
     it "parses valid read_file arguments" $ do
       let call = ToolCall "c1" "read_file" "{\"path\":\"src/Main.hs\"}"

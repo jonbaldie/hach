@@ -14,6 +14,7 @@ module Hach.Tools
   , bashToolDef
   , listDirToolDef
   , findFilesToolDef
+  , workspaceIgnoredDirs
   , globToolDef
   , grepSearchToolDef
   , grepToolDef
@@ -311,10 +312,17 @@ listDirToolDef = ToolDef
       ]
   }
 
+workspaceIgnoredDirs :: [FilePath]
+workspaceIgnoredDirs =
+  [".git", "dist-newstyle", ".env", ".cabal-sandbox", "node_modules"]
+
 findFilesToolDef :: ToolDef
 findFilesToolDef = ToolDef
   { toolName = "find_files"
-  , toolDescription = "Search for files within a directory matching a pattern or substring. Automatically ignores .git, dist-newstyle, and .env."
+  , toolDescription =
+      "Search for files within a directory matching a pattern or substring. Automatically ignores "
+      <> T.intercalate ", " (map T.pack workspaceIgnoredDirs)
+      <> "."
   , toolParameters = object
       [ "type" .= ("object" :: Text)
       , "properties" .= object
@@ -334,7 +342,7 @@ findFilesToolDef = ToolDef
 grepSearchToolDef :: ToolDef
 grepSearchToolDef = ToolDef
   { toolName = "grep_search"
-  , toolDescription = "Search file contents for an exact text pattern. Returns matching file paths, line numbers, and line contents."
+  , toolDescription = "Search file contents for a substring. Returns matching file paths, line numbers, and line contents."
   , toolParameters = object
       [ "type" .= ("object" :: Text)
       , "properties" .= object
@@ -401,7 +409,7 @@ globToolDef = ToolDef
 grepToolDef :: ToolDef
 grepToolDef = ToolDef
   { toolName = "Grep"
-  , toolDescription = "Search file contents for an exact text pattern or regex."
+  , toolDescription = "Search file contents for a substring."
   , toolParameters = object
       [ "type" .= ("object" :: Text)
       , "properties" .= object
@@ -1406,8 +1414,6 @@ workspaceFiles ws start consume done initial = do
   inSessionStore <- sessionStoreExclusion
   walk inSessionStore start initial
   where
-    ignoredDirs = [".git", "dist-newstyle", ".env", ".cabal-sandbox", "node_modules"]
-
     walk inSessionStore current acc = do
       entriesRes <- try (listDirectory current) :: IO (Either SomeException [FilePath])
       case entriesRes of
@@ -1417,7 +1423,7 @@ workspaceFiles ws start consume done initial = do
     visit _ _ [] acc = pure acc
     visit _ _ _ acc | done acc = pure acc
     visit inSessionStore current (entry : entries) acc
-      | reservedCredentialName entry || entry `elem` ignoredDirs || inSessionStore full =
+      | reservedCredentialName entry || entry `elem` workspaceIgnoredDirs || inSessionStore full =
           visit inSessionStore current entries acc
       | otherwise = do
           isSymlink <- pathIsSymbolicLink full
