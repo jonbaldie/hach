@@ -65,6 +65,7 @@ import System.Directory
   )
 import System.Environment (getEnvironment)
 import System.FilePath ((</>), takeDirectory)
+import qualified System.Posix.Files as Posix
 import System.Posix.Temp (mkdtemp)
 import System.Timeout (timeout)
 
@@ -334,7 +335,9 @@ sandboxSessionsDir :: FilePath -> IO FilePath
 sandboxSessionsDir workspace = do
   canonical <- canonicalizePath workspace
   home <- canonicalizePath (takeDirectory workspace)
-  let project = hash (TE.encodeUtf8 (T.pack canonical)) :: Digest SHA256
+  st <- Posix.getFileStatus canonical
+  let identity = show (Posix.deviceID st) <> ":" <> show (Posix.fileID st)
+      project = hash (TE.encodeUtf8 (T.pack (canonical <> "\NUL" <> identity))) :: Digest SHA256
   pure (home </> ".hach" </> "sessions" </> show project)
 
 writeWorkspaceFile :: FilePath -> FilePath -> Text -> IO ()

@@ -1005,6 +1005,28 @@ goalSpec = describe "goal evaluation" $ do
 
 sessionSpec :: Spec
 sessionSpec = describe "sessions" $ do
+  it "does not resume a different checkout that replaces the original directory" $
+    withSandbox $ \ws -> do
+      (sid, _) <- createSession ws
+      renameDirectory ws (ws <> "-previous")
+      createDirectory ws
+      withInferenceFixture [] $ \fx -> do
+        forM_ [["--continue"], ["--session-id", sid]] $ \selector -> do
+          result <- runWith ws [] (compatible fx <> selector <> ["continue"])
+          hrExit result `shouldNotBe` ExitSuccess
+        shouldHaveNoRequests fx
+
+  it "rejects an unsafe goal sidecar before inference with a JSON diagnostic" $
+    withSandbox $ \ws -> do
+      (sid, transcript) <- createSession ws
+      createFileLink transcript (takeDirectory transcript </> sid <> ".goal.json")
+      withInferenceFixture [] $ \fx -> do
+        result <- runWith ws [] (compatible fx <> ["--continue", "--output-format", "json", "go"])
+        hrExit result `shouldNotBe` ExitSuccess
+        let response = Aeson.decodeStrict (BC.pack (hrStdout result)) :: Maybe Value
+        (response >>= jsonAt ["error"]) `shouldSatisfy` isJust
+        shouldHaveNoRequests fx
+
   it "isolates projects sharing a HOME and refuses session IDs outside the project" $
     withSandbox $ \ws -> do
       (sid, transcript) <- createSession ws
