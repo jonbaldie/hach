@@ -52,22 +52,29 @@ hachExecutable = getExecutablePath >>= resolveHachExecutable
 
 -- | The sibling @exe:hach@ path expected next to a test binary, when the
 -- test binary sits in a Cabal test layout. Pure, so it can be unit tested
--- without a build. Backslashes are normalised to forward slashes before
--- splitting, so a native Windows path (@...\\t\\hach-test\\opt\\...@
--- from 'getExecutablePath') matches the same layout as its forward-slash
--- form instead of falling back to the default-profile @cabal list-bin@.
+-- without a build.
+--
+-- 'splitPath' components end with the platform separator (@/@ on POSIX,
+-- @\\@ on Windows), so layout components are matched after stripping any
+-- trailing separator. That makes a native Windows path from
+-- 'getExecutablePath' match the same layout as its forward-slash form,
+-- instead of falling back to the default-profile @cabal list-bin@. The
+-- sibling is built with 'joinPath' from the original prefix components,
+-- so prefix components are preserved verbatim (e.g. a POSIX directory
+-- name containing a literal backslash is not rewritten).
 expectedHachExecutable :: FilePath -> Maybe FilePath
 expectedHachExecutable testExe =
-  let posixPath = map (\c -> if c == '\\' then '/' else c) testExe
-      parts = splitPath posixPath
+  let parts = splitPath testExe
+      cleanPart part = reverse (dropWhile (\c -> c == '/' || c == '\\') (reverse part))
+      cleanParts = map cleanPart parts
       exeName = if takeExtension testExe == ".exe" then "hach.exe" else "hach"
-  in case splitAt (length parts - 6) parts of
-       (prefix, [packageDir, "t/", "hach-test/", "build/", "hach-test/", _testFile]) ->
-         Just (joinPath (prefix ++ [packageDir, "x/", "hach/", "build/", "hach/", exeName]))
-       _ -> case splitAt (length parts - 7) parts of
-              (prefix, [packageDir, "t/", "hach-test/", profileDir, "build/", "hach-test/", _testFile])
-                | profileDir `elem` ["opt/", "noopt/"] ->
-                  Just (joinPath (prefix ++ [packageDir, "x/", "hach/", profileDir, "build/", "hach/", exeName]))
+  in case splitAt (length cleanParts - 6) cleanParts of
+       (_cleanPrefix, [_packageDir, "t", "hach-test", "build", "hach-test", _testFile]) ->
+         Just (joinPath (take (length parts - 5) parts ++ ["x", "hach", "build", "hach", exeName]))
+       _ -> case splitAt (length cleanParts - 7) cleanParts of
+              (_cleanPrefix, [_packageDir, "t", "hach-test", profileDir, "build", "hach-test", _testFile])
+                | profileDir `elem` ["opt", "noopt"] ->
+                  Just (joinPath (take (length parts - 6) parts ++ ["x", "hach", profileDir, "build", "hach", exeName]))
               _ -> Nothing
 
 -- | Resolve the executable for the test binary at the given path.

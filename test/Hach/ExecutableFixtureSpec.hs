@@ -10,7 +10,8 @@ import System.Directory
   , removeDirectoryRecursive
   , removeFile
   )
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath (joinPath, takeDirectory, (</>))
+import System.Info (os)
 import System.IO (hClose, openTempFile)
 import Test.Hspec
 
@@ -35,11 +36,19 @@ spec = describe "Hach.ExecutableFixture" $ do
         `shouldBe`
         Just "/repo/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/noopt/build/hach/hach"
 
-    it "maps a Windows backslash optimized test binary to the sibling opt exe" $
+    it "maps a test binary built with platform separators to the sibling opt exe" $
       expectedHachExecutable
-        "C:\\repo\\dist-newstyle\\build\\x86_64-windows\\ghc-9.12.1\\hach-0.1.29.0\\t\\hach-test\\opt\\build\\hach-test\\hach-test.exe"
+        (joinPath ["C:", "repo", "dist-newstyle", "build", "x86_64-windows", "ghc-9.12.1", "hach-0.1.29.0", "t", "hach-test", "opt", "build", "hach-test", "hach-test.exe"])
         `shouldBe`
-        Just "C:/repo/dist-newstyle/build/x86_64-windows/ghc-9.12.1/hach-0.1.29.0/x/hach/opt/build/hach/hach.exe"
+        Just (joinPath ["C:", "repo", "dist-newstyle", "build", "x86_64-windows", "ghc-9.12.1", "hach-0.1.29.0", "x", "hach", "opt", "build", "hach", "hach.exe"])
+
+    it "preserves a POSIX prefix component containing a literal backslash" $ do
+      if os == "mingw32"
+        then pendingWith "a literal backslash in a name is a separator on Windows"
+        else expectedHachExecutable
+          "/tmp/repo\\name/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/t/hach-test/opt/build/hach-test/hach-test"
+          `shouldBe`
+          Just "/tmp/repo\\name/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/opt/build/hach/hach"
 
     it "uses the .exe suffix when the test binary has one" $
       expectedHachExecutable
