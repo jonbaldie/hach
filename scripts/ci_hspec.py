@@ -17,6 +17,8 @@ CPP_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(\w+)", re.MULTILINE)
 CPP_CONDITIONALS = {"if", "ifdef", "ifndef", "elif", "else", "endif"}
 GHC_PREPROCESSOR = re.compile(r"\{-#\s*OPTIONS_GHC\b[^#]*\s-(?:F\b|pgm|D)")
 HACH_BINARY = re.compile(r'"(?:exe:)?hach"')
+RUNNER_SPECS = re.compile(
+    r'\(\s*"([A-Z][\w\']*(?:\.[A-Z][\w\']*)*)"\s*,')
 
 
 def _imported_modules(source: str) -> set[str]:
@@ -45,6 +47,7 @@ def haskell_impact(paths: list[str]) -> tuple[list[str], bool]:
     modules = {}
     imports = {}
     subprocess_consumers = set()
+    runner_source = None
     try:
         for directory in ("src", "app", "test"):
             for file in (ROOT / directory).rglob("*.hs"):
@@ -55,6 +58,7 @@ def haskell_impact(paths: list[str]) -> tuple[list[str], bool]:
                     return fallback
                 imports[path] = _imported_modules(source)
                 if path == RUNNER:
+                    runner_source = source
                     continue
                 name = ".".join(file.relative_to(ROOT / directory).with_suffix("").parts)
                 header = MODULE_HEADER.search(source)
@@ -70,7 +74,14 @@ def haskell_impact(paths: list[str]) -> tuple[list[str], bool]:
     if not changed <= imports.keys() or RUNNER not in imports or EXECUTABLE not in imports:
         return fallback
 
-    spec_names = imports[RUNNER] & modules.keys()
+    # Only modules registered in the runner's spec list are selectable;
+    # helper modules the runner imports (e.g. a fixture with no spec of
+    # its own) would otherwise be rejected as unknown by the runner.
+    registered = set(RUNNER_SPECS.findall(runner_source or ""))
+    if not registered:
+        # An unparseable registry must not silently select no specs.
+        return fallback
+    spec_names = imports[RUNNER] & modules.keys() & registered
     if any(not modules[name].startswith("test/") for name in spec_names):
         return fallback
 
