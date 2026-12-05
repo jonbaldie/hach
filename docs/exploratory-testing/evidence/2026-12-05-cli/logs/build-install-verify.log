@@ -1,0 +1,14 @@
+== post-land verification (generated during independent-review fix, not the original run) ==
+2026-12-05T02:11:17Z
+7a3148b0c0c55c85f172f124fc17cf08206f4727
+7a3148b0c0c55c85f172f124fc17cf08206f4727
+cabal-install version 3.16.1.0 
+compiled using version 3.16.1.0 of the Cabal library (in-tree)
+The Glorious Glasgow Haskell Compilation System, version 9.12.1
+build: /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/build/hach/hach
+installed: /Users/jonathanbaldie/.local/bin/hach
+a0a1d8dd1680b9c36b084d56ac2a823358cb90c54972446aef628ed16b7a4a1c  /Users/jonathanbaldie/Code-2/github.com/jonbaldie/hach/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/build/hach/hach
+a0a1d8dd1680b9c36b084d56ac2a823358cb90c54972446aef628ed16b7a4a1c  /Users/jonathanbaldie/.local/bin/hach
+hach 0.1.29.0
+smoke-ok
+smoke-exit:0
