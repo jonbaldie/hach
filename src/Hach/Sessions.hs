@@ -81,7 +81,7 @@ writeSession dir info msgs = do
         renameFile newTranscript transcript `onException` rollback
   withStaged dir (Aeson.encode info) $ \newMeta ->
     withStaged dir jsonl $ \newTranscript -> do
-      previous <- tryIOError (BS.readFile meta)
+      previous <- tryIOError (checkSessionFile meta >> BS.readFile meta)
       case previous of
         Left err | isDoesNotExistError err -> publish newMeta newTranscript (removeFile meta)
                  | otherwise -> ioError err
@@ -96,7 +96,7 @@ withStaged dir bytes use = bracket (openBinaryTempFile dir "session.tmp") cleanu
   where
     cleanup (path, h) = hClose h `finally` removeTemp path
     removeTemp path = removeFile path `catchIOError` \err ->
-      when (not (isDoesNotExistError err)) $
+      unless (isDoesNotExistError err) $
         hPutStrLn stderr ("Session temp cleanup error: " <> show err)
 
 -- | A selected transcript is not an absent session. Keep this failure distinct

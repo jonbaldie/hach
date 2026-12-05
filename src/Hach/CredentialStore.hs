@@ -1,7 +1,7 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 
-module Hach.CredentialStore (Credential(..), readRecord, writeRecord, accountHome, reservedCredentialName, readContextBytes) where
+module Hach.CredentialStore (Credential(..), readRecord, writeRecord, authDirectory, reservedCredentialName, readContextBytes) where
 
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, bracket, bracketOnError, onException, try)
@@ -83,6 +83,9 @@ privateIO op = either (const (Left "Cannot access the private Hach credential fi
 authComponents :: [FilePath]
 authComponents = [".hach", "auth"]
 
+authDirectory :: IO FilePath
+authDirectory = accountHome >>= \home -> foldM privateChild home authComponents
+
 ifPresent :: IO a -> IO (Maybe a)
 ifPresent action = tryIOError action >>= \case
   Left err | isDoesNotExistError err -> pure Nothing
@@ -125,8 +128,7 @@ readPrivateFile path = do
 writeRecord :: Credential -> BS.ByteString -> IO (Either Text ())
 writeRecord credential bytes = privateIO $ do
   when (BS.length bytes > 65536) $ fail "oversized credential record"
-  home <- accountHome
-  auth <- foldM privateChild home authComponents
+  auth <- authDirectory
   bracketOnError (openBinaryTempFile auth ".hach-credential.tmp")
     (\(tmp,h) -> hClose h >> removeFile tmp) $ \(tmp,h) -> do
       fd <- handleToFd h
