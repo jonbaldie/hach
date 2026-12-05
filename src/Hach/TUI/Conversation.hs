@@ -32,13 +32,13 @@ messagesToTranscriptItems = go
           textItems = maybe [] (\text -> [TiAssistant text]) response
           orphanCards = map toolMessageToCard unmatchedResults
       in textItems ++ callCards ++ orphanCards ++ go following
-    go (toolMessage@ToolMsg{} : rest) =
-      toolMessageToCard toolMessage : go rest
-    go (toolMessage@ToolDeniedMsg{} : rest) =
+    go (toolMessage : rest) | isToolMessage toolMessage =
       toolMessageToCard toolMessage : go rest
 
     isToolMessage ToolMsg{} = True
+    isToolMessage ToolErrorMsg{} = True
     isToolMessage ToolDeniedMsg{} = True
+    isToolMessage ToolCancelledMsg{} = True
     isToolMessage _ = False
 
     pairCallResults calls results =
@@ -49,22 +49,32 @@ messagesToTranscriptItems = go
       let (before, after) = break (matchesCall (callId call)) remaining
           (lifecycle, rest) = case after of
             ToolMsg _ _ content : later -> (Finished (ToolSuccess content), before ++ later)
+            ToolErrorMsg _ _ content : later -> (Finished (ToolError (stripErrorPrefix content)), before ++ later)
             ToolDeniedMsg _ _ reason : later -> (Denied reason, before ++ later)
+            ToolCancelledMsg{} : later -> (Cancelled, before ++ later)
             _ -> (Finished (ToolSuccess ""), remaining)
           card = ToolCard (callId call) (functionName call) (callArgsRaw call) lifecycle False
       in (TiToolCard card : cards, rest)
 
     matchesCall callIdentifier = \case
       ToolMsg resultIdentifier _ _ -> resultIdentifier == callIdentifier
+      ToolErrorMsg resultIdentifier _ _ -> resultIdentifier == callIdentifier
       ToolDeniedMsg resultIdentifier _ _ -> resultIdentifier == callIdentifier
+      ToolCancelledMsg resultIdentifier _ _ -> resultIdentifier == callIdentifier
       _ -> False
 
     toolMessageToCard = \case
       ToolMsg callIdentifier name content ->
         TiToolCard (ToolCard callIdentifier name "" (Finished (ToolSuccess content)) False)
+      ToolErrorMsg callIdentifier name content ->
+        TiToolCard (ToolCard callIdentifier name "" (Finished (ToolError (stripErrorPrefix content))) False)
       ToolDeniedMsg callIdentifier name reason ->
         TiToolCard (ToolCard callIdentifier name "" (Denied reason) False)
+      ToolCancelledMsg callIdentifier name _ ->
+        TiToolCard (ToolCard callIdentifier name "" Cancelled False)
       _ -> error "toolMessageToCard called with a non-tool message"
+
+    stripErrorPrefix text = fromMaybe text (T.stripPrefix "Error: " text)
 
 -- | Reconstruct the selected visible dialogue, including interrupted turns.
 transcriptItemsToMessages :: [TranscriptItem] -> [Message]
@@ -147,8 +157,12 @@ cardToToolCall card = ToolCall
 
 cardToToolMessage :: ToolCard -> Message
 cardToToolMessage card = case tcLifecycle card of
+  Finished (ToolSuccess _) -> ToolMsg (tcId card) (tcName card) payload
+  Finished (ToolError _) -> ToolErrorMsg (tcId card) (tcName card) payload
   Denied _ -> ToolDeniedMsg (tcId card) (tcName card) payload
-  _ -> ToolMsg (tcId card) (tcName card) payload
+  Pending -> ToolCancelledMsg (tcId card) (tcName card) payload
+  Running -> ToolCancelledMsg (tcId card) (tcName card) payload
+  Cancelled -> ToolCancelledMsg (tcId card) (tcName card) payload
   where
     payload = fromMaybe cancelledToolCallPlaceholder (toolCardModelOutput card)
 

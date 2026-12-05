@@ -356,8 +356,12 @@ renderGoalTranscript budget messages =
         ("Assistant: " <> T.intercalate "\n" (maybe [] pure content ++ map renderCall calls))
       ToolMsg _ name text -> Just
         ("Tool result (" <> (if T.null name then "tool" else name) <> "): " <> text)
+      ToolErrorMsg _ name text -> Just
+        ("Tool error (" <> (if T.null name then "tool" else name) <> "): " <> text)
       ToolDeniedMsg _ name text -> Just
         ("Tool denied (" <> (if T.null name then "tool" else name) <> "): " <> text)
+      ToolCancelledMsg _ name text -> Just
+        ("Tool cancelled (" <> (if T.null name then "tool" else name) <> "): " <> text)
 
     renderCall call =
       let raw = callArgsRaw call

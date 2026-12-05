@@ -345,10 +345,17 @@ openaiToolCallContractHolds = go
       | null calls = go rest
       | otherwise =
           let (tools, afterTools) = span isToolMsg rest
-              gotIds = [cid | m <- tools, Just cid <- [case m of ToolMsg cid _ _ -> Just cid; ToolDeniedMsg cid _ _ -> Just cid; _ -> Nothing]]
+              gotIds = [cid | m <- tools, Just cid <- [case m of
+                ToolMsg cid _ _ -> Just cid
+                ToolErrorMsg cid _ _ -> Just cid
+                ToolDeniedMsg cid _ _ -> Just cid
+                ToolCancelledMsg cid _ _ -> Just cid
+                _ -> Nothing]]
               wantIds = map callId calls
           in gotIds == wantIds && go afterTools
     go (_ : rest) = go rest
-    isToolMsg ToolMsg{} = True
-    isToolMsg ToolDeniedMsg{} = True
-    isToolMsg _         = False
+    isToolMsg ToolMsg{}          = True
+    isToolMsg ToolErrorMsg{}     = True
+    isToolMsg ToolDeniedMsg{}    = True
+    isToolMsg ToolCancelledMsg{} = True
+    isToolMsg _                  = False

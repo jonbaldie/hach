@@ -174,7 +174,9 @@ data Message
   | GoalNoticeMsg !Text
   | AssistantMsg !(Maybe Text) ![ToolCall]
   | ToolMsg !Text !Text !Text -- callId, toolName, content
+  | ToolErrorMsg !Text !Text !Text -- callId, toolName, error text
   | ToolDeniedMsg !Text !Text !Text -- callId, toolName, denial reason
+  | ToolCancelledMsg !Text !Text !Text -- callId, toolName, placeholder text
   deriving (Show, Eq, Generic)
 
 instance ToJSON Message where
@@ -206,12 +208,26 @@ instance ToJSON Message where
       , "name" .= name
       , "content" .= c
       ]
+    ToolErrorMsg cid name c -> object
+      [ "role" .= ("tool" :: Text)
+      , "tool_call_id" .= cid
+      , "name" .= name
+      , "content" .= c
+      , "hach_tool_error" .= True
+      ]
     ToolDeniedMsg cid name c -> object
       [ "role" .= ("tool" :: Text)
       , "tool_call_id" .= cid
       , "name" .= name
       , "content" .= c
       , "hach_tool_denied" .= True
+      ]
+    ToolCancelledMsg cid name c -> object
+      [ "role" .= ("tool" :: Text)
+      , "tool_call_id" .= cid
+      , "name" .= name
+      , "content" .= c
+      , "hach_tool_cancelled" .= True
       ]
 
 instance FromJSON Message where
@@ -230,7 +246,13 @@ instance FromJSON Message where
       "assistant" -> AssistantMsg <$> (o .:? "content" >>= parseOptionalContent) <*> (o .:? "tool_calls" .!= [])
       "tool" -> do
         denied <- o .:? "hach_tool_denied" .!= False
-        let ctor = if denied then ToolDeniedMsg else ToolMsg
+        failed <- o .:? "hach_tool_error" .!= False
+        cancelled <- o .:? "hach_tool_cancelled" .!= False
+        let ctor
+              | denied = ToolDeniedMsg
+              | failed = ToolErrorMsg
+              | cancelled = ToolCancelledMsg
+              | otherwise = ToolMsg
         ctor <$> o .: "tool_call_id" <*> (o .:? "name" .!= "") <*> (o .: "content" >>= parseRequiredContent)
       other -> fail ("Unknown message role: " <> show other)
 

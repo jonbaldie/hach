@@ -20,7 +20,9 @@ wireTurns (first : rest) = case first of
     next@(UserMsg prompt) : more -> pair note next prompt more
     next@(GoalGuidanceMsg guidance) : more -> pair note next guidance more
     _ -> alone (UserMsg note)
+  ToolErrorMsg cid name err -> alone (ToolMsg cid name err)
   ToolDeniedMsg cid name reason -> alone (ToolMsg cid name reason)
+  ToolCancelledMsg cid name note -> alone (ToolMsg cid name note)
   _ -> alone first
   where
     alone wire = WireTurn (first :| []) wire : wireTurns rest

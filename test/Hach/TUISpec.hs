@@ -1666,7 +1666,7 @@ spec = do
           replay = foldl (\st ev -> fst (updateTui (EvHarness ev) st))
           compact st = fst (updateTui (EvSubmit "/compact") st)
           complete history st = fst (updateTui (EvConversation history) st)
-          toolText st = [output | ToolMsg _ _ output <- tsConversation st]
+          toolText st = [output | m <- tsConversation st, Just output <- [case m of ToolMsg _ _ o -> Just o; ToolErrorMsg _ _ o -> Just o; _ -> Nothing]]
           rawFailure = ToolError "File not found: missing.txt"
           extra = T.replicate 5000 "h" <> "hook receipt"
           combined = toolResultToText rawFailure <> "\n[Additional Context]: " <> extra
@@ -1855,6 +1855,46 @@ spec = do
             let reqJson = Aeson.encode (encodeChatRequest InterfaceOpenRouter (ChatRequest "test-model" reloaded [] Nothing Nothing))
             BSL8.toStrict reqJson `shouldNotSatisfy` ("hach_tool_denied" `BS.isInfixOf`)
 
+      it "preserves a failed tool call status across session save, reload, and resume (Issue #441)" $ do
+        let call = ToolCall "call_fail" "read_file" "{\"path\":\"missing-file.txt\"}"
+            env = emptyMockEnv
+              { mockLLMSteps =
+                  [ \_ _ -> Right (AssistantResponse Nothing [call] Nothing)
+                  , \_ _ -> Right (AssistantResponse (Just "DONE") [] Nothing)
+                  ]
+              }
+            cfg = AgentConfig "test-model" Nothing Nothing Nothing Nothing
+            ((_, history, _), _) = runPure env (agentLoop cfg allToolDefs [SystemMsg "sys", UserMsg "Read missing-file.txt"])
+            encoded = map Aeson.encode history
+            decoded = mapM Aeson.decode encoded :: Maybe [Message]
+        case decoded of
+          Nothing -> expectationFailure "Failed to decode round-tripped session messages"
+          Just reloaded -> do
+            let cards = [card | TiToolCard card <- messagesToTranscriptItems reloaded]
+            cards `shouldBe`
+              [ ToolCard "call_fail" "read_file" (callArgsRaw call) (Finished (ToolError "File not found: missing-file.txt")) False
+              ]
+            let reqJson = Aeson.encode (encodeChatRequest InterfaceOpenRouter (ChatRequest "test-model" reloaded [] Nothing Nothing))
+            BSL8.toStrict reqJson `shouldNotSatisfy` ("hach_tool_error" `BS.isInfixOf`)
+
+      it "preserves a cancelled tool call status across session save, reload, and resume (Issue #441)" $ do
+        let runCall = ToolCall "call_cancel" "run_command" "{\"command\":\"sleep 30\"}"
+            (s1, _) = updateTui (EvSubmit "Run sleep 30") baseState
+            (s2, _) = updateTui (EvWorker 1 (WorkerAgent (EvLLMResponse Nothing [runCall] Nothing))) s1
+            (s3, _) = updateTui (EvWorker 1 (WorkerAgent (EvToolCall "run_command" (callArgsRaw runCall)))) s2
+            (cancelled, _) = updateTui (EvUserKey KeyEsc) s3
+            encoded = map Aeson.encode (tsConversation cancelled)
+            decoded = mapM Aeson.decode encoded :: Maybe [Message]
+        case decoded of
+          Nothing -> expectationFailure "Failed to decode round-tripped session messages"
+          Just reloaded -> do
+            let cards = [card | TiToolCard card <- messagesToTranscriptItems reloaded]
+            cards `shouldBe`
+              [ ToolCard "call_cancel" "run_command" (callArgsRaw runCall) Cancelled False
+              ]
+            let reqJson = Aeson.encode (encodeChatRequest InterfaceOpenRouter (ChatRequest "test-model" reloaded [] Nothing Nothing))
+            BSL8.toStrict reqJson `shouldNotSatisfy` ("hach_tool_cancelled" `BS.isInfixOf`)
+
       it "preserves an Esc-cancelled prompt and cancelled tool call in model history and saved session (Issue #439)" $ do
         let firstPrompt = "Create a file named note.txt containing the word kumquat."
             secondPrompt = "Quote my first message in this session word for word."
@@ -1871,7 +1911,7 @@ spec = do
           [ SystemMsg "sys"
           , UserMsg firstPrompt
           , AssistantMsg Nothing [writeCall]
-          , ToolMsg "call_write_1" "write_file" cancelledToolCallPlaceholder
+          , ToolCancelledMsg "call_write_1" "write_file" cancelledToolCallPlaceholder
           , UserMsg secondPrompt
           ]
 
@@ -1927,9 +1967,9 @@ spec = do
                   ]
               , ToolMsg "call_1" "read_file" "file contents"
               , ToolDeniedMsg "call_2" "write_file" "Permission denied by policy"
-              , ToolMsg "call_3" "bash" cancelledToolCallPlaceholder
-              , ToolMsg "call_4" "bash" cancelledToolCallPlaceholder
-              , ToolMsg "call_5" "browser" cancelledToolCallPlaceholder
+              , ToolCancelledMsg "call_3" "bash" cancelledToolCallPlaceholder
+              , ToolCancelledMsg "call_4" "bash" cancelledToolCallPlaceholder
+              , ToolCancelledMsg "call_5" "browser" cancelledToolCallPlaceholder
               , UserMsg "follow-up prompt"
               ]
         msgs `shouldBe` expected
@@ -1995,11 +2035,11 @@ spec = do
                   , ToolCall "c_d" "rm" "rf"
                   , ToolCall "c_fe" "grep" "foo"
                   ]
-              , ToolMsg "c_p" "bash" "Tool call was cancelled before completion."
-              , ToolMsg "c_r" "bash" "Tool call was cancelled before completion."
-              , ToolMsg "c_c" "bash" "Tool call was cancelled before completion."
+              , ToolCancelledMsg "c_p" "bash" "Tool call was cancelled before completion."
+              , ToolCancelledMsg "c_r" "bash" "Tool call was cancelled before completion."
+              , ToolCancelledMsg "c_c" "bash" "Tool call was cancelled before completion."
               , ToolDeniedMsg "c_d" "rm" "Policy violation: forbidden command"
-              , ToolMsg "c_fe" "grep" "Error: file not found"
+              , ToolErrorMsg "c_fe" "grep" "Error: file not found"
               , UserMsg "prompt"
               ]
         msgs `shouldBe` expected
@@ -2009,7 +2049,7 @@ spec = do
           let msgs = dialogueToMessages (T.pack sysPrompt) (T.pack currentPrompt) items
               checkCallsAnswered [] = True
               checkCallsAnswered (AssistantMsg _ calls : rest) =
-                let subsequentToolIds = [cid | m <- rest, Just cid <- [case m of ToolMsg cid _ _ -> Just cid; ToolDeniedMsg cid _ _ -> Just cid; _ -> Nothing]]
+                let subsequentToolIds = [cid | m <- rest, Just cid <- [case m of ToolMsg cid _ _ -> Just cid; ToolErrorMsg cid _ _ -> Just cid; ToolDeniedMsg cid _ _ -> Just cid; ToolCancelledMsg cid _ _ -> Just cid; _ -> Nothing]]
                     allPresent = all (\tc -> callId tc `elem` subsequentToolIds) calls
                 in allPresent && checkCallsAnswered rest
               checkCallsAnswered (_ : rest) = checkCallsAnswered rest

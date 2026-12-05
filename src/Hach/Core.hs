@@ -498,23 +498,26 @@ agentStepWhen permit cfg tools turn spent outcomes currentHistory freshGoalTools
                                     let combined = output <> "\n[Additional Context]: " <> extra
                                     logEvent (EvPostToolContext combined)
                                     pure combined
-                                pure (ToolMsg (callId effectiveCall) (functionName effectiveCall) finalOutput, ToolExecuted (resolvedToolAuthority tool))
+                                let msgCtor = case res of
+                                      ToolError _ -> ToolErrorMsg
+                                      ToolSuccess _ -> ToolMsg
+                                pure (msgCtor (callId effectiveCall) (functionName effectiveCall) finalOutput, ToolExecuted (resolvedToolAuthority tool))
                           Just (Left err) -> do
                             let res = ToolError err
                             logEvent (EvToolResult (functionName effectiveCall) res)
-                            pure (ToolMsg (callId effectiveCall) (functionName effectiveCall) (toolResultToText res), ToolInvalid)
+                            pure (ToolErrorMsg (callId effectiveCall) (functionName effectiveCall) (toolResultToText res), ToolInvalid)
                           Nothing -> do
                             let res = ToolError ("Unknown tool function: " <> functionName effectiveCall)
                             logEvent (EvToolResult (functionName effectiveCall) res)
-                            pure (ToolMsg (callId effectiveCall) (functionName effectiveCall) (toolResultToText res), ToolInvalid)
+                            pure (ToolErrorMsg (callId effectiveCall) (functionName effectiveCall) (toolResultToText res), ToolInvalid)
                   Just (Left err) -> do
                         let res = ToolError err
                         logEvent (EvToolResult (functionName call) res)
-                        pure (ToolMsg (callId call) (functionName call) (toolResultToText res), ToolInvalid)
+                        pure (ToolErrorMsg (callId call) (functionName call) (toolResultToText res), ToolInvalid)
                   Nothing -> do
                     let res = ToolError ("Unknown tool function: " <> functionName call)
                     logEvent (EvToolResult (functionName call) res)
-                    pure (ToolMsg (callId call) (functionName call) (toolResultToText res), ToolInvalid)
+                    pure (ToolErrorMsg (callId call) (functionName call) (toolResultToText res), ToolInvalid)
 
               let (toolMsgs, newOutcomes) = unzip toolResults
                   additions = asstMsg : toolMsgs
@@ -532,7 +535,9 @@ agentStepWhen permit cfg tools turn spent outcomes currentHistory freshGoalTools
       Just results@(_:_) -> dropWhileEnd isToolResult currentHistory ++ results
       _ -> currentHistory
     isToolResult ToolMsg{} = True
+    isToolResult ToolErrorMsg{} = True
     isToolResult ToolDeniedMsg{} = True
+    isToolResult ToolCancelledMsg{} = True
     isToolResult _ = False
     observed usage newOutcomes additions =
       PromptSucceeded usage newOutcomes (maybe [] (const additions) freshGoalTools)

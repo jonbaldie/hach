@@ -174,10 +174,20 @@ historyItems = concatMap (toItems . providerMessage) . wireTurns
       , "call_id" .= cid
       , "output" .= output
       ]]
+    toItems (ToolErrorMsg cid _ err) = [object
+      [ "type" .= ("function_call_output" :: Text)
+      , "call_id" .= cid
+      , "output" .= err
+      ]]
     toItems (ToolDeniedMsg cid _ reason) = [object
       [ "type" .= ("function_call_output" :: Text)
       , "call_id" .= cid
       , "output" .= reason
+      ]]
+    toItems (ToolCancelledMsg cid _ note) = [object
+      [ "type" .= ("function_call_output" :: Text)
+      , "call_id" .= cid
+      , "output" .= note
       ]]
 
     functionCall call = object
