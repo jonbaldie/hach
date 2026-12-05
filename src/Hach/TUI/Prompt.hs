@@ -144,7 +144,7 @@ promptWindow width height prompt =
       Just row -> not ("\n" `T.isPrefixOf` rowText row)
       Nothing -> False
     laidOut
-      | caretRow == Seq.length rows = rows |> mkRow 0 0 []
+      | caretRow == rowCount && not softContinuation = Seq.insertAt rowCount (mkRow 0 0 []) rows
       | otherwise = rows
     start = min caretRow (max 0 (Seq.length laidOut - height))
     visible = Seq.take height (Seq.drop start laidOut)

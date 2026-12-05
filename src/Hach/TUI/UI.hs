@@ -779,7 +779,7 @@ helpSections =
       , ("Home / End", "Jump to the start / end of the prompt")
       , ("Up / Down", "Recall previous / next prompt history")
       , ("PgUp / PgDn", "Scroll transcript 5 lines")
-      , ("Ctrl+U", "Clear current input line")
+      , ("Ctrl+U", "Clear the current prompt")
       ]
     )
   , ( "Transcript:"

@@ -40,6 +40,7 @@ import Hach.TUI.App
   )
 import Test.QuickCheck
 import Hach.Tools (TaskCreateArgs(..), allToolDefs, executeTaskCreate, executeTaskList)
+import qualified Hach.TUI.Prompt as Prompt
 import Hach.TUI.State
 import Hach.TUI.Types
 import Hach.TUI.UI (drawUI, formatCompactLimit, formatToolTarget, formatTokens, renderMaxTurns, tuiAttrMap)
@@ -416,6 +417,13 @@ spec = do
             unless (tailMarker `T.isSuffixOf` packed) $
               expectationFailure $ "typing position is not at the visible end of the input\n" <> dump
             extra packed dump
+
+      it "keeps hard breaks distinct from soft wraps at the caret" $ do
+        let draft = Prompt.wrapPrompt 5 "abcde\nfoo"
+            view offset = Prompt.promptWindow 5 6 (Prompt.moveCaretTo offset draft)
+        view 4 `shouldBe` (0, (1, 0), ["abcde", "", "foo"])
+        view 3 `shouldBe` (0, (1, 0), ["abcde", "foo"])
+        Prompt.promptWindow 5 6 "\na\n\n" `shouldBe` (0, (3, 0), ["", "a", "", ""])
 
       it "keeps a short prompt fully visible" $
         assertPromptVisible 40 (longPrompt 0) $ \packed dump ->
