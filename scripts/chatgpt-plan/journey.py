@@ -11,6 +11,9 @@ import json
 import os
 from pathlib import Path
 import platform
+import pty
+import select
+import termios
 import secrets
 import shutil
 import signal
@@ -31,14 +34,13 @@ ISSUER = f"https://{AUTH}"
 RESOURCE = f"https://{API}/v1"
 CA = Path("/etc/ssl/certs/ca-certificates.crt")
 HOME = Path("/home/hach-fixture")
-KEYRING = HOME / ".fixture-keyring"
+RECORD = HOME / ".hach-chatgpt-session"
 OPENER_PID = HOME / ".fixture-opener-pid"
 UID = GID = 10001
 CLIENT = "offline-hach-fixture-client"
 SUBJECT = "offline-hach-fixture-subject"
 MODEL = "fixture-plan-coder"
 SCOPES = "openid offline_access resource.invoke chatgpt.tokens.use.direct"
-ATTRIBUTES = ["application", "io.hach.chatgpt-plan", "record", "session-v1"]
 MODELS = ["auth", "models", "chatgpt"]
 LOGIN = ["auth", "login", "chatgpt"]
 
@@ -117,24 +119,6 @@ def browser(url):
     # xdg-open can remain attached to the browser after delivering the callback.
     time.sleep(60)
     raise AssertionError("completed login left its browser opener running")
-
-
-def secret_tool(args):
-    if args == ["lookup", *ATTRIBUTES]:
-        if not KEYRING.exists():
-            return 1
-        sys.stdout.buffer.write(KEYRING.read_bytes() + b"\n")
-        return 0
-    check(args == ["store", "--label=Hach ChatGPT plan", *ATTRIBUTES],
-          "unexpected credential store call")
-    data = sys.stdin.buffer.read(64 * 1024 + 1)
-    check(0 < len(data) <= 64 * 1024, "invalid credential record size")
-    os.umask(0o077)
-    with tempfile.NamedTemporaryFile(dir=HOME, delete=False) as handle:
-        handle.write(data)
-        pending = Path(handle.name)
-    pending.replace(KEYRING)
-    return 0
 
 
 @dataclass
@@ -316,6 +300,17 @@ class Endpoint(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         host = self.headers.get("Host", "").removesuffix(":443")
         method, path = self.command, url.path
+        if host == BILLED and getattr(plan, "router_reply", None) is not None:
+            if (method, path) == ("GET", "/api/v1/models"):
+                self.payload(200, {"data": []})
+                return
+            check((method, path) == ("POST", "/api/v1/chat/completions"), "unexpected OpenRouter route")
+            check(self.headers.get("Authorization") == f"Bearer {plan.router_key}", "wrong saved bearer")
+            check(not plan.has_credential(self.body()), "credential escaped into OpenRouter request body")
+            self.payload(200, {"choices": [{"message": {"role": "assistant", "content": plan.router_reply},
+                                            "finish_reason": "stop"}]})
+            plan.router_reply = None
+            return
         check(host in (AUTH, API), "request reached a billed or unexpected host")
         if host == AUTH:
             check(self.headers.get("Authorization") is None, "plan bearer leaked to sign-in host")
@@ -425,7 +420,7 @@ def exercise(plan, workspace, bin_dir):
     hach = ["hach"]
     print_json = ["-p", "--output-format", "json", "--max-turns", "5",
                   "--permission-mode", "acceptEdits"]
-    select = ["--provider", "chatgpt", "--model", MODEL]
+    chatgpt_args = ["--provider", "chatgpt", "--model", MODEL]
 
     def clean(data, label):
         check(not plan.has_credential(data),
@@ -475,12 +470,135 @@ def exercise(plan, workspace, bin_dir):
         check(not Path(f"/proc/{pid}").exists(), "Hach left its browser opener behind")
         OPENER_PID.unlink()
 
+    def demo(provider, key=None):
+        # A new tmux server per project prevents reuse of environment or terminal state.
+        project = HOME / f"{provider}-second-project"
+        project.mkdir()
+        os.chown(project, UID, GID)
+        socket_name = f"auth-{provider}"
+        base = ["tmux", "-L", socket_name, "-f", "/dev/null"]
+        shell_env = {k: v for k, v in env.items() if k not in ("OPENROUTER_API_KEY", "OPENAI_API_KEY")}
+        shell_env.update(PS1="demo$ ", HISTFILE="/dev/null", TERM="xterm", ENV="/dev/null")
+        frames = []
+        recording = os.getenv("HACH_DEMO_FRAMES")
+        start = time.monotonic()
+
+        def mux(*args, data=None):
+            return subprocess.run([*base, *args], input=data, cwd=directory, env=shell_env,
+                                  user=UID, group=GID, extra_groups=(), check=True,
+                                  capture_output=True, timeout=10).stdout
+
+        def wait_for(marker):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                pane = mux("capture-pane", "-p").decode().rstrip()
+                clean(pane.encode(), "auth demo pane")
+                if recording and pane and (not frames or frames[-1][1] != pane):
+                    frames.append((round(time.monotonic() - start, 3), pane))
+                if marker in pane:
+                    if recording:
+                        time.sleep(1)
+                    return
+                time.sleep(.1)
+            raise AssertionError(f"{provider} terminal did not show {marker!r}: {pane}")
+
+        def command(text, expected):
+            mux("send-keys", "-l", text)
+            if recording:
+                wait_for(text[-15:])
+            mux("send-keys", "Enter")
+            wait_for(expected)
+
+        for first, directory in ((True, workspace), (False, project)):
+            mux("new-session", "-d", "-x", "96", "-y", "20", "/bin/sh -i")
+            try:
+                wait_for("demo$")
+                command('printf "project: %s; key env: %s\\n" "${PWD##*/}" "${OPENROUTER_API_KEY-unset}"',
+                        f"project: {directory.name}; key env: unset")
+                if first:
+                    command(f"hach auth login {provider}", "(hidden):" if key else "Connected.")
+                    if key:
+                        mux("load-buffer", "-", data=key.encode())
+                        mux("paste-buffer", "-d")
+                        mux("send-keys", "Enter")
+                        wait_for("Saved OpenRouter key")
+                receipt = f"Authenticated in {directory.name}."
+                if key:
+                    plan.router_reply = receipt
+                else:
+                    plan.replies.append(lambda _: answer(receipt))
+                model = "fixture-router" if key else MODEL
+                command(f"hach -p --provider {provider} --model {model} 'Where am I signed in?'", receipt)
+            finally:
+                mux("kill-server")
+        check(not plan.replies and plan.router_reply is None, "demo did not reach provider")
+        if recording:
+            print("TMUX_FRAMES " + json.dumps([provider, frames]), flush=True)
+        print(f"PASS {provider} login once, two tmux servers and projects, no key env", flush=True)
+
+    plan.router_reply = None
+    router_key = plan.credential("saved-router")
+    plan.router_key = router_key
+    demo("openrouter", router_key)
+    router_record = HOME / ".hach-openrouter-key"
+    check(router_record.stat().st_mode & 0o777 == 0o600, "OpenRouter key is not private")
+    saved_record = router_record.read_bytes()
+    no_key = ["env", "-u", "OPENROUTER_API_KEY", "hach", "-p", "--model", "fixture-router"]
+    def reject(label, args, fragment):
+        stdout, stderr = run(label, *args, exit_code=1)
+        check(fragment in stdout + stderr, f"{label}: wrong diagnostic")
+
+    def refused_login(label, entered, environment, expected):
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen(["hach", "auth", "login", "openrouter"], stdin=slave, stdout=slave,
+                                  stderr=slave, cwd=workspace, env=environment, user=UID, group=GID,
+                                  extra_groups=()) as child:
+                try:
+                    transcript = b""
+                    while b"(hidden):" not in transcript:
+                        check(select.select([master], [], [], 5)[0], f"{label}: prompt timeout")
+                        transcript += os.read(master, 4096)
+                    check(not termios.tcgetattr(slave)[3] & termios.ECHO, f"{label}: key echoed")
+                    os.write(master, entered + b"\n")
+                    check(child.wait(timeout=5) == 1, f"{label}: accepted invalid login")
+                    while select.select([master], [], [], 0)[0]:
+                        transcript += os.read(master, 4096)
+                    clean(transcript, label)
+                    check(expected in transcript, f"{label}: wrong diagnostic")
+                    check(termios.tcgetattr(slave)[3] & termios.ECHO, f"{label}: echo not restored")
+                finally:
+                    child.kill()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    for entry in (b"", b"invalid " + router_key.encode()):
+        refused_login("invalid key", entry, env, b"Expected a nonempty OpenRouter key")
+    refused_login("checkout HOME", router_key.encode(), dict(env, HOME=str(workspace)),
+                  b"private Hach credential")
+    check(not (workspace / router_record.name).exists(), "login put a key in the checkout")
+    check(router_record.read_bytes() == saved_record, "a failed login replaced the saved key")
+    reject("noninteractive login", ["hach", "auth", "login", "openrouter"], "interactive terminal")
+    reject("custom endpoint", no_key + ["--base-url", RESOURCE, "hello"], "OPENROUTER_API_KEY is missing")
+    run("change key permissions as owner", "chmod", "644", str(router_record))
+    reject("public credential file", no_key + ["hello"], "private Hach credential")
+    router_record.unlink()
+    router_record.symlink_to(OPENER_PID)
+    reject("symlink credential", no_key + ["hello"], "private Hach credential")
+    router_record.unlink()
+    os.mkfifo(router_record)
+    reject("FIFO credential", no_key + ["hello"], "private Hach credential")
+    router_record.unlink()
+    print("PASS blank, whitespace, redirected HOME, hidden input, echo restoration, FIFO")
+    print("PASS noninteractive, custom endpoint, public file and symlink rejected", flush=True)
+
     run("cancelled browser sign-in", "env", "HACH_FIXTURE_CANCEL_LOGIN=1", *hach, *LOGIN,
         exit_code=(-signal.SIGINT, 128 + signal.SIGINT))
     check_opener_reaped()
-    login, _ = run("blocking browser sign-in", *hach, *LOGIN)
+    demo("chatgpt")
     check_opener_reaped()
-    check("connected" in login.casefold() and plan.consent_count == 1, "sign-in did not finish")
+    check(plan.consent_count == 1, "sign-in did not finish")
     catalog, _ = run("model discovery", *hach, *MODELS)
     check(catalog.splitlines() == [MODEL], "CLI did not list the offered plan model")
     print("PASS browser sign-in and model discovery", flush=True)
@@ -571,7 +689,7 @@ def exercise(plan, workspace, bin_dir):
         tui = dict(cwd=workspace, env=env, user=UID, group=GID, extra_groups=(),
                    capture_output=True, check=True, timeout=15)
         subprocess.run([*tmux, "new-session", "-d", "-x", "140", "-y", "40",
-                        *hach, *select, read_prompt], **tui)
+                        *hach, *chatgpt_args, read_prompt], **tui)
         try:
             deadline = time.monotonic() + 20
             while True:
@@ -645,10 +763,10 @@ def exercise(plan, workspace, bin_dir):
               + ", ".join(f"{gap:.2f}s" for gap in gaps), flush=True)
         if not recover:
             print(pane.decode().rstrip(), flush=True)
-    output("headless disconnect is not retried", [*select, *print_json, read_prompt],
+    output("headless disconnect is not retried", [*chatgpt_args, *print_json, read_prompt],
            error="Could not complete the connection", replies=(lambda _: None,))
 
-    output("read tool and correlated result", [*select, *print_json, read_prompt],
+    output("read tool and correlated result", [*chatgpt_args, *print_json, read_prompt],
            expected={"answer": read_ack}, replies=(read_request, read_result))
     output("rejected model override preserves the saved selection", [
         "--continue", "--model", "fixture-hidden", *print_json, "Say hello.",
@@ -668,7 +786,7 @@ def exercise(plan, workspace, bin_dir):
         def fail(_):
             return status, {"error": {"code": code, "message": plan.error_canary}}
 
-        output(label, [*select, *print_json, "Report the plan error."],
+        output(label, [*chatgpt_args, *print_json, "Report the plan error."],
                error=message, replies=(fail,))
 
     plan.lifetime = 1
@@ -707,9 +825,9 @@ def exercise(plan, workspace, bin_dir):
 
     for root in (HOME, workspace):
         for file in root.rglob("*"):
-            if file != KEYRING and file.is_file() and not file.is_symlink():
+            if file != RECORD and file.is_file() and not file.is_symlink():
                 clean(file.read_bytes(), "Hach home or workspace")
-    check(KEYRING.is_file() and KEYRING.stat().st_mode & 0o077 == 0,
+    check(RECORD.is_file() and RECORD.stat().st_mode & 0o077 == 0,
           "fixture credential store was not private")
     print("PASS no billed requests or fixture credential leaks", flush=True)
 
@@ -761,8 +879,6 @@ if __name__ == "__main__":
         name = Path(sys.argv[0]).name
         if name == "xdg-open":
             sys.exit(browser(sys.argv[1]))
-        if name == "secret-tool":
-            sys.exit(secret_tool(sys.argv[1:]))
         sys.exit(main())
     except (AssertionError, OSError, subprocess.SubprocessError) as error:
         print(f"ChatGPT plan fixture failed: {error}", file=sys.stderr)

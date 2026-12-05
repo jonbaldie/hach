@@ -155,13 +155,13 @@ Hach uses one inference provider per run:
 - `openrouter` is the default. It uses the OpenRouter API at `https://openrouter.ai/api/v1` and needs an OpenRouter API key.
 - `openai-compatible` sends requests to any API that implements the OpenAI Chat Completions interface. Examples include a hosted gateway, a self-hosted server with a bearer token, or an unauthenticated local server.
 
-Choose the provider with `--provider`, the `HACH_PROVIDER` environment variable, or `llm_provider` in `settings.json`. Each setting is resolved in this order: command-line flag, process environment, `.env` file, then `settings.json`. API keys are read only from the environment or `.env`. Hach never stores them in settings or sessions.
+Choose the provider with `--provider`, the `HACH_PROVIDER` environment variable, or `llm_provider` in `settings.json`. Each setting is resolved in this order: command-line flag, process environment, `.env` file, then `settings.json`. OpenRouter can also use a key saved by `hach auth login openrouter`. Hach never stores keys in settings or sessions.
 
 The API-key providers use separate variables. Hach does not fall back from one provider's key or model to the other's.
 
 | Setting | `openrouter` | `openai-compatible` |
 | --- | --- | --- |
-| API key | `OPENROUTER_API_KEY` (required) | `OPENAI_API_KEY` (optional; sent as a bearer token when set) |
+| API key | `OPENROUTER_API_KEY` or a saved OpenRouter login | `OPENAI_API_KEY` (optional; sent as a bearer token when set) |
 | Model | `--model`, `OPENROUTER_MODEL`, line 2 of `.env`, `model` in settings | `--model`, `OPENAI_MODEL`, `model` in settings |
 | API root | `--base-url`, else `https://openrouter.ai/api/v1` | `--base-url`, `OPENAI_BASE_URL`, `llm_base_url` in settings, else `https://api.openai.com/v1` |
 
@@ -181,13 +181,17 @@ hach --provider chatgpt --model MODEL_FROM_LIST
 
 The same options work with `--print` and `--no-tui`. In the TUI, `/model` lists your plan models. `/model NAME` switches between them. A resumed ChatGPT session stays on the plan, including its `/goal` checks. Tool approval and hooks remain Hach's responsibility.
 
-Sign-in requires a local browser and an unlocked macOS Keychain or Linux Secret Service (`/usr/bin/secret-tool`, provided by `libsecret-tools` on Debian and Ubuntu). Hach does not import Codex credentials or read an API key for this provider. It uses a fixed OpenAI endpoint and does not fall back to billed inference. If access expires, sign in again. If quota runs out, [manage ChatGPT usage](https://chatgpt.com/settings/usage).
+Sign-in requires a local browser. Hach stores the OAuth session in `~/.hach-chatgpt-session` and refreshes it without opening an OS keychain. If you signed in with the old keychain-backed version, run `hach auth login chatgpt` once more. Hach does not read or delete the old entry. Hach does not import Codex credentials or read an API key for this provider. It uses a fixed OpenAI endpoint and does not fall back to billed inference. If access expires, sign in again. If quota runs out, [manage ChatGPT usage](https://chatgpt.com/settings/usage).
 
 This integration is for local use. See OpenAI's [ChatGPT plan usage guide](https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt) for eligibility and restrictions.
 
 ### OpenRouter
 
-Set your OpenRouter API key and a model as environment variables:
+Run `hach auth login openrouter` in a terminal and enter your key at the hidden prompt. Then run `hach --model MODEL` from any project. The saved key is used only for the default OpenRouter endpoint. An explicit process key takes precedence, followed by the project's `.env` key, then the saved key.
+
+Both providers store **unencrypted credentials** in owner-only files in your home directory. Other processes running as you, or backups of these files, can read them. To forget a login locally, remove `~/.hach-openrouter-key` or `~/.hach-chatgpt-session` while Hach is closed. Removal does not revoke access at the provider. Hach does not load these credentials or save new ones when `HOME` points away from your OS account home.
+
+Alternatively, set the key and model as environment variables:
 
 ```bash
 export OPENROUTER_API_KEY="your-api-key"

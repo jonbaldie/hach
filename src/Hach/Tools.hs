@@ -138,6 +138,7 @@ module Hach.Tools
 
 import Hach.Git (createWorktree, isWorktreeDirectory)
 import Hach.Notifications (sendDesktopNotification)
+import Hach.CredentialStore (reservedCredentialName, readContextBytes)
 import Hach.Paths
   ( Workspace(..)
   , isProtectedPath
@@ -1183,7 +1184,7 @@ executeReadFile ws (ReadFileArgs path) = do
       if not exists
         then pure $ ToolError ("File not found: " <> T.pack path)
         else do
-          res <- try (BS.readFile fullPath) :: IO (Either SomeException BS.ByteString)
+          res <- try (readContextBytes fullPath) :: IO (Either SomeException BS.ByteString)
           case res of
             Left ex -> pure $ ToolError ("Read error: " <> T.pack (show ex))
             Right bytes ->
@@ -1233,7 +1234,7 @@ executeReplaceFileContent ws (ReplaceFileContentArgs path oldContent newContent)
                   if not exists
                     then pure $ ToolError ("File not found: " <> T.pack path)
                     else do
-                      readRes <- try (BS.readFile fullPath) :: IO (Either SomeException BS.ByteString)
+                      readRes <- try (readContextBytes fullPath) :: IO (Either SomeException BS.ByteString)
                       case readRes of
                         Left ex -> pure $ ToolError ("Read error: " <> T.pack (show ex))
                         Right bytes -> do
@@ -1413,7 +1414,7 @@ workspaceFiles ws start consume done initial = walk start initial
     visit _ [] acc = pure acc
     visit _ _ acc | done acc = pure acc
     visit current (entry : entries) acc
-      | entry `elem` ignoredDirs = visit current entries acc
+      | reservedCredentialName entry || entry `elem` ignoredDirs = visit current entries acc
       | otherwise = do
           let full = current </> entry
           isSymlink <- pathIsSymbolicLink full
@@ -1496,7 +1497,7 @@ executeGrepSearch ws (GrepSearchArgs query searchPath caseSensitive) = do
       pure (either (const []) id result)
 
     grepInFile rel full = do
-      res <- try (BS.readFile full) :: IO (Either SomeException BS.ByteString)
+      res <- try (readContextBytes full) :: IO (Either SomeException BS.ByteString)
       case res of
         Left _ -> pure []
         Right bytes ->
@@ -1632,7 +1633,7 @@ executeTaskList root = do
 
 readChecklist :: FilePath -> IO (Either Text [Text])
 readChecklist root = do
-  result <- try (BS.readFile (root </> ".claude" </> "todos.json"))
+  result <- try (readContextBytes (root </> ".claude" </> "todos.json"))
   pure $ case result of
     Left (ex :: IOException)
       | isDoesNotExistError ex -> Right []

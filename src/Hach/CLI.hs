@@ -388,6 +388,7 @@ cliHelpText = unlines $
   , "Options:"
   ] ++ map row cliFlags ++
   [ ""
+  , "OpenRouter: hach auth login openrouter"
   , "ChatGPT plan: hach auth login chatgpt; hach auth models chatgpt"
   , "  Use --provider chatgpt --model SLUG. Manage usage: https://chatgpt.com/settings/usage"
   , ""
@@ -398,7 +399,7 @@ cliHelpText = unlines $
   , ""
   , "Inference (each setting: flag > process environment > .env > settings.json):"
   , "  Provider  --provider, HACH_PROVIDER, or llm_provider; openrouter by default."
-  , "  openrouter         key OPENROUTER_API_KEY (required), model OPENROUTER_MODEL;"
+  , "  openrouter         saved login or OPENROUTER_API_KEY, model OPENROUTER_MODEL;"
   , "                     API root --base-url, else https://openrouter.ai/api/v1."
   , "  openai-compatible  key OPENAI_API_KEY (optional), model OPENAI_MODEL;"
   , "                     API root --base-url, OPENAI_BASE_URL, or llm_base_url,"

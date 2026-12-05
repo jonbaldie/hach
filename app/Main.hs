@@ -6,6 +6,7 @@ module Main (main) where
 import Hach.Core
 import Hach.ChatGPT.Auth (chatGPTLogin, chatGPTModels)
 import Hach.CLI
+import Hach.OpenRouterAuth (loginOpenRouter)
 import Hach.Env
 import Hach.GoalCommand
 import Hach.GoalTrust (GoalTrustChange(..), changeGoalTrust)
@@ -50,9 +51,10 @@ runHach :: IO ()
 runHach = do
   rawArgs <- getArgs
   case rawArgs of
+    ["auth", "login", "openrouter"] -> runAuth loginOpenRouter (const (putStrLn "Saved OpenRouter key for this user."))
     ["auth", "login", "chatgpt"] -> runAuth chatGPTLogin (const (putStrLn "Connected. Run hach auth models chatgpt to choose a model."))
     ["auth", "models", "chatgpt"] -> runAuth chatGPTModels (mapM_ TIO.putStrLn)
-    "auth" : _ -> dieCommand "Usage: hach auth {login|models} chatgpt"
+    "auth" : _ -> dieCommand "Usage: hach auth login {openrouter|chatgpt}; hach auth models chatgpt"
     ["goal", "trust"] -> runGoalTrust TrustWorkspace "Saved /goal approval for "
     ["goal", "untrust"] -> runGoalTrust UntrustWorkspace "Removed saved /goal approval for "
     "goal" : action : _ | action `elem` ["trust", "untrust"] ->

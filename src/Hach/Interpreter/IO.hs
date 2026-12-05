@@ -26,7 +26,7 @@ module Hach.Interpreter.IO
 
 import Hach.Core
 import Hach.ChatGPT.Responses (ResponsesReplay, sendChatGPTResponsesWithRetry)
-import Hach.Env (EnvConfig(envConnection), InferenceFlags(..), inferenceEnvNames, noInferenceFlags, resolveInferenceConfig)
+import Hach.Env (EnvConfig(envConnection), InferenceFlags(..), inferenceEnvNames, noInferenceFlags, readDotEnv, resolveStoredInferenceConfig)
 import qualified Hach.Git as Git
 import Hach.Hooks (executeHooks)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile, loadHierarchicalMemory, resolveMemoryImports)
@@ -451,11 +451,12 @@ evaluatorTarget env modelOverride provider =
     Left _ -> select session Nothing
     Right (Just iface) | iface /= icInterface session -> do
       vars <- mapM (\name -> fmap ((,) name) <$> nonBlankEnv (T.unpack name)) inferenceEnvNames
-      dotEnv <- try (TIO.readFile (ioWorkspace env </> ".env")) :: IO (Either IOException Text)
+      dotEnv <- try (readDotEnv (ioWorkspace env </> ".env")) :: IO (Either IOException (Maybe Text))
       let flags = noInferenceFlags
             { flagProvider = Just (interfaceName iface), flagModel = modelOverride <|> Just (ioModel env) }
-      case resolveInferenceConfig flags (Map.fromList (catMaybes vars))
-             (either (const Nothing) Just dotEnv) defaultSettings of
+      result <- resolveStoredInferenceConfig flags (Map.fromList (catMaybes vars))
+             (either (const Nothing) id dotEnv) defaultSettings
+      case result of
         Left _ -> select session Nothing
         Right config -> select (envConnection config) (modelOverride <|> Just (ioModel env))
     _ -> select session modelOverride

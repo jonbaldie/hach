@@ -8,7 +8,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --chmod=755 journey.py /opt/hach-fixture.py
 RUN mkdir -p /input /etc/hach /etc/ssl/certs && touch /input/hach \
-    && ln -s /opt/hach-fixture.py /usr/bin/xdg-open \
-    && ln -s /opt/hach-fixture.py /usr/bin/secret-tool
+    && ln -s /opt/hach-fixture.py /usr/bin/xdg-open
 
 ENTRYPOINT ["/opt/hach-fixture.py"]

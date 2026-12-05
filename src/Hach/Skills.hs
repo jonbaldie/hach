@@ -20,6 +20,7 @@ module Hach.Skills
   , injectDynamicContext
   ) where
 
+import Hach.CredentialStore (readContextBytes)
 import Hach.Paths (resolveWorkspacePath, workspaceAt)
 import Control.Applicative ((<|>))
 import Control.Exception (try, SomeException)
@@ -161,7 +162,7 @@ discoverSkillsFromDir source dir = do
       if not fileOk
         then pure Nothing
         else do
-          contentRes <- try (BS.readFile skillFile) :: IO (Either SomeException BS.ByteString)
+          contentRes <- try (readContextBytes skillFile) :: IO (Either SomeException BS.ByteString)
           case contentRes of
             Left _ -> pure Nothing
             Right bytes ->
@@ -234,7 +235,7 @@ injectDynamicContext root raw = do
                   exists <- doesFileExist targetFp
                   if exists
                     then do
-                      bRes <- try (BS.readFile targetFp) :: IO (Either SomeException BS.ByteString)
+                      bRes <- try (readContextBytes targetFp) :: IO (Either SomeException BS.ByteString)
                       case bRes of
                         Right bs -> pure (TE.decodeUtf8With (\_ _ -> Just ' ') bs)
                         Left _   -> pure ("{{file:" <> fpText <> "}}")
