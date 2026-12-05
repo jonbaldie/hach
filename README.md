@@ -72,7 +72,7 @@ docker run --cpus=2 --memory=2g -it --rm \
   hach
 ```
 
-Hach saves conversations under the container user's home, `/home/hach`, not in `/workspace`. With `--rm` and no volume, they are lost when the container exits. To keep them for `--continue`, add a named volume for that home to any command above. Use a named volume rather than a host directory, because Hach accepts the store only when the container user owns the home directory:
+Hach saves conversations under the container user's home, `/home/hach`, not in `/workspace`. With `--rm` and no volume, they are lost when the container exits. To keep them for `--continue`, mount a volume at that home in any command above. Hach uses the home only if the container user (uid 1000) owns it and no other user can write to it. A new named volume meets both conditions. A host directory works only if it does too. Do not run the container with a different `--user`. The volume also holds Hach's other home data, including saved sign-in credentials, so protect it as you would `~/.hach`:
 
 ```bash
 docker run --cpus=2 --memory=2g -it --rm \

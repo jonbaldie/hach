@@ -46,7 +46,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import Data.List (isSuffixOf, sortBy)
-import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
 import Data.Ord (Down(..), comparing)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -63,7 +63,7 @@ import System.Directory
   )
 import System.FilePath ((</>), (<.>), splitDirectories, splitDrive, takeDirectory, takeFileName)
 import System.IO (hClose, hPutStrLn, openBinaryTempFile, stderr)
-import System.IO.Error (catchIOError, isDoesNotExistError, tryIOError)
+import System.IO.Error (catchIOError, ioeGetErrorString, isDoesNotExistError, tryIOError)
 
 -- | Best-effort interpreter save. Run checkpoints use the throwing writer below.
 saveSession :: FilePath -> SessionInfo -> [Message] -> IO ()
@@ -365,6 +365,11 @@ resolveSessionLoad workspace target =
           Nothing -> missing "No stored session found in workspace."
           Just sid -> requireSession ws sid ("No stored session found in workspace (failed to load " <> T.unpack sid <> ").")
         SessionSpecific sid -> requireSession ws sid ("No stored session found for session ID: " <> T.unpack sid)
+      when (isJust loaded) $ try (privateSessionsDir (destination ws)) >>= \case
+        Left (err :: IOException) -> hPutStrLn stderr $
+          "Warning: private session storage is unavailable (" <> ioeGetErrorString err
+            <> "); resuming a workspace copy that may be older than your latest session."
+        Right _ -> pure ()
       pure (destination ws, loaded)
     requireSession ws sid err = loadById sid ws >>= maybe (missing err) (pure . Just)
     missing = throwIO . SessionLoadError

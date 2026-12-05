@@ -148,7 +148,9 @@ spec = describe "Hach.Sessions" $ do
         createDirectory (takeDirectory ws </> ".git")
         dest <- resolveSessionLoad ws SessionNone
         case dest of
-          Right (d, _) -> loadSessionGoal d "legacy-1" `shouldReturn` Nothing
+          Right (d, _) -> do
+            loadSessionGoal d "legacy-1" `shouldReturn` Nothing
+            loadSessionGoal d "../escape" `shouldThrow` anyIOException
           Left err -> expectationFailure err
 
       it "refuses a symlink at the session storage root" $ \ws -> do
