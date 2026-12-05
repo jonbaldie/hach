@@ -19,6 +19,7 @@ import shutil
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -259,6 +260,21 @@ class CutBody:
     prefix: bytes
     length: int | None = None
     chunked: bool = False
+
+
+class PlanServer(ThreadingHTTPServer):
+    def get_request(self):
+        conn, addr = super().get_request()
+        if self.plan.reset_handshake.is_set():
+            self.plan.reset_handshake.clear()
+            try:
+                conn.settimeout(5)
+                check(conn.recv(1) == b"\x16", "expected a TLS handshake record")
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            finally:
+                conn.close()
+            raise ConnectionResetError("fixture reset the handshake")
+        return self.context.wrap_socket(conn, server_side=True), addr
 
 
 class Endpoint(BaseHTTPRequestHandler):
@@ -710,6 +726,17 @@ def exercise(plan, workspace, bin_dir):
           "retry ran a completed tool again")
     print("PASS ChatGPT TUI retries the same tool result without a user bump", flush=True)
 
+    def read_before_reset(request):
+        reply = read_request(request)
+        plan.reset_handshake.set()
+        return reply
+
+    pane = tui_turn([read_before_reset, read_result], read_ack.encode())
+    check(b"retrying in 1s (1/3)" in pane, "TLS reset bypassed interactive retry")
+    check((workspace / "tool-runs").read_text().splitlines() == ["run"] * (len(drops) + 1),
+          "TLS reset replayed a completed tool")
+    print("PASS ChatGPT TUI recovers from a TLS handshake reset without a user bump", flush=True)
+
     pane = tui_turn([lambda _: CutBody(401, b'{', 500)], b"ChatGPT (HTTP 401)")
     check(b"Connection interrupted; retrying" not in pane, "retried after an HTTP rejection")
 
@@ -832,10 +859,11 @@ def main():
         }))
         os.chown(workspace, UID, GID)
         plan = Plan(root)
+        plan.reset_handshake = threading.Event()
         context = tls_context(root)
-        with ThreadingHTTPServer(("127.0.0.1", 443), Endpoint) as server:
+        with PlanServer(("127.0.0.1", 443), Endpoint) as server:
             server.plan = plan
-            server.socket = context.wrap_socket(server.socket, server_side=True)
+            server.context = context
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:

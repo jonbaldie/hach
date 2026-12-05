@@ -95,6 +95,7 @@ library
         aeson,
         http-client,
         http-client-tls,
+        tls,
         http-types,
         network,
         base64-bytestring,
