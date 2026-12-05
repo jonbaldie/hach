@@ -1,0 +1,6 @@
+PASS openrouter: untrusted-certificate (1 handshakes, 0 HTTP POSTs)
+PASS openrouter: tls-reset (2 handshakes, 1 HTTP POSTs)
+PASS openai-compatible: untrusted-certificate (1 handshakes, 0 HTTP POSTs)
+PASS openai-compatible: tls-reset (2 handshakes, 1 HTTP POSTs)
+openrouter: blanket retry mutant rejected: ! Connection interrupted; retrying in 1s (1/3)… | ! Connection interrupted; retrying in 2s (2/3)… | ! Connection interrupted; retrying in 4s (3/3)…
+openai-compatible: blanket retry mutant rejected: ! Connection interrupted; retrying in 1s (1/3)… | ! Connection interrupted; retrying in 2s (2/3)… | ! Connection interrupted; retrying in 4s (3/3)…
