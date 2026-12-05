@@ -20,6 +20,7 @@ import qualified Hach.InferenceFixture as Fixture
 import Control.Exception (IOException, bracket, bracket_, fromException, try)
 import Data.Maybe (fromMaybe)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removeDirectoryRecursive)
+import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
 import System.Posix.Signals (nullSignal, signalProcess)
 import System.Timeout (timeout)
@@ -106,6 +107,16 @@ spec = describe "Hach.Hooks" $ do
       case hrError res of
         Just err -> ("policy violation" `T.isInfixOf` err) `shouldBe` True
         Nothing  -> expectationFailure "Expected hrError to be Just with error message"
+
+    it "keeps the exit code when the command never reads stdin" $ do
+      -- A blocking hook prints its reason and exits 2 without reading the
+      -- payload. Closing that unread stdin must not replace the exit code.
+      let payload = "{\"token\":\"hook-stdin-marker\"}"
+      outcome <- runWorkspaceCommand "." "echo 'arbitrary hook refusal'; exit 2" Nothing payload
+      case outcome of
+        Right (ExitFailure 2, out, _) ->
+          ("arbitrary hook refusal" `T.isInfixOf` out) `shouldBe` True
+        other -> expectationFailure ("expected exit 2, got " <> show other)
 
     it "passes the hook JSON payload to the command on stdin" $ do
       let payload = object ["token" .= ("hook-stdin-marker" :: Text)]

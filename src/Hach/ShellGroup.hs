@@ -141,13 +141,18 @@ runGroupWithTimeout micros stdinText cp = do
     -- is not valid UTF-8, which must not abort the whole call.
     readLenient h = TE.decodeUtf8With TE.lenientDecode <$> BS.hGetContents h
 
+    -- The command may exit without reading stdin. On Linux, flushing that
+    -- buffer in hClose then raises EPIPE, which must not replace the exit code.
     feedStdin hIn = do
-      unless (T.null stdinText) $ do
-        written <- try (BS.hPut hIn (TE.encodeUtf8 stdinText))
-        case written of
-          Left (_ :: IOException) -> pure ()
-          Right () -> pure ()
-      hClose hIn
+      unless (T.null stdinText) $
+        ignorePipe (BS.hPut hIn (TE.encodeUtf8 stdinText))
+      ignorePipe (hClose hIn)
+
+    ignorePipe action = do
+      result <- try action
+      case result of
+        Left (_ :: IOException) -> pure ()
+        Right () -> pure ()
 
     killGroup pgid = do
       _ <- try (signalProcessGroup sigKILL pgid) :: IO (Either IOException ())
