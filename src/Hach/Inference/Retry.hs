@@ -1,6 +1,6 @@
 module Hach.Inference.Retry (withInferenceResponse) where
 
-import Control.Exception (throwIO, try, tryJust)
+import Control.Exception (fromException, throwIO, try, tryJust)
 import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
@@ -9,6 +9,7 @@ import Network.HTTP.Client
   ( BodyReader, HttpException(..), HttpExceptionContent(..), Manager, Request
   , Response, responseBody, responseStatus, withResponse )
 import Network.HTTP.Types (statusIsSuccessful)
+import Network.TLS (TLSException(HandshakeFailed), TLSError(Error_Misc))
 import System.Timeout (timeout)
 
 withInferenceResponse :: [IO Bool] -> Maybe Int -> Request -> Manager
@@ -43,6 +44,11 @@ withInferenceResponse retries deadline request manager consume = go retries
       ConnectionTimeout -> Just err
       ResponseTimeout -> Just err
       ConnectionFailure{} -> Just err
+      -- tls erases the socket IOException inside HandshakeFailed. Match only a
+      -- reset while receiving the handshake, never a certificate or protocol error.
+      InternalException cause
+        | Just (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)"))
+            <- fromException cause -> Just err
       NoResponseDataReceived -> Just err
       ConnectionClosed -> Just err
       ResponseBodyTooShort{} -> Just err
