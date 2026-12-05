@@ -27,6 +27,7 @@ module Hach.Env
   , loadProfilePrompt
   ) where
 
+import Hach.OpenRouterAuth (savedOpenRouterKey)
 import Hach.Memory (loadProjectInstructions, loadProjectInstructionsFile)
 import Hach.Settings
   ( Settings(..)
@@ -49,6 +50,8 @@ import Hach.Types
   , PermissionMode(..)
   , parseEffortLevel
   )
+import Control.Monad.Trans.Except (ExceptT(..), except, runExceptT)
+import Data.Functor.Identity (runIdentity)
 import Control.Applicative ((<|>))
 import Data.Bifunctor (first)
 import Data.List (isPrefixOf)
@@ -209,18 +212,22 @@ resolveInferenceConfig
   -> Maybe Text      -- ^ .env file content
   -> Settings        -- ^ Layered settings
   -> Either String EnvConfig
-resolveInferenceConfig InferenceFlags{..} processEnv mDotEnvContent settings = do
+resolveInferenceConfig flags env content settings = runIdentity $ runExceptT $
+  resolveWithSaved (pure Nothing) flags env content settings
+
+resolveWithSaved :: Monad m => ExceptT String m (Maybe Text) -> InferenceFlags -> Map Text Text -> Maybe Text -> Settings -> ExceptT String m EnvConfig
+resolveWithSaved saved InferenceFlags{..} processEnv mDotEnvContent settings = do
   let rawProvider = flagProvider <|> fromProcess "HACH_PROVIDER"
                       <|> fromDotEnv "HACH_PROVIDER" <|> setLlmProvider settings
-  iface <- maybe (Right InterfaceOpenRouter) parseInferenceInterface rawProvider
+  iface <- except $ maybe (Right InterfaceOpenRouter) parseInferenceInterface rawProvider
   case iface of
     InterfaceChatGPT -> do
       case flagBaseUrl of
-        Just _ -> Left "--base-url cannot be used with the ChatGPT plan."
+        Just _ -> except $ Left "--base-url cannot be used with the ChatGPT plan."
         Nothing -> pure ()
-      model <- maybe (Left "Choose a ChatGPT plan model with --model. Run hach auth models chatgpt to list available models.") Right
+      model <- except $ maybe (Left "Choose a ChatGPT plan model with --model. Run hach auth models chatgpt to list available models.") Right
         ((flagModel >>= nonBlank) <|> (setModel settings >>= nonBlank))
-      conn <- mkInferenceConnection iface openAIBaseUrl Nothing
+      conn <- except $ mkInferenceConnection iface openAIBaseUrl Nothing
       pure (EnvConfig conn model settings)
     InterfaceOpenAICompatible -> do
       let baseUrl = fromMaybe openAIBaseUrl
@@ -230,8 +237,8 @@ resolveInferenceConfig InferenceFlags{..} processEnv mDotEnvContent settings = d
           mModel = (flagModel >>= nonBlank)
             <|> nonBlankOf "OPENAI_MODEL"
             <|> (setModel settings >>= nonBlank)
-      model <- maybe (Left compatibleModelMissing) Right mModel
-      conn <- connection "OPENAI_API_KEY" iface baseUrl mKey
+      model <- except $ maybe (Left compatibleModelMissing) Right mModel
+      conn <- except $ connection "OPENAI_API_KEY" iface baseUrl mKey
       pure (EnvConfig conn model settings)
     InterfaceOpenRouter -> do
       let baseUrl = fromMaybe openRouterBaseUrl flagBaseUrl
@@ -240,9 +247,12 @@ resolveInferenceConfig InferenceFlags{..} processEnv mDotEnvContent settings = d
             <|> (mDotEnvContent >>= parseLineTwoModel . T.lines >>= nonBlank)
             <|> (fromDotEnv "OPENROUTER_MODEL" >>= nonBlank)
             <|> (setModel settings >>= nonBlank)
-      key <- maybe (Left openRouterKeyMissing) Right (nonBlankOf "OPENROUTER_API_KEY")
-      model <- maybe (Left openRouterModelMissing) Right mModel
-      conn <- connection "OPENROUTER_API_KEY" iface baseUrl (Just key)
+      key <- case nonBlankOf "OPENROUTER_API_KEY" of
+        Just explicit -> pure explicit
+        Nothing | baseUrl == openRouterBaseUrl -> saved >>= except . maybe (Left openRouterKeyMissing) Right
+                | otherwise -> except (Left openRouterKeyMissing)
+      model <- except $ maybe (Left openRouterModelMissing) Right mModel
+      conn <- except $ connection "OPENROUTER_API_KEY" iface baseUrl (Just key)
       pure (EnvConfig conn model settings)
   where
     dotEnv = maybe Map.empty parseEnvContent mDotEnvContent
@@ -258,13 +268,15 @@ resolveInferenceConfig InferenceFlags{..} processEnv mDotEnvContent settings = d
       first (\err -> if "Invalid base URL" `isPrefixOf` err then err else keyName <> " is invalid: " <> err)
         (mkInferenceConnection iface baseUrl mKey)
 
-    openRouterKeyMissing =
-      "OPENROUTER_API_KEY is missing from both process environment and .env. "
-        <> "Set it, or select another provider with --provider or HACH_PROVIDER."
     openRouterModelMissing =
       "OpenRouter model not specified (use --model CLI flag, OPENROUTER_MODEL env var, line 2 of .env, or settings.json)"
     compatibleModelMissing =
       "openai-compatible model not specified (use --model CLI flag, OPENAI_MODEL env var or .env entry, or settings.json)"
+
+openRouterKeyMissing :: String
+openRouterKeyMissing =
+      "OPENROUTER_API_KEY is missing from both process environment and .env. "
+        <> "Run hach auth login openrouter, set it, or select another provider with --provider or HACH_PROVIDER."
 
 -- | OpenRouter-only configuration resolver with layered Settings. Provider
 -- selection from dotenv or settings is ignored.
@@ -324,11 +336,11 @@ resolveEnvConfig flags mDotEnvPath = do
       if exists then Just <$> TIO.readFile path else pure Nothing
     Nothing -> pure Nothing
   settingsRes <- loadLayeredSettings "."
-  pure $ case settingsRes of
-    Left err -> Left (EnvSettingsInvalid err)
-    Right settings ->
-      first EnvConfigUnresolved
-        (resolveInferenceConfig flags processEnv mDotEnvContent settings)
+  case settingsRes of
+    Left err -> pure (Left (EnvSettingsInvalid err))
+    Right settings -> do
+      let saved = ExceptT (first T.unpack <$> savedOpenRouterKey)
+      first EnvConfigUnresolved <$> runExceptT (resolveWithSaved saved flags processEnv mDotEnvContent settings)
 
 -- | Load configuration from the environment and a .env file, as the live
 -- integration executable does.

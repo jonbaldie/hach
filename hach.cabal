@@ -48,6 +48,7 @@ library
         Hach.Interpreter.IO
         Hach.Interpreter.Pure
         Hach.Env
+        Hach.OpenRouterAuth
         Hach.CLI
         Hach.TUI.Types
         Hach.TUI.State
@@ -75,6 +76,7 @@ library
         Hach.TUI.Grapheme
         Hach.TUI.Prompt
         Hach.TUI.Terminal
+        Hach.CredentialStore
         Hach.ChatGPT.Store
         Hach.Version
         Paths_hach
@@ -112,8 +114,6 @@ library
         time,
         unix
 
-    if os(osx)
-        frameworks: Security, CoreFoundation
 
 executable hach
     import:           common-options

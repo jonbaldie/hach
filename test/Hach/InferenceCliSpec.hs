@@ -26,7 +26,6 @@ import Network.Socket
 import System.Directory (canonicalizePath, doesFileExist, listDirectory, doesDirectoryExist, createDirectoryIfMissing, copyFile, createDirectory, createDirectoryLink, createFileLink, removeDirectory, removeDirectoryLink, removeFile, renameDirectory, renameFile)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), dropExtension)
-import System.Info (os)
 import System.Posix.Files (setFileMode)
 import Test.Hspec
 
@@ -1007,13 +1006,11 @@ goalSpec = describe "goal evaluation" $ do
 sessionSpec :: Spec
 sessionSpec = describe "sessions" $ do
   it "keeps --continue on the selected plan after initial model discovery fails" $ do
-    when (os /= "linux") $ pendingWith "Uses an isolated Linux Secret Service bus"
     withSandbox $ \ws -> withInferenceFixture [completion "unexpected billed reply"] $ \fx -> do
       writeWorkspaceFile ws ".agents/sessions/older.meta.json"
         "{\"id\":\"older\",\"created_at\":\"2020-01-01\",\"model\":\"billed-model\",\"provider\":\"openrouter\"}"
       writeWorkspaceFile ws ".agents/sessions/older.jsonl" "{\"role\":\"assistant\",\"content\":\"older reply\"}\n"
-      let envVars = [("DBUS_SESSION_BUS_ADDRESS", "unix:path=" <> (ws </> "absent-bus"))
-                    , ("HACH_PROVIDER", "openrouter"), ("OPENROUTER_API_KEY", "fixture-key")
+      let envVars = [("HACH_PROVIDER", "openrouter"), ("OPENROUTER_API_KEY", "fixture-key")
                     , ("OPENROUTER_MODEL", "billed-model")]
       failed <- runWith ws envVars ["--print", "--provider", "chatgpt", "--model", "plan-model", "first"]
       hrExit failed `shouldNotBe` ExitSuccess

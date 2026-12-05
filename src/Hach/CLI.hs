@@ -388,6 +388,7 @@ cliHelpText = unlines $
   , "Options:"
   ] ++ map row cliFlags ++
   [ ""
+  , "OpenRouter: hach auth login openrouter"
   , "ChatGPT plan: hach auth login chatgpt; hach auth models chatgpt"
   , "  Use --provider chatgpt --model SLUG. Manage usage: https://chatgpt.com/settings/usage"
   , ""
