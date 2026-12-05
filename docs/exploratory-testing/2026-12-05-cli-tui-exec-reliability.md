@@ -4,14 +4,18 @@
 (2026-12-05)
 
 **Product/profile:** Hach 0.1.29.0 from revision
-b2bcb5c (Bump 0.1.29 #407, including #405), macOS arm64,
-GHC 9.12.1 / Cabal compiler 3.16.1.0, `GHCRTS=-N2` for the
-Hach executables. The Cabal-built binary was installed to
+b2bcb5c (Bump 0.1.29 #407, including #405), macOS arm64.
+The Cabal-built binary was installed to
 `~/.local/bin/hach` as a file copy (SHA-256
 a0a1d8dd1680b9c36b084d56ac2a823358cb90c54972446aef628ed16b7a4a1c);
 `hach --version` from `/tmp` in a fresh shell reported
 0.1.29.0, and `hach --exec "echo smoke-ok"` printed
-`smoke-ok` with exit 0. Evidence is in
+`smoke-ok` with exit 0. Build/install/hash equality was
+re-verified after landing (see `logs/build-install-verify.log`,
+generated during the review fix — it confirms the same
+SHA for build and installed binaries, Cabal 3.16.1.0 and
+GHC 9.12.1, and a fresh smoke pass; `logs/build2.log`
+alone does not prove equality). Evidence is in
 [`evidence/2026-12-05-cli/`](evidence/2026-12-05-cli/). The
 live run used `openai/gpt-5.6-luna` via OpenRouter with
 `effort_level: "high"` (a 73-char key loaded only into the
@@ -21,25 +25,40 @@ reproduction was linked to existing
 [issue #274](https://github.com/jonbaldie/hach/issues/274)
 instead of filing a duplicate. One TUI timeout was a driver
 fault, re-tested with the tmux harness and rejected. No
-confirmed bug was filed.
+confirmed bug was filed. An independent review of the first
+publication returned FAIL on evidence gaps (over-claimed
+preserved logs, missing build/install log, weak J1 check);
+those are corrected here — no PASS is claimed in this text.
 
 ## Scratch and environment note
 
 All temporary scripts, fixtures, logs and workspaces were
 kept under one scratch directory created with
-`mktemp -d "$TMPDIR/et.XXXXXX"`:
-`…/et.QspHtx` (path recorded in its own
-`scratch-path.txt`). Deviations, recorded as required:
+`mktemp -d "$TMPDIR/et.XXXXXX"` (`…/et.QspHtx`). The
+scratch directory was removed after landing; only the
+files listed under `evidence/2026-12-05-cli/` survive in
+the repo. Logs that lived only in the scratch directory
+(`test-suite.log` for the fleet-TMPDIR run, `j2.log`,
+`j2-revised.log`, `j2-quit.log`, `j2-quit2.log`, and
+`scratch-path.txt`) were not copied out and no longer
+exist. Deviations, recorded as required:
 
 - One path probe wrote `/tmp/hach-et-scratch.txt` outside
   the scratch directory. The file was removed immediately,
   the probe was rewritten to `scratch-path.txt` inside the
   scratch directory, and all affected drivers were rerun
   from inside the scratch directory.
+- Two further path probes after publication wrote
+  `/tmp/et-review-path.txt` and `$TMPDIR/fix-path.txt`
+  (the latter to the TMPDIR base, not inside the new
+  scratch directory). Both were removed immediately; the
+  paths are kept inside their scratch directories
+  (`et-review.d3mbcY/path.txt`, `et-fix.yV5dCH/path.txt`).
+  Neither file contained secrets.
 - `cabal build exe:hach --frozen` was attempted first; this
   Cabal does not accept `--frozen` for `build`. The build
-  used the checked-in `cabal.project.freeze` (GHC 9.12.1,
-  Cabal 3.16.1.0) with `cabal build exe:hach -j2`.
+  used the checked-in `cabal.project.freeze` with
+  `cabal build exe:hach`.
   No dependencies were mutated via symlinks into another
   checkout; build outputs stayed in the workspace; the
   installed binary is a file copy, not a symlink.
@@ -52,23 +71,23 @@ kept under one scratch directory created with
   passed 1374 examples with 0 failures (2 pending).
   The fleet-`TMPDIR` failure is environmental (trust-store
   parent-permission checks reject the scratch layout),
-  not a product failure at this revision; the failing
-  fixture logs are preserved in `logs/test-suite.log`
-  (fleet) and `logs/test-suite-default.log` (pass).
-  Journey evidence itself stayed in the scratch
-  directory throughout.
+  not a product failure at this revision. The
+  fleet-TMPDIR full log was scratch-only and removed at
+  cleanup (not preserved); only `logs/test-suite-default.log`
+  (pass) is published. Journey evidence itself stayed in
+  the scratch directory throughout.
 - The first two TUI drivers used stale-screen waits
   (matching text left over from an earlier redraw) and
   submitted the next command while the `/help` overlay was
-  still open. Both attempt logs are preserved
-  (`evidence/j2-partial.jsonl`, `logs/j2.log`,
-  `logs/j2-revised.log`); the final driver
-  (`drivers/j2_final.py`) uses delta-aware waits, closes
-  the overlay with Esc, and counts replies by request
-  number. The first `/quit` timeouts were a driver
-  timing fault; the tmux replay (`drivers/j2_quit3.py`)
-  shows `/quit` exiting correctly (see Rejected
-  candidate).
+  still open. Their scratch-only logs were removed at
+  cleanup; the preserved record is `evidence/j2-partial.jsonl`
+  (first attempt) plus the final driver and logs below.
+  The final driver (`drivers/j2_final.py`) uses
+  delta-aware waits, closes the overlay with Esc, and
+  counts replies by request number. The first `/quit`
+  timeouts were a driver timing fault; the tmux replay
+  (`drivers/j2_quit3.py`) shows `/quit` exiting correctly
+  (see Rejected candidate).
 
 ## Existing repetition check
 
@@ -133,8 +152,12 @@ hach --no-tui --print --output-format json --provider openrouter \
 
 Result: exit 0 in about 9 s; the agent implemented
 NFKD-based ASCII slugification and the independent
-`python3 -m unittest -v` run passed 4/4; the test file
-was untouched. Variation: `--continue` with "What
+`python3 -m unittest -v` run passed 4/4. The driver's
+test-file check was weak (non-empty only, no byte/hash
+comparison), so "the test file was untouched by the
+agent" is not byte-proven — the evidenced claim is only
+that the passing run used the 4-test file the driver
+wrote. Variation: `--continue` with "What
 codeword was in my previous request?" returned the exact
 marker `lantern-cedar-842` from the previous request
 (1 line, exit 0, no codeword in the prompt). Evidence:
@@ -172,10 +195,14 @@ path and variations:
   present. The large-transcript compaction gate is
   covered by the regression script above.
 - `/quit` (separate tmux replay): after the ready
-  state, the pane exits (`pane_dead` 1). Evidence:
-  `drivers/j2_final.py`, `drivers/j2_quit3.py`,
-  `evidence/j2.jsonl`, `logs/j2-final.log`,
-  `logs/j2-quit3.log`, `evidence/help.txt`.
+  state, the pane exits (`pane_dead` 1, `q3-exit` in
+  `evidence/j2.jsonl`). An earlier immediate check in the
+  same file (`tmux-quit-dead dead=0`) read the pane
+  before the exit landed; the proper wait then observed
+  the exit. Evidence: `drivers/j2_final.py`,
+  `drivers/j2_quit3.py`, `evidence/j2.jsonl`,
+  `logs/j2-final.log`, `logs/j2-quit3.log`,
+  `evidence/help.txt`.
 
 ## Journey 3 — exec, worktree, and error recovery
 
@@ -244,8 +271,11 @@ regression scripts (wait for the ready state, submit
 correctly. *Disposition:* Rejected as a Hach bug; the
 PTY timeouts were driver timing faults (submitting
 before the ready marker / stale-screen matching). No
-issue filed. Evidence: `logs/j2-quit.log`,
-`logs/j2-quit2.log`, `logs/j2-quit3.log`.
+issue filed. Evidence: `evidence/j2.jsonl` (`quit-exit`
+and `quit-exit-v2` timeouts, then `q3-exit dead=1`) and
+`logs/j2-quit3.log`; the earlier PTY-driver logs
+(`j2-quit.log`, `j2-quit2.log`) were scratch-only and
+removed at cleanup.
 
 No filing was blocked by tracker permissions: `gh issue
 list` and `gh run list` were readable throughout, and
@@ -264,10 +294,13 @@ Under the fleet scratch `TMPDIR` the same run showed
 1374 examples with 10 failures, all in `/goal`
 trust-validation examples (workspace trust / goal trust
 store). The failing subset passes 12/12 with the
-standard temp directory, and full-suite logs for both
-conditions are preserved. The machine's performance
-was steady throughout (single suite run at a time,
-`-j2`); no resource pressure was observed.
+standard temp directory. Only the passing run's full
+log is published (`logs/test-suite-default.log`); the
+fleet-TMPDIR full log was scratch-only and removed,
+so that failing outcome is summarized here, not
+preserved verbatim. The machine's performance was
+steady throughout (single suite run at a time); no
+resource pressure was observed.
 
 ## Candidates considered and skipped
 
