@@ -52,10 +52,14 @@ hachExecutable = getExecutablePath >>= resolveHachExecutable
 
 -- | The sibling @exe:hach@ path expected next to a test binary, when the
 -- test binary sits in a Cabal test layout. Pure, so it can be unit tested
--- without a build.
+-- without a build. Backslashes are normalised to forward slashes before
+-- splitting, so a native Windows path (@...\\t\\hach-test\\opt\\...@
+-- from 'getExecutablePath') matches the same layout as its forward-slash
+-- form instead of falling back to the default-profile @cabal list-bin@.
 expectedHachExecutable :: FilePath -> Maybe FilePath
 expectedHachExecutable testExe =
-  let parts = splitPath testExe
+  let posixPath = map (\c -> if c == '\\' then '/' else c) testExe
+      parts = splitPath posixPath
       exeName = if takeExtension testExe == ".exe" then "hach.exe" else "hach"
   in case splitAt (length parts - 6) parts of
        (prefix, [packageDir, "t/", "hach-test/", "build/", "hach-test/", _testFile]) ->
