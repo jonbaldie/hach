@@ -7,6 +7,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import shlex
 import shutil
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,6 +40,9 @@ class Fixture(BaseHTTPRequestHandler):
         self.server.attempts.append((time.monotonic(), body))
         if self.server.mode == "http-error":
             self.reply({"error": {"message": "Fixture rejected request"}}, 401)
+        elif self.server.mode == "tls-reset":
+            self.reply({"choices": [{"message": {"role": "assistant", "content": "Recovered after TLS reset."},
+                                     "finish_reason": "stop"}]})
         elif self.server.mode == "recover" and len(self.server.attempts) == 4:
             self.reply({"id": "fixture", "choices": [{"message": {"role": "assistant",
                          "content": "Recovered on retry three."}, "finish_reason": "stop"}]})
@@ -44,9 +50,49 @@ class Fixture(BaseHTTPRequestHandler):
             self.close_connection = True
 
 
+class TLSServer(ThreadingHTTPServer):
+    def configure(self, directory):
+        def openssl(*args):
+            subprocess.run(["openssl", *args], cwd=directory, check=True, capture_output=True)
+
+        openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-subj", "/CN=Fixture CA", "-keyout", "ca.key", "-out", "ca.pem",
+                "-addext", "basicConstraints=critical,CA:TRUE")
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+                "-keyout", "server.key", "-out", "server.csr")
+        root = Path(directory)
+        (root / "ext").write_text("subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n")
+        openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+                "-CAcreateserial", "-extfile", "ext", "-days", "1", "-out", "server.pem")
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(root / "server.pem", root / "server.key")
+        self.handshakes = 0
+        self.reset_next = False
+        return str(root / "ca.pem")
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        self.handshakes += 1
+        if self.reset_next:
+            self.reset_next = False
+            try:
+                conn.settimeout(5)
+                assert conn.recv(1) == b"\x16", "expected a TLS handshake"
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            finally:
+                conn.close()
+            raise ConnectionResetError("fixture reset the handshake")
+        return self.context.wrap_socket(conn, server_side=True), addr
+
+
 def journey(binary, provider, mode):
+    bad_cert = mode == "untrusted-certificate"
+    use_tls = bad_cert or mode == "tls-reset"
+    server_type = TLSServer if use_tls else ThreadingHTTPServer
     with tempfile.TemporaryDirectory(prefix="hach-retry-") as home, \
-            ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+            server_type(("127.0.0.1", 0), Fixture) as server:
+        if use_tls:
+            cert = server.configure(home)
         server.attempts = []
         server.mode = mode
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -55,6 +101,8 @@ def journey(binary, provider, mode):
                if key in os.environ}
         env.update(HOME=home, XDG_CACHE_HOME=home, GHCRTS="-N2", TERM="xterm-256color",
                    OPENROUTER_API_KEY="fixture")
+        if mode == "tls-reset":
+            env["SSL_CERT_FILE"] = cert
         socket = str(Path(home) / "tmux.sock")
 
         def tmux(*args, check=True):
@@ -72,10 +120,15 @@ def journey(binary, provider, mode):
                 time.sleep(0.05)
 
         try:
+            base_url = (f"https://localhost:{server.server_port}" if use_tls else
+                        f"http://127.0.0.1:{server.server_port}")
             argv = [binary, "--provider", provider, "--base-url",
-                    f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture"]
+                    base_url + "/v1", "--model", "fixture"]
             tmux("new-session", "-d", "-x", "120", "-y", "32", shlex.join(argv))
             wait("Prompt (Active)")
+            if use_tls:
+                previous = server.handshakes
+                server.reset_next = not bad_cert
             tmux("send-keys", "-l", "Retry this fixture request.")
             tmux("send-keys", "Enter")
             if mode == "cancel":
@@ -84,6 +137,14 @@ def journey(binary, provider, mode):
                 wait("error: Turn cancelled")
                 time.sleep(2.1)  # Cross the next scheduled retry; no POST should arrive.
                 assert len(server.attempts) == 2, server.attempts
+            elif mode == "tls-reset":
+                pane = wait("Recovered after TLS reset.")
+                assert "retrying in 1s (1/3)" in pane and len(server.attempts) == 1, pane
+                assert server.handshakes == previous + 2, (previous, server.handshakes)
+            elif bad_cert:
+                pane = wait("request failed: InternalException")
+                assert "retrying in" not in pane and not server.attempts, pane
+                assert server.handshakes == previous + 1, (previous, server.handshakes)
             elif mode == "http-error":
                 pane = wait("Fixture rejected request")
                 assert "retrying in" not in pane and len(server.attempts) == 1, pane
@@ -99,7 +160,11 @@ def journey(binary, provider, mode):
                 print("\n".join(line.strip() for line in pane.splitlines()
                                 if "retrying in" in line or "retry three." in line
                                 or "NoResponseDataReceived" in line))
-            print(f"PASS {provider}: {mode} ({len(server.attempts)} requests)", flush=True)
+            if use_tls:
+                print(f"PASS {provider}: {mode} ({server.handshakes - previous} handshakes, "
+                      f"{len(server.attempts)} HTTP POSTs)", flush=True)
+            else:
+                print(f"PASS {provider}: {mode} ({len(server.attempts)} requests)", flush=True)
         finally:
             tmux("kill-server", check=False)
             server.shutdown()
@@ -109,5 +174,5 @@ def journey(binary, provider, mode):
 if __name__ == "__main__":
     binary = str(Path(shutil.which(sys.argv[1])).resolve())
     for provider in ("openrouter", "openai-compatible"):
-        for mode in ("recover", "exhaust", "cancel", "http-error"):
+        for mode in ("recover", "exhaust", "cancel", "http-error", "untrusted-certificate", "tls-reset"):
             journey(binary, provider, mode)
