@@ -1,3 +1,4 @@
+{-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 
@@ -37,15 +38,15 @@ import GHC.IO.Encoding (getFileSystemEncoding)
 import System.Posix.Types (Fd)
 import Hach.Inference (InferenceConnection(icInterface), InferenceInterface(InterfaceChatGPT), interfaceName)
 import Hach.Types
-import Control.Exception (Exception, bracket, bracketOnError, catch, finally, mask_, onException, throwIO)
-import Control.Applicative ((<|>))
+import Control.Exception (Exception, IOException, bracket, bracketOnError, catch, finally, mask_, onException, throwIO, try)
+import Control.Applicative (empty, (<|>))
 import Control.Monad (guard, join, unless, when)
 import Control.Monad.Trans.Maybe (MaybeT(..))
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import Data.List (isSuffixOf, sortBy)
-import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
 import Data.Ord (Down(..), comparing)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -62,7 +63,7 @@ import System.Directory
   )
 import System.FilePath ((</>), (<.>), splitDirectories, splitDrive, takeDirectory, takeFileName)
 import System.IO (hClose, hPutStrLn, openBinaryTempFile, stderr)
-import System.IO.Error (catchIOError, isDoesNotExistError, tryIOError)
+import System.IO.Error (catchIOError, ioeGetErrorString, isDoesNotExistError, tryIOError)
 
 -- | Best-effort interpreter save. Run checkpoints use the throwing writer below.
 saveSession :: FilePath -> SessionInfo -> [Message] -> IO ()
@@ -249,11 +250,16 @@ legacySessionsDir ws = ws </> ".agent" </> "sessions"
 
 findWorkspaceSession :: WorkspaceSessions -> (FilePath -> Fd -> IO (Maybe a)) -> IO (Maybe a)
 findWorkspaceSession WorkspaceSessions{..} readFrom = do
-  private <- privateSessionsDir destination
+  store <- try (privateSessionsDir destination)
   let legacy name = MaybeT $ join <$> withSessionSubdirectory workspaceFd [name, "sessions"]
         (readFrom (workspacePath </> name </> "sessions"))
-  runMaybeT $ MaybeT (withStoredDirectory private (readFrom private))
-    <|> legacy ".agents" <|> legacy ".agent"
+      stored = case store of
+        Right private -> MaybeT (withStoredDirectory private (readFrom private))
+        Left (_ :: IOException) -> empty
+  found <- runMaybeT $ stored <|> legacy ".agents" <|> legacy ".agent"
+  case (found, store) of
+    (Nothing, Left err) -> ioError err
+    _ -> pure found
 
 -- Private storage was just created or validated. Its disappearance is an error.
 withStoredDirectory :: FilePath -> (Fd -> IO a) -> IO a
@@ -287,14 +293,16 @@ goalPath dest sid = do
 
 loadSessionGoal :: SessionDestination -> Text -> IO (Maybe Text)
 loadSessionGoal dest sid = do
-  path <- goalPath dest sid
-  readStoredFile path >>= \case
-    Nothing -> pure Nothing
-    Just bytes -> case Aeson.decodeStrict bytes of
-      Just condition | not (T.null (T.strip condition)) && goalLength condition <= maxGoalConditionLength -> pure (Just condition)
-      _ -> do
-        hPutStrLn stderr "Ignoring invalid saved goal condition."
-        pure Nothing
+  validateSessionId sid
+  try (goalPath dest sid) >>= \case
+    Left (_ :: IOException) -> pure Nothing
+    Right path -> readStoredFile path >>= \case
+      Nothing -> pure Nothing
+      Just bytes -> case Aeson.decodeStrict bytes of
+        Just condition | not (T.null (T.strip condition)) && goalLength condition <= maxGoalConditionLength -> pure (Just condition)
+        _ -> do
+          hPutStrLn stderr "Ignoring invalid saved goal condition."
+          pure Nothing
 
 saveSessionGoal :: SessionDestination -> Text -> Maybe Text -> IO ()
 saveSessionGoal dest sid active = do
@@ -357,6 +365,11 @@ resolveSessionLoad workspace target =
           Nothing -> missing "No stored session found in workspace."
           Just sid -> requireSession ws sid ("No stored session found in workspace (failed to load " <> T.unpack sid <> ").")
         SessionSpecific sid -> requireSession ws sid ("No stored session found for session ID: " <> T.unpack sid)
+      when (isJust loaded) $ try (privateSessionsDir (destination ws)) >>= \case
+        Left (err :: IOException) -> hPutStrLn stderr $
+          "Warning: private session storage is unavailable (" <> ioeGetErrorString err
+            <> "); resuming a workspace copy that may be older than your latest session."
+        Right _ -> pure ()
       pure (destination ws, loaded)
     requireSession ws sid err = loadById sid ws >>= maybe (missing err) (pure . Just)
     missing = throwIO . SessionLoadError

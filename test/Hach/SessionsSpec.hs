@@ -14,7 +14,7 @@ import Control.Exception (AsyncException(UserInterrupt), SomeException, bracket,
 import Control.Monad (forM_)
 import Data.Bits ((.&.))
 import Data.Text (Text)
-import System.Directory (createDirectory, createDirectoryLink, doesDirectoryExist, listDirectory)
+import System.Directory (createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>), takeDirectory)
 import System.Posix.Files (fileMode, getFileStatus, setFileMode)
@@ -122,6 +122,36 @@ spec = describe "Hach.Sessions" $ do
         setEnv "HOME" ws
         defaultSessionsDir ws `shouldThrow` anyIOException
         listDirectory ws `shouldReturn` [".git"]
+
+      it "reads a legacy workspace session when the home store is unusable" $ \ws -> do
+        let sessions = ws </> ".agents" </> "sessions"
+        createDirectory (takeDirectory ws </> ".git")
+        createDirectoryIfMissing True sessions
+        writeFile (sessions </> "legacy-1.meta.json")
+          "{\"id\":\"legacy-1\",\"created_at\":\"2026-09-18T09:00:00Z\",\"model\":\"m\",\"turns\":1,\"cost_usd\":0.0}"
+        writeFile (sessions </> "legacy-1.jsonl")
+          "{\"role\":\"user\",\"content\":\"Codeword PLATYPUS\"}\n"
+        forM_ [SessionContinue, SessionSpecific "legacy-1"] $ \target -> do
+          res <- resolveSessionLoad ws target
+          case res of
+            Right (_, Just (info, msgs)) -> do
+              siId info `shouldBe` "legacy-1"
+              msgs `shouldBe` [UserMsg "Codeword PLATYPUS"]
+            other -> expectationFailure ("Expected legacy session, got " <> show (fmap snd other))
+
+      it "still reports the store failure when the home store is unusable and no legacy session exists" $ \ws -> do
+        createDirectory (takeDirectory ws </> ".git")
+        forM_ [SessionContinue, SessionSpecific "ghost"] $ \target ->
+          resolveSessionLoad ws target `shouldReturn` Left "Cannot access private session storage."
+
+      it "restores no goal when the home store is unusable" $ \ws -> do
+        createDirectory (takeDirectory ws </> ".git")
+        dest <- resolveSessionLoad ws SessionNone
+        case dest of
+          Right (d, _) -> do
+            loadSessionGoal d "legacy-1" `shouldReturn` Nothing
+            loadSessionGoal d "../escape" `shouldThrow` anyIOException
+          Left err -> expectationFailure err
 
       it "refuses a symlink at the session storage root" $ \ws -> do
         let root = takeDirectory ws </> ".hach"

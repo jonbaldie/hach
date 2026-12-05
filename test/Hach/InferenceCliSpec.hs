@@ -1221,6 +1221,21 @@ sessionSpec = describe "sessions" $ do
       let metadata = Aeson.decodeStrict bytes >>= jsonAt ["provider"]
       metadata `shouldBe` Just (String "openai-compatible")
 
+  it "warns when it resumes a workspace copy because the home store is unusable" $
+    withSandbox $ \ws -> withInferenceFixture [completion "resumed", completion "resumed"] $ \fx -> do
+      createDirectory (takeDirectory ws </> ".git")
+      writeWorkspaceFile ws ".agents/sessions/legacy.meta.json"
+        "{\"id\":\"legacy\",\"created_at\":\"2026-09-06\",\"model\":\"old-model\"}"
+      writeWorkspaceFile ws ".agents/sessions/legacy.jsonl"
+        "{\"role\":\"assistant\",\"content\":\"legacy answer\"}\n"
+      forM_ [["--continue"], ["--session-id", "legacy"]] $ \selector -> do
+        result <- runWith ws [] (compatible fx <> selector <> ["continue"])
+        hrExit result `shouldBe` ExitSuccess
+        length (filter ("may be older" `isInfixOf`) (lines (hrStderr result))) `shouldBe` 1
+      reqs <- fixtureRequests fx
+      length reqs `shouldBe` 2
+      forM_ reqs $ \req -> bodyText req `shouldSatisfy` T.isInfixOf "legacy answer"
+
   forM_ ["--continue", "--resume", "--session-id", "tui"] $ \selection ->
     forM_ ["{CORRUPTED private message", "{\"role\":\"unknown-private-role\"}"] $ \bad ->
       it ("rejects a corrupt transcript without effects (#285): " <> selection <> " " <> BC.unpack bad) $
