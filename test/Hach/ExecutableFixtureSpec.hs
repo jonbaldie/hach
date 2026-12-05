@@ -23,6 +23,18 @@ spec = describe "Hach.ExecutableFixture" $ do
         `shouldBe`
         Just "/repo/dist-custom/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/build/hach/hach"
 
+    it "maps an optimized (--enable-optimization=2) test binary to the sibling opt exe" $
+      expectedHachExecutable
+        "/repo/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/t/hach-test/opt/build/hach-test/hach-test"
+        `shouldBe`
+        Just "/repo/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/opt/build/hach/hach"
+
+    it "maps an unoptimized (--enable-optimization=0) test binary to the sibling noopt exe" $
+      expectedHachExecutable
+        "/repo/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/t/hach-test/noopt/build/hach-test/hach-test"
+        `shouldBe`
+        Just "/repo/dist-newstyle/build/aarch64-osx/ghc-9.12.1/hach-0.1.29.0/x/hach/noopt/build/hach/hach"
+
     it "uses the .exe suffix when the test binary has one" $
       expectedHachExecutable
         "/repo/dist/build/x86_64-windows/ghc-9.12.1/hach-0.1.29.0/t/hach-test/build/hach-test/hach-test.exe"
@@ -47,12 +59,34 @@ spec = describe "Hach.ExecutableFixture" $ do
           Left err -> show err `shouldContain` canonicalCustom
           Right path -> expectationFailure ("expected failure, resolved to " ++ path)
 
+    it "selects the sibling opt exe for an optimized test binary, not a stale default-profile one" $
+      withFakeProfileLayout "opt" (True, True) $ \(testExe, customExe, _defaultExe) -> do
+        resolved <- resolveHachExecutable testExe
+        canonicalCustom <- canonicalizePath customExe
+        resolved `shouldBe` canonicalCustom
+
+    it "fails naming the opt path when the sibling opt exe is absent" $
+      withFakeProfileLayout "opt" (False, False) $ \(testExe, customExe, _defaultExe) -> do
+        result <- try (resolveHachExecutable testExe) :: IO (Either SomeException FilePath)
+        canonicalCustom <- canonicalizePath customExe
+        case result of
+          Left err -> show err `shouldContain` canonicalCustom
+          Right path -> expectationFailure ("expected failure, resolved to " ++ path)
+
 -- | Build a fake cabal layout under a fresh temporary directory:
 -- a custom-builddir test binary, optionally its sibling exe, and an
 -- optionally present stale exe in a default-builddir tree. The resolver
 -- must never consult the default tree.
 withFakeLayout :: (Bool, Bool) -> ((FilePath, FilePath, FilePath) -> IO a) -> IO a
-withFakeLayout (customExePresent, defaultExePresent) action = do
+withFakeLayout = withFakeProfileLayout ""
+
+-- | Like 'withFakeLayout', but with a Cabal build-profile segment
+-- (@"opt"@ for @--enable-optimization=2@, @"noopt"@ for
+-- @--enable-optimization=0@, @""@ for the default profile) between the
+-- component directory and @build/@, for both the test binary and its
+-- sibling exe.
+withFakeProfileLayout :: String -> (Bool, Bool) -> ((FilePath, FilePath, FilePath) -> IO a) -> IO a
+withFakeProfileLayout profile (customExePresent, defaultExePresent) action = do
   temporaryDirectory <- getTemporaryDirectory
   (root, handle) <- openTempFile temporaryDirectory "hach-executable-fixture"
   hClose handle
@@ -60,8 +94,9 @@ withFakeLayout (customExePresent, defaultExePresent) action = do
   createDirectory root
   let packageDir builddir =
         root </> builddir </> "build" </> "aarch64-osx" </> "ghc-9.12.1" </> "hach-0.1.29.0"
-      testExe = packageDir "dist-custom" </> "t" </> "hach-test" </> "build" </> "hach-test" </> "hach-test"
-      customExe = packageDir "dist-custom" </> "x" </> "hach" </> "build" </> "hach" </> "hach"
+      withProfile path = if null profile then path else path </> profile
+      testExe = withProfile (packageDir "dist-custom" </> "t" </> "hach-test") </> "build" </> "hach-test" </> "hach-test"
+      customExe = withProfile (packageDir "dist-custom" </> "x" </> "hach") </> "build" </> "hach" </> "hach"
       defaultExe = packageDir "dist-newstyle" </> "x" </> "hach" </> "build" </> "hach" </> "hach"
       touch path = createDirectoryIfMissing True (takeDirectory path) >> writeFile path ""
   touch testExe
