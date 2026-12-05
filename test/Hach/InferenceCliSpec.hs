@@ -8,6 +8,7 @@ module Hach.InferenceCliSpec (spec) where
 
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar)
+import Control.Exception (bracket_)
 import Control.Monad (forM_)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson as Aeson
@@ -27,6 +28,7 @@ import System.Directory (canonicalizePath, doesFileExist, listDirectory, doesDir
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), dropExtension, takeDirectory, takeFileName)
 import System.Posix.Files (setFileMode)
+import System.Posix.User (getEffectiveUserID, getUserEntryForID, homeDirectory)
 import Test.Hspec
 
 import Hach.ExecutableFixture
@@ -660,6 +662,19 @@ toolCycleSpec = describe "tool cycle" $ do
             "control.jsonl" `T.isInfixOf` t && not ("transcript.jsonl" `T.isInfixOf` t))
           lookup "grep" outputs `shouldSatisfy` maybe False (T.isInfixOf "receipt public")
 
+  it "denies search under the account session store when HOME is redirected" $
+    withSandbox $ \ws -> do
+      account <- homeDirectory <$> (getEffectiveUserID >>= getUserEntryForID)
+      -- A missing leaf distinguishes a privacy denial from an ordinary failed
+      -- lookup without reading, writing or enumerating the developer's sessions.
+      let target = account </> ".hach/sessions" </> takeFileName (takeDirectory ws)
+          search = toolCall "grep" "grep_search" (object ["path" .= target, "query" .= ("receipt" :: Text)])
+      withInferenceFixture [toolCallCompletion [search] Nothing, completion "done"] $ \fx -> do
+        result <- runWith ws [] (compatible fx <> ["--add-dir", account, "check the receipt"])
+        hrExit result `shouldBe` ExitSuccess
+        [_, second] <- fixtureRequests fx
+        lookup "grep" (toolResults second) `shouldSatisfy` maybe False (T.isInfixOf "private Hach session store")
+
   it "writes and reads a real file, correlating tool results by call id" $
     withSandbox $ \ws -> withInferenceFixture
       [ toolCallCompletion [toolCall "call_write" "write_file" (object ["path" .= ("notes.txt" :: Text), "content" .= ("alpha\nbeta\n" :: Text)])] Nothing
@@ -1049,6 +1064,42 @@ goalSpec = describe "goal evaluation" $ do
 
 sessionSpec :: Spec
 sessionSpec = describe "sessions" $ do
+  it "starts and resumes in a checkout below a traversal-only ancestor" $
+    withSandbox $ \ws -> do
+      let parent = ws </> "traverse"
+          project = parent </> "checkout"
+          env = [("HOME", takeDirectory ws)]
+      createDirectoryIfMissing True (project </> ".git")
+      bracket_ (setFileMode parent 0o100) (setFileMode parent 0o700) $ do
+        fresh <- runWith project env ["--print", "/goal"]
+        hrExit fresh `shouldBe` ExitSuccess
+        hrStdout fresh `shouldContain` "No goal set"
+        withInferenceFixture [completion "saved", completion "resumed"] $ \fx -> do
+          first <- runWith project env (compatible fx <> ["remember the receipt"])
+          hrExit first `shouldBe` ExitSuccess
+          next <- runWith project env (compatible fx <> ["--continue", "continue"])
+          hrExit next `shouldBe` ExitSuccess
+          [_, second] <- fixtureRequests fx
+          bodyText second `shouldSatisfy` T.isInfixOf "remember the receipt"
+
+  forM_ (zip [0..] ["home", ".hach", "sessions", "workspace digest"]) $ \(depth, boundary) ->
+    it ("keeps session data outside a checkout rooted at " <> boundary) $
+      withSandbox $ \ws -> do
+        dest <- sandboxSessionsDir ws
+        let home = takeDirectory ws
+            dirs = [home, home </> ".hach", takeDirectory dest, dest]
+            checkout = dirs !! depth
+        forM_ (take depth (tail dirs)) $ \dir -> createDirectory dir >> setFileMode dir 0o700
+        -- Worktrees have a .git file, ordinary checkouts have a directory.
+        if boundary == "sessions"
+          then writeFile (checkout </> ".git") "gitdir: elsewhere\n"
+          else createDirectory (checkout </> ".git")
+        originalEntries <- listDirectory checkout
+        withInferenceFixture [completion "done"] $ \fx -> do
+          result <- runWith ws [] (compatible fx <> ["remember the receipt"])
+          output result `shouldSatisfy` isInfixOf "Git checkout"
+          listDirectory checkout >>= (`shouldMatchList` originalEntries)
+
   it "does not resume a different checkout that replaces the original directory" $
     withSandbox $ \ws -> do
       (sid, _) <- createSession ws

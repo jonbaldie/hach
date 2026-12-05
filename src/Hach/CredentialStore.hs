@@ -12,7 +12,7 @@ import qualified Data.ByteString as BS
 import Data.Char (toLower)
 import Data.List (isPrefixOf)
 import Data.Text (Text)
-import Hach.UserData (privateChild, sessionStoreExclusion)
+import Hach.UserData (accountHomeDirectory, outsideCheckout, privateChild, sessionStoreExclusion)
 import System.Directory (canonicalizePath, getHomeDirectory, removeFile, renameFile)
 import System.FilePath (isAbsolute, takeFileName, (</>))
 import System.IO (hClose, openBinaryTempFile)
@@ -23,7 +23,7 @@ import System.Posix.Types (Fd(..))
 #if defined(darwin_HOST_OS)
 import Foreign.C.Types (CInt(..))
 #endif
-import System.Posix.User (getEffectiveUserID, getUserEntryForID, homeDirectory)
+import System.Posix.User (getEffectiveUserID)
 
 data Credential = OpenRouterKey | ChatGPTRecord
 
@@ -64,7 +64,7 @@ checkACL _ = pure ()
 credentialHome :: IO (Maybe FilePath)
 credentialHome = do
   configured <- getHomeDirectory
-  home <- getEffectiveUserID >>= fmap homeDirectory . getUserEntryForID
+  home <- accountHomeDirectory
   actual <- canonicalizePath configured
   expected <- canonicalizePath home
   if isAbsolute configured && actual == expected then Just <$> validateHome home else pure Nothing
@@ -87,7 +87,10 @@ authComponents :: [FilePath]
 authComponents = [".hach", "auth"]
 
 authDirectory :: IO FilePath
-authDirectory = accountHome >>= \home -> foldM privateChild home authComponents
+authDirectory = do
+  home <- accountHome >>= canonicalizePath
+  outsideCheckout home
+  foldM privateChild home authComponents
 
 ifPresent :: IO a -> IO (Maybe a)
 ifPresent action = tryIOError action >>= \case

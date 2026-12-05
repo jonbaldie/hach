@@ -589,6 +589,14 @@ def exercise(plan, workspace, bin_dir):
     check(not (redirected_auth / router_record.name).exists()
           and not (redirected / router_record.name).exists(), "login wrote a redirected key")
     check(router_record.read_bytes() == saved_record, "a failed login replaced the saved key")
+    for directory in (AUTH_DIR.parent, AUTH_DIR):
+        marker = directory / ".git"
+        run("stage nested checkout", "mkdir", marker)
+        try:
+            refused_login("nested checkout login", replacement_key, env, b"private Hach credential")
+            check(router_record.read_bytes() == saved_record, "login replaced a key in a checkout")
+        finally:
+            marker.rmdir()
     run("create redirected auth directories", "install", "-d", "-m", "700", redirected_auth.parent,
         redirected_auth)
     for directory in (redirected_auth, redirected):

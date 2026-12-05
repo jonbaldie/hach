@@ -86,6 +86,7 @@ library
     if os(osx)
         c-sources: cbits/credential_acl.c
     c-sources:
+        cbits/session_directory.c
         cbits/libgrapheme/src/character.c
         cbits/libgrapheme/src/utf8.c
         cbits/libgrapheme/src/util.c
