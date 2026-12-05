@@ -20,11 +20,12 @@ class HaskellImpact(unittest.TestCase):
             'src/Hach/Core.hs': 'module Hach.Core where\nimport Hach.Leaf',
             'src/Hach/Leaf.hs': 'module Hach.Leaf where',
             'src/Hach/Pure.hs': 'module Hach.Pure where',
-            'test/Spec.hs': 'module Main where\nimport CoreSpec\nimport PureSpec\nimport CliSpec',
+            'test/Spec.hs': 'module Main where\nimport CoreSpec\nimport PureSpec\nimport CliSpec\nimport Helper\nspecs = [("CoreSpec", ()), ("PureSpec", ()), ("CliSpec", ())]',
             'test/CoreSpec.hs': 'module CoreSpec where\nimport Hach.Core',
             'test/PureSpec.hs': 'module PureSpec where\nimport Hach.Pure',
             'test/CliSpec.hs': 'module CliSpec where\nimport Fixture',
             'test/Fixture.hs': 'module Fixture where\nbinary = "exe:hach"',
+            'test/Helper.hs': 'module Helper where\nimport Fixture',
         }.items():
             file = self.root / path
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -50,6 +51,17 @@ class HaskellImpact(unittest.TestCase):
         p = plan(['test/Fixture.hs', 'test/CoreSpec.hs', 'test/CliSpec.hs'])
         self.assertEqual(p['specs'], ['CliSpec', 'CoreSpec'])
         self.assertFalse(p['cli'] or p['build'])
+
+    def test_unparseable_registry_falls_back_to_full_run(self):
+        runner = self.root / 'test/Spec.hs'
+        runner.write_text('module Main where\nimport CoreSpec\nimport PureSpec\nimport CliSpec\nimport Helper')
+        self.assertEqual(plan(['src/Hach/Core.hs'])['specs'], ['*'])
+
+    def test_unregistered_runner_helper_is_not_selectable(self):
+        # Helper is imported by the runner but not registered as a spec:
+        # selecting it would make the runner die with unknown modules.
+        p = plan(['test/Fixture.hs'])
+        self.assertEqual(p['specs'], ['CliSpec'])
 
     def test_app_reaches_subprocess_specs_and_cli(self):
         p = plan(['app/Main.hs'])

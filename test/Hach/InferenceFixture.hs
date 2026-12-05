@@ -278,12 +278,18 @@ keepAlive (Reply status headers body) = ReplyKeepAlive status headers body
 keepAlive other = other
 
 -- | The inherited environment with every inference and proxy variable
--- removed, home and user configuration isolated beside the workspace, the
--- threaded runtime limited, and the given variables added.
+-- removed, home and user configuration isolated in the directory around
+-- the workspace, the threaded runtime limited, and the given variables
+-- added.
+--
+-- The workspace sits under its sandboxed HOME (its parent directory), as
+-- in production. In particular the /goal trust ancestor walk is bounded by
+-- HOME, so it stops at the sandbox instead of escaping to the real home
+-- directory when TMPDIR is home-located (issue #413).
 sandboxEnvironment :: FilePath -> [(String, String)] -> IO [(String, String)]
 sandboxEnvironment workspace extra = do
   inherited <- getEnvironment
-  let home = workspace <> "-home"
+  let home = takeDirectory workspace
   createDirectoryIfMissing True home
   pure $
     extra
@@ -310,17 +316,19 @@ sandboxEnvironment workspace extra = do
         || "OPENROUTER_" `isPrefixOf` name
         || "OPENAI_" `isPrefixOf` name
 
--- | A fresh empty workspace (and sibling home) removed afterwards.
+-- | A fresh empty workspace inside a fresh home directory, removed
+-- afterwards.
 withSandbox :: (FilePath -> IO a) -> IO a
 withSandbox action = do
   tmp <- getTemporaryDirectory
-  (workspace, handle) <- openTempFile tmp "hach-inference-test"
+  (wrapper, handle) <- openTempFile tmp "hach-inference-test"
   hClose handle
-  removeFile workspace
+  removeFile wrapper
+  createDirectory wrapper
+  let workspace = wrapper </> "workspace"
   createDirectory workspace
-  action workspace `finally` do
-    void (try (removeDirectoryRecursive workspace) :: IO (Either SomeException ()))
-    void (try (removeDirectoryRecursive (workspace <> "-home")) :: IO (Either SomeException ()))
+  action workspace `finally`
+    void (try (removeDirectoryRecursive wrapper) :: IO (Either SomeException ()))
 
 writeWorkspaceFile :: FilePath -> FilePath -> Text -> IO ()
 writeWorkspaceFile workspace relative contents = do
