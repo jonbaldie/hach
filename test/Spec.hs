@@ -2,9 +2,13 @@
 
 module Main (main) where
 
+import Control.Exception (SomeException, try)
+import Control.Monad (when)
 import System.Environment (lookupEnv)
 import System.Exit (die)
 import Test.Hspec
+import qualified Hach.ExecutableFixture as ExecutableFixture
+import qualified Hach.ExecutableFixtureSpec as ExecutableFixtureSpec
 import qualified Hach.ChatGPTAuthSpec as ChatGPTAuthSpec
 import qualified Hach.ChatGPTResponsesSpec as ChatGPTResponsesSpec
 import qualified Hach.CoreSpec as CoreSpec
@@ -48,11 +52,25 @@ main = do
       | null unknown -> pure [entry | entry@(name, _) <- specs, name `elem` names]
       | otherwise -> die ("Unknown HACH_CI_SPECS modules: " <> unwords unknown)
       where unknown = filter (`notElem` map fst specs) names
+  -- Acceptance specs exercise the real hach binary. Resolve it once, before
+  -- any example runs, so a missing binary fails fast with a clear message
+  -- instead of failing (or timing out) per example (issue #397).
+  when (any acceptanceSpecSelected selected) $ do
+    resolved <- try ExecutableFixture.hachExecutable
+    case resolved of
+      Left (err :: SomeException) ->
+        die ("Failed to locate the hach executable before running acceptance tests: " ++ show err)
+      Right _ -> pure ()
   hspec $ mapM_ snd selected
+
+acceptanceSpecSelected :: (String, Spec) -> Bool
+acceptanceSpecSelected (name, _) =
+  name `elem` ["Hach.CLISpec", "Hach.InferenceCliSpec", "Hach.InferenceTuiSpec"]
 
 specs :: [(String, Spec)]
 specs =
-  [ ("Hach.EnvSpec", describe "Hach.Env" EnvSpec.spec)
+  [ ("Hach.ExecutableFixtureSpec", describe "Hach.ExecutableFixture" ExecutableFixtureSpec.spec)
+  , ("Hach.EnvSpec", describe "Hach.Env" EnvSpec.spec)
   , ("Hach.CoreSpec", describe "Hach.Core" CoreSpec.spec)
   , ("Hach.ToolsSpec", describe "Hach.Tools" ToolsSpec.spec)
   , ("Hach.ChatGPTAuthSpec", describe "ChatGPT authentication" ChatGPTAuthSpec.spec)
