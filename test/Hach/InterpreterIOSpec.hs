@@ -402,10 +402,42 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
         outcome <- takeMVar done
         case outcome of
           Left ex -> expectationFailure ("worker failed: " <> show ex)
-          Right ((result, _, _), events) -> do
+          Right ((result, hist, _), events) -> do
             doesFileExist (testDir </> "hello.txt") `shouldReturn` False
             events `shouldContain` [EvPermissionDenied "write_file" interactiveAskDeniedReason]
             result `shouldBe` AgentCompleted "done"
+            let toolMsgs = [content | ToolMsg _ "write_file" content <- hist]
+            toolMsgs `shouldBe` [interactiveAskDeniedReason]
+
+      it "tells the model the user denied the tool call rather than policy (Issue #434)" $ do
+        env0 <- newIOEnv "k" "test-model" testDir False
+        gate <- newPermissionGate
+        let env = env0 { ioResolveAsk = resolveAskWithGate gate (\_ -> pure ()) }
+        done <- newEmptyMVar
+        _ <- forkIO $ do
+          r <- try (runWriteLoop env) :: IO (Either SomeException ((AgentResult, [Message], Double), [AgentEvent]))
+          putMVar done r
+        mAsk <- awaitPermissionAsk gate 2000000
+        case mAsk of
+          Nothing -> expectationFailure "timed out waiting for permission ask"
+          Just (askId, _, _, _) -> do
+            answered <- respondPermission gate askId False
+            answered `shouldBe` True
+        outcome <- takeMVar done
+        case outcome of
+          Left ex -> expectationFailure ("worker failed: " <> show ex)
+          Right ((result, hist, _), events) -> do
+            doesFileExist (testDir </> "hello.txt") `shouldReturn` False
+            result `shouldBe` AgentCompleted "done"
+            let deniedEvents = [reason | EvPermissionDenied "write_file" reason <- events]
+                toolMsgs     = [content | ToolMsg _ "write_file" content <- hist]
+            deniedEvents `shouldSatisfy` (not . null)
+            toolMsgs `shouldBe` deniedEvents
+            mapM_ (\reason -> do
+              T.toLower reason `shouldSatisfy` T.isInfixOf "user"
+              T.toLower reason `shouldNotSatisfy` T.isInfixOf "policy"
+              T.toLower reason `shouldSatisfy` T.isInfixOf "stop"
+              ) deniedEvents
 
       it "releases a waiting worker on cancel and ignores a stale approval" $ do
         env0 <- newIOEnv "k" "test-model" testDir False

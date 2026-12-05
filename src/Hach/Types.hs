@@ -817,9 +817,9 @@ instance FromJSON PermissionDecision where
       "deny"  -> PermDeny <$> (o .:? "reason" .!= "")
       other   -> fail ("Unknown permission decision: " <> T.unpack other)
 
--- | Denial reason when an interactive (TUI) PermAsk is refused.
+-- | Denial reason when an interactive (TUI) PermAsk is refused by the user.
 interactiveAskDeniedReason :: Text
-interactiveAskDeniedReason = "Permission denied by policy"
+interactiveAskDeniedReason = "The user denied this tool call. Stop and ask the user how to proceed instead of retrying with another tool."
 
 -- | Shared prefix for all headless PermAsk refusal reasons.
 headlessAskDeniedReasonPrefix :: Text
