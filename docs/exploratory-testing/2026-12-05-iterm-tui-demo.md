@@ -8,7 +8,7 @@
 
 **Model:** OpenRouter `openai/gpt-5.6-luna` with project `.hach/settings.json` = `{"effort_level":"high"}`, in the default permission mode. The key was loaded into the child environment only and appears nowhere in the evidence.
 
-**Status:** 6 confirmed bugs, filed as [#434](https://github.com/jonbaldie/hach/issues/434)–[#439](https://github.com/jonbaldie/hach/issues/439). 1 candidate rejected, 1 unresolved. Cleanup is complete.
+**Status:** 6 confirmed bugs, filed as [#434](https://github.com/jonbaldie/hach/issues/434)–[#439](https://github.com/jonbaldie/hach/issues/439). 1 candidate was rejected. 1 candidate was unresolved at the end of the pass and was later confirmed as [#440](https://github.com/jonbaldie/hach/issues/440) during the bug-fix campaign (see [Follow-up](#follow-up-bug-fix-campaign)). Cleanup is complete.
 
 ![Resumed transcript in the recording](evidence/2026-12-05-iterm/frame-120.png)
 
@@ -63,10 +63,9 @@ Each issue gives full replay steps, the expected and actual results, and source 
 ## Other candidates
 
 - **Rejected: the `ctx` counter stuck at 1.6k.** The turns between the readings added only short tool outputs, which are below the display's 0.1k rounding.
-- **Unresolved: `/clear` followed by Ctrl+Q emptied a resumed session.**
+- **Unresolved at the end of the pass, later confirmed as [#440](https://github.com/jonbaldie/hach/issues/440): `/clear` followed by Ctrl+Q emptied a resumed session.**
   - Observed: `sess-661e8cf2b4547` was 1014 bytes and held 2 turns before the session was resumed. After a resume, the slash-command journey, `/clear` and Ctrl+Q, it was 1 byte with `turns: 0`.
-  - Not yet determined: whether `/clear` is meant to erase the saved history or to start a new session. There is no documented contract for `/clear`, and the pass did not replay this.
-  - Next replay: complete a turn, quit, run `--continue`, run `/clear`, quit, then inspect the JSONL.
+  - The pass ended without replaying it. The replay later run during the bug-fix campaign is described under [Follow-up](#follow-up-bug-fix-campaign).
 
 ## Usability observations
 
@@ -98,3 +97,16 @@ Limitations:
 - The video is a re-render of the PTY stream, as described under "How it was recorded".
 - `drive.py` captures were taken from the tmux pane. The plain iTerm2 captures (`40-*`, `41-*`) were taken from iTerm2's own session contents.
 - The full session JSONL files are not published, because they contain the system prompt and absolute paths. Only the fields quoted in the issues are included.
+
+## Follow-up: bug-fix campaign
+
+The confirmed bugs were then fixed in one integration branch, `fix/iterm-et-2026-12-05`. Hach 0.1.30 did the fixing, running in `--slimline` mode with OpenRouter `google/gemini-4-neon` under the `/diagnosing-bugs` skill. The same tmux and iTerm2 method drove it: a tmux pane attached in an iTerm2 window, with `drive.py` typing each brief and waiting for the `● idle` or `✔ ready` status. Each fix commit records the hypothesis that proved correct.
+
+Two further bugs were confirmed by replay during the campaign:
+
+| Issue | Replay (short form) | Expected | Actual |
+| --- | --- | --- | --- |
+| [#440](https://github.com/jonbaldie/hach/issues/440) | Run a `-p` turn, run `--continue`, run `/clear`, then press Ctrl+Q. | The earlier session can still be resumed. | The session JSONL went from 419 bytes to 1 byte, and its metadata shows `turns: 0`. |
+| [#441](https://github.com/jonbaldie/hach/issues/441) | Run `read_file` on a missing file, press Ctrl+Q, then run `--continue`. | The card still shows `✖ failed`, as it did live. | The card shows `✓ success (39 chars)`; 39 characters is the length of the error text. |
+
+The #441 candidate came from the operator's "Further bugs" report while it was fixing #438.
