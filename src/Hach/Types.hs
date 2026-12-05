@@ -174,6 +174,7 @@ data Message
   | GoalNoticeMsg !Text
   | AssistantMsg !(Maybe Text) ![ToolCall]
   | ToolMsg !Text !Text !Text -- callId, toolName, content
+  | ToolDeniedMsg !Text !Text !Text -- callId, toolName, denial reason
   deriving (Show, Eq, Generic)
 
 instance ToJSON Message where
@@ -205,6 +206,13 @@ instance ToJSON Message where
       , "name" .= name
       , "content" .= c
       ]
+    ToolDeniedMsg cid name c -> object
+      [ "role" .= ("tool" :: Text)
+      , "tool_call_id" .= cid
+      , "name" .= name
+      , "content" .= c
+      , "hach_tool_denied" .= True
+      ]
 
 instance FromJSON Message where
   parseJSON = withObject "Message" $ \o -> do
@@ -220,7 +228,10 @@ instance FromJSON Message where
               | otherwise = UserMsg
         message <$> (o .: "content" >>= parseRequiredContent)
       "assistant" -> AssistantMsg <$> (o .:? "content" >>= parseOptionalContent) <*> (o .:? "tool_calls" .!= [])
-      "tool" -> ToolMsg <$> o .: "tool_call_id" <*> (o .:? "name" .!= "") <*> (o .: "content" >>= parseRequiredContent)
+      "tool" -> do
+        denied <- o .:? "hach_tool_denied" .!= False
+        let ctor = if denied then ToolDeniedMsg else ToolMsg
+        ctor <$> o .: "tool_call_id" <*> (o .:? "name" .!= "") <*> (o .: "content" >>= parseRequiredContent)
       other -> fail ("Unknown message role: " <> show other)
 
 parseOptionalContent :: Maybe Value -> Parser (Maybe Text)

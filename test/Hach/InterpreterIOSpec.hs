@@ -289,7 +289,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
               }
         (_result, hist, _) <- foldAgentProgram alg (agentLoop cfg allToolDefs [UserMsg "write it"])
         hist `shouldSatisfy` any (\case
-          ToolMsg _ _ c -> "denied" `T.isInfixOf` T.toLower c
+          ToolDeniedMsg _ _ c -> "denied" `T.isInfixOf` T.toLower c
           _ -> False)
         exists <- doesFileExist (testDir </> ".git" </> "pwned.txt")
         exists `shouldBe` False
@@ -406,7 +406,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
             doesFileExist (testDir </> "hello.txt") `shouldReturn` False
             events `shouldContain` [EvPermissionDenied "write_file" interactiveAskDeniedReason]
             result `shouldBe` AgentCompleted "done"
-            let toolMsgs = [content | ToolMsg _ "write_file" content <- hist]
+            let toolMsgs = [content | ToolDeniedMsg _ "write_file" content <- hist]
             toolMsgs `shouldBe` [interactiveAskDeniedReason]
 
       it "tells the model the user denied the tool call rather than policy (Issue #434)" $ do
@@ -430,7 +430,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
             doesFileExist (testDir </> "hello.txt") `shouldReturn` False
             result `shouldBe` AgentCompleted "done"
             let deniedEvents = [reason | EvPermissionDenied "write_file" reason <- events]
-                toolMsgs     = [content | ToolMsg _ "write_file" content <- hist]
+                toolMsgs     = [content | ToolDeniedMsg _ "write_file" content <- hist]
             deniedEvents `shouldSatisfy` (not . null)
             toolMsgs `shouldBe` deniedEvents
             mapM_ (\reason -> do
@@ -568,7 +568,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
           EvPermissionDenied "write_file" reason -> namesHeadlessFlag reason
           _ -> False)
         hist `shouldSatisfy` any (\case
-          ToolMsg _ "write_file" content -> namesHeadlessFlag content
+          ToolDeniedMsg _ "write_file" content -> namesHeadlessFlag content
           _ -> False)
 
       it "does not complete successfully when every write was denied without a prompt" $ do

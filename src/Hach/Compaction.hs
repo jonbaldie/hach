@@ -67,6 +67,7 @@ retainToolBatches window messages
       | startsBatch message =
           if remaining == 0 then allMessages else skip (remaining - 1) rest
       | ToolMsg{} <- message = skip remaining rest
+      | ToolDeniedMsg{} <- message = skip remaining rest
       | otherwise = message : skip remaining rest
 
 keepNotice :: Message -> Bool
@@ -89,6 +90,8 @@ clipText content
 clipToolResult :: Message -> Message
 clipToolResult (ToolMsg cid name output) =
   ToolMsg cid name (fromMaybe output (toolResultExcerpt output))
+clipToolResult (ToolDeniedMsg cid name reason) =
+  ToolDeniedMsg cid name (fromMaybe reason (toolResultExcerpt reason))
 clipToolResult message = message
 
 toolResultExcerpt :: Text -> Maybe Text

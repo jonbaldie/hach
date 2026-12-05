@@ -87,7 +87,8 @@ instance Arbitrary Message where
     [ SystemMsg    <$> genTxt
     , UserMsg      <$> genTxt
     , AssistantMsg <$> (oneof [pure Nothing, Just <$> genTxt]) <*> arbitrary
-    , ToolMsg      <$> genTxt <*> genTxt <*> genTxt
+    , ToolMsg       <$> genTxt <*> genTxt <*> genTxt
+    , ToolDeniedMsg <$> genTxt <*> genTxt <*> genTxt
     ]
     where
       genTxt = T.pack <$> listOf1 (elements ['a'..'z'])

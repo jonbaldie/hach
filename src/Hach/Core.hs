@@ -472,7 +472,7 @@ agentStepWhen permit cfg tools turn spent outcomes currentHistory freshGoalTools
                       then do
                         logEvent (EvHookTriggered "PreToolUse" "Blocked tool execution")
                         logEvent (EvPermissionDenied (functionName call) "Blocked by PreToolUse hook")
-                        pure (ToolMsg (callId call) (functionName call) "Execution blocked by PreToolUse hook.", ToolHookBlocked)
+                        pure (ToolDeniedMsg (callId call) (functionName call) "Execution blocked by PreToolUse hook.", ToolHookBlocked)
                       else do
                         let effectiveCall = case hrModifiedInput preHook of
                               Just newVal -> call { callArgsRaw = TE.decodeUtf8 (BSL.toStrict (Aeson.encode newVal)) }
@@ -486,7 +486,7 @@ agentStepWhen permit cfg tools turn spent outcomes currentHistory freshGoalTools
                               Just denial -> do
                                 let reason = permissionDenialReason denial
                                 logEvent (EvPermissionDenied permissionTool reason)
-                                pure (ToolMsg (callId effectiveCall) (functionName effectiveCall) reason, ToolPermissionDenied denial)
+                                pure (ToolDeniedMsg (callId effectiveCall) (functionName effectiveCall) reason, ToolPermissionDenied denial)
                               Nothing -> do
                                 res <- executeTool effectiveCall
                                 logEvent (EvToolResult (functionName effectiveCall) res)
@@ -532,6 +532,7 @@ agentStepWhen permit cfg tools turn spent outcomes currentHistory freshGoalTools
       Just results@(_:_) -> dropWhileEnd isToolResult currentHistory ++ results
       _ -> currentHistory
     isToolResult ToolMsg{} = True
+    isToolResult ToolDeniedMsg{} = True
     isToolResult _ = False
     observed usage newOutcomes additions =
       PromptSucceeded usage newOutcomes (maybe [] (const additions) freshGoalTools)

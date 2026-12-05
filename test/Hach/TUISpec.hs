@@ -8,7 +8,9 @@ import Hach.Core (AgentAlgebra(..), agentLoop)
 import Hach.Interpreter.Pure (MockEnv(..), emptyMockEnv, runPure)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Inference
-  ( InferenceInterface(..)
+  ( ChatRequest(..)
+  , InferenceInterface(..)
+  , encodeChatRequest
   , mkInferenceConnection
   , openRouterConnection
   , openRouterModelsEndpoint
@@ -76,6 +78,9 @@ import Data.Char (isSpace)
 import Control.Exception (evaluate, finally)
 import Data.IORef
 import GHC.Conc (getAllocationCounter, setAllocationCounter)
+import qualified Data.Aeson as Aeson
+import qualified Data.ByteString.Lazy.Char8 as BSL8
+import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
 import qualified Data.Text as T
@@ -1827,6 +1832,29 @@ spec = do
           , UserMsg "next turn"
           ]
 
+      it "preserves a denied tool call status across session save, reload, and resume (Issue #438)" $ do
+        let call = ToolCall "call_deny" "write_file" "{\"path\":\"note.txt\",\"content\":\"kumquat\"}"
+            env = emptyMockEnv
+              { mockPermissions = \_ _ -> False
+              , mockLLMSteps =
+                  [ \_ _ -> Right (AssistantResponse Nothing [call] Nothing)
+                  , \_ _ -> Right (AssistantResponse (Just "DENIED") [] Nothing)
+                  ]
+              }
+            cfg = AgentConfig "test-model" Nothing Nothing Nothing Nothing
+            ((_, history, _), _) = runPure env (agentLoop cfg allToolDefs [SystemMsg "sys", UserMsg "Write note.txt"])
+            encoded = map Aeson.encode history
+            decoded = mapM Aeson.decode encoded :: Maybe [Message]
+        case decoded of
+          Nothing -> expectationFailure "Failed to decode round-tripped session messages"
+          Just reloaded -> do
+            let cards = [card | TiToolCard card <- messagesToTranscriptItems reloaded]
+            cards `shouldBe`
+              [ ToolCard "call_deny" "write_file" (callArgsRaw call) (Denied "Permission denied by policy") False
+              ]
+            let reqJson = Aeson.encode (encodeChatRequest InterfaceOpenRouter (ChatRequest "test-model" reloaded [] Nothing Nothing))
+            BSL8.toStrict reqJson `shouldNotSatisfy` ("hach_tool_denied" `BS.isInfixOf`)
+
       it "rebuilds messages from transcript with user text, assistant text, cards in every lifecycle state and notices" $ do
         let cFinished = ToolCard "call_1" "read_file" "{\"path\":\"foo.txt\"}" (Finished (ToolSuccess "file contents")) False
             cDenied   = ToolCard "call_2" "write_file" "{\"path\":\"bar.txt\"}" (Denied "Permission denied by policy") False
@@ -1857,7 +1885,7 @@ spec = do
                   , ToolCall "call_5" "browser" "{}"
                   ]
               , ToolMsg "call_1" "read_file" "file contents"
-              , ToolMsg "call_2" "write_file" "Permission denied by policy"
+              , ToolDeniedMsg "call_2" "write_file" "Permission denied by policy"
               , ToolMsg "call_3" "bash" cancelledToolCallPlaceholder
               , ToolMsg "call_4" "bash" cancelledToolCallPlaceholder
               , ToolMsg "call_5" "browser" cancelledToolCallPlaceholder
@@ -1929,7 +1957,7 @@ spec = do
               , ToolMsg "c_p" "bash" "Tool call was cancelled before completion."
               , ToolMsg "c_r" "bash" "Tool call was cancelled before completion."
               , ToolMsg "c_c" "bash" "Tool call was cancelled before completion."
-              , ToolMsg "c_d" "rm" "Policy violation: forbidden command"
+              , ToolDeniedMsg "c_d" "rm" "Policy violation: forbidden command"
               , ToolMsg "c_fe" "grep" "Error: file not found"
               , UserMsg "prompt"
               ]
@@ -1940,7 +1968,7 @@ spec = do
           let msgs = dialogueToMessages (T.pack sysPrompt) (T.pack currentPrompt) items
               checkCallsAnswered [] = True
               checkCallsAnswered (AssistantMsg _ calls : rest) =
-                let subsequentToolIds = [cid | ToolMsg cid _ _ <- rest]
+                let subsequentToolIds = [cid | m <- rest, Just cid <- [case m of ToolMsg cid _ _ -> Just cid; ToolDeniedMsg cid _ _ -> Just cid; _ -> Nothing]]
                     allPresent = all (\tc -> callId tc `elem` subsequentToolIds) calls
                 in allPresent && checkCallsAnswered rest
               checkCallsAnswered (_ : rest) = checkCallsAnswered rest

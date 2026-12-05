@@ -180,6 +180,7 @@ formatHistoryForCompaction = T.unlines . map msgText
             toolTxt = if null tc then "" else " [Called tools: " <> T.intercalate ", " (map functionName tc) <> "]"
         in mainTxt <> toolTxt
       ToolMsg cid name c -> "[Tool Result " <> name <> " (" <> cid <> ")]: " <> T.take 300 c
+      ToolDeniedMsg cid name c -> "[Tool Denied " <> name <> " (" <> cid <> ")]: " <> T.take 300 c
 
 -- | System prompt for LLM-based context compaction.
 compactionSystemPrompt :: Text
@@ -387,8 +388,14 @@ dropTrailingUnansweredUser = reverse . dropWhile isUserMsg . reverse
     isUserMsg _ = False
 
 isToolMsg :: Message -> Bool
-isToolMsg ToolMsg{} = True
-isToolMsg _         = False
+isToolMsg ToolMsg{}       = True
+isToolMsg ToolDeniedMsg{} = True
+isToolMsg _               = False
+
+toolMsgCallId :: Message -> Maybe Text
+toolMsgCallId (ToolMsg cid _ _)       = Just cid
+toolMsgCallId (ToolDeniedMsg cid _ _) = Just cid
+toolMsgCallId _                       = Nothing
 
 -- | Strip assistant tool_calls that have no matching tool results, and drop
 -- orphan tool messages, so the sequence is OpenAI-compatible.
@@ -400,12 +407,12 @@ closeUnresolvedToolCalls = go
       | null calls = AssistantMsg content [] : go rest
       | otherwise =
           let (tools, afterTools) = span isToolMsg rest
-              gotIds = [cid | ToolMsg cid _ _ <- tools]
+              gotIds = catMaybes (map toolMsgCallId tools)
               wantIds = map callId calls
           in if gotIds == wantIds
                then AssistantMsg content calls : tools ++ go afterTools
                else AssistantMsg content [] : go rest
-    go (ToolMsg{} : rest) = go rest
+    go (m : rest) | isToolMsg m = go rest
     go (m : rest) = m : go rest
 
 cleanHistoryForSession :: [Message] -> [Message]

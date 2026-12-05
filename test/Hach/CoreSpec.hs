@@ -417,7 +417,7 @@ spec = do
           ((result, finalHistory, _), _) = runPure env (agentLoop baseConfig allToolDefs [UserMsg "Message the agent"])
       result `shouldBe` AgentCompleted "done"
       finalHistory `shouldSatisfy` \history ->
-        any (\case ToolMsg "message-call" "send_message" output -> "denied" `T.isInfixOf` output; _ -> False) history
+        any (\case ToolDeniedMsg "message-call" "send_message" output -> "denied" `T.isInfixOf` output; _ -> False) history
 
     it "rejects unknown and unresolved calls before permissions and execution" $ do
       let unknown = ToolCall "unknown" "not_registered" "{}"
