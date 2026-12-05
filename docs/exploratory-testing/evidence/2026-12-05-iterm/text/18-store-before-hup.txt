@@ -1,0 +1,9 @@
+total 48
+drwx------@ 8 user  staff   256  5 Dec 20:27 .
+drwx------@ 8 user  staff   256  5 Dec 20:17 ..
+-rw-------@ 1 user  staff     1  5 Dec 20:17 sess-661e8af3544c9.jsonl
+-rw-------@ 1 user  staff   144  5 Dec 20:17 sess-661e8af3544c9.meta.json
+-rw-------@ 1 user  staff  3576  5 Dec 20:26 sess-661e8b2329817.jsonl
+-rw-------@ 1 user  staff   156  5 Dec 20:26 sess-661e8b2329817.meta.json
+-rw-------@ 1 user  staff  1014  5 Dec 20:27 sess-661e8cf2b4547.jsonl
+-rw-------@ 1 user  staff   155  5 Dec 20:27 sess-661e8cf2b4547.meta.json
