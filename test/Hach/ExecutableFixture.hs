@@ -1,11 +1,15 @@
 module Hach.ExecutableFixture
   ( HachRun(..), HachResult(..), hachRun, runHach, hachExecutable
+  , expectedHachExecutable, resolveHachExecutable
   ) where
 
 import qualified Data.Text as T
 import Hach.InferenceFixture (sandboxEnvironment)
-import System.Exit (ExitCode)
-import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode, readProcess)
+import System.Directory (canonicalizePath, doesFileExist)
+import System.Environment (getExecutablePath)
+import System.Exit (ExitCode (..))
+import System.FilePath (joinPath, splitPath, takeExtension, (</>))
+import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
 import System.Timeout (timeout)
 
 data HachRun = HachRun
@@ -24,10 +28,75 @@ data HachResult = HachResult
 hachRun :: FilePath -> [String] -> HachRun
 hachRun workspace args = HachRun args [] "" workspace
 
+-- | The path of the @hach@ executable built for the current test run.
+--
+-- The test binary and @exe:hach@ are built by the same Cabal invocation, so
+-- they live in the same package directory:
+--
+-- > <builddir>/build/<plat>/ghc-<ver>/hach-<ver>/t/hach-test/build/hach-test/hach-test
+-- > <builddir>/build/<plat>/ghc-<ver>/hach-<ver>/x/hach/build/hach/hach
+--
+-- Deriving the executable from the running test binary therefore honours a
+-- custom @--builddir@ (and the matching build profile) automatically, unlike
+-- a plain @cabal list-bin exe:hach@, which always queries the default build
+-- directory and can silently select a stale binary there (issue #397).
 hachExecutable :: IO FilePath
-hachExecutable = do
-  output <- readProcess "cabal" ["list-bin", "exe:hach"] ""
-  pure (T.unpack (T.strip (T.pack output)))
+hachExecutable = getExecutablePath >>= resolveHachExecutable
+
+-- | The sibling @exe:hach@ path expected next to a test binary, when the
+-- test binary sits in a Cabal test layout. Pure, so it can be unit tested
+-- without a build.
+expectedHachExecutable :: FilePath -> Maybe FilePath
+expectedHachExecutable testExe =
+  let parts = splitPath testExe
+      exeName = if takeExtension testExe == ".exe" then "hach.exe" else "hach"
+  in case splitAt (length parts - 6) parts of
+       (prefix, [packageDir, "t/", "hach-test/", "build/", "hach-test/", _testFile]) ->
+         Just (joinPath (prefix ++ [packageDir]) </> "x" </> "hach" </> "build" </> "hach" </> exeName)
+       _ -> Nothing
+
+-- | Resolve the executable for the test binary at the given path.
+--
+-- In a Cabal test layout the sibling executable is authoritative: if it is
+-- absent the run fails naming the expected path, instead of silently falling
+-- back to a binary from a different build directory. Outside a Cabal layout
+-- (e.g. a test binary copied elsewhere) the documented default lookup,
+-- @cabal list-bin exe:hach@, is used.
+resolveHachExecutable :: FilePath -> IO FilePath
+resolveHachExecutable testExe = do
+  canonicalTestExe <- canonicalizePath testExe
+  case expectedHachExecutable canonicalTestExe of
+    Just expected -> do
+      exists <- doesFileExist expected
+      if exists
+        then pure expected
+        else fail
+          ( "hachExecutable: expected the hach executable built for this test run at "
+            <> expected
+            <> ", but it does not exist. Build it with the same Cabal build directory as the test run, e.g. cabal build exe:hach --builddir=<dir> together with cabal test ... --builddir=<dir>."
+          )
+    Nothing -> resolveViaListBin
+  where
+    resolveViaListBin = do
+      (code, out, err) <- readCreateProcessWithExitCode (proc "cabal" ["list-bin", "exe:hach"]) ""
+      case code of
+        ExitSuccess -> do
+          let path = T.unpack (T.strip (T.pack out))
+          exists <- doesFileExist path
+          if exists
+            then pure path
+            else fail
+              ( "hachExecutable: cabal list-bin exe:hach returned "
+                <> path
+                <> ", but that file does not exist. Build exe:hach first, e.g. cabal build exe:hach."
+              )
+        ExitFailure status ->
+          fail
+            ( "hachExecutable: failed to locate exe:hach via cabal list-bin exe:hach (exit "
+              <> show status
+              <> "): "
+              <> T.unpack (T.strip (T.pack err))
+            )
 
 runHach :: HachRun -> IO HachResult
 runHach run = do

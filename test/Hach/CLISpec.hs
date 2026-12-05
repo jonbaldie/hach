@@ -4,6 +4,7 @@ import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, bracket, finally, try)
 import Hach.CLI
 import Hach.GoalCommand
+import Hach.ExecutableFixture (hachExecutable)
 import Hach.InferenceFixture (FixtureReply, fixtureBaseUrl, fixtureRequests, replyJson, withInferenceFixture)
 import Hach.Core
 import Hach.Types
@@ -40,7 +41,6 @@ import System.Process
   , getProcessExitCode
   , proc
   , readCreateProcessWithExitCode
-  , readProcess
   , terminateProcess
   )
 import System.Timeout (timeout)
@@ -1038,11 +1038,6 @@ hachEnvironment = limitHachRts <$> getEnvironment
 limitHachRts :: [(String, String)] -> [(String, String)]
 limitHachRts environment =
   ("GHCRTS", "-N2") : filter ((/= "GHCRTS") . fst) environment
-
-hachExecutable :: IO FilePath
-hachExecutable = do
-  output <- readProcess "cabal" ["list-bin", "exe:hach"] ""
-  pure (T.unpack (T.strip (T.pack output)))
 
 withTemporaryWorkspace :: (FilePath -> IO a) -> IO a
 withTemporaryWorkspace action = do
