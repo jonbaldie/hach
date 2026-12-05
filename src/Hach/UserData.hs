@@ -4,9 +4,9 @@
 module Hach.UserData (privateChild, sessionStore) where
 
 import Control.Exception (bracket)
-import Control.Monad (unless)
-import System.Directory (getHomeDirectory)
-import System.FilePath ((</>), isAbsolute)
+import Control.Monad (unless, when)
+import System.Directory (canonicalizePath, doesPathExist, getHomeDirectory)
+import System.FilePath ((</>), isAbsolute, takeDirectory)
 import System.IO.Error (catchIOError, isAlreadyExistsError)
 import qualified System.Posix.Directory as Posix
 import System.Posix.Files (fileMode, fileOwner, getFdStatus, getSymbolicLinkStatus, intersectFileModes, isDirectory)
@@ -40,4 +40,12 @@ sessionStore = do
   st <- getSymbolicLinkStatus home
   unless (isAbsolute home && isDirectory st && fileOwner st == uid && fileMode st `intersectFileModes` 0o022 == 0) $
     fail "Unsafe session HOME."
-  privateChild home ".hach" >>= (`privateChild` "sessions")
+  canonical <- canonicalizePath home
+  outsideCheckout canonical
+  privateChild canonical ".hach" >>= (`privateChild` "sessions")
+  where
+    outsideCheckout dir = do
+      git <- doesPathExist (dir </> ".git")
+      when git $ fail "Refusing to store private sessions inside a Git checkout."
+      let parent = takeDirectory dir
+      unless (parent == dir) (outsideCheckout parent)

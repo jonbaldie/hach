@@ -11,11 +11,13 @@ import Hach.Types
 import Hach.TUI.State (updateTui)
 import Hach.TUI.Types
 import Control.Exception (AsyncException(UserInterrupt), SomeException, bracket, throw, try)
+import Control.Monad (forM_)
+import Data.Bits ((.&.))
 import Data.Text (Text)
-import System.Directory (createDirectory, createDirectoryLink, doesDirectoryExist, doesFileExist, listDirectory)
+import System.Directory (createDirectory, createDirectoryLink, doesDirectoryExist, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>), takeDirectory)
-import System.Posix.Files (setFileMode)
+import System.Posix.Files (fileMode, getFileStatus, setFileMode)
 import Test.Hspec
 
 withSessionWorkspace :: (FilePath -> IO a) -> IO a
@@ -34,7 +36,10 @@ spec = describe "Hach.Sessions" $ do
           sInfo = SessionInfo "session-prot-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01 Nothing
       _ <- interpSaveSession alg sInfo
       dir <- sandboxSessionsDir testDir
-      doesFileExist (dir </> "session-prot-1.meta.json") `shouldReturn` True
+      let stored = [dir, dir </> "session-prot-1.meta.json", dir </> "session-prot-1.jsonl"]
+      forM_ stored $ \path -> do
+        status <- getFileStatus path
+        fileMode status .&. 0o077 `shouldBe` 0
       listDirectory testDir `shouldReturn` []
       interpLoadSession alg "session-prot-1" `shouldReturn` Just sInfo
 
@@ -48,7 +53,8 @@ spec = describe "Hach.Sessions" $ do
         Right sid -> sid `shouldBe` siId sInfo
 
 
-    it "saves and reloads a session transcript faithfully" $ \testDir -> do
+    it "saves and reloads a session transcript faithfully" $ \ws -> do
+      testDir <- defaultSessionsDir ws
       let sInfo = SessionInfo
             { siId = "test-session-123"
             , siCreatedAt = "2026-09-06T10:00:00Z"
@@ -72,7 +78,8 @@ spec = describe "Hach.Sessions" $ do
           siProvider loadedInfo `shouldBe` Just "chatgpt"
           loadedHistory `shouldBe` history
 
-    it "propagates UserInterrupt during transcript encoding without publishing new spend" $ \testDir -> do
+    it "propagates UserInterrupt during transcript encoding without publishing new spend" $ \ws -> do
+      testDir <- defaultSessionsDir ws
       let previous = SessionInfo "interrupted" "2026-09-06T12:00:00Z" "model-a" 1 0.25 Nothing
           history = [UserMsg "first", AssistantMsg (Just "saved") []]
           interrupted = history ++ [AssistantMsg (Just (throw UserInterrupt)) []]
@@ -81,7 +88,8 @@ spec = describe "Hach.Sessions" $ do
         `shouldThrow` (== UserInterrupt)
       loadSession testDir (siId previous) `shouldReturn` Just (previous, history)
 
-    it "lists recorded sessions ordered by recency" $ \testDir -> do
+    it "lists recorded sessions ordered by recency" $ \ws -> do
+      testDir <- defaultSessionsDir ws
       let s1 = SessionInfo "s1" "2026-09-06T10:00:00Z" "model-a" 1 0.01 Nothing
           s2 = SessionInfo "s2" "2026-09-06T11:00:00Z" "model-a" 2 0.02 Nothing
       saveSession testDir s1 [UserMsg "First"]
@@ -108,6 +116,12 @@ spec = describe "Hach.Sessions" $ do
         defaultSessionsDir alias `shouldReturn` expected
         doesDirectoryExist expected `shouldReturn` True
         listDirectory project `shouldReturn` []
+
+      it "refuses a HOME inside the workspace without creating a store" $ \ws -> do
+        createDirectory (ws </> ".git")
+        setEnv "HOME" ws
+        defaultSessionsDir ws `shouldThrow` anyIOException
+        listDirectory ws `shouldReturn` [".git"]
 
       it "refuses a symlink at the session storage root" $ \ws -> do
         let root = takeDirectory ws </> ".hach"
@@ -260,7 +274,9 @@ spec = describe "Hach.Sessions" $ do
       it "does not create an unused zero-spend session (Issue #278)" $ \wsDir -> do
         saveRunSession wsDir "sess-278-unused" connection "test-model" Nothing 0 []
         loadWorkspaceSession wsDir "sess-278-unused" `shouldReturn` Nothing
-        doesDirectoryExist (wsDir </> ".agents" </> "sessions") `shouldReturn` False
+        dir <- defaultSessionsDir wsDir
+        listDirectory dir `shouldReturn` []
+        listDirectory wsDir `shouldReturn` []
 
       it "continues with the ChatGPT provider and model before and after a failed first turn" $ \wsDir -> do
         Right plan <- pure (mkInferenceConnection InterfaceChatGPT openAIBaseUrl Nothing)

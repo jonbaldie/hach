@@ -324,7 +324,7 @@ sandboxEnvironment workspace extra = do
 -- afterwards.
 withSandbox :: (FilePath -> IO a) -> IO a
 withSandbox action = do
-  tmp <- getTemporaryDirectory
+  tmp <- getTemporaryDirectory >>= canonicalizePath
   bracket (mkdtemp (tmp </> "hach-inference-test")) removeDirectoryRecursive $ \home -> do
     let workspace = home </> "workspace"
     createDirectory workspace

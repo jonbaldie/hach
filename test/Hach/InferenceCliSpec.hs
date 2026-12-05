@@ -1042,6 +1042,24 @@ sessionSpec = describe "sessions" $ do
       BS.readFile transcript `shouldReturn` original
       listDirectory sibling `shouldReturn` []
 
+  forM_ [".agent", ".agents"] $ \root ->
+    it ("does not activate legacy goal instructions or modify " <> root) $
+      withSandbox $ \ws -> do
+        let dir = ws </> root </> "sessions"
+            run command = runWith ws [] ["--print", "--session-id", "old", command]
+        writeWorkspaceFile dir "old.meta.json" "{\"id\":\"old\",\"created_at\":\"2020-01-01\",\"model\":\"fixture\"}"
+        writeWorkspaceFile dir "old.jsonl" "{\"role\":\"assistant\",\"content\":\"saved answer\"}\n"
+        writeWorkspaceFile dir "old.goal.json" "\"finish the receipt\""
+        paths <- filesUnder ws
+        before <- mapM BS.readFile paths
+        let expect command message = do
+              result <- run command
+              hrExit result `shouldBe` ExitSuccess
+              hrStdout result `shouldContain` message
+        expect "/goal" "No goal set"
+        filesUnder ws >>= (`shouldMatchList` paths)
+        mapM BS.readFile paths `shouldReturn` before
+
   it "keeps --continue on the selected plan after initial model discovery fails" $ do
     withSandbox $ \ws -> withInferenceFixture [completion "unexpected billed reply"] $ \fx -> do
       writeWorkspaceFile ws ".agents/sessions/older.meta.json"
