@@ -22,6 +22,7 @@ module Hach.Skills
 
 import Hach.CredentialStore (readContextBytes)
 import Hach.Paths (resolveWorkspacePath, workspaceAt)
+import Hach.ShellGroup (runWorkspaceCommand)
 import Control.Applicative ((<|>))
 import Control.Exception (try, SomeException)
 import Control.Monad (guard)
@@ -38,7 +39,6 @@ import System.Directory (doesDirectoryExist, doesFileExist, getHomeDirectory, li
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
-import System.Process (CreateProcess(cwd), readCreateProcessWithExitCode, shell)
 
 -- | Source location of a discovered skill.
 data SkillSource
@@ -212,11 +212,10 @@ injectDynamicContext root raw = do
   where
     processLine line
       | "!" `T.isPrefixOf` T.stripStart line = do
-          let cmd = T.unpack (T.drop 1 (T.stripStart line))
-              procSpec = (shell cmd) { cwd = Just root }
-          res <- try (readCreateProcessWithExitCode procSpec "") :: IO (Either SomeException (ExitCode, String, String))
+          let cmd = T.drop 1 (T.stripStart line)
+          res <- runWorkspaceCommand root cmd Nothing T.empty
           pure $ case res of
-            Right (ExitSuccess, out, _) -> T.stripEnd (T.pack out)
+            Right (ExitSuccess, out, _) -> T.stripEnd out
             _                           -> line
       | "{{file:" `T.isInfixOf` line = replaceFilePlaceholders line
       | otherwise = pure line

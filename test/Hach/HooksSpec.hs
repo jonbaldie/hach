@@ -4,6 +4,7 @@ module Hach.HooksSpec (spec) where
 
 import Hach.Core (AgentAlgebra (..))
 import Hach.Hooks
+import Hach.ShellGroup (runWorkspaceCommand)
 import Hach.Inference (openRouterConnection)
 import Hach.Interpreter.IO
   ( IOEnv
@@ -13,11 +14,16 @@ import Hach.Interpreter.IO
   , newIOEnvWithPermissions
   )
 import Hach.Types
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (AsyncCancelled, cancel, wait, waitCatch, withAsync)
 import qualified Hach.InferenceFixture as Fixture
-import Control.Exception (bracket, fromException)
+import Control.Exception (IOException, bracket, bracket_, fromException, try)
 import Data.Maybe (fromMaybe)
+import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removeDirectoryRecursive)
+import System.FilePath ((</>))
+import System.Posix.Signals (nullSignal, signalProcess)
 import System.Timeout (timeout)
+import qualified Data.Text.IO as TIO
 import Data.Aeson (object, (.=))
 import qualified Data.ByteString.Char8 as BS
 import qualified Data.Map.Strict as Map
@@ -100,6 +106,28 @@ spec = describe "Hach.Hooks" $ do
       case hrError res of
         Just err -> ("policy violation" `T.isInfixOf` err) `shouldBe` True
         Nothing  -> expectationFailure "Expected hrError to be Just with error message"
+
+    it "passes the hook JSON payload to the command on stdin" $ do
+      let payload = object ["token" .= ("hook-stdin-marker" :: Text)]
+          handler = HookHandler (HookCommand "cat >&2; exit 1") Nothing False
+      res <- runHookHandler "." payload handler
+      case hrError res of
+        Just err -> ("hook-stdin-marker" `T.isInfixOf` err) `shouldBe` True
+        Nothing -> expectationFailure "expected the stdin payload on the command's stderr"
+
+    it "kills background children when a foreground shell times out" $ do
+      parent <- getTemporaryDirectory
+      let dir = parent </> "hach-shell-group-timeout"
+          pidFile = dir </> "child.pid"
+      bracket_ (createDirectoryIfMissing True dir) (removeDirectoryRecursive dir) $ do
+        outcome <- runWorkspaceCommand dir "sleep 30 & echo $! > child.pid; sleep 30" (Just 1) T.empty
+        case outcome of
+          Left msg -> ("timed out" `T.isInfixOf` msg) `shouldBe` True
+          Right _ -> expectationFailure "the shell finished before the timeout"
+        threadDelay 200000
+        pidText <- T.strip <$> TIO.readFile pidFile
+        stillAlive <- processAlive (read (T.unpack pidText))
+        stillAlive `shouldBe` False
 
   -- Regression for issue #167: the whole live hook chain, from the payload
   -- Core hands the interpreter down to the blocking decision.
@@ -226,3 +254,9 @@ withOneShotServer response action =
         (v : _) -> maybe 0 fst (BS.readInt (BS.dropWhile (== ' ') v))
         []      -> 0
     toLowerAscii c = if c >= 'A' && c <= 'Z' then toEnum (fromEnum c + 32) else c
+
+-- | 'True' while a process still exists. A missing pid is not alive.
+processAlive :: Int -> IO Bool
+processAlive pid = do
+  result <- try (signalProcess nullSignal (fromIntegral pid)) :: IO (Either IOException ())
+  pure (either (const False) (const True) result)
