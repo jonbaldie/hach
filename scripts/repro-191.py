@@ -37,11 +37,13 @@ def call(name, args):
 
 def run(binary, mode, interaction, write=False, ask=False):
     with tempfile.TemporaryDirectory(prefix="hach-191-") as tmp:
+        workspace = Path(tmp) / "workspace"
+        workspace.mkdir()
         server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
         server.results = []
         server.calls = [interaction]
         if ask:
-            settings = Path(tmp) / ".hach"
+            settings = workspace / ".hach"
             settings.mkdir()
             (settings / "settings.json").write_text(json.dumps({"permission_rules": [
                 {"action": "ask", "tool": "SendMessage"}]}))
@@ -57,7 +59,7 @@ def run(binary, mode, interaction, write=False, ask=False):
                 binary, "-p", "--provider", "openai-compatible", "--base-url",
                 f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",
                 "--permission-mode", mode, "--max-turns", "4", "Use the requested tools."
-            ], cwd=tmp, env=env, capture_output=True, text=True, timeout=30)
+            ], cwd=workspace, env=env, capture_output=True, text=True, timeout=30)
         finally:
             server.shutdown()
             server.server_close()
@@ -68,7 +70,7 @@ def run(binary, mode, interaction, write=False, ask=False):
             assert result.returncode == 1, result.stdout
             assert "Task blocked:" in result.stdout, result.stdout
             assert len(contents) == 2 and "No interactive approval available" in contents[1], contents
-            assert not (Path(tmp) / "notes.txt").exists()
+            assert not (workspace / "notes.txt").exists()
         elif ask:
             assert result.returncode == 0, result.stderr
             assert len(contents) == 2 and "No interactive approval available" in contents[0], contents

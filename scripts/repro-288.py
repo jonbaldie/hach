@@ -56,10 +56,9 @@ def run_case(binary, label, *, word="ok", batched=True, allow=True,
         settings = {"permission_rules": rules}
         if hooks:
             settings["hooks"] = hooks
-        workspace = root
+        workspace = root / "workspace"
+        workspace.mkdir()
         if claude_user:
-            workspace = root / "workspace"
-            workspace.mkdir()
             foreign = [{"hooks": [{"type": "command", "command": "touch unexpected-hook; exit 2"}]}]
             (root / ".claude").mkdir()
             (root / ".claude/settings.json").write_text(json.dumps({"hooks": {"PreToolUse": foreign, "SessionStart": foreign}}))

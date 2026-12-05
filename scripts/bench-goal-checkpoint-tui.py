@@ -99,12 +99,16 @@ def provider(transcript):
             thread.join()
 
 
-def seed(root, turns):
-    sessions = root / ".agents" / "sessions"
-    sessions.mkdir(parents=True)
-    transcript = sessions / "bench.jsonl"
-    meta = sessions / "bench.meta.json"
-    meta.write_text(json.dumps(dict(id="bench", created_at="2026-12-04T00:00:00Z",
+def seed(binary, root, turns):
+    # Let each benchmark binary choose its own store, including older baselines.
+    with scroll.fixture() as server:
+        server.turns = {"seed": scroll.Turn("ready")}
+        terminal = checkpoint_terminal(binary, root, server)
+        subprocess.run([*terminal.argv, "--print", "seed"], cwd=terminal.workspace,
+                       env=terminal.env, check=True, capture_output=True, timeout=WAIT)
+    transcript, = root.rglob("*.jsonl")
+    meta = transcript.with_suffix(".meta.json")
+    meta.write_text(json.dumps(dict(id=transcript.stem, created_at="2026-12-04T00:00:00Z",
                                     model="fixture", turns=turns, provider="openai-compatible")))
     record = "Synthetic tool payload for checkpoint measurement. " * 160
     with transcript.open("w") as output:
@@ -166,10 +170,10 @@ def redraw(terminal, key):
 def measure(binary, turns, profile=None):
     with tempfile.TemporaryDirectory(prefix="hach-checkpoint-") as directory:
         root = Path(directory)
-        transcript, meta = seed(root, turns)
+        transcript, meta = seed(binary, root, turns)
         with provider(transcript) as server:
             terminal = checkpoint_terminal(binary, root, server)
-            with terminal.open("--session-id", "bench"):
+            with terminal.open("--session-id", transcript.stem):
                 assert terminal.capture().shows(f"Saved record {turns - 1}"), terminal.last.text
                 terminal.submit("/goal confirm receipt")
                 assert server.answer.arrived.wait(WAIT), terminal.capture().text
@@ -221,7 +225,7 @@ def measure(binary, turns, profile=None):
                 checkpoint_bytes = len(saved) + meta.stat().st_size + backup_bytes
                 suffix_bytes = len(saved) - len(previous_transcript) if saved.startswith(previous_transcript) else None
 
-                ack_file = root / ".checkpoint-ack-ms"
+                ack_file = terminal.workspace / ".checkpoint-ack-ms"
                 ack_ms = None
                 if ack_file.exists():
                     kickoff, before_evaluation = map(float, ack_file.read_text().splitlines())
@@ -252,12 +256,12 @@ def measure(binary, turns, profile=None):
 def verify(binary, case):
     with tempfile.TemporaryDirectory(prefix="hach-checkpoint-") as directory:
         root = Path(directory)
-        transcript, _ = seed(root, 1024)
+        transcript, _ = seed(binary, root, 1024)
         goal = transcript.with_suffix(".goal.json")
         with provider(transcript) as server:
             server.allow_disconnect = case in ("interrupt", "detach")
             terminal = checkpoint_terminal(binary, root, server)
-            with terminal.open("--session-id", "bench"):
+            with terminal.open("--session-id", transcript.stem):
                 terminal.submit("/goal confirm receipt")
                 assert server.answer.arrived.wait(WAIT), terminal.capture().text
                 server.before = transcript.stat().st_ino
@@ -296,7 +300,7 @@ def verify(binary, case):
                     assert goal.exists() == (case == "interrupt")
                 terminal.quit()
                 assert terminal.tmux("display-message", "-p", "#{pane_dead_status}").strip() == "0"
-            with terminal.open("--session-id", "bench"):
+            with terminal.open("--session-id", transcript.stem):
                 assert terminal.capture().shows(RECEIPT) == (case != "error"), terminal.last.text
                 terminal.submit("/goal")
                 status = "No goal set" if case == "detach" else "Goal active"

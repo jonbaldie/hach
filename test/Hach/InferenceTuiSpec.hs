@@ -35,7 +35,7 @@ import Hach.Core (AgentAlgebra(..))
 import Hach.ExecutableFixture
 import Hach.InferenceFixture
 import Hach.Interpreter.IO (ioAlgebra, newIOEnv)
-import Hach.Sessions (defaultSessionsDir, listSessions)
+import Hach.Sessions (listSessions)
 import Hach.TUI.App (goalAgentConfig, runLiveGoal)
 import Hach.TUI.State (activateGoal, updateTui)
 import Hach.TUI.Types (RunState(..), TuiAction(..), TuiEvent(..), TuiStatus(..), WorkerEvent(..), activeTuiGoal, initialTuiState, tsConversation, tsRunState, tsStatus)
@@ -352,7 +352,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
   it "resumes with the completed answer and evaluator guidance and exact spend after SIGKILL during the not-met follow-up" $
     withSandbox $ \ws -> do
       let billed cost text = completionWith text (Just (usage 4 2 (Just cost)))
-          sessions = listSessions (defaultSessionsDir ws)
+          sessions = sandboxSessionsDir ws >>= listSessions
           spend = map siCostUsd <$> sessions
           user text = object ["role" .= ("user" :: Text), "content" .= (text :: Text)]
           answer = object ["role" .= ("assistant" :: Text), "content" .= ("TUI receipt H-504" :: Text)]
@@ -426,8 +426,8 @@ spec = describe "TUI on a pseudo-terminal" $ do
           withTui ws (trustedGoalEnv "2") (goalArgs fx ++ args) $ \tui -> do
             submit tui "/goal stamp receipt"
             awaitRequestCount fx 2 `shouldReturn` True
-            let dir = defaultSessionsDir ws
-                saved = dir ++ ".saved"
+            dir <- sandboxSessionsDir ws
+            let saved = dir ++ ".saved"
             bracket (renameDirectory dir saved >> writeFile dir "not a directory")
               (\_ -> removeFile dir >> renameDirectory saved dir) $ \_ -> do
                 putMVar release ()

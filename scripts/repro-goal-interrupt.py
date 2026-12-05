@@ -66,12 +66,14 @@ def replay(binary, phase, completed, compact=False):
         def log_message(self, *_):
             pass
 
-    with tempfile.TemporaryDirectory() as workspace, ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+    with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        workspace = Path(home) / 'workspace'
+        workspace.mkdir()
         Path(workspace, 'note').write_text(RECEIPT)
         listener = threading.Thread(target=server.serve_forever, daemon=True)
         listener.start()
         try:
-            env = dict(PATH=os.environ['PATH'], HOME=workspace, GHCRTS='-N2', LC_ALL='C.UTF-8')
+            env = dict(PATH=os.environ['PATH'], HOME=home, GHCRTS='-N2', LC_ALL='C.UTF-8')
             cmd = [binary, '--print', '--provider', 'openai-compatible', '--base-url',
                    f'http://127.0.0.1:{server.server_port}/v1', '--model', 'fixture']
             if compact:
@@ -95,7 +97,7 @@ def replay(binary, phase, completed, compact=False):
             assert 'Goal active: produce a receipt' in status.stdout and len(requests) == stall_index + 1
             # The fixture bills only completed calls. Check the same saved session
             # before and after resume, so repeated snapshots cannot hide double billing.
-            meta, = Path(workspace).rglob('*.meta.json')
+            meta, = (Path(home) / '.hach' / 'sessions').glob('*/*.meta.json')
             assert json.loads(meta.read_bytes())['cost_usd'] == len(completed) * 0.125
             resumed = subprocess.run(cmd + ['--continue', 'confirm the receipt'], **opts, timeout=15, check=True)
             assert 'Goal achieved' in resumed.stderr and len(requests) == len(replies)

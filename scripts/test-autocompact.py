@@ -60,7 +60,8 @@ def matched_tools(messages):
 
 def run_checks(binary, server):
     with tempfile.TemporaryDirectory(prefix='hach-compact-') as tmp:
-        root = Path(tmp)
+        root = Path(tmp) / "workspace"
+        root.mkdir()
         env = dict(PATH=os.environ['PATH'], HOME=tmp, CLAUDE_CONFIG_DIR=tmp, GHCRTS='-N2', LC_ALL='C.UTF-8')
         cfg = ['--provider', 'openai-compatible', '--base-url',
                f'http://127.0.0.1:{server.server_port}/v1', '--model', 'fixture',

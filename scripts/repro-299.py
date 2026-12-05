@@ -157,7 +157,7 @@ def child_environment(workspace):
         if not key.startswith(("OPENAI_", "OPENROUTER_", "ANTHROPIC_"))
     }
     env.update({
-        "HOME": str(workspace),
+        "HOME": str(workspace.parent),
         "CLAUDE_CONFIG_DIR": str(workspace / ".claude"),
         "GHCRTS": "-N2 -s",
         "NO_PROXY": "*",
@@ -247,7 +247,8 @@ def inspect_requests(server, expected_final):
 
 def run_case(binary, lines, small=False):
     with tempfile.TemporaryDirectory(prefix="hach-299-", dir=os.environ.get("TMPDIR")) as name:
-        workspace = Path(name)
+        workspace = Path(name) / "workspace"
+        workspace.mkdir()
         expected_final = f"FINAL-{lines}"
         task_name = "issue-299-small" if small else "issue-299-verbose"
         server = Fixture(("127.0.0.1", 0), Handler, producer_command(workspace, lines), expected_final, task_name)

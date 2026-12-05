@@ -5,61 +5,50 @@ module Hach.SessionsSpec (spec) where
 import Hach.Core (AgentAlgebra(..))
 import Hach.Inference (InferenceInterface(InterfaceChatGPT), mkInferenceConnection, openAIBaseUrl, openRouterConnection)
 import Hach.Interpreter.IO (ioAlgebra, newIOEnv)
-import Hach.Permissions (isProtectedPath)
+import Hach.InferenceFixture (withSandbox, sandboxSessionsDir)
 import Hach.Sessions
 import Hach.Types
 import Hach.TUI.State (updateTui)
 import Hach.TUI.Types
-import Control.Exception (AsyncException(UserInterrupt), SomeException, throw, try)
+import Control.Exception (AsyncException(UserInterrupt), SomeException, bracket, throw, try)
 import Data.Text (Text)
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, removeDirectoryRecursive)
-import System.FilePath ((</>))
+import System.Directory (createDirectory, createDirectoryLink, doesDirectoryExist, doesFileExist, listDirectory)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
+import System.FilePath ((</>), takeDirectory)
+import System.Posix.Files (setFileMode)
 import Test.Hspec
 
-import Control.Monad (when)
+withSessionWorkspace :: (FilePath -> IO a) -> IO a
+withSessionWorkspace action = withSandbox $ \workspace ->
+  bracket (lookupEnv "HOME") (maybe (unsetEnv "HOME") (setEnv "HOME")) $ \_ -> do
+    setEnv "HOME" (takeDirectory workspace)
+    action workspace
 
 spec :: Spec
 spec = describe "Hach.Sessions" $ do
-  let testDir = "dist-newstyle/test-sessions"
-      connection = openRouterConnection "fixture-key"
-  around_ (\action -> do
-    exists <- doesDirectoryExist testDir
-    when exists (removeDirectoryRecursive testDir)
-    createDirectoryIfMissing True testDir
-    action
-    existsAfter <- doesDirectoryExist testDir
-    when existsAfter (removeDirectoryRecursive testDir)) $ do
-
-    it "uses protected .agents directory instead of .agent for session persistence in ioAlgebra" $ do
+  let connection = openRouterConnection "fixture-key"
+  around withSessionWorkspace $ do
+    it "saves and reloads interpreter sessions outside the workspace" $ \testDir -> do
       env <- newIOEnv "dummy-key" "test-model" testDir False
       let alg = ioAlgebra env
           sInfo = SessionInfo "session-prot-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01 Nothing
       _ <- interpSaveSession alg sInfo
-      let agentsDir = testDir </> ".agents" </> "sessions"
-          agentDir  = testDir </> ".agent" </> "sessions"
-      agentsSaved <- doesFileExist (agentsDir </> "session-prot-1.meta.json")
-      agentSaved  <- doesDirectoryExist agentDir
-      agentsSaved `shouldBe` True
-      agentSaved `shouldBe` False
-      isProtectedPath (agentsDir </> "session-prot-1.meta.json") `shouldBe` True
-      -- Also verify loading via algebra
-      mLoaded <- interpLoadSession alg "session-prot-1"
-      case mLoaded of
-        Just loadedInfo -> siId loadedInfo `shouldBe` "session-prot-1"
-        Nothing -> expectationFailure "Expected session to load from .agents"
+      dir <- sandboxSessionsDir testDir
+      doesFileExist (dir </> "session-prot-1.meta.json") `shouldReturn` True
+      listDirectory testDir `shouldReturn` []
+      interpLoadSession alg "session-prot-1" `shouldReturn` Just sInfo
 
-    it "keeps the interpreter alive when session persistence fails" $ do
-      let blockedWorkspace = testDir </> "blocked-workspace"
-          sInfo = SessionInfo "session-unwritable-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01 Nothing
-      writeFile blockedWorkspace "blocked"
-      env <- newIOEnv "dummy-key" "test-model" blockedWorkspace False
+    it "keeps the interpreter alive when session persistence fails" $ \testDir -> do
+      let sInfo = SessionInfo "session-unwritable-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01 Nothing
+      writeFile (takeDirectory testDir </> ".hach") "blocked"
+      env <- newIOEnv "dummy-key" "test-model" testDir False
       result <- try (interpSaveSession (ioAlgebra env) sInfo) :: IO (Either SomeException Text)
       case result of
         Left ex -> expectationFailure ("Session persistence threw: " <> show ex)
         Right sid -> sid `shouldBe` siId sInfo
 
 
-    it "saves and reloads a session transcript faithfully" $ do
+    it "saves and reloads a session transcript faithfully" $ \testDir -> do
       let sInfo = SessionInfo
             { siId = "test-session-123"
             , siCreatedAt = "2026-09-06T10:00:00Z"
@@ -83,7 +72,7 @@ spec = describe "Hach.Sessions" $ do
           siProvider loadedInfo `shouldBe` Just "chatgpt"
           loadedHistory `shouldBe` history
 
-    it "propagates UserInterrupt during transcript encoding without publishing new spend" $ do
+    it "propagates UserInterrupt during transcript encoding without publishing new spend" $ \testDir -> do
       let previous = SessionInfo "interrupted" "2026-09-06T12:00:00Z" "model-a" 1 0.25 Nothing
           history = [UserMsg "first", AssistantMsg (Just "saved") []]
           interrupted = history ++ [AssistantMsg (Just (throw UserInterrupt)) []]
@@ -92,7 +81,7 @@ spec = describe "Hach.Sessions" $ do
         `shouldThrow` (== UserInterrupt)
       loadSession testDir (siId previous) `shouldReturn` Just (previous, history)
 
-    it "lists recorded sessions ordered by recency" $ do
+    it "lists recorded sessions ordered by recency" $ \testDir -> do
       let s1 = SessionInfo "s1" "2026-09-06T10:00:00Z" "model-a" 1 0.01 Nothing
           s2 = SessionInfo "s2" "2026-09-06T11:00:00Z" "model-a" 2 0.02 Nothing
       saveSession testDir s1 [UserMsg "First"]
@@ -109,31 +98,45 @@ spec = describe "Hach.Sessions" $ do
         ]
 
   describe "Workspace session management (Issue #151)" $ do
-    let wsDir = "dist-newstyle/test-workspace-sessions"
-    around_ (\action -> do
-      exists <- doesDirectoryExist wsDir
-      when exists (removeDirectoryRecursive wsDir)
-      createDirectoryIfMissing True wsDir
-      action
-      existsAfter <- doesDirectoryExist wsDir
-      when existsAfter (removeDirectoryRecursive wsDir)) $ do
+    around withSessionWorkspace $ do
+      it "creates the private directory for the canonical UTF-8 workspace path" $ \ws -> do
+        let project = takeDirectory ws </> "projet-λ"
+            alias = takeDirectory ws </> "alias"
+        createDirectory project
+        createDirectoryLink project alias
+        expected <- sandboxSessionsDir project
+        defaultSessionsDir alias `shouldReturn` expected
+        doesDirectoryExist expected `shouldReturn` True
+        listDirectory project `shouldReturn` []
 
-      it "resolves session target from CLI flags correctly" $ do
+      it "refuses a symlink at the session storage root" $ \ws -> do
+        let root = takeDirectory ws </> ".hach"
+        createDirectoryLink ws root
+        defaultSessionsDir ws `shouldThrow` anyIOException
+        listDirectory ws `shouldReturn` []
+
+      it "refuses an existing project session directory that others can write" $ \ws -> do
+        dir <- defaultSessionsDir ws
+        setFileMode dir 0o777
+        defaultSessionsDir ws `shouldThrow` anyIOException
+        listDirectory dir `shouldReturn` []
+
+      it "resolves session target from CLI flags correctly" $ \_ -> do
         resolveSessionTarget False False Nothing `shouldBe` SessionNone
         resolveSessionTarget True False Nothing `shouldBe` SessionContinue
         resolveSessionTarget False True Nothing `shouldBe` SessionContinue
         resolveSessionTarget False False (Just "s-1") `shouldBe` SessionSpecific "s-1"
         resolveSessionTarget True False (Just "s-1") `shouldBe` SessionSpecific "s-1"
 
-      it "reports failure when continuing without stored sessions in workspace" $ do
+      it "reports failure when continuing without stored sessions in workspace" $ \wsDir -> do
         res <- resolveSessionLoad wsDir SessionContinue
         res `shouldBe` Left "No stored session found in workspace."
 
-      it "reports failure when loading non-existent specific session ID" $ do
+      it "reports failure when loading non-existent specific session ID" $ \wsDir -> do
         res <- resolveSessionLoad wsDir (SessionSpecific "ghost")
         res `shouldBe` Left "No stored session found for session ID: ghost"
 
-      it "saves and loads workspace sessions end-to-end" $ do
+      it "saves and loads workspace sessions end-to-end" $ \wsDir -> do
         let sInfo = SessionInfo "ws-sess-1" "2026-09-18T10:00:00Z" "model-x" 1 0.01 Nothing
             msgs = [UserMsg "First question", AssistantMsg (Just "First answer") []]
         saveWorkspaceSession wsDir sInfo msgs
@@ -148,7 +151,7 @@ spec = describe "Hach.Sessions" $ do
             siId loadedInfo `shouldBe` "ws-sess-1"
             loadedMsgs `shouldBe` msgs
 
-      it "builds session history combining system prompt, prior turns, and new prompt" $ do
+      it "builds session history combining system prompt, prior turns, and new prompt" $ \_ -> do
         let prior = [SystemMsg "old sys", UserMsg "q1", AssistantMsg (Just "a1") []]
             built = buildSessionHistory "new sys" (Just prior) "q2"
         built `shouldBe`
@@ -158,7 +161,7 @@ spec = describe "Hach.Sessions" $ do
           , UserMsg "q2"
           ]
 
-      it "drops trailing non-assistant messages from prior history when building new turn" $ do
+      it "drops trailing non-assistant messages from prior history when building new turn" $ \_ -> do
         let prior = [SystemMsg "old sys", UserMsg "q1", AssistantMsg (Just "a1") [], UserMsg "unanswered"]
             built = buildSessionHistory "new sys" (Just prior) "q2"
         built `shouldBe`
@@ -168,7 +171,7 @@ spec = describe "Hach.Sessions" $ do
           , UserMsg "q2"
           ]
 
-      it "resumes a session that ended on unresolved tool_calls without a user following them" $ do
+      it "resumes a session that ended on unresolved tool_calls without a user following them" $ \_ -> do
         let danglingCall = ToolCall "call_abc" "read_file" "{\"path\":\"README.md\"}"
             prior =
               [ SystemMsg "old sys"
@@ -178,7 +181,7 @@ spec = describe "Hach.Sessions" $ do
             built = buildSessionHistory "new sys" (Just prior) "Please continue."
         openaiToolCallContractHolds built `shouldBe` True
 
-      it "keeps matching tool results when saving a run that stopped after tool execution" $ do
+      it "keeps matching tool results when saving a run that stopped after tool execution" $ \wsDir -> do
         let call = ToolCall "call_abc" "read_file" "{\"path\":\"README.md\"}"
             history =
               [ SystemMsg "sys"
@@ -195,7 +198,7 @@ spec = describe "Hach.Sessions" $ do
             let resumed = buildSessionHistory "sys" (Just loaded) "Please continue."
             openaiToolCallContractHolds resumed `shouldBe` True
 
-      it "saves a mid-tool-call stop so resume does not follow tool_calls with a user message" $ do
+      it "saves a mid-tool-call stop so resume does not follow tool_calls with a user message" $ \wsDir -> do
         let danglingCall = ToolCall "call_abc" "read_file" "{\"path\":\"README.md\"}"
             history =
               [ SystemMsg "sys"
@@ -211,21 +214,15 @@ spec = describe "Hach.Sessions" $ do
             let resumed = buildSessionHistory "sys" (Just loaded) "Please continue."
             openaiToolCallContractHolds resumed `shouldBe` True
 
-    around_ (\action -> do
-      exists <- doesDirectoryExist testDir
-      when exists (removeDirectoryRecursive testDir)
-      action
-      existsAfter <- doesDirectoryExist testDir
-      when existsAfter (removeDirectoryRecursive testDir)) $ describe "saved session cost (Issue #253)" $ do
-      let wsDir = testDir </> "ws-253"
-          history = [SystemMsg "sys", UserMsg "Reply OK", AssistantMsg (Just "OK") []]
+    around withSessionWorkspace $ describe "saved session cost (Issue #253)" $ do
+      let history = [SystemMsg "sys", UserMsg "Reply OK", AssistantMsg (Just "OK") []]
 
-      it "records the run's reported spend for a new session" $ do
+      it "records the run's reported spend for a new session" $ \wsDir -> do
         saveRunSession wsDir "sess-253-new" connection "test-model" Nothing 0.25 history
         fmap (siCostUsd . fst) <$> loadWorkspaceSession wsDir "sess-253-new"
           `shouldReturn` Just 0.25
 
-      it "persists interrupted-only TUI spend with empty history (Issue #278)" $ do
+      it "persists interrupted-only TUI spend with empty history (Issue #278)" $ \wsDir -> do
         let usage c = (mkTokenUsage 10 5 15) { tuCost = Just c }
             s0 = (initialTuiState "test-model" Nothing) { tsStatus = StatusThinking }
             (s1, _) = updateTui (EvHarness (EvLLMResponse Nothing [ToolCall "c1" "read_file" "{}"] (Just (usage 0.25)))) s0
@@ -260,12 +257,12 @@ spec = describe "Hach.Sessions" $ do
               `shouldBe` Just (0, 1.0, [])
           _ -> expectationFailure ("Expected saved zero-turn session, got " <> show loaded)
 
-      it "does not create an unused zero-spend session (Issue #278)" $ do
+      it "does not create an unused zero-spend session (Issue #278)" $ \wsDir -> do
         saveRunSession wsDir "sess-278-unused" connection "test-model" Nothing 0 []
         loadWorkspaceSession wsDir "sess-278-unused" `shouldReturn` Nothing
         doesDirectoryExist (wsDir </> ".agents" </> "sessions") `shouldReturn` False
 
-      it "continues with the ChatGPT provider and model before and after a failed first turn" $ do
+      it "continues with the ChatGPT provider and model before and after a failed first turn" $ \wsDir -> do
         Right plan <- pure (mkInferenceConnection InterfaceChatGPT openAIBaseUrl Nothing)
         let sid = "plan"
             expectPlan messages = do
@@ -278,7 +275,7 @@ spec = describe "Hach.Sessions" $ do
         saveRunSession wsDir sid plan "plan-model" Nothing 0 [SystemMsg "sys", UserMsg "unanswered"]
         expectPlan [SystemMsg "sys"]
 
-      it "adds a resumed run's spend to the saved total" $ do
+      it "adds a resumed run's spend to the saved total" $ \wsDir -> do
         saveRunSession wsDir "sess-253-resume" connection "test-model" Nothing 0.25 history
         mFirst <- loadWorkspaceSession wsDir "sess-253-resume"
         let resumedHistory = history ++ [UserMsg "Again", AssistantMsg (Just "OK") []]
