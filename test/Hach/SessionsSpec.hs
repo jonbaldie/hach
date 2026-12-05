@@ -144,6 +144,13 @@ spec = describe "Hach.Sessions" $ do
         forM_ [SessionContinue, SessionSpecific "ghost"] $ \target ->
           resolveSessionLoad ws target `shouldReturn` Left "Cannot access private session storage."
 
+      it "restores no goal when the home store is unusable" $ \ws -> do
+        createDirectory (takeDirectory ws </> ".git")
+        dest <- resolveSessionLoad ws SessionNone
+        case dest of
+          Right (d, _) -> loadSessionGoal d "legacy-1" `shouldReturn` Nothing
+          Left err -> expectationFailure err
+
       it "refuses a symlink at the session storage root" $ \ws -> do
         let root = takeDirectory ws </> ".hach"
         createDirectoryLink ws root

@@ -293,14 +293,16 @@ goalPath dest sid = do
 
 loadSessionGoal :: SessionDestination -> Text -> IO (Maybe Text)
 loadSessionGoal dest sid = do
-  path <- goalPath dest sid
-  readStoredFile path >>= \case
-    Nothing -> pure Nothing
-    Just bytes -> case Aeson.decodeStrict bytes of
-      Just condition | not (T.null (T.strip condition)) && goalLength condition <= maxGoalConditionLength -> pure (Just condition)
-      _ -> do
-        hPutStrLn stderr "Ignoring invalid saved goal condition."
-        pure Nothing
+  validateSessionId sid
+  try (privateSessionsDir dest) >>= \case
+    Left (_ :: IOException) -> pure Nothing
+    Right dir -> readStoredFile (dir </> (T.unpack sid <.> "goal.json")) >>= \case
+      Nothing -> pure Nothing
+      Just bytes -> case Aeson.decodeStrict bytes of
+        Just condition | not (T.null (T.strip condition)) && goalLength condition <= maxGoalConditionLength -> pure (Just condition)
+        _ -> do
+          hPutStrLn stderr "Ignoring invalid saved goal condition."
+          pure Nothing
 
 saveSessionGoal :: SessionDestination -> Text -> Maybe Text -> IO ()
 saveSessionGoal dest sid active = do
