@@ -53,14 +53,15 @@ recorded as required:
   the probe was rewritten to `scratch-path.txt` inside the
   scratch directory, and all affected drivers were rerun
   from inside the scratch directory.
-- Three further path probes after publication wrote
-  `/tmp/et-review-path.txt`, `$TMPDIR/fix-path.txt`, and
-  `/tmp/et-diag-path.txt` (the second to the TMPDIR base,
-  not inside the new scratch directory). All were removed
-  immediately; the paths are kept inside their scratch
-  directories (`et-review.d3mbcY/path.txt`,
-  `et-fix.yV5dCH/path.txt`, `et.TWK6P6/path.txt`). None
-  of the files contained secrets.
+- Four further path probes after publication wrote
+  `/tmp/et-review-path.txt`, `$TMPDIR/fix-path.txt`,
+  `/tmp/et-diag-path.txt`, and `/tmp/et-review3-path.txt`
+  (the second to the TMPDIR base, not inside the new
+  scratch directory). All were removed immediately; the
+  paths are kept inside their scratch directories
+  (`et-review.d3mbcY/path.txt`, `et-fix.yV5dCH/path.txt`,
+  `et.TWK6P6/path.txt`, `et-review3.b7Hv7Y/path.txt`).
+  None of the files contained secrets.
 - `cabal build exe:hach --frozen` was attempted first; this
   Cabal does not accept `--frozen` for `build`. The build
   used the checked-in `cabal.project.freeze` with
