@@ -40,7 +40,6 @@ import Hach.TUI.App
   )
 import Test.QuickCheck
 import Hach.Tools (TaskCreateArgs(..), allToolDefs, executeTaskCreate, executeTaskList)
-import qualified Hach.TUI.Prompt as Prompt
 import Hach.TUI.State
 import Hach.TUI.Types
 import Hach.TUI.UI (drawUI, formatCompactLimit, formatToolTarget, formatTokens, renderMaxTurns, tuiAttrMap)
@@ -419,11 +418,13 @@ spec = do
             extra packed dump
 
       it "keeps hard breaks distinct from soft wraps at the caret" $ do
-        let draft = Prompt.wrapPrompt 5 "abcde\nfoo"
-            view offset = Prompt.promptWindow 5 6 (Prompt.moveCaretTo offset draft)
-        view 4 `shouldBe` (0, (1, 0), ["abcde", "", "foo"])
-        view 3 `shouldBe` (0, (1, 0), ["abcde", "foo"])
-        Prompt.promptWindow 5 6 "\na\n\n" `shouldBe` (0, (3, 0), ["", "a", "", ""])
+        let fullRow = T.replicate 18 "你"
+            draft = promptState (fullRow <> "\nfoo")
+            visible = map T.strip . inputRows . fst . screenFor 40
+            beforeBreak = pressKeys draft (replicate 4 KeyLeft)
+        visible beforeBreak `shouldBe` ["❯ " <> fullRow, "", "foo"]
+        visible (pressKeys beforeBreak [KeyRight]) `shouldBe` ["❯ " <> fullRow, "foo"]
+        visible (promptState "\na\n\n") `shouldBe` ["❯", "a", "", ""]
 
       it "keeps a short prompt fully visible" $
         assertPromptVisible 40 (longPrompt 0) $ \packed dump ->
