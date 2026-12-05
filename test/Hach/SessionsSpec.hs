@@ -313,19 +313,21 @@ spec = describe "Hach.Sessions" $ do
         listDirectory dir `shouldReturn` []
         listDirectory wsDir `shouldReturn` []
 
-      it "continues with the ChatGPT provider and model before and after a failed first turn" $ \wsDir -> do
+      it "does not create an empty ChatGPT session with zero turns and zero spend (Issue #436)" $ \wsDir -> do
         Right (dest, _) <- resolveSessionLoad wsDir SessionNone
         Right plan <- pure (mkInferenceConnection InterfaceChatGPT openAIBaseUrl Nothing)
         let sid = "plan"
-            expectPlan messages = do
-              Right (_, Just (info, saved)) <- resolveSessionLoad wsDir SessionContinue
-              (siId info, siProvider info, siModel info) `shouldBe` (sid, Just "chatgpt", "plan-model")
-              (siTurns info, siCostUsd info, saved) `shouldBe` (0, 0, messages)
         saveWorkspaceSession wsDir (SessionInfo "older" "2020-01-01" "billed-model" 1 0.25 (Just "openrouter")) history
         checkpointRunSession dest sid plan "plan-model" Nothing 0 []
-        expectPlan []
+        loadWorkspaceSession wsDir sid `shouldReturn` Nothing
         saveRunSession dest sid plan "plan-model" Nothing 0 [SystemMsg "sys", UserMsg "unanswered"]
-        expectPlan [SystemMsg "sys"]
+        loadWorkspaceSession wsDir sid `shouldReturn` Nothing
+        Right (_, Just (latestInfo, _)) <- resolveSessionLoad wsDir SessionContinue
+        siId latestInfo `shouldBe` "older"
+        saveRunSession dest sid plan "plan-model" Nothing 0 history
+        Right (_, Just (planInfo, _)) <- resolveSessionLoad wsDir SessionContinue
+        (siId planInfo, siProvider planInfo, siModel planInfo, siTurns planInfo)
+          `shouldBe` (sid, Just "chatgpt", "plan-model", 1)
 
       it "adds a resumed run's spend to the saved total" $ \wsDir -> do
         Right (dest, _) <- resolveSessionLoad wsDir SessionNone
@@ -345,9 +347,13 @@ openaiToolCallContractHolds = go
       | null calls = go rest
       | otherwise =
           let (tools, afterTools) = span isToolMsg rest
-              gotIds = [cid | ToolMsg cid _ _ <- tools]
+              gotIds = [cid | m <- tools, Just cid <- [case m of
+                ToolMsg cid _ _ -> Just cid
+                ToolOutcomeMsg _ cid _ _ -> Just cid
+                _ -> Nothing]]
               wantIds = map callId calls
           in gotIds == wantIds && go afterTools
     go (_ : rest) = go rest
-    isToolMsg ToolMsg{} = True
-    isToolMsg _         = False
+    isToolMsg ToolMsg{}        = True
+    isToolMsg ToolOutcomeMsg{} = True
+    isToolMsg _                = False

@@ -133,7 +133,7 @@ spec = do
         , EvPostToolContext failureWithHook
         , EvContextCompacted
         ]
-      [text | ToolMsg _ _ text <- history] `shouldBe`
+      [text | m <- history, Just text <- [case m of ToolMsg _ _ t -> Just t; ToolOutcomeMsg ToolOutcomeError _ _ t -> Just t; _ -> Nothing]] `shouldBe`
         [ start <> "\n[Middle of tool result omitted by Hach]\n" <> T.takeEnd 1024 (output <> hookNote)
         , failureWithHook
         ]
@@ -417,7 +417,7 @@ spec = do
           ((result, finalHistory, _), _) = runPure env (agentLoop baseConfig allToolDefs [UserMsg "Message the agent"])
       result `shouldBe` AgentCompleted "done"
       finalHistory `shouldSatisfy` \history ->
-        any (\case ToolMsg "message-call" "send_message" output -> "denied" `T.isInfixOf` output; _ -> False) history
+        any (\case ToolOutcomeMsg ToolOutcomeDenied "message-call" "send_message" output -> "denied" `T.isInfixOf` output; _ -> False) history
 
     it "rejects unknown and unresolved calls before permissions and execution" $ do
       let unknown = ToolCall "unknown" "not_registered" "{}"
@@ -431,8 +431,8 @@ spec = do
           ((result, history, _), _) = runPure env (agentLoop baseConfig allToolDefs [UserMsg "Call tools"])
       result `shouldBe` AgentCompleted "done"
       history `shouldSatisfy` \messages ->
-        any (\case ToolMsg "unknown" "not_registered" output -> output == "Error: Unknown tool function: not_registered"; _ -> False) messages
-          && any (\case ToolMsg "unresolved" "Bash" output -> "Failed to parse run_command args" `T.isInfixOf` output; _ -> False) messages
+        any (\case ToolOutcomeMsg ToolOutcomeError "unknown" "not_registered" output -> output == "Error: Unknown tool function: not_registered"; _ -> False) messages
+          && any (\case ToolOutcomeMsg ToolOutcomeError "unresolved" "Bash" output -> "Failed to parse run_command args" `T.isInfixOf` output; _ -> False) messages
 
     it "supports writing files purely" $ do
       let writeCall = ToolCall

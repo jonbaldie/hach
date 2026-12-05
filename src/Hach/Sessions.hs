@@ -36,7 +36,7 @@ import qualified System.Posix.Files as Posix
 import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
 import System.Posix.Types (Fd)
-import Hach.Inference (InferenceConnection(icInterface), InferenceInterface(InterfaceChatGPT), interfaceName)
+import Hach.Inference (InferenceConnection(icInterface), interfaceName)
 import Hach.Types
 import Control.Exception (Exception, IOException, bracket, bracketOnError, catch, finally, mask_, onException, throwIO, try)
 import Control.Applicative (empty, (<|>))
@@ -180,6 +180,11 @@ formatHistoryForCompaction = T.unlines . map msgText
             toolTxt = if null tc then "" else " [Called tools: " <> T.intercalate ", " (map functionName tc) <> "]"
         in mainTxt <> toolTxt
       ToolMsg cid name c -> "[Tool Result " <> name <> " (" <> cid <> ")]: " <> T.take 300 c
+      ToolOutcomeMsg outcome cid name c -> "[" <> outcomeTag outcome <> " " <> name <> " (" <> cid <> ")]: " <> T.take 300 c
+    outcomeTag = \case
+      ToolOutcomeError     -> "Tool Error"
+      ToolOutcomeDenied    -> "Tool Denied"
+      ToolOutcomeCancelled -> "Tool Cancelled"
 
 -- | System prompt for LLM-based context compaction.
 compactionSystemPrompt :: Text
@@ -387,8 +392,14 @@ dropTrailingUnansweredUser = reverse . dropWhile isUserMsg . reverse
     isUserMsg _ = False
 
 isToolMsg :: Message -> Bool
-isToolMsg ToolMsg{} = True
-isToolMsg _         = False
+isToolMsg ToolMsg{}        = True
+isToolMsg ToolOutcomeMsg{} = True
+isToolMsg _                = False
+
+toolMsgCallId :: Message -> Maybe Text
+toolMsgCallId (ToolMsg cid _ _)          = Just cid
+toolMsgCallId (ToolOutcomeMsg _ cid _ _) = Just cid
+toolMsgCallId _                          = Nothing
 
 -- | Strip assistant tool_calls that have no matching tool results, and drop
 -- orphan tool messages, so the sequence is OpenAI-compatible.
@@ -400,12 +411,12 @@ closeUnresolvedToolCalls = go
       | null calls = AssistantMsg content [] : go rest
       | otherwise =
           let (tools, afterTools) = span isToolMsg rest
-              gotIds = [cid | ToolMsg cid _ _ <- tools]
+              gotIds = catMaybes (map toolMsgCallId tools)
               wantIds = map callId calls
           in if gotIds == wantIds
                then AssistantMsg content calls : tools ++ go afterTools
                else AssistantMsg content [] : go rest
-    go (ToolMsg{} : rest) = go rest
+    go (m : rest) | isToolMsg m = go rest
     go (m : rest) = m : go rest
 
 cleanHistoryForSession :: [Message] -> [Message]
@@ -420,8 +431,7 @@ buildSessionHistory sysPrompt mPriorHistory prompt =
         Just msgs -> cleanHistoryForSession (filter (not . isSystemMsg) msgs)
   in SystemMsg sysPrompt : priorDialogue ++ [UserMsg prompt]
 
--- | Persist agent dialogue, billed spend, or a ChatGPT plan selection so a
--- failed first request can resume with the same provider and model.
+-- | Persist agent dialogue, billed spend, or an active goal.
 saveRunSession, checkpointRunSession
   :: SessionDestination
   -> Text
@@ -446,7 +456,7 @@ checkpointRunSession dest activeSid connection model mPrevInfo runSpendUsd final
            | otherwise -> ioError e
     Right st | Posix.isRegularFile st && Posix.linkCount st == 1 -> pure True
              | otherwise -> ioError (userError "Unsafe saved goal file.")
-  when (icInterface connection == InterfaceChatGPT || totalTurns > 0 || totalCost /= 0 || active) $ do
+  when (totalTurns > 0 || totalCost /= 0 || active) $ do
     timestamp <- currentTimestampIso8601
     let sessionInfo = SessionInfo
           { siId        = activeSid

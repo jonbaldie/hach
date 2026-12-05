@@ -6,6 +6,8 @@ module Hach.TUI.Conversation
   , transcriptItemsToMessages
   , compactVisibleConversation
   , cancelledToolCallPlaceholder
+  , cancelledTurnAssistantNotice
+  , commitInterruptedTurn
   ) where
 
 import Hach.TUI.Types
@@ -30,10 +32,11 @@ messagesToTranscriptItems = go
           textItems = maybe [] (\text -> [TiAssistant text]) response
           orphanCards = map toolMessageToCard unmatchedResults
       in textItems ++ callCards ++ orphanCards ++ go following
-    go (toolMessage@ToolMsg{} : rest) =
+    go (toolMessage : rest) | isToolMessage toolMessage =
       toolMessageToCard toolMessage : go rest
 
     isToolMessage ToolMsg{} = True
+    isToolMessage ToolOutcomeMsg{} = True
     isToolMessage _ = False
 
     pairCallResults calls results =
@@ -44,18 +47,29 @@ messagesToTranscriptItems = go
       let (before, after) = break (matchesCall (callId call)) remaining
           (lifecycle, rest) = case after of
             ToolMsg _ _ content : later -> (Finished (ToolSuccess content), before ++ later)
+            ToolOutcomeMsg outcome _ _ content : later -> (outcomeToLifecycle outcome content, before ++ later)
             _ -> (Finished (ToolSuccess ""), remaining)
           card = ToolCard (callId call) (functionName call) (callArgsRaw call) lifecycle False
       in (TiToolCard card : cards, rest)
 
     matchesCall callIdentifier = \case
       ToolMsg resultIdentifier _ _ -> resultIdentifier == callIdentifier
+      ToolOutcomeMsg _ resultIdentifier _ _ -> resultIdentifier == callIdentifier
       _ -> False
 
     toolMessageToCard = \case
       ToolMsg callIdentifier name content ->
         TiToolCard (ToolCard callIdentifier name "" (Finished (ToolSuccess content)) False)
+      ToolOutcomeMsg outcome callIdentifier name content ->
+        TiToolCard (ToolCard callIdentifier name "" (outcomeToLifecycle outcome content) False)
       _ -> error "toolMessageToCard called with a non-tool message"
+
+    outcomeToLifecycle outcome content = case outcome of
+      ToolOutcomeError     -> Finished (ToolError (stripErrorPrefix content))
+      ToolOutcomeDenied    -> Denied content
+      ToolOutcomeCancelled -> Cancelled
+
+    stripErrorPrefix text = fromMaybe text (T.stripPrefix "Error: " text)
 
 -- | Reconstruct the selected visible dialogue, including interrupted turns.
 transcriptItemsToMessages :: [TranscriptItem] -> [Message]
@@ -95,6 +109,10 @@ compactVisibleConversation :: TuiState -> TuiState
 compactVisibleConversation state = state
   { tsTranscript = display
   , tsConversation = maybe history rebuild selected
+  , tsRunTranscriptStart = case (selected, tsRunTranscriptStart state) of
+      (Nothing, start) -> start
+      (Just _, Nothing) -> Nothing
+      (Just _, Just _) -> Just (transcriptLength display)
   , tsTranscriptScrollMode = FollowTail
   , tsSelectedToolIndex = min (tsSelectedToolIndex state) (max 0 (transcriptToolCount display - 1))
   }
@@ -106,6 +124,25 @@ compactVisibleConversation state = state
     isSystem TiSystem{} = True
     isSystem _ = False
 
+-- | Assistant marker closing a user prompt cancelled before the model replied,
+-- so the cancelled prompt survives session cleaning and is not dropped as an
+-- unanswered trailing user turn.
+cancelledTurnAssistantNotice :: Text
+cancelledTurnAssistantNotice = "[Turn cancelled by user.]"
+
+-- | Commit an interrupted run's visible transcript items (from the run's start
+-- index) into the canonical conversation history so the model and saved session
+-- stay aligned with the transcript the user sees on screen.
+commitInterruptedTurn :: Maybe Int -> Transcript -> [Message] -> [Message]
+commitInterruptedTurn Nothing _ history = history
+commitInterruptedTurn (Just startIdx) transcript history =
+  let slice = map snd (transcriptSlice startIdx (transcriptLength transcript) transcript)
+      turnMessages = transcriptItemsToMessages slice
+      closedTurn = case reverse turnMessages of
+        UserMsg{} : _ -> turnMessages ++ [AssistantMsg (Just cancelledTurnAssistantNotice) []]
+        _ -> turnMessages
+  in if null closedTurn then history else history ++ closedTurn
+
 cardToToolCall :: ToolCard -> ToolCall
 cardToToolCall card = ToolCall
   { callId = tcId card
@@ -114,8 +151,15 @@ cardToToolCall card = ToolCall
   }
 
 cardToToolMessage :: ToolCard -> Message
-cardToToolMessage card =
-  ToolMsg (tcId card) (tcName card) (fromMaybe cancelledToolCallPlaceholder (toolCardModelOutput card))
+cardToToolMessage card = case tcLifecycle card of
+  Finished (ToolSuccess _) -> ToolMsg (tcId card) (tcName card) payload
+  Finished (ToolError _)   -> ToolOutcomeMsg ToolOutcomeError (tcId card) (tcName card) payload
+  Denied _                 -> ToolOutcomeMsg ToolOutcomeDenied (tcId card) (tcName card) payload
+  Pending                  -> ToolOutcomeMsg ToolOutcomeCancelled (tcId card) (tcName card) payload
+  Running                  -> ToolOutcomeMsg ToolOutcomeCancelled (tcId card) (tcName card) payload
+  Cancelled                -> ToolOutcomeMsg ToolOutcomeCancelled (tcId card) (tcName card) payload
+  where
+    payload = fromMaybe cancelledToolCallPlaceholder (toolCardModelOutput card)
 
 cancelledToolCallPlaceholder :: Text
 cancelledToolCallPlaceholder = "Tool call was cancelled before completion."

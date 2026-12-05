@@ -83,6 +83,14 @@ spec = do
       map safeWcwidth "aX│─ ●✦⚙" `shouldBe` replicate 8 1
       safeWcwidth '\x4E16' `shouldBe` 2  -- CJK stays wide
 
+    it "measures ⏺ as 1 column so tool card rows fill all terminal columns (Issue #435)" $ do
+      installWideGlyphWidths
+      safeWcwidth '\x23FA' `shouldBe` 1
+      let rows = renderRows Nothing (120, 40)
+          toolRows = filter (T.isInfixOf "⏺") rows
+      toolRows `shouldNotBe` []
+      mapM_ (\row -> T.length row `shouldBe` 120) toolRows
+
   describe "approval dialog" $ do
     mapM_ (\cols ->
       it ("shows the full long shell command before approval at " <> show cols <> " columns") $ do
@@ -236,7 +244,7 @@ spec = do
                         (renderRows (Just 10) (259, 54) ++ renderRows Nothing (259, 54)))
           -- every glyph the UI is allowed to draw, all of them one column
           -- wide apart from those declared in 'wideGlyphs'
-          known = wideGlyphs ++ " —…·•↵⇄⇥⎿│─┌┐└┘"
+          known = wideGlyphs ++ " —…·•↵⇄⇥⎿⏺│─┌┐└┘"
                              ++ "━┃┏┓┗┛╭╮╯╰"
                              ++ "▸◌●⚙✓✔✖✦✻❯∞"
           stray = sort [c | c <- chars, c > '\x7F', c `notElem` known]

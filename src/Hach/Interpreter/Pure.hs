@@ -217,7 +217,7 @@ pureAlgebra = AgentAlgebra
       env <- getEnv
       pure $ if mockPermissions env tool args
         then Nothing
-        else Just (ApprovalDenied interactiveAskDeniedReason)
+        else Just (PolicyDenied "Permission denied by policy")
 
   , interpRunHook = \ev payload -> do
       modifyEnv $ \e -> e { mockHookCalls = mockHookCalls e ++ [(ev, payload)] }

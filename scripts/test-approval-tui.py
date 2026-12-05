@@ -70,7 +70,7 @@ def check_approvals(tui, server):
         tui.key("PageDown")
         tui.wait(lambda p: f"# fixture row {previous:02}" not in overlay(p)
                  and f"# fixture row {current:02}" in overlay(p), f"approval row {current} at the top")
-    decide("long", "n", "Permission denied by policy")
+    decide("long", "n", "The user denied this tool call.")
 
     # A later user turn starts a new permission gate and reuses ask ID 1.
     pane = ask("short", "run_command", command="printf SHORT-APPROVAL")

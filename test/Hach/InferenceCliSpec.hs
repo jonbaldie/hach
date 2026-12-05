@@ -33,6 +33,7 @@ import Test.Hspec
 
 import Hach.ExecutableFixture
 import Hach.InferenceFixture
+import Hach.Sessions (listSessions)
 
 spec :: Spec
 spec = describe "hach against an inference fixture" $ do
@@ -1172,20 +1173,21 @@ sessionSpec = describe "sessions" $ do
         filesUnder ws >>= (`shouldMatchList` paths)
         mapM BS.readFile paths `shouldReturn` before
 
-  it "keeps --continue on the selected plan after initial model discovery fails" $ do
-    withSandbox $ \ws -> withInferenceFixture [completion "unexpected billed reply"] $ \fx -> do
+  it "does not write an empty session on a failed ChatGPT startup so --continue resumes the previous session (Issue #436)" $ do
+    withSandbox $ \ws -> withInferenceFixture [completion "resumed reply"] $ \fx -> do
       writeWorkspaceFile ws ".agents/sessions/older.meta.json"
-        "{\"id\":\"older\",\"created_at\":\"2020-01-01\",\"model\":\"billed-model\",\"provider\":\"openrouter\"}"
+        "{\"id\":\"older\",\"created_at\":\"2020-01-01\",\"model\":\"billed-model\",\"provider\":\"openrouter\",\"turns\":1,\"cost_usd\":0.01}"
       writeWorkspaceFile ws ".agents/sessions/older.jsonl" "{\"role\":\"assistant\",\"content\":\"older reply\"}\n"
       let envVars = [("HACH_PROVIDER", "openrouter"), ("OPENROUTER_API_KEY", "fixture-key")
                     , ("OPENROUTER_MODEL", "billed-model")]
       failed <- runWith ws envVars ["--print", "--provider", "chatgpt", "--model", "plan-model", "first"]
       hrExit failed `shouldNotBe` ExitSuccess
       output failed `shouldSatisfy` (\s -> any (`isInfixOf` s) ["credential lock", "Sign in with ChatGPT"])
-      resumed <- runWith ws envVars ["--print", "--continue", "--base-url", T.unpack (fixtureBaseUrl fx), "next"]
-      hrExit resumed `shouldNotBe` ExitSuccess
-      output resumed `shouldSatisfy` isInfixOf "--base-url cannot be used with the ChatGPT plan"
-      shouldHaveNoRequests fx
+      sandboxSessionsDir ws >>= listSessions >>= (`shouldBe` [])
+      resumed <- runWith ws envVars ["--print", "--provider", "openrouter", "--continue", "--base-url", T.unpack (fixtureBaseUrl fx), "next"]
+      hrExit resumed `shouldBe` ExitSuccess
+      hrStdout resumed `shouldContain` "resumed reply"
+      length <$> fixtureRequests fx `shouldReturn` 1
 
   it "keeps a saved ChatGPT session off the configured OpenRouter endpoint" $
     withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do

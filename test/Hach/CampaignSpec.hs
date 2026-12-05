@@ -82,12 +82,16 @@ instance Arbitrary ToolCall where
     <*> (T.pack <$> listOf1 (elements ['a'..'z']))
     <*> (T.pack <$> listOf (elements ['{','}','"','a','1',':']))
 
+instance Arbitrary ToolOutcome where
+  arbitrary = elements [ToolOutcomeError, ToolOutcomeDenied, ToolOutcomeCancelled]
+
 instance Arbitrary Message where
   arbitrary = oneof
-    [ SystemMsg    <$> genTxt
-    , UserMsg      <$> genTxt
-    , AssistantMsg <$> (oneof [pure Nothing, Just <$> genTxt]) <*> arbitrary
-    , ToolMsg      <$> genTxt <*> genTxt <*> genTxt
+    [ SystemMsg      <$> genTxt
+    , UserMsg        <$> genTxt
+    , AssistantMsg   <$> (oneof [pure Nothing, Just <$> genTxt]) <*> arbitrary
+    , ToolMsg        <$> genTxt <*> genTxt <*> genTxt
+    , ToolOutcomeMsg <$> arbitrary <*> genTxt <*> genTxt <*> genTxt
     ]
     where
       genTxt = T.pack <$> listOf1 (elements ['a'..'z'])

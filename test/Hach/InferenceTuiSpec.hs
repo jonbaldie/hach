@@ -35,11 +35,11 @@ import Hach.Core (AgentAlgebra(..))
 import Hach.ExecutableFixture
 import Hach.InferenceFixture
 import Hach.Interpreter.IO (ioAlgebra, newIOEnv)
-import Hach.Sessions (listSessions)
+import Hach.Sessions (listSessions, loadSession)
 import Hach.TUI.App (goalAgentConfig, runLiveGoal)
 import Hach.TUI.State (activateGoal, updateTui)
 import Hach.TUI.Types (RunState(..), TuiAction(..), TuiEvent(..), TuiStatus(..), WorkerEvent(..), activeTuiGoal, initialTuiState, tsConversation, tsRunState, tsStatus)
-import Hach.Types (AgentEvent(..), AssistantResponse(..), GoalEvaluation(..), GoalVerdict(..), HookEvent(..), Message(..), ToolProfile(..), defaultHookResult, initialGoalState, siCostUsd, siModel, siProvider)
+import Hach.Types (AgentEvent(..), AssistantResponse(..), GoalEvaluation(..), GoalVerdict(..), HookEvent(..), Message(..), ToolProfile(..), defaultHookResult, initialGoalState, siCostUsd, siId, siModel, siProvider, siTurns)
 
 spec :: Spec
 spec = describe "TUI on a pseudo-terminal" $ do
@@ -584,6 +584,92 @@ spec = describe "TUI on a pseudo-terminal" $ do
             awaitText tui "invalid key [REDACTED]"
             screenText tui >>= (`shouldNotSatisfy` ("sk-tui-echoed-secret" `isInfixOf`))
             length <$> fixtureRequests fx `shouldReturn` 1
+  it "keeps the saved session resumable after /clear and quit (Issue #440)" $
+    withSandbox $ \ws ->
+      withInferenceFixture
+        [ completionWith "KIWI-ONE" (Just reportedUsage)
+        , completionWith "KIWI-TWO" (Just reportedUsage)
+        ] $ \fx -> do
+          let args = ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"]
+              sessions = sandboxSessionsDir ws >>= listSessions
+          withTui ws [] args $ \tui -> do
+            submit tui "first turn"
+            awaitText tui "KIWI-ONE"
+          [initial] <- sessions
+          siTurns initial `shouldBe` 1
+          withTui ws [] (args ++ ["--continue"]) $ \tui -> do
+            awaitText tui "KIWI-ONE"
+            submit tui "/clear"
+            threadDelay 200000
+          dir <- sandboxSessionsDir ws
+          Just (afterClearInfo, afterClearMsgs) <- loadSession dir (siId initial)
+          siTurns afterClearInfo `shouldBe` 1
+          afterClearMsgs `shouldContain` [AssistantMsg (Just "KIWI-ONE") []]
+          withTui ws [] (args ++ ["--continue"]) $ \tui -> do
+            awaitText tui "KIWI-ONE"
+            submit tui "/clear"
+            threadDelay 200000
+            submit tui "second turn"
+            awaitText tui "KIWI-TWO"
+          allAfter <- sessions
+          case allAfter of
+            [newest, oldest] -> do
+              siId oldest `shouldBe` siId initial
+              siId newest `shouldNotBe` siId initial
+              Just (preservedInfo, preservedMsgs) <- loadSession dir (siId initial)
+              siTurns preservedInfo `shouldBe` 1
+              preservedMsgs `shouldContain` [AssistantMsg (Just "KIWI-ONE") []]
+              preservedMsgs `shouldNotContain` [AssistantMsg (Just "KIWI-TWO") []]
+              Just (newestInfo, newestMsgs) <- loadSession dir (siId newest)
+              siTurns newestInfo `shouldBe` 1
+              newestMsgs `shouldContain` [AssistantMsg (Just "KIWI-TWO") []]
+              newestMsgs `shouldNotContain` [AssistantMsg (Just "KIWI-ONE") []]
+            other -> expectationFailure ("Expected 2 sessions after /clear + new turn, got " <> show (map siId other))
+
+  it "keeps the saved session resumable after unfocused 'c' clear and quit (Issue #440)" $
+    withSandbox $ \ws ->
+      withInferenceFixture
+        [ completionWith "MANGO-ONE" (Just reportedUsage)
+        ] $ \fx -> do
+          let args = ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"]
+              sessions = sandboxSessionsDir ws >>= listSessions
+          withTui ws [] args $ \tui -> do
+            submit tui "first turn"
+            awaitText tui "MANGO-ONE"
+          [initial] <- sessions
+          siTurns initial `shouldBe` 1
+          withTui ws [] (args ++ ["--continue"]) $ \tui -> do
+            awaitText tui "MANGO-ONE"
+            sendKeys tui "\t"
+            threadDelay 100000
+            sendKeys tui "c"
+            threadDelay 200000
+          dir <- sandboxSessionsDir ws
+          Just (afterClearInfo, afterClearMsgs) <- loadSession dir (siId initial)
+          siTurns afterClearInfo `shouldBe` 1
+          afterClearMsgs `shouldContain` [AssistantMsg (Just "MANGO-ONE") []]
+
+  it "persists completed TUI turns immediately so a killed TUI can be resumed with --continue (Issue #437)" $
+    withSandbox $ \ws ->
+      withInferenceFixture
+        [ completionWith "MANGO" (Just reportedUsage)
+        ] $ \fx -> do
+          let args = ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"]
+              sessions = sandboxSessionsDir ws >>= listSessions
+          withTuiEnding KillTui ws [] args $ \tui -> do
+            submit tui "Reply with exactly the word MANGO."
+            awaitText tui "MANGO"
+            threadDelay 200000
+          saved <- sessions
+          case saved of
+            [info] -> do
+              siTurns info `shouldBe` 1
+              dir <- sandboxSessionsDir ws
+              Just (_, msgs) <- loadSession dir (siId info)
+              msgs `shouldContain` [AssistantMsg (Just "MANGO") []]
+            other -> expectationFailure ("Expected 1 saved session after killed TUI turn, got " <> show (map siId other))
+          withTui ws [] (args ++ ["--continue"]) $ \tui ->
+            awaitText tui "MANGO"
   where
     field path req = requestJson req >>= jsonAt path
     messages req = case field ["messages"] req of

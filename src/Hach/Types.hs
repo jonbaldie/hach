@@ -6,6 +6,7 @@ module Hach.Types
   ( -- * Roles and Messages
     Role(..)
   , ToolCall(..)
+  , ToolOutcome(..)
   , Message(..)
   , AssistantResponse(..)
   , parseCallArgs
@@ -166,6 +167,28 @@ encodeJsonText = TE.decodeUtf8 . LBS.toStrict . Aeson.encode
 parseCallArgs :: ToolCall -> Either String Value
 parseCallArgs tc = Aeson.eitherDecodeStrict (TE.encodeUtf8 (callArgsRaw tc))
 
+-- | Non-success outcome attached to a saved tool result message so resumed
+-- transcripts render errors, denials, and cancellations faithfully while
+-- wire encoding still sends a plain OpenAI tool message.
+data ToolOutcome
+  = ToolOutcomeError
+  | ToolOutcomeDenied
+  | ToolOutcomeCancelled
+  deriving (Show, Eq, Ord, Enum, Bounded, Generic)
+
+instance ToJSON ToolOutcome where
+  toJSON = \case
+    ToolOutcomeError     -> Aeson.String "error"
+    ToolOutcomeDenied    -> Aeson.String "denied"
+    ToolOutcomeCancelled -> Aeson.String "cancelled"
+
+instance FromJSON ToolOutcome where
+  parseJSON = Aeson.withText "ToolOutcome" $ \case
+    "error"     -> pure ToolOutcomeError
+    "denied"    -> pure ToolOutcomeDenied
+    "cancelled" -> pure ToolOutcomeCancelled
+    other       -> fail ("Unknown hach_tool_status: " <> show other)
+
 -- | Individual message in the dialogue.
 data Message
   = SystemMsg !Text
@@ -174,6 +197,7 @@ data Message
   | GoalNoticeMsg !Text
   | AssistantMsg !(Maybe Text) ![ToolCall]
   | ToolMsg !Text !Text !Text -- callId, toolName, content
+  | ToolOutcomeMsg !ToolOutcome !Text !Text !Text -- outcome, callId, toolName, content
   deriving (Show, Eq, Generic)
 
 instance ToJSON Message where
@@ -205,6 +229,13 @@ instance ToJSON Message where
       , "name" .= name
       , "content" .= c
       ]
+    ToolOutcomeMsg outcome cid name c -> object
+      [ "role" .= ("tool" :: Text)
+      , "tool_call_id" .= cid
+      , "name" .= name
+      , "content" .= c
+      , "hach_tool_status" .= outcome
+      ]
 
 instance FromJSON Message where
   parseJSON = withObject "Message" $ \o -> do
@@ -220,7 +251,10 @@ instance FromJSON Message where
               | otherwise = UserMsg
         message <$> (o .: "content" >>= parseRequiredContent)
       "assistant" -> AssistantMsg <$> (o .:? "content" >>= parseOptionalContent) <*> (o .:? "tool_calls" .!= [])
-      "tool" -> ToolMsg <$> o .: "tool_call_id" <*> (o .:? "name" .!= "") <*> (o .: "content" >>= parseRequiredContent)
+      "tool" -> do
+        mStatus <- o .:? "hach_tool_status"
+        let ctor = maybe ToolMsg ToolOutcomeMsg mStatus
+        ctor <$> o .: "tool_call_id" <*> (o .:? "name" .!= "") <*> (o .: "content" >>= parseRequiredContent)
       other -> fail ("Unknown message role: " <> show other)
 
 parseOptionalContent :: Maybe Value -> Parser (Maybe Text)
@@ -817,9 +851,9 @@ instance FromJSON PermissionDecision where
       "deny"  -> PermDeny <$> (o .:? "reason" .!= "")
       other   -> fail ("Unknown permission decision: " <> T.unpack other)
 
--- | Denial reason when an interactive (TUI) PermAsk is refused.
+-- | Denial reason when an interactive (TUI) PermAsk is refused by the user.
 interactiveAskDeniedReason :: Text
-interactiveAskDeniedReason = "Permission denied by policy"
+interactiveAskDeniedReason = "The user denied this tool call. Stop and ask the user how to proceed instead of retrying with another tool."
 
 -- | Shared prefix for all headless PermAsk refusal reasons.
 headlessAskDeniedReasonPrefix :: Text

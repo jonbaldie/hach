@@ -1,0 +1,34 @@
+ ✻ agent │ ● idle                   │ model: openai/gpt-5.6-luna
+ turn: 3/∞      │ ctx: 0/1.0M (0%)              │ ses: 0
+────────────────────┏━━━━━━━━━━━━━━━━━━━━━━━━━━━ ✻ Agent Keyboard Guide ━━━━━━━━━━━━━━━━━━━━━━━━━━━┓────────────────────
+────────────────────┃ Navigation & Global:                                                         ┃────────────────────
+  ! Tokens: 0 in con┃   Tab / Shift+Tab   Switch focus (Input ⇄ Transcript)                        ┃
+  Session Cumulative┃   Mouse wheel       Scroll transcript (unless started with --no-mouse)       ┃
+  API Cost: not repo┃   Tab (in input)    Accept a /skill autocomplete suggestion, else switch     ┃
+                    ┃                     focus                                                    ┃
+────────────────────┃   Ctrl+Q            Quit the application immediately                         ┃────────────────────
+  ! Diff against HEA┃   Esc / Ctrl+C      Cancel running turn (Esc closes help first)              ┃
+  diff --git a/calc.┃   ? / F1            Toggle this help overlay                                 ┃
+  index 4bbf5b4..b4f┃                                                                              ┃
+  --- a/calc.py     ┃ Task Input:                                                                  ┃
+  +++ b/calc.py     ┃   Enter             Submit prompt to the autonomous agent                    ┃
+  @@ -1,5 +1,5 @@   ┃   Ctrl+J            Insert a newline in the prompt                           ┃
+   def add(a, b):   ┃   Left / Right      Move caret (hold Option for words)                       ┃
+  -    return a - b ┃   Option+Backspace  Delete the previous word                                 ┃
+  +    return a + b ┃   Home / End        Jump to the start / end of the prompt                    ┃
+                    ┃   Up / Down         Recall previous / next prompt history                    ┃
+                    ┃   PgUp / PgDn       Scroll transcript 5 lines                                ┃
+   def mean(values):┃   Ctrl+U            Clear the current prompt                                 ┃
+                    ┃                                                                              ┃
+────────────────────┃ Transcript:                                                                  ┃────────────────────
+  ! Current model: o┃   Up / Down         Select tool card (when present) or scroll 1 line         ┃
+                    ┃   End               Return to latest and follow new output                   ┃
+────────────────────┃   PgUp / PgDn       Scroll transcript 5 lines                                ┃────────────────────
+  ! Permissions poli┃   Enter / Space     Expand / collapse selected tool card                     ┃
+                    ┃   c                 Clear transcript and reset context                       ┃
+────────────────────┃   q                 Quit application (when idle)                             ┃────────────────────
+  ! /doctor is not i┃ Esc close                                                                    ┃
+                    ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ [ ❯ Prompt (Active) ] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ❯ Type a task prompt…
+                       Tab complete/focus • Enter send • Esc cancel • c clear • F1 help • ^Q quit

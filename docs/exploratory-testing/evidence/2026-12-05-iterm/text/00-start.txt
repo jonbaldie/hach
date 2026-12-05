@@ -1,0 +1,34 @@
+calc $ hach --version && git log --oneline && python3 test_calc.py 2>&1 | tail -2
+hach 0.1.30.0
+75e6012 (HEAD -> main) Initial calc project
+
+FAILED (failures=1)
+calc $
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

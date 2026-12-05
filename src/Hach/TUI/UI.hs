@@ -65,7 +65,6 @@ data Name
 wideGlyphs :: [Char]
 wideGlyphs =
   [ '\x1F4AC'  -- SPEECH BALLOON, in the Transcript border label
-  , '\x23FA'   -- BLACK CIRCLE FOR RECORD, the tool card bullet
   ]
 
 -- | Teach vty the real terminal width of 'wideGlyphs'. Must run before the

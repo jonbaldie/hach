@@ -304,7 +304,7 @@ Later requests and resumed sessions use the shortened history. During an active 
 
 ## Development and testing
 
-Exploratory feedback: [2026-12-05 CLI/TUI/exec reliability](docs/exploratory-testing/2026-12-05-cli-tui-exec-reliability.md), [2026-11-06 headless reliability and permissions](docs/exploratory-testing/2026-11-06-headless-reliability.md), [2026-10-24 CLI coding, workspaces, and session reliability](docs/exploratory-testing/2026-10-24-cli-reliability.md) and [2026-10-29 workspaces and session recovery](docs/exploratory-testing/2026-10-29-cli-reliability.md).
+Exploratory feedback: [2026-12-05 iTerm2 TUI demo](docs/exploratory-testing/2026-12-05-iterm-tui-demo.md), [2026-12-05 CLI/TUI/exec reliability](docs/exploratory-testing/2026-12-05-cli-tui-exec-reliability.md), [2026-11-06 headless reliability and permissions](docs/exploratory-testing/2026-11-06-headless-reliability.md), [2026-10-24 CLI coding, workspaces, and session reliability](docs/exploratory-testing/2026-10-24-cli-reliability.md) and [2026-10-29 workspaces and session recovery](docs/exploratory-testing/2026-10-29-cli-reliability.md).
 
 Fleet shares an 8-core macOS host with other repositories. Run only one Hach test or fuzz campaign at a time. The standard test command is `cabal test hach:test:hach-test --test-show-details=always`.
 

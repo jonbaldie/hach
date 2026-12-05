@@ -482,6 +482,9 @@ data TuiState = TuiState
   , tsTranscript         :: !Transcript
   , tsConversation       :: ![Message]
     -- ^ Canonical Core history for model calls and session persistence.
+  , tsSessionEpoch       :: !Int
+    -- ^ Incremented on @/clear@ (or unfocused @c@) so the TUI runtime rotates
+    -- to a fresh session id instead of overwriting the previous saved session.
   , tsIncurredSpendUsd   :: !Double
     -- ^ Reported cost of every billed request observed in this TUI, including
     -- requests of interrupted runs. Saved as the session's spend; @/cost reset@
@@ -507,6 +510,9 @@ data TuiState = TuiState
   , tsGoalState          :: !(Maybe GoalState)
   , tsLastAchievedGoal   :: !(Maybe GoalState)
   , tsRunState           :: !RunState
+  , tsRunTranscriptStart :: !(Maybe Int)
+    -- ^ Transcript index where the active run began, so interrupting before
+    -- the worker commits can preserve the cancelled turn in 'tsConversation'.
   , tsRunUsesGoal        :: !Bool
   , tsQueuedGoal         :: !Bool
   , tsPermissionMode     :: !PermissionMode
@@ -556,6 +562,7 @@ initialTuiState model maxTurns = TuiState
   , tsInputBuffer        = ""
   , tsTranscript         = emptyTranscript
   , tsConversation       = []
+  , tsSessionEpoch       = 0
   , tsIncurredSpendUsd   = 0
   , tsTranscriptScroll   = 0
   , tsMouseReporting = False
@@ -577,6 +584,7 @@ initialTuiState model maxTurns = TuiState
   , tsGoalState          = Nothing
   , tsLastAchievedGoal   = Nothing
   , tsRunState           = RunIdle 0
+  , tsRunTranscriptStart = Nothing
   , tsRunUsesGoal        = False
   , tsQueuedGoal         = False
   , tsPermissionMode     = ModeDefault

@@ -41,7 +41,7 @@ import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
-import Hach.Sessions (SessionDestination, buildSessionHistory, checkpointRunSession, saveRunSession, saveSessionGoal)
+import Hach.Sessions (SessionDestination, buildSessionHistory, checkpointRunSession, generateSessionId, saveRunSession, saveSessionGoal)
 import Hach.Settings (goalUnavailable)
 import Hach.TUI.Conversation
   ( cancelledToolCallPlaceholder
@@ -249,6 +249,12 @@ data Checkpoint = Checkpoint
 
 data PendingCheckpoint = PendingCheckpoint !Int ![Message] !Checkpoint
 
+data TuiSessionSlot = TuiSessionSlot
+  { ssId :: !Text
+  , ssLoadedInfo :: !(Maybe SessionInfo)
+  , ssSpendBaselineUsd :: !Double
+  }
+
 data TuiRuntime = TuiRuntime
   { rtEvents :: !(BChan TuiEvent)
   , rtWorker :: !(TVar (Maybe TuiWorker))
@@ -259,6 +265,8 @@ data TuiRuntime = TuiRuntime
   , rtAutoCompactLimit :: !(Maybe Int)
   , rtSaveGoal :: !(Maybe Text -> IO ())
   , rtSaveSession :: !(TuiState -> IO ())
+  , rtPersistSession :: !(TuiState -> IO ())
+  , rtRotateSession :: !(TuiState -> IO ())
   }
 
 takeWorker :: TuiRuntime -> IO (Maybe TuiWorker)
@@ -369,6 +377,7 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
   eventChan <- newBChan 100
   workerVar <- newTVarIO Nothing
   checkpointRef <- newIORef Nothing
+  sessionSlotRef <- newIORef (TuiSessionSlot activeSid (fmap fst mLoadedSession) 0)
   activeWorkspace <- currentIOWorkspace ioEnv
   skills <- discoverSkills activeWorkspace
   (sysPrompt, instructions) <- loadProfilePrompt (ioToolProfile ioEnv) activeWorkspace mAppendPrompt
@@ -402,10 +411,25 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
         Nothing -> restoredState
         Just _ -> appendNotice "Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage" restoredState
       (startingState, initialActions) = initialTuiLaunch initialPrompt readyState
-      saveWith writer state = writer destination activeSid (ioConnection ioEnv) (tsModelName state) (fmap fst mLoadedSession)
-        (tsIncurredSpendUsd state) (tsConversation state)
+      saveWith writer state = do
+        TuiSessionSlot{..} <- readIORef sessionSlotRef
+        let slotSpend = max 0 (tsIncurredSpendUsd state - ssSpendBaselineUsd)
+        writer destination ssId (ioConnection ioEnv) (tsModelName state) ssLoadedInfo slotSpend (tsConversation state)
+      saveGoalForSlot active = do
+        TuiSessionSlot{..} <- readIORef sessionSlotRef
+        saveSessionGoal destination ssId active
+      nextUniqueSessionId prevId = do
+        candidate <- generateSessionId
+        if candidate == prevId
+          then threadDelay 1000 >> nextUniqueSessionId prevId
+          else pure candidate
+      rotateSession prevState = do
+        saveWith saveRunSession prevState
+        TuiSessionSlot{..} <- readIORef sessionSlotRef
+        newSid <- nextUniqueSessionId ssId
+        writeIORef sessionSlotRef (TuiSessionSlot newSid Nothing (tsIncurredSpendUsd prevState))
       runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv sysPrompt mMaxBudgetUsd mAutoCompactLimit
-        (saveSessionGoal destination activeSid) (saveWith checkpointRunSession)
+        saveGoalForSlot (saveWith checkpointRunSession) (saveWith saveRunSession) rotateSession
 
       app :: App TuiState TuiEvent Name
       app = App
@@ -417,7 +441,7 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
             let output = Vty.outputIface vty
             reporting <- liftIO $ Vty.getModeStatus output Vty.Mouse
             (cols, _) <- liftIO $ Vty.displayBounds output
-            applyTransition runtime restoredState
+            applyTransition runtime False restoredState
               (resizeInput cols startingState { tsMouseReporting = reporting }) initialActions
         , appAttrMap      = const tuiAttrMap
         }
@@ -659,18 +683,31 @@ runOutcomeEvent outcome = case outcome of
   RunSucceeded ans -> EvDone ans
   _                -> EvError (renderRunOutcome outcome)
 
-applyTransition :: TuiRuntime -> TuiState -> TuiState -> [TuiAction] -> EventM Name TuiState ()
-applyTransition runtime prev next actions = do
+applyTransition :: TuiRuntime -> Bool -> TuiState -> TuiState -> [TuiAction] -> EventM Name TuiState ()
+applyTransition runtime alreadySaved prev next actions = do
   let oldGoal = gsCondition <$> activeTuiGoal prev
       newGoal = gsCondition <$> activeTuiGoal next
+      cleared = tsSessionEpoch next /= tsSessionEpoch prev
       interrupted = ActionCancelAgent `elem` actions && oldGoal /= Nothing
       detached = ActionDetachGoal `elem` actions
       resolved = oldGoal /= Nothing && newGoal == Nothing && not interrupted && not detached
+      goalSaved = resolved || (interrupted && newGoal /= Nothing)
+      runEndedWithSpend =
+        case (tsRunState prev, tsRunState next) of
+          (RunActive _, RunIdle _) -> tsIncurredSpendUsd next > 0
+          _                        -> False
+      shouldPersist =
+        not alreadySaved && not goalSaved && (tsConversation next /= tsConversation prev || runEndedWithSpend)
   when detached (liftIO (detachWorkerGoal runtime))
-  when (resolved || (interrupted && newGoal /= Nothing)) $
-    liftIO (rtSaveSession runtime next)
-  when (oldGoal /= newGoal || interrupted) $
-    liftIO (rtSaveGoal runtime newGoal)
+  if cleared
+    then liftIO (rtRotateSession runtime prev)
+    else do
+      when goalSaved $
+        liftIO (rtSaveSession runtime next)
+      when shouldPersist $
+        liftIO (rtPersistSession runtime next)
+      when (oldGoal /= newGoal || interrupted) $
+        liftIO (rtSaveGoal runtime newGoal)
   put next { tsHistoryWindowOrigin = Nothing }
   let entering = tsTranscriptScrollMode prev == FollowTail && tsTranscriptScrollMode next /= FollowTail
       selectedExpanded state = do
@@ -744,7 +781,7 @@ handleBrickEvent runtime = \case
           pure (updateTui event prev { tsGoalState = Just (goalStateAt now goal) })
       pending <- liftIO (readIORef (rtCheckpoint runtime))
       case (event, pending) of
-        (_, Just checkpoint) | ordersSession prev event actions ->
+        (_, Just checkpoint) | ordersSession prev next event actions ->
           finishCheckpoint checkpoint >> dispatch event
         (EvWorker runId (WorkerCheckpoint history), Nothing)
           | tsRunState next == RunActive runId -> liftIO $ do
@@ -756,9 +793,9 @@ handleBrickEvent runtime = \case
         _ | ActionDetachGoal `elem` actions, tsConversation prev /= tsConversation next -> do
               saved <- liftIO (tryIOError (rtSaveSession runtime next))
               case saved of
-                Right () -> applyTransition runtime prev next actions
-                Left err -> applyTransition runtime prev (appendNotice ("Goal checkpoint failed: " <> T.pack (show err)) prev) []
-          | otherwise -> applyTransition runtime prev next actions
+                Right () -> applyTransition runtime True prev next actions
+                Left err -> applyTransition runtime True prev (appendNotice ("Goal checkpoint failed: " <> T.pack (show err)) prev) []
+          | otherwise -> applyTransition runtime False prev next actions
 
     finishCheckpoint (PendingCheckpoint runId history Checkpoint{..}) = do
       result <- liftIO (atomically (takeTMVar checkpointResult))
@@ -766,7 +803,7 @@ handleBrickEvent runtime = \case
         Right () -> do
           prev <- get
           let (next, actions) = updateTui (EvWorker runId (WorkerCheckpoint history)) prev
-          applyTransition runtime prev next actions
+          applyTransition runtime True prev next actions
         Left _ -> pure ()
       liftIO $ do
         writeIORef (rtCheckpoint runtime) Nothing
@@ -774,6 +811,7 @@ handleBrickEvent runtime = \case
 
     -- Submissions can replace history or switch goals. Apply the checkpoint
     -- first so they see the same history as they would after a synchronous save.
-    ordersSession state (EvUserKey KeyEnter) _ = tsFocus state == FocusInput
-    ordersSession _ EvSubmit{} _ = True
-    ordersSession _ _ actions = any (`elem` actions) [ActionCancelAgent, ActionQuit]
+    ordersSession prev next _ _ | tsSessionEpoch next /= tsSessionEpoch prev = True
+    ordersSession state _ (EvUserKey KeyEnter) _ = tsFocus state == FocusInput
+    ordersSession _ _ EvSubmit{} _ = True
+    ordersSession _ _ _ actions = any (`elem` actions) [ActionCancelAgent, ActionQuit]

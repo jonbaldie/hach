@@ -19,7 +19,7 @@ import Hach.Inference (CostPolicy(..))
 import Hach.GoalCommand (GoalCommand(..), parseGoalCommand)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (parseSkillInvocations, skillName)
-import Hach.TUI.Conversation (compactVisibleConversation)
+import Hach.TUI.Conversation (commitInterruptedTurn, compactVisibleConversation)
 import Hach.TUI.Grapheme (graphemes)
 import Hach.TUI.Prompt (caretFromEnd, editAtCaret, leftCharsReversed, moveCaretTo, promptLength, promptWidth, resizePrompt, rightChars, wrapPrompt)
 import Hach.TUI.Types
@@ -122,6 +122,7 @@ updateTui event state = case event of
   EvConversation messages
     | tsCancelRequested state -> (state, [])
     | otherwise -> (state { tsConversation = messages
+                          , tsRunTranscriptStart = Nothing
                           , tsTranscript = case workerGeneration (tsRunState state) of
                               Just run -> transcriptCommitToolContexts run (tsTranscript state)
                               Nothing -> tsTranscript state }, [])
@@ -136,11 +137,13 @@ updateTui event state = case event of
         | current, not (tsRunUsesGoal state), GoalGuidanceMsg{} : _ <- reverse messages ->
             (state, [])  -- Keep the preceding answer, not the detached worker's proposed prompt.
         | current -> (state { tsConversation = messages
+                            , tsRunTranscriptStart = Just (transcriptLength (tsTranscript state))
                             , tsTranscript = transcriptCommitToolContexts runId (tsTranscript state) }, [])
       WorkerGoalResolved goal history goalEvents
         | current && tsRunUsesGoal state ->
             let resolved = foldl (flip applyWorkerEvent) state (goalEvents ++ [EvGoalUpdated goal])
             in (resolved { tsConversation = history
+                         , tsRunTranscriptStart = Nothing
                          , tsTranscript = transcriptCommitToolContexts runId (tsTranscript resolved) }, [])
       WorkerFinished messages terminal
         | current -> finishRun runId [] messages terminal state
@@ -163,6 +166,7 @@ finishRun runId goalEvents messages terminal state =
       finished = ended
         { tsRunState = RunIdle runId
         , tsRunUsesGoal = False
+        , tsRunTranscriptStart = Nothing
         , tsConversation = fromMaybe (tsConversation state) messages
         , tsTranscript = case messages of
             Just _ -> transcriptCommitToolContexts runId (tsTranscript ended)
@@ -244,17 +248,24 @@ rememberPrompt prompt state = state
 
 startRun :: [TranscriptItem] -> T.Text -> TuiState -> (TuiState, [TuiAction])
 startRun items prompt state =
-  ( state { tsRunState = RunActive (generation + 1)
-          , tsRunUsesGoal = isJust (activeTuiGoal state)
-          , tsQueuedGoal = False
-          , tsTranscript = appendTranscript items (transcriptCancelUnresolved (tsTranscript state))
-          , tsTranscriptScrollMode = FollowTail
-          , tsStatus = StatusThinking
-          , tsCancelRequested = False
-          , tsPendingAsk = Nothing
-          }
-  , [ActionRunAgent prompt]
-  )
+  let baseTranscript = transcriptCancelUnresolved (tsTranscript state)
+      baseConversation = case tsRunState state of
+        RunActive _ -> commitInterruptedTurn (tsRunTranscriptStart state) baseTranscript (tsConversation state)
+        RunIdle _ -> tsConversation state
+      runStart = transcriptLength baseTranscript
+  in ( state { tsRunState = RunActive (generation + 1)
+             , tsRunTranscriptStart = Just runStart
+             , tsRunUsesGoal = isJust (activeTuiGoal state)
+             , tsQueuedGoal = False
+             , tsTranscript = appendTranscript items baseTranscript
+             , tsConversation = baseConversation
+             , tsTranscriptScrollMode = FollowTail
+             , tsStatus = StatusThinking
+             , tsCancelRequested = False
+             , tsPendingAsk = Nothing
+             }
+     , [ActionRunAgent prompt]
+     )
   where
     generation = case tsRunState state of
       RunIdle n -> n
@@ -299,12 +310,14 @@ handleSubmitPrompt rawPrompt state
       in ( submitted
               { tsTranscript = emptyTranscript
               , tsConversation = []
+              , tsSessionEpoch = tsSessionEpoch state + 1
               , tsTranscriptScroll = 0
               , tsTranscriptScrollMode = FollowTail
               , tsSelectedToolIndex = 0
               , tsGoalState = Nothing
               , tsLastAchievedGoal = Nothing
               , tsRunState = stopRun (tsRunState state)
+              , tsRunTranscriptStart = Nothing
               , tsRunUsesGoal = False
               , tsQueuedGoal = False
               , tsStatus = newStatus
@@ -446,17 +459,23 @@ leaveToolFollow FollowSelectedTool = BrowseHistory
 leaveToolFollow mode = mode
 
 interruptRun :: TuiStatus -> TuiState -> TuiState
-interruptRun status state = state
-  { tsRunState = stopRun (tsRunState state)
-  , tsRunUsesGoal = False
-  , tsQueuedGoal = False
-  , tsCancelRequested = True
-  , tsStatus = status
-  , tsFocus = FocusInput
-  , tsTranscriptScrollMode = leaveToolFollow (tsTranscriptScrollMode state)
-  , tsTranscript = transcriptCancelUnresolved (tsTranscript state)
-  , tsPendingAsk = Nothing
-  }
+interruptRun status state =
+  let cancelledTranscript = transcriptCancelUnresolved (tsTranscript state)
+      committedConversation =
+        commitInterruptedTurn (tsRunTranscriptStart state) cancelledTranscript (tsConversation state)
+  in state
+       { tsRunState = stopRun (tsRunState state)
+       , tsRunTranscriptStart = Nothing
+       , tsRunUsesGoal = False
+       , tsQueuedGoal = False
+       , tsCancelRequested = True
+       , tsStatus = status
+       , tsFocus = FocusInput
+       , tsTranscriptScrollMode = leaveToolFollow (tsTranscriptScrollMode state)
+       , tsTranscript = cancelledTranscript
+       , tsConversation = committedConversation
+       , tsPendingAsk = Nothing
+       }
 
 -- | Process user keypress events.
 handleUserKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
@@ -716,7 +735,7 @@ handleTranscriptKey key state@TuiState{..} = case key of
           (state, [])
       | otherwise ->
           -- Clear transcript and reset context window tokens when explicitly idle.
-          (state { tsTranscript = emptyTranscript, tsConversation = [], tsTranscriptScroll = 0, tsTranscriptScrollMode = FollowTail, tsSelectedToolIndex = 0, tsContextTokens = 0, tsTokenUsage = Nothing, tsUsageStatus = UsageVerified }, [])
+          (state { tsTranscript = emptyTranscript, tsConversation = [], tsSessionEpoch = tsSessionEpoch + 1, tsGoalState = Nothing, tsLastAchievedGoal = Nothing, tsRunTranscriptStart = Nothing, tsTranscriptScroll = 0, tsTranscriptScrollMode = FollowTail, tsSelectedToolIndex = 0, tsContextTokens = 0, tsTokenUsage = Nothing, tsUsageStatus = UsageVerified }, [])
 
     _ ->
       (state, [])

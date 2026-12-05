@@ -174,6 +174,7 @@ historyItems = concatMap (toItems . providerMessage) . wireTurns
       , "call_id" .= cid
       , "output" .= output
       ]]
+    toItems (ToolOutcomeMsg _ cid _ output) = toItems (ToolMsg cid "" output)
 
     functionCall call = object
       [ "type" .= ("function_call" :: Text)
