@@ -16,6 +16,7 @@ module Hach.Env
   , noInferenceFlags
   , inferenceEnvNames
   , resolveInferenceConfig
+  , readDotEnv
   , resolveStoredInferenceConfig
   , resolveConfigWith
   , resolveConfigWithSettings
@@ -28,7 +29,7 @@ module Hach.Env
   , loadProfilePrompt
   ) where
 
-import Hach.CredentialStore (publicFile)
+import Hach.CredentialStore (readContextBytes)
 import Hach.OpenRouterAuth (savedOpenRouterKey)
 import Hach.Memory (loadProjectInstructions, loadProjectInstructionsFile)
 import Hach.Settings
@@ -65,9 +66,8 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.IO as TIO
+import qualified Data.Text.Encoding as TE
 import System.Directory (doesFileExist)
-import System.IO.Error (tryIOError)
 import System.Environment (lookupEnv)
 
 -- | Parsed environment configuration for running the agent harness.
@@ -337,18 +337,16 @@ resolveEnvConfig
 resolveEnvConfig flags mDotEnvPath = do
   processEnv <- fmap (Map.fromList . catMaybes) . for inferenceEnvNames $ \name ->
     fmap ((,) name . T.pack) <$> lookupEnv (T.unpack name)
-  mDotEnvContent <- case mDotEnvPath of
-    Just path -> do
-      exists <- doesFileExist path
-      if exists then do
-        target <- tryIOError (publicFile path)
-        traverse TIO.readFile (either (const Nothing) Just target)
-      else pure Nothing
-    Nothing -> pure Nothing
+  mDotEnvContent <- maybe (pure Nothing) readDotEnv mDotEnvPath
   settingsRes <- loadLayeredSettings "."
   case settingsRes of
     Left err -> pure (Left (EnvSettingsInvalid err))
     Right settings -> first EnvConfigUnresolved <$> resolveStoredInferenceConfig flags processEnv mDotEnvContent settings
+
+readDotEnv :: FilePath -> IO (Maybe Text)
+readDotEnv path = do
+  exists <- doesFileExist path
+  if exists then Just . TE.decodeUtf8 <$> readContextBytes path else pure Nothing
 
 -- | Load configuration from the environment and a .env file, as the live
 -- integration executable does.

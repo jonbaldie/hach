@@ -1,7 +1,7 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 
-module Hach.CredentialStore (Credential(..), readRecord, writeRecord, accountHome, reservedCredentialName, publicFile) where
+module Hach.CredentialStore (Credential(..), readRecord, writeRecord, accountHome, reservedCredentialName, readContextBytes) where
 
 import Control.Exception (IOException, bracket, bracketOnError, onException, try)
 import Control.Monad (unless, when)
@@ -32,11 +32,15 @@ reservedCredentialName path = name `elem` map filename [OpenRouterKey, ChatGPTRe
   || ".hach-credential" `isPrefixOf` name
   where name = map toLower (takeFileName path)
 
-publicFile :: FilePath -> IO FilePath
-publicFile path = do
-  target <- canonicalizePath path
-  when (reservedCredentialName target) (fail "Private Hach credentials are not workspace files.")
-  pure target
+-- Mark the bytes, not just their path: a link can change after resolution.
+recordPrefix :: BS.ByteString
+recordPrefix = "\NULHACH-PRIVATE-v1\NUL"
+
+readContextBytes :: FilePath -> IO BS.ByteString
+readContextBytes path = do
+  bytes <- BS.readFile path
+  when (recordPrefix `BS.isPrefixOf` bytes) (fail "Private Hach credential record.")
+  pure bytes
 
 checkACL :: Fd -> IO ()
 #if defined(darwin_HOST_OS)
@@ -92,6 +96,8 @@ readPrivateFile path = do
           fail "unsafe credential file"
         fdToHandle fd) `onException` closeFd fd
       bracket (pure handle) hClose $ \h -> do
+        header <- BS.hGet h (BS.length recordPrefix)
+        unless (header == recordPrefix) $ fail "invalid credential file"
         bytes <- BS.hGet h 65537
         when (BS.length bytes > 65536) $ fail "oversized credential file"
         pure (Just bytes)
@@ -104,5 +110,5 @@ writeRecord credential bytes = privateIO $ do
     (\(tmp,h) -> hClose h >> removeFile tmp) $ \(tmp,h) -> do
       fd <- handleToFd h
       verified <- (checkACL fd >> fdToHandle fd) `onException` closeFd fd
-      bracket (pure verified) hClose (`BS.hPut` bytes)
+      bracket (pure verified) hClose (`BS.hPut` (recordPrefix <> bytes))
       renameFile tmp (home </> filename credential)

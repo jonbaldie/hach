@@ -21,7 +21,7 @@ spec = describe "Hach.Memory" $ do
     removeDirectoryRecursive testDir) $ do
 
     it "keeps credential records out of project instructions" $ do
-      writeFile (testDir </> ".hach-chatgpt-session") "fixture only"
+      writeFile (testDir </> ".hach-chatgpt-session") "\NULHACH-PRIVATE-v1\NULfixture only"
       createFileLink ".hach-chatgpt-session" (testDir </> "AGENTS.md")
       loadProjectInstructionsFile testDir `shouldReturn` Nothing
 

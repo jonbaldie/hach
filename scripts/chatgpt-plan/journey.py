@@ -526,6 +526,7 @@ def exercise(plan, workspace, bin_dir):
     demo("openrouter", router_key)
     router_record = HOME / ".hach-openrouter-key"
     check(router_record.stat().st_mode & 0o777 == 0o600, "OpenRouter key is not private")
+    saved_record = router_record.read_bytes()
     no_key = ["env", "-u", "OPENROUTER_API_KEY", "hach", "-p", "--model", "fixture-router"]
     def reject(label, args, fragment):
         stdout, stderr = run(label, *args, exit_code=1)
@@ -561,7 +562,7 @@ def exercise(plan, workspace, bin_dir):
     refused_login("checkout HOME", router_key.encode(), dict(env, HOME=str(workspace)),
                   b"private Hach credential")
     check(not (workspace / router_record.name).exists(), "login put a key in the checkout")
-    check(router_record.read_bytes() == router_key.encode(), "a failed login replaced the saved key")
+    check(router_record.read_bytes() == saved_record, "a failed login replaced the saved key")
     reject("noninteractive login", ["hach", "auth", "login", "openrouter"], "interactive terminal")
     reject("custom endpoint", no_key + ["--base-url", RESOURCE, "hello"], "OPENROUTER_API_KEY is missing")
     run("change key permissions as owner", "chmod", "644", str(router_record))
