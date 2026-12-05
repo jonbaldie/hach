@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import platform
 import pty
+import pwd
 import select
 import termios
 import secrets
@@ -888,6 +889,51 @@ def exercise(plan, workspace, bin_dir):
     print("PASS no billed requests or fixture credential leaks", flush=True)
 
 
+def numeric_uid_turn(root, binary):
+    uid = 32123
+    try:
+        pwd.getpwuid(uid)
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("numeric fixture UID has an account entry")
+    home = root / "numeric-home"
+    home.mkdir(mode=0o700)
+    os.chown(home, uid, uid)
+    workspace = root / "numeric-workspace"
+    workspace.mkdir()
+    (workspace / ".env").write_text("OPENAI_MODEL=fixture-numeric\n")
+
+    class Reply(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            check(request["model"] == "fixture-numeric", "did not load workspace .env")
+            body = json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"},
+                                            "finish_reason": "stop"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Reply) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            result = subprocess.run([binary, "--print", "--provider", "openai-compatible",
+                                     "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "hello"],
+                                    user=uid, group=uid, extra_groups=(), env={"HOME": str(home),
+                                    "PATH": os.defpath}, cwd=workspace, capture_output=True, timeout=20)
+            check(result.returncode == 0 and result.stdout.strip() == b"ok",
+                  "ordinary workspace read failed for a UID without an account entry")
+        finally:
+            server.shutdown()
+            thread.join()
+    print("PASS workspace .env and inference without a passwd entry", flush=True)
+
+
 def main():
     check(platform.system() == "Linux" and os.geteuid() == 0 and Path("/input/hach").is_file(),
           "use scripts/test-chatgpt-plan.sh with a staged Linux hach")
@@ -905,6 +951,7 @@ def main():
         binary = bin_dir / "hach"
         shutil.copyfile("/input/hach", binary)
         binary.chmod(0o755)
+        numeric_uid_turn(root, binary)
         workspace = root / "workspace"
         workspace.mkdir()
         settings = workspace / ".hach"

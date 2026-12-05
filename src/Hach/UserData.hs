@@ -26,7 +26,8 @@ accountHomeDirectory = homeDirectory <$> (getEffectiveUserID >>= getUserEntryFor
 sessionStoreExclusion :: IO (FilePath -> Bool)
 sessionStoreExclusion = do
   home <- getHomeDirectory
-  account <- accountHomeDirectory
+  account <- accountHomeDirectory `catchIOError` \err ->
+    if isDoesNotExistError err then pure home else ioError err
   let storeRoot dir = splitDirectories <$> canonicalizePath (dir </> ".hach" </> "sessions")
   roots <- traverse storeRoot (nub [home, account])
   pure (\path -> any (`isPrefixOf` splitDirectories path) roots)
