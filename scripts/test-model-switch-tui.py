@@ -58,10 +58,14 @@ def verify(binary, root, stack):
                GHCRTS='-N2', OPENROUTER_API_KEY='token-OR', OPENAI_API_KEY='token-OAI',
                OPENAI_BASE_URL=second_url)
 
+    socket = root / 'catalog.sock'
+
     def tmux(*args, check=True):
-        return subprocess.run(['tmux', '-S', str(root / 'sock'), '-f', '/dev/null', '-u', *args],
-                              cwd=workspace, env=env, check=check, capture_output=True,
-                              text=True, timeout=8).stdout
+        result = subprocess.run(['tmux', '-S', str(socket), '-f', '/dev/null', '-u', *args],
+                                cwd=workspace, env=env, capture_output=True, text=True, timeout=8)
+        if check and result.returncode:
+            raise RuntimeError(f'tmux {args[0]} failed on {socket.name}: {result.stderr.strip()}')
+        return result.stdout
 
     def wait(text):
         deadline = time.monotonic() + 15
@@ -152,6 +156,7 @@ def verify(binary, root, stack):
     finally:
         tmux('kill-server', check=False)
 
+    socket = root / 'workspace.sock'
     env.pop('OPENAI_BASE_URL')
     env.pop('OPENAI_API_KEY')
     (workspace / '.env').write_text(f'OPENAI_BASE_URL={second_url}\nOPENAI_API_KEY=workspace-only\n')
