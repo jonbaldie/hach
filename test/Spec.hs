@@ -42,6 +42,7 @@ import qualified Hach.InterpreterIOSpec as InterpreterIOSpec
 import qualified Hach.WorkingDirsSpec as WorkingDirsSpec
 import qualified Hach.CLISpec as CLISpec
 import qualified Hach.TypesSpec as TypesSpec
+import qualified Hach.ShellOutputSpec as ShellOutputSpec
 import qualified Hach.UsageTelemetrySpec as UsageTelemetrySpec
 
 main :: IO ()
@@ -105,5 +106,6 @@ specs =
   , ("Hach.WorkingDirsSpec", describe "Hach working directories (--add-dir)" WorkingDirsSpec.spec)
   , ("Hach.CLISpec", describe "Hach CLI" CLISpec.spec)
   , ("Hach.TypesSpec", describe "Hach.Types" TypesSpec.spec)
+  , ("Hach.ShellOutputSpec", describe "Hach.ShellOutput" ShellOutputSpec.spec)
   , ("Hach.UsageTelemetrySpec", describe "Hach.UsageTelemetry" UsageTelemetrySpec.spec)
   ]

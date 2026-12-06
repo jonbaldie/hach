@@ -146,6 +146,7 @@ import Hach.Paths
   , relativeToWorkspace
   , resolveWorkspacePath
   )
+import Hach.ShellOutput (formatShellResult, needsShellSpill, spillShellOutput)
 import Hach.Skills (discoverSkills, expandSkillContent, skillContent, skillDisableModelInvocation)
 import Hach.Tasks
   ( Task(..)
@@ -1340,16 +1341,15 @@ executeCommandWith launch root (RunCommandArgs cmd mTimeout) = do
   outcome <- runWorkspaceShell launch root cmd mTimeout
   case outcome of
     Left err -> pure $ ToolError err
-    Right (exitCode, outTxt, errTxt) ->
+    Right (exitCode, outTxt, errTxt) -> do
       let codeInt = case exitCode of
             ExitSuccess   -> 0
             ExitFailure c -> c
-          summary = T.unlines
-            [ "Exit Code: " <> T.pack (show codeInt)
-            , "STDOUT:\n" <> if T.null outTxt then "(empty)" else outTxt
-            , "STDERR:\n" <> if T.null errTxt then "(empty)" else errTxt
-            ]
-      in pure $ ToolSuccess summary
+      mLogPath <-
+        if needsShellSpill outTxt errTxt
+          then spillShellOutput codeInt outTxt errTxt
+          else pure Nothing
+      pure $ ToolSuccess (formatShellResult codeInt outTxt errTxt mLogPath)
 
 -- | Run a '--exec' command in the workspace and return its status plus streams.
 -- 'Nothing' keeps the shell runner's 60-second default timeout. A timeout or
