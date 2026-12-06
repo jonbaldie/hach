@@ -4,7 +4,7 @@ version:            0.1.35.0
 synopsis:           A minimal agentic coding harness in Haskell
 license:            MIT
 author:             Jonathan Baldie
-maintainer:         jonathan@baldie.net
+maintainer:         jon@jonbaldie.com
 category:           Control, AI, Language
 build-type:         Simple
 license-files:
