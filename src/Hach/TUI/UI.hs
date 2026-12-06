@@ -22,7 +22,7 @@ module Hach.TUI.UI
 
 import Hach.Inference (ProviderCapabilities(..), interfaceName)
 import Hach.TUI.Models
-import Hach.TUI.Prompt (PromptBuffer, displayColWidth, displayWidth, promptLength, promptWindow)
+import Hach.TUI.Prompt (PromptBuffer, displayColWidth, displayWidth, expandPromptTabs, promptLength, promptWindow)
 import Hach.TUI.Types
 import Hach.Tools (TaskCreateArgs(..), parseTaskCreateArgs, resolveToolIdentity, toolTarget)
 import Hach.Types (externalAgentConfig, externalAgentName, GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolExecutionOwner(..), ToolResult(..), contextSaturationPercent, effortLevelName, goalDurationText)
@@ -726,7 +726,7 @@ wrappedPromptBody focused buffer mSuffix =
                 , Just suffix <- mSuffix
                 = withAttr dimAttr (txt suffix)
                 | otherwise = emptyWidget
-          in lead <+> withAttr userTextAttr (txt ln) <+> ghost
+          in lead <+> withAttr userTextAttr (txt (expandPromptTabs ln)) <+> ghost
         stacked = vBox (zipWith lineWidget [dropped..] shown)
         placed
           | focused = showCursor VpInput cursorLoc stacked

@@ -16,3 +16,9 @@ if os(osx) && arch(x86_64)
   -- crypton 2.1.2's s2n-bignum x86 assembly fails on Intel macOS.
   -- Keep its C fallback until crypton fixes the assembler issue (#237).
   constraints: crypton -support_s2n_bignum
+
+-- Drop this pin once vty-unix can read a paste end marker split across reads.
+source-repository-package
+  type: git
+  location: https://github.com/jonbaldie/vty-unix.git
+  tag: 4251210edee50a94add34a398a38a23e2aa5cf7d

@@ -14,6 +14,7 @@ module Hach.TUI.Prompt
   , moveCaretTo
   , editAtCaret
   , promptWindow
+  , expandPromptTabs
   , displayColWidth
   , displayWidth
   ) where
@@ -66,8 +67,15 @@ wrapPrompt :: Int -> Text -> PromptBuffer
 wrapPrompt width text =
   PromptBuffer width (T.length text) (T.foldl' (appendChar width) Seq.empty text) 0 []
 
+promptTabWidth :: Int
+promptTabWidth = 4
+
+expandPromptTabs :: Text -> Text
+expandPromptTabs = T.replace "\t" (T.replicate promptTabWidth " ")
+
 displayColWidth :: Char -> Int
-displayColWidth = max 0 . Vty.safeWcwidth
+displayColWidth '\t' = promptTabWidth
+displayColWidth c = max 0 (Vty.safeWcwidth c)
 
 displayWidth :: Text -> Int
 displayWidth = T.foldl' (\n c -> n + displayColWidth c) 0
