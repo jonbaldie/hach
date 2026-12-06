@@ -24,7 +24,7 @@ import Data.Time.Clock (getCurrentTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import System.Directory (getTemporaryDirectory)
 import System.FilePath ((</>))
-import System.IO (Handle, hClose, hSetEncoding, utf8)
+import System.IO (hClose, hSetEncoding, utf8)
 import System.IO.Error (catchIOError, isAlreadyExistsError)
 import System.IO.Unsafe (unsafePerformIO)
 import qualified System.Posix.Directory as Posix
@@ -42,6 +42,7 @@ import System.Posix.IO
   , defaultFileFlags
   , fdToHandle
   , openFd
+  , openFdAt
   )
 import System.Posix.Process (getProcessID)
 import System.Posix.User (getEffectiveUserID)
@@ -251,27 +252,24 @@ spillShellOutput codeInt outTxt errTxt =
       , creat     = Just 0o600
       }
 
-    openExclusiveHandle :: FilePath -> IO Handle
-    openExclusiveHandle path =
-      bracketOnError (openFd path WriteOnly fileFlags) closeFd fdToHandle
-
     writeSpill = do
       tmp <- getTemporaryDirectory
       uid <- getEffectiveUserID
       let dir = tmp </> ("hach-shell-logs-" <> show uid)
       Posix.createDirectory dir 0o700 `catchIOError` \e ->
         unless (isAlreadyExistsError e) (ioError e)
-      bracket (openFd dir ReadOnly dirFlags) closeFd $ \fd -> do
-        st <- getFdStatus fd
-        unless (isDirectory st && fileOwner st == uid && fileMode st `intersectFileModes` 0o077 == 0) $
-          ioError (userError "Unsafe shell spill directory")
       now <- getCurrentTime
       pid <- getProcessID
       seqId <- nextSpillId
       let stamp = formatTime defaultTimeLocale "%Y%m%dT%H%M%S%q" now
-          path = dir </> ("shell-" <> stamp <> "-" <> show pid <> "-" <> show seqId <> ".log")
+          fileName = "shell-" <> stamp <> "-" <> show pid <> "-" <> show seqId <> ".log"
+          path = dir </> fileName
           body = formatFullShellText codeInt outTxt errTxt
-      bracket (openExclusiveHandle path) hClose $ \h -> do
-        hSetEncoding h utf8
-        TIO.hPutStr h body
+      bracket (openFd dir ReadOnly dirFlags) closeFd $ \dirFd -> do
+        st <- getFdStatus dirFd
+        unless (isDirectory st && fileOwner st == uid && fileMode st `intersectFileModes` 0o077 == 0) $
+          ioError (userError "Unsafe shell spill directory")
+        bracket (bracketOnError (openFdAt (Just dirFd) fileName WriteOnly fileFlags) closeFd fdToHandle) hClose $ \h -> do
+          hSetEncoding h utf8
+          TIO.hPutStr h body
       pure (Just path)

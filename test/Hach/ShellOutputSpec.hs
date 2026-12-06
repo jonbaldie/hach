@@ -69,11 +69,12 @@ spec = do
     it "preserves tail summary lines even when opening lines are very long" $ do
       let longHead = [T.pack (show i) <> "-" <> T.replicate 200 "a" | i <- [1 .. 30 :: Int]]
           middle = ["mid-" <> T.pack (show i) | i <- [1 .. 80 :: Int]]
-          tailLines = ["FINAL_TEST_SUMMARY: 42 passed, 0 failed"]
+          tailLines = ["FINAL_TEST_SUMMARY: 42 passed, 0 skipped"]
           outTxt = T.unlines (longHead ++ middle ++ tailLines)
           summary = formatShellResult 0 outTxt "" (Just "/tmp/hach-shell-logs/long-head.log")
       T.length summary `shouldSatisfy` (< 4500)
-      summary `shouldSatisfy` T.isInfixOf "FINAL_TEST_SUMMARY: 42 passed, 0 failed"
+      summary `shouldNotSatisfy` T.isInfixOf "Diagnostics:"
+      summary `shouldSatisfy` T.isInfixOf "FINAL_TEST_SUMMARY: 42 passed, 0 skipped"
 
   describe "Hach.ShellOutput disk spill and tool integration" $ do
     it "writes complete untruncated output to a 0600 file in a 0700 directory via spillShellOutput" $ do

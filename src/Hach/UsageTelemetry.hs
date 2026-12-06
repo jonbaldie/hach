@@ -39,7 +39,7 @@ import Data.Time.Format (defaultTimeLocale, formatTime)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath (takeDirectory)
 import System.IO (Handle, hClose, hFlush)
-import System.Posix.Files (getFdStatus, isRegularFile)
+import System.Posix.Files (fileMode, fileOwner, getFdStatus, intersectFileModes, isRegularFile)
 import System.Posix.IO
   ( OpenFileFlags(..)
   , OpenMode(WriteOnly)
@@ -48,6 +48,7 @@ import System.Posix.IO
   , fdToHandle
   , openFd
   )
+import System.Posix.User (getEffectiveUserID)
 
 data RequestCategory
   = CategoryMain
@@ -295,9 +296,10 @@ appendTelemetryRecord path rec =
     openRegularHandle :: IO Handle
     openRegularHandle =
       bracketOnError (openFd path WriteOnly flags) closeFd $ \fd -> do
+        uid <- getEffectiveUserID
         st <- getFdStatus fd
-        unless (isRegularFile st) $
-          ioError (userError "usage_log target must be a regular file")
+        unless (isRegularFile st && fileOwner st == uid && fileMode st `intersectFileModes` 0o077 == 0) $
+          ioError (userError "usage_log target must be a private regular file owned by the current user")
         fdToHandle fd
 
     writeLine = do

@@ -36,6 +36,7 @@ import System.Posix.Files
   , fileMode
   , getFileStatus
   , intersectFileModes
+  , setFileMode
   )
 import System.Posix.Process (getProcessID)
 import Test.Hspec
@@ -217,6 +218,22 @@ spec = do
       recordTelemetryEvent sink "openrouter" "model-a"
         (EvLLMResponse Nothing [] (Just (TokenUsage 10 5 15 0 Nothing)))
       content <- readFile target
+      content `shouldBe` ""
+      removePathForcibly dir
+
+    it "refuses to append telemetry to an existing non-private file (0644)" $ do
+      tmp <- getTemporaryDirectory
+      pid <- getProcessID
+      let dir = tmp </> ("hach-telemetry-public-" <> show pid)
+          logPath = dir </> "usage.jsonl"
+      removePathForcibly dir
+      createDirectoryIfMissing True dir
+      writeFile logPath ""
+      setFileMode logPath 0o644
+      sink <- newUsageTelemetrySink logPath
+      recordTelemetryEvent sink "openrouter" "model-a"
+        (EvLLMResponse Nothing [] (Just (TokenUsage 10 5 15 0 Nothing)))
+      content <- readFile logPath
       content `shouldBe` ""
       removePathForcibly dir
 

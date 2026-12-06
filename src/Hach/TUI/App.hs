@@ -796,14 +796,14 @@ applyTransition runtime alreadySaved prev next actions = do
           _                        -> False
       shouldPersist =
         not alreadySaved && not goalSaved && (tsConversation next /= tsConversation prev || runEndedWithSpend)
-  when cleared $
-    forM_ (ioUsageTelemetry (rtEnv runtime)) (liftIO . resetPendingCompaction)
   when (tsManualCompactions next /= tsManualCompactions prev) $
     forM_ (ioUsageTelemetry (rtEnv runtime)) $ \sink ->
       liftIO (recordManualCompaction sink (interfaceName (icInterface (ioConnection (rtEnv runtime)))) (tsModelName next))
   when detached (liftIO (detachWorkerGoal runtime))
   when (cleared && ActionCancelAgent `elem` actions) $
     liftIO (cancelActiveAgent runtime)
+  when cleared $
+    forM_ (ioUsageTelemetry (rtEnv runtime)) (liftIO . resetPendingCompaction)
   mRotateErr <- if cleared
     then liftIO (rtRotateSession runtime prev)
     else do
