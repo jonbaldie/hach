@@ -907,12 +907,15 @@ headlessAskBlockedMessage mode authorities =
 
 headlessAskRecovery :: PermissionMode -> [ToolAuthority] -> Text
 headlessAskRecovery mode authorities =
-  " Run interactively for approval. For Hach's built-in tools, set matching allow rules in permission_rules in .hach/settings.json."
+  " Run interactively. For built-in Hach tools, add a matching allow rule under permission_rules in .hach/settings.json."
     <> guidance
   where
     guidance
       | AuthorityCommand `elem` authorities =
-          " For Bash, use run_command as the rule's tool name."
+          " For Bash, use run_command as the tool name."
+            <> if mode `elem` [ModeDefault, ModeAcceptEdits, ModeAuto]
+                 then " --permission-mode dontAsk approves all commands without a matching rule."
+                 else ""
       | mode /= ModeAcceptEdits && not (null authorities) && all (== AuthorityWorkspaceWrite) authorities =
           " Without a matching rule, --permission-mode acceptEdits allows file edits."
       | otherwise = ""
