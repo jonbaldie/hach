@@ -189,12 +189,12 @@ evalPermissionForAuthorityPaths mode rules canonical displayName authority paths
   | mode == ModeBypassPermissions = PermAllow
   | authority == AuthorityWorkspaceWrite && any isProtectedPath paths =
       PermDeny ("Protected path: access denied to " <> maybe "" T.pack (listToMaybe paths))
+  | mode == ModePlan && authority `notElem` [AuthorityRead, AuthorityInteraction] =
+      PermDeny "Plan mode is read-only. Tool execution denied."
   | otherwise =
       case listToMaybe (concatMap matchRuleForPaths rules) of
         Just decision -> decision
         Nothing -> case mode of
-          ModePlan | authority == AuthorityInteraction -> PermAllow
-          ModePlan | authority /= AuthorityRead -> PermDeny "Plan mode is read-only. Tool execution denied."
           ModePlan -> PermAllow
           ModeDefault | authority == AuthorityInteraction -> PermAllow
           ModeDefault | authority /= AuthorityRead -> PermAsk ("Tool execution requires approval: " <> displayName)
