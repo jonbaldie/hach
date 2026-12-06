@@ -48,6 +48,7 @@ library
         Hach.ChatGPT.Auth
         Hach.ChatGPT.Responses
         Hach.ChatGPT.Protocol
+        Hach.Inference.Retry
         Hach.Interpreter.IO
         Hach.Interpreter.Pure
         Hach.Env
@@ -72,7 +73,6 @@ library
         Hach.Clipboard
     other-modules:
         Hach.Compaction
-        Hach.Inference.Retry
         Hach.WireTurn
         Hach.Exception
         Hach.TUI.Conversation
@@ -211,6 +211,9 @@ test-suite hach-test
         bytestring,
         containers,
         aeson,
+        http-client,
+        http-types,
+        tls,
         crypton,
         base64-bytestring,
         hspec >= 2.10,

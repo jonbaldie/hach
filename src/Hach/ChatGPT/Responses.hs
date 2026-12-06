@@ -8,10 +8,11 @@ module Hach.ChatGPT.Responses
   , encodeResponsesRequest
   , readResponsesStream
   , responsesHttpError
+  , responsesTransportError
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (throwIO, try)
+import Control.Exception (fromException, throwIO, try)
 import Control.Monad (unless)
 import Data.Aeson
   ( Object, Value, decode, decodeStrict', object, withObject
@@ -30,19 +31,20 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Hach.ChatGPT.Auth (chatGPTToken)
-import Hach.Inference.Retry (withInferenceResponse)
+import Hach.Inference.Retry (withInferenceResponseCounting)
 import Hach.Types
   ( AssistantResponse(..), EffortLevel, Message(..), TokenUsage(..)
   , ToolCall(..), ToolDef(..), effortLevelName
   )
 import Hach.WireTurn (providerMessage, wireTurns)
 import Network.HTTP.Client
-  ( BodyReader, HttpException(..), HttpExceptionContent(ConnectionClosed, ResponseTimeout)
+  ( BodyReader, HttpException(..), HttpExceptionContent(..)
   , Manager, Request(..), RequestBody(..), Response
   , parseRequest, responseBody, responseHeaders, responseStatus
   , responseTimeoutMicro
   )
 import Network.HTTP.Types (hAccept, hAuthorization, hContentType, statusCode)
+import Network.TLS (TLSException(HandshakeFailed), TLSError(Error_Misc))
 
 -- | Keep reported usage even when a terminal event contains no usable reply.
 type ResponsesResult = Either (Text, Maybe TokenUsage) AssistantResponse
@@ -83,10 +85,9 @@ sendChatGPTResponsesWithRetry onRetry replay manager model messages tools choice
       | otherwise -> do
           result <- try (send token)
           pure $ case result of
-            Left (HttpExceptionRequest _ ResponseTimeout) -> streamError "ChatGPT request timed out."
-            Left (HttpExceptionRequest _ ConnectionClosed) -> interrupted
-            Left _ -> streamError "Could not complete the connection to ChatGPT."
-            Right reply -> finalize <$> reply
+            Left err -> streamError (responsesTransportError 0 err)
+            Right (Left (err, retries)) -> streamError (responsesTransportError retries err)
+            Right (Right reply) -> finalize <$> reply
   where
     input = case replay of
       Just (ResponsesReplay priorModel priorMessages priorItems)
@@ -114,7 +115,7 @@ sendChatGPTResponsesWithRetry onRetry replay manager model messages tools choice
             , checkResponse = \_ _ -> pure ()
             , responseTimeout = responseTimeoutMicro requestDeadline
             }
-      withInferenceResponse onRetry (Just requestDeadline) request manager $
+      withInferenceResponseCounting onRetry (Just requestDeadline) request manager $
         readResponse (throwIO (HttpExceptionRequest request ConnectionClosed))
 
     withoutControls c = if isControl c then ' ' else c
@@ -408,6 +409,41 @@ errorDetail status code
   | status `elem` [Just 400, Just 422] = "ChatGPT rejected this request's format or capability."
   | Just http <- status, http >= 500 = "ChatGPT is temporarily unavailable. Try again later."
   | otherwise = "ChatGPT could not complete the request."
+
+responsesTransportError :: Int -> HttpException -> Text
+responsesTransportError retries ex = case ex of
+  HttpExceptionRequest _ ResponseTimeout ->
+    "ChatGPT request timed out (" <> retryOutcome <> ")."
+  HttpExceptionRequest _ ConnectionClosed ->
+    "ChatGPT's response stream ended before completion (" <> retryOutcome <> ")."
+  HttpExceptionRequest _ content ->
+    "Could not complete the connection to ChatGPT. "
+      <> transportCategory content <> " (" <> retryOutcome <> ")."
+  InvalidUrlException _ _ ->
+    "Could not complete the connection to ChatGPT. Invalid request URL (" <> retryOutcome <> ")."
+  where
+    retryOutcome
+      | retries <= 0 = "not retried"
+      | retries == 1 = "after 1 retry"
+      | otherwise    = "after " <> T.pack (show retries) <> " retries"
+
+    transportCategory = \case
+      ConnectionTimeout -> "Connection timed out"
+      ConnectionFailure{} -> "Connection failed"
+      NoResponseDataReceived -> "No response data received"
+      ResponseBodyTooShort{} -> "Incomplete response body"
+      IncompleteHeaders -> "Incomplete response headers"
+      InvalidChunkHeaders -> "Malformed or truncated chunked response"
+      ProxyConnectException{} -> "Proxy connection failed"
+      InvalidProxyEnvironmentVariable{} -> "Invalid proxy configuration"
+      InvalidDestinationHost{} -> "Invalid destination host"
+      TlsNotSupported -> "TLS is not supported"
+      InternalException cause
+        | Just (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)"))
+            <- fromException cause -> "TLS connection reset during handshake"
+        | Just (_ :: TLSException) <- fromException cause -> "TLS handshake or certificate error"
+        | otherwise -> "Internal transport error"
+      _ -> "Transport error"
 
 streamError :: Text -> Either (Text, Maybe TokenUsage) a
 streamError message = Left (message, Nothing)

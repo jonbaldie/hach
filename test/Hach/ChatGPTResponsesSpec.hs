@@ -1,17 +1,27 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 module Hach.ChatGPTResponsesSpec (spec) where
 
+import Control.Exception (SomeException(..), bracket)
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
-import Data.IORef (atomicModifyIORef', newIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import qualified Data.Text as T
 import Hach.ChatGPT.Responses
-  ( ResponsesResult, encodeResponsesRequest, readResponsesStream, responsesHttpError )
+  ( ResponsesResult, encodeResponsesRequest, readResponsesStream
+  , responsesHttpError, responsesTransportError )
+import Hach.Inference.Retry (withInferenceResponseCounting)
 import Hach.Types
   ( AssistantResponse(..), EffortLevel(..), Message(..), TokenUsage(..)
   , ToolCall(..), ToolDef(..)
   )
+import Network.HTTP.Client
+  ( HttpException(..), HttpExceptionContent(..), defaultManagerSettings
+  , defaultRequest, newManager, parseRequest )
+import Network.HTTP.Types (status502)
+import Network.Socket (SockAddr(SockAddrInet), SocketType(Stream), bind, close, socket, socketPort, tupleToHostAddress, Family(AF_INET))
+import Network.TLS (TLSException(HandshakeFailed), TLSError(Error_Certificate, Error_Misc))
 import Test.Hspec
 
 spec :: Spec
@@ -106,6 +116,73 @@ spec = describe "ChatGPT plan Responses transport" $ do
     quota `shouldSatisfy` T.isInfixOf "sharing quota"
     quota `shouldSatisfy` (not . T.isInfixOf "raw provider details")
     responsesHttpError 429 "{}" `shouldSatisfy` T.isInfixOf "rate limited"
+
+  describe "transport error classification and retry outcome (Issue #418)" $ do
+    it "reports allowlisted category and retry exhaustion without leaking raw details" $ do
+      let secretErr = userError "secret-proxy-pass@internal-host Authorization: Bearer sk-secret-123"
+          msg = responsesTransportError 3 (HttpExceptionRequest defaultRequest (ConnectionFailure (SomeException secretErr)))
+      msg `shouldSatisfy` T.isInfixOf "Could not complete the connection to ChatGPT."
+      msg `shouldSatisfy` T.isInfixOf "Connection failed"
+      msg `shouldSatisfy` T.isInfixOf "after 3 retries"
+      msg `shouldNotSatisfy` T.isInfixOf "secret-proxy-pass"
+      msg `shouldNotSatisfy` T.isInfixOf "sk-secret-123"
+
+    it "distinguishes TLS handshake reset from non-retryable TLS certificate failures without leaking raw details" $ do
+      let resetCause = SomeException (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)"))
+          certCause = SomeException (HandshakeFailed (Error_Certificate "CN=secret.corp.local invalid"))
+          resetMsg = responsesTransportError 3 (HttpExceptionRequest defaultRequest (InternalException resetCause))
+          certMsg = responsesTransportError 0 (HttpExceptionRequest defaultRequest (InternalException certCause))
+      resetMsg `shouldSatisfy` T.isInfixOf "TLS connection reset during handshake"
+      resetMsg `shouldSatisfy` T.isInfixOf "after 3 retries"
+      certMsg `shouldSatisfy` T.isInfixOf "TLS handshake or certificate error"
+      certMsg `shouldSatisfy` T.isInfixOf "not retried"
+      certMsg `shouldNotSatisfy` T.isInfixOf "secret.corp.local"
+
+    it "redacts proxy host, proxy env var, and URL from non-retryable transport errors" $ do
+      let proxyMsg = responsesTransportError 0
+            (HttpExceptionRequest defaultRequest (ProxyConnectException "user:pass@proxy.secret" 8080 status502))
+          urlMsg = responsesTransportError 0
+            (InvalidUrlException "https://secret.example/v1?token=abc" "bad url")
+      proxyMsg `shouldSatisfy` T.isInfixOf "Proxy connection failed"
+      proxyMsg `shouldSatisfy` T.isInfixOf "not retried"
+      proxyMsg `shouldNotSatisfy` T.isInfixOf "proxy.secret"
+      proxyMsg `shouldNotSatisfy` T.isInfixOf "user:pass"
+      urlMsg `shouldSatisfy` T.isInfixOf "Invalid request URL"
+      urlMsg `shouldSatisfy` T.isInfixOf "not retried"
+      urlMsg `shouldNotSatisfy` T.isInfixOf "secret.example"
+
+    it "reports retry count accurately for retry exhaustion vs non-retryable failure" $ do
+      mgr <- newManager defaultManagerSettings
+      -- Allocate and immediately close an ephemeral loopback port so connect refuses deterministically.
+      port <- bracket (socket AF_INET Stream 0) close $ \sock -> do
+        bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
+        socketPort sock
+      req <- parseRequest ("http://127.0.0.1:" <> show port <> "/v1/responses")
+      attemptsRef <- newIORef (0 :: Int)
+      let permit = atomicModifyIORef' attemptsRef (\n -> (n + 1, True))
+      exhausted <- withInferenceResponseCounting [permit, permit, permit] Nothing req mgr (const (pure ()))
+      case exhausted of
+        Left (err, retries) -> do
+          retries `shouldBe` 3
+          readIORef attemptsRef `shouldReturn` 3
+          let rendered = responsesTransportError retries err
+          rendered `shouldSatisfy` T.isInfixOf "Connection failed"
+          rendered `shouldSatisfy` T.isInfixOf "after 3 retries"
+        Right () -> expectationFailure "Expected connection refusal"
+
+      -- Non-retryable exception (HTTPS on a plain non-TLS manager): 0 retries even with 3 permits.
+      nonRetryAttempts <- newIORef (0 :: Int)
+      let nonRetryPermit = atomicModifyIORef' nonRetryAttempts (\n -> (n + 1, True))
+      httpsReq <- parseRequest "https://127.0.0.1:1/v1/responses"
+      nonRetryable <- withInferenceResponseCounting [nonRetryPermit, nonRetryPermit, nonRetryPermit] Nothing httpsReq mgr (const (pure ()))
+      case nonRetryable of
+        Left (err, retries) -> do
+          retries `shouldBe` 0
+          readIORef nonRetryAttempts `shouldReturn` 0
+          let rendered = responsesTransportError retries err
+          rendered `shouldSatisfy` T.isInfixOf "TLS is not supported"
+          rendered `shouldSatisfy` T.isInfixOf "not retried"
+        Right () -> expectationFailure "Expected TlsNotSupported"
 
 fixture :: [BS.ByteString] -> IO ResponsesResult
 fixture parts = do
