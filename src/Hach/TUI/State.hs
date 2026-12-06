@@ -27,6 +27,9 @@ import Hach.TUI.UI (formatTokens)
 import Hach.Types
   ( AgentEvent(..)
   , ExternalAgent(..)
+  , externalAgentName
+  , externalAgentConfig
+  , externalAgentRunnerLabel
   , GoalState(..)
   , Message(..)
   , GoalStatus(..)
@@ -350,47 +353,38 @@ handleSubmitPrompt rawPrompt state
   | trimmed == "/compact" =
       if pcSupportsCompaction (tsProviderCaps state)
         then (compactVisibleConversation submitted, [])
-        else (appendNotice "Context compaction is managed by Antigravity (agy) for this provider." submitted, [])
+        else (appendNotice ("Context compaction is managed by " <> runnerLabel <> " for this provider.") submitted, [])
   | trimmed `elem` ["/exit", "/quit"] =
       (submitted { tsShouldQuit = True }, [ActionQuit])
   | trimmed == "/model" =
-      let catalogLabel = case pcToolOwner (tsProviderCaps state) of
-            ExternalAgentTools AntigravityAgent -> "Antigravity models: "
-            HachOwnedTools -> "ChatGPT plan models: "
+      let catalogLabel = maybe "ChatGPT plan" (externalAgentName . externalAgentConfig) agent <> " models: "
           catalog = case tsPlanModels state of
             Just models
-              | pcToolOwner (tsProviderCaps state) == ExternalAgentTools AntigravityAgent && null models -> ""
+              | isJust agent && null models -> ""
               | otherwise -> "\n" <> catalogLabel <> T.intercalate ", " models
             Nothing -> ""
-          newTranscript = appendTranscript [DiNotice ("Current model: " <> tsModelName state <> catalog)] (tsTranscript state)
+          current | agent == Just GrokAgent && T.null (tsModelName state) = "Grok default"
+                  | otherwise = tsModelName state
+          newTranscript = appendTranscript [DiNotice ("Current model: " <> current <> catalog)] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | T.isPrefixOf "/model " trimmed =
-      let mName = T.strip (T.drop 7 trimmed)
-          isExternalAgy = pcToolOwner (tsProviderCaps state) == ExternalAgentTools AntigravityAgent
-          (newModel, notice, actions)
-            | T.null mName = (tsModelName state, "Usage: /model <model_name>", [])
-            | Just models <- tsPlanModels state
-            , isExternalAgy
-            , not (null models)
-            , mName `notElem` models =
-                (tsModelName state, "Model not available for Antigravity. Use /model to list models.", [])
-            | Just models <- tsPlanModels state
-            , not isExternalAgy
-            , mName `notElem` models =
-                (tsModelName state, "Model not available for this ChatGPT plan. Use /model to list models.", [])
-            | otherwise =
-                (mName, "Model switched to: " <> mName, [ActionSetExternalModel mName | isExternalAgy])
-          newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
-      in ( submitted
-              { tsTranscript = newTranscript
-              , tsModelName = newModel
-              }
-         , actions
-         )
+      let model = T.strip (T.drop 7 trimmed)
+          tell notice = (appendNotice notice submitted, [])
+          models = fromMaybe [] (tsPlanModels state)
+          switch actions = ((appendNotice ("Model switched to: " <> model) submitted) { tsModelName = model }, actions)
+      in case agent of
+        _ | T.null model -> tell "Usage: /model <model_name>"
+        Just owner
+          | (owner == GrokAgent || not (null models)) && model `notElem` models ->
+              tell ("Model not available for " <> externalAgentName (externalAgentConfig owner) <> ". Use /model to list models.")
+          | owner == GrokAgent -> (submitted, [ActionSetExternalModel model])
+          | otherwise -> switch [ActionSetExternalModel model]
+        Nothing
+          | Just catalog <- tsPlanModels state, model `notElem` catalog ->
+              tell "Model not available for this ChatGPT plan. Use /model to list models."
+          | otherwise -> switch []
   | trimmed == "/config" =
-      let runnerPart = case pcToolOwner (tsProviderCaps state) of
-            ExternalAgentTools AntigravityAgent -> ", Tool runner: Antigravity (agy)"
-            HachOwnedTools -> ""
+      let runnerPart = maybe "" ((", Tool runner: " <>) . externalAgentRunnerLabel) agent
           notice = "Configuration: model=" <> tsModelName state <> ", maxTurns=" <> renderMaxTurns (tsMaxTurns state) <> runnerPart
           newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
@@ -398,6 +392,8 @@ handleSubmitPrompt rawPrompt state
       let notice = "Context tokens: " <> formatTokens (tsContextTokens state) <> " tracked"
           newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
+  | trimmed == "/resume", agent == Just GrokAgent =
+      (appendNotice "Grok Build session resume is unsupported." submitted, [])
   | trimmed == "/resume" =
       let newTranscript = appendTranscript [DiNotice "/resume is not available inside the TUI. Restart with hach --continue to resume the latest session in this workspace, or hach --session-id <ID> for a specific one."] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
@@ -411,7 +407,7 @@ handleSubmitPrompt rawPrompt state
                   }
              , [ActionSetPermissionMode ModePlan]
              )
-        else (appendNotice "Plan mode is not supported when Antigravity (agy) runs tools." submitted, [])
+        else (appendNotice ("Plan mode is not supported when " <> runnerLabel <> " runs tools.") submitted, [])
   | trimmed == "/diff" =
       (submitted, [ActionShowDiff])
   | trimmed == "/tasks" =
@@ -420,9 +416,7 @@ handleSubmitPrompt rawPrompt state
       let newTranscript = appendTranscript [DiNotice (themeNotice (tsTheme state))] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/status" =
-      let runnerPart = case pcToolOwner (tsProviderCaps state) of
-            ExternalAgentTools AntigravityAgent -> " | Tool runner: Antigravity (agy)"
-            HachOwnedTools -> ""
+      let runnerPart = maybe "" ((" | Tool runner: " <>) . externalAgentRunnerLabel) agent
           notice = "Status: " <> (if isBusy (tsStatus state) then "busy" else "idle") <> " | Model: " <> tsModelName state <> " | Turn: " <> T.pack (show (tsCurrentTurn state)) <> "/" <> renderMaxTurns (tsMaxTurns state) <> runnerPart
           goalLine = maybe "" (\goal -> "\nGoal active (" <> goalSummaryText goal <> "): " <> gsCondition goal) (activeTuiGoal state)
           newTranscript = appendTranscript [DiNotice (notice <> goalLine)] (tsTranscript state)
@@ -438,7 +432,7 @@ handleSubmitPrompt rawPrompt state
           let notice = "Permissions policy: " <> permissionModeName (tsPermissionMode state)
               newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
           in (submitted { tsTranscript = newTranscript }, [])
-        else (appendNotice "Permission rules are managed by Antigravity (agy) for this provider." submitted, [])
+        else (appendNotice ("Permission rules are managed by " <> runnerLabel <> " for this provider.") submitted, [])
   | trimmed == "/fewer-permission-prompts" =
       if pcSupportsHachPermissions (tsProviderCaps state)
         then
@@ -449,7 +443,7 @@ handleSubmitPrompt rawPrompt state
                   }
              , [ActionSetPermissionMode ModeAcceptEdits]
              )
-        else (appendNotice "Permission rules are managed by Antigravity (agy) for this provider." submitted, [])
+        else (appendNotice ("Permission rules are managed by " <> runnerLabel <> " for this provider.") submitted, [])
   | trimmed == "/doctor" =
       let newTranscript = appendTranscript [DiNotice "/doctor is not implemented: no health checks were run."] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
@@ -470,7 +464,7 @@ handleSubmitPrompt rawPrompt state
       in (submitted { tsTranscript = newTranscript }, [])
   | Just command <- parseGoalCommand trimmed =
       if not (pcSupportsGoals (tsProviderCaps state))
-        then (appendNotice "/goal is not supported when Antigravity (agy) runs tools." submitted, [])
+        then (appendNotice ("/goal is not supported when " <> runnerLabel <> " runs tools.") submitted, [])
         else
           let tell notice = (appendNotice notice submitted, [])
           in case command of
@@ -485,6 +479,10 @@ handleSubmitPrompt rawPrompt state
   where
     trimmed = T.strip rawPrompt
     submitted = rememberPrompt trimmed state
+    agent = case pcToolOwner (tsProviderCaps state) of
+      ExternalAgentTools owner -> Just owner
+      HachOwnedTools -> Nothing
+    runnerLabel = maybe "Hach" externalAgentRunnerLabel agent
 
 clearGoal :: TuiState -> (TuiState, [TuiAction])
 clearGoal state = case activeTuiGoal state of

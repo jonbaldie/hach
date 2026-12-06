@@ -7,6 +7,7 @@ module Hach.Antigravity.Protocol
   , classifyRpcError
   , classifyStderrError
   , renderAcpError
+  , renderAcpErrorFor
   , AcpInitResult(..)
   , AcpModelInfo(..)
   , AcpSessionResult(..)
@@ -20,6 +21,7 @@ module Hach.Antigravity.Protocol
   , AcpPermissionOutcome(..)
   , AcpIncoming(..)
   , encodeInitialize
+  , encodeCachedTokenAuth
   , encodeSessionNew
   , encodeSessionLoad
   , encodeSessionClose
@@ -29,7 +31,10 @@ module Hach.Antigravity.Protocol
   , encodePermissionSelected
   , encodePermissionCancelled
   , parseAcpMessage
+  , parseAcpMessageFor
   , parseInitializeResult
+  , parseInitializeResultFor
+  , parseCachedTokenAuthResult
   , parseSessionResult
   , parseSessionLoadResult
   , parsePromptResult
@@ -40,7 +45,7 @@ module Hach.Antigravity.Protocol
   , acpToolOutputText
   ) where
 
-import Hach.Types (TokenUsage(..))
+import Hach.Types (ExternalAgent(..), TokenUsage(..))
 import Control.Applicative ((<|>))
 import Data.Aeson
   ( FromJSON(..), ToJSON(..), Value, object, withObject, (.:), (.:?), (.!=), (.=)
@@ -54,7 +59,7 @@ import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Foldable as Foldable
 import Data.Int (Int64)
 import Data.List (find)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -79,6 +84,7 @@ instance FromJSON JsonRpcId where
 
 data AcpError
   = AcpBinaryMissing !FilePath
+  | AcpSetupError !Text
   | AcpProcessExited !(Maybe ExitCode) !Text
   | AcpProtocolError !Text
   | AcpRpcError !Int !Text !(Maybe Value)
@@ -162,6 +168,7 @@ modelPhrases =
 
 renderAcpError :: AcpError -> Text
 renderAcpError = \case
+  AcpSetupError detail -> detail
   AcpBinaryMissing path ->
     "Antigravity CLI binary not found (`" <> T.pack path
       <> "`). Install `agy` or set HACH_AGY_BIN, then run `hach auth login antigravity`."
@@ -191,6 +198,18 @@ renderAcpError = \case
     withDetail t =
       let s = T.dropWhileEnd (== '.') (T.strip t)
       in if T.null s then "" else ": " <> s
+
+renderAcpErrorFor :: ExternalAgent -> AcpError -> Text
+renderAcpErrorFor AntigravityAgent = renderAcpError
+renderAcpErrorFor GrokAgent = \case
+  AcpSetupError detail -> detail
+  AcpBinaryMissing _ -> "Grok CLI binary not found. Install `grok` on PATH."
+  AcpAuthError _ -> "Grok cached OAuth authentication required. Run `hach auth login xai`."
+  AcpQuotaError _ -> "Grok subscription quota or rate limit reached."
+  AcpModelUnavailable _ -> "Grok model unavailable. Run `hach auth models xai` to list available models."
+  AcpProtocolError _ -> "Grok returned an invalid ACP message."
+  AcpRpcError _ _ _ -> "Grok rejected the ACP request."
+  AcpProcessExited _ _ -> "The Grok ACP process exited."
 
 data AcpInitResult = AcpInitResult
   { airProtocolVersion :: !Int
@@ -288,6 +307,12 @@ encodeInitialize rid = rpcRequest rid "initialize" $ object
       ]
   ]
 
+encodeCachedTokenAuth :: JsonRpcId -> Value
+encodeCachedTokenAuth rid = rpcRequest rid "authenticate" $ object
+  [ "methodId" .= ("cached_token" :: Text)
+  , "_meta" .= object ["headless" .= True]
+  ]
+
 encodeSessionNew :: JsonRpcId -> FilePath -> Value
 encodeSessionNew rid cwd = rpcRequest rid "session/new" $ object
   [ "cwd" .= T.pack cwd
@@ -357,18 +382,27 @@ rpcRequest rid method params = object
   ]
 
 parseAcpMessage :: BS.ByteString -> Either Text AcpIncoming
-parseAcpMessage raw = do
-  val <- either (Left . ("Invalid ACP JSON: " <>) . T.pack) Right (Aeson.eitherDecodeStrict raw)
-  either (Left . ("Invalid ACP JSON-RPC message: " <>) . T.pack) Right (parseEither parseIncoming val)
+parseAcpMessage = parseAcpMessageFor AntigravityAgent
 
-parseIncoming :: Value -> Parser AcpIncoming
-parseIncoming = withObject "AcpIncoming" $ \o -> do
+parseAcpMessageFor :: ExternalAgent -> BS.ByteString -> Either Text AcpIncoming
+parseAcpMessageFor agent raw = do
+  val <- either (Left . ("Invalid ACP JSON: " <>) . T.pack) Right (Aeson.eitherDecodeStrict raw)
+  either (Left . ("Invalid ACP JSON-RPC message: " <>) . T.pack) Right (parseEither (parseIncoming agent) val)
+
+parseIncoming :: ExternalAgent -> Value -> Parser AcpIncoming
+parseIncoming agent = withObject "AcpIncoming" $ \o -> do
+  case agent of
+    GrokAgent | KM.lookup "jsonrpc" o /= Just (Aeson.String "2.0") ->
+      fail "Expected JSON-RPC version 2.0."
+    _ -> pure ()
   mMethod <- o .:? "method" :: Parser (Maybe Text)
   mId <- case KM.lookup "id" o of
     Nothing         -> pure Nothing
     Just Aeson.Null -> pure Nothing
     Just v          -> Just <$> parseJSON v
   case (mMethod, mId) of
+    (Nothing, Just _) | agent == GrokAgent && KM.member "error" o && KM.member "result" o ->
+      fail "JSON-RPC response includes both result and error."
     (Nothing, Just rid) -> do
       case KM.lookup "error" o of
         Just errVal | errVal /= Aeson.Null -> do
@@ -460,7 +494,10 @@ parseToolStatus = \case
   other         -> AcpToolUnknownStatus other
 
 parseInitializeResult :: Value -> Either Text AcpInitResult
-parseInitializeResult =
+parseInitializeResult = parseInitializeResultFor AntigravityAgent
+
+parseInitializeResultFor :: ExternalAgent -> Value -> Either Text AcpInitResult
+parseInitializeResultFor agent =
   either (Left . ("Invalid ACP initialize result: " <>) . T.pack) Right . parseEither parser
   where
     parser = withObject "AcpInitResult" $ \o -> do
@@ -475,8 +512,23 @@ parseInitializeResult =
         Just (Aeson.Object i) -> (,) <$> i .:? "name" <*> i .:? "version"
         _ -> pure (Nothing, Nothing)
       authVals <- o .:? "authMethods" .!= []
-      authIds <- mapM (withObject "AuthMethod" (.: "id")) authVals
+      authIds <- catMaybes <$> mapM (withObject "AuthMethod" protocolMethodId) authVals
       pure (AcpInitResult proto loadSess agentName agentVer authIds)
+    protocolMethodId method = do
+      methodId <- method .: "id"
+      case agent of
+        AntigravityAgent -> pure (Just methodId)
+        GrokAgent -> do
+          kind <- method .:? "type" .!= ("agent" :: Text)
+          pure (if kind == "agent" then Just methodId else Nothing)
+
+parseCachedTokenAuthResult :: Value -> Either Text ()
+parseCachedTokenAuthResult (Aeson.Object fields) = case KM.lookup "_meta" fields of
+  Nothing -> Right ()
+  Just Aeson.Null -> Right ()
+  Just (Aeson.Object _) -> Right ()
+  _ -> Left "Invalid ACP authenticate metadata."
+parseCachedTokenAuthResult _ = Left "Invalid ACP authenticate result."
 
 parseSessionResult :: Value -> Either Text AcpSessionResult
 parseSessionResult = parseSessionWith Nothing

@@ -4,8 +4,10 @@
 module Hach.Antigravity.ACP
   ( resolveAcpExecutable
   , runAcpLogin
+  , runAcpLoginFor
   , AcpClient(..)
   , startAcpClient
+  , startAcpClientFor
   , startAcpClientWithHandles
   , stopAcpClient
   , acpKillGroup
@@ -19,6 +21,8 @@ module Hach.Antigravity.ACP
   ) where
 
 import Hach.Antigravity.Protocol
+import Hach.Types (ExternalAgent(..), ExternalAgentConfig(..), externalAgentConfig)
+import Hach.UserData (privateChild, privateHachDirectory)
 import Hach.Exception (trySync)
 import Control.Applicative ((<|>))
 import Control.Concurrent (MVar, newEmptyMVar, newMVar, putMVar, takeMVar, threadDelay, withMVar)
@@ -39,28 +43,35 @@ import Control.Concurrent.STM
   , writeTVar
   )
 import Control.Exception (IOException, SomeException, displayException, finally, onException, try)
-import Control.Monad (forM_, void, when)
+import Control.Monad (filterM, forM_, unless, void, when)
 import Data.Aeson (Value)
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as LBS
+import Data.List (intercalate, isPrefixOf)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (catMaybes, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
+import System.Directory (canonicalizePath, findExecutablesInDirectories, getCurrentDirectory)
+import System.FilePath ((</>), getSearchPath, isAbsolute, searchPathSeparator, splitDirectories, takeDirectory)
+import System.Posix.Files
+  ( FileStatus, fileMode, fileOwner, getSymbolicLinkStatus, intersectFileModes, isDirectory, isRegularFile )
+import System.Posix.User (getEffectiveUserID)
 import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (ExitCode(..))
 import System.IO (BufferMode(LineBuffering), Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering)
-import System.IO.Error (isDoesNotExistError, isEOFError)
+import System.IO.Error (catchIOError, isDoesNotExistError, isEOFError)
 import System.Posix.Signals (Signal, nullSignal, sigKILL, sigTERM, signalProcessGroup)
-import System.Posix.Types (ProcessGroupID)
+import System.Posix.Types (ProcessGroupID, UserID)
 import System.Process
-  ( CreateProcess(..)
+  ( CmdSpec(..)
+  , CreateProcess(..)
   , ProcessHandle
   , StdStream(..)
   , createProcess
@@ -82,26 +93,140 @@ resolveAcpExecutable = do
       in if T.null trimmed then "agy" else T.unpack trimmed
     Nothing -> "agy"
 
-runAcpLogin :: IO (Either Text ())
-runAcpLogin = do
+data AcpCommand = Login | AgentStdio FilePath
+
+acpArguments :: ExternalAgent -> AcpCommand -> [String]
+acpArguments agent Login = externalAgentLoginArgs (externalAgentConfig agent)
+acpArguments agent (AgentStdio _) = externalAgentStdioArgs (externalAgentConfig agent)
+
+prepareAcpProcess :: ExternalAgent -> AcpCommand -> IO (Either AcpError CreateProcess)
+prepareAcpProcess AntigravityAgent command = do
   exe <- resolveAcpExecutable
-  res <- try $ do
-    (_, _, _, ph) <- createProcess (proc exe ["acp", "--login"])
-      { std_in = Inherit
-      , std_out = Inherit
-      , std_err = Inherit
-      }
-    waitForProcess ph
-  pure $ case res of
-    Left (ex :: IOException)
-      | isDoesNotExistError ex -> Left (renderAcpError (AcpBinaryMissing exe))
-      | otherwise -> Left ("Failed to start Antigravity login (" <> T.pack exe <> "): " <> T.pack (displayException ex))
-    Right ExitSuccess -> Right ()
-    Right (ExitFailure code) ->
-      Left ("Antigravity login exited with code " <> T.pack (show code) <> ". Run `agy acp --login` to retry.")
+  let launch = proc exe (acpArguments AntigravityAgent command)
+  case command of
+    Login -> pure (Right launch)
+    AgentStdio workspace -> do
+      parentEnv <- getEnvironment
+      pure (Right launch
+        { cwd = Just workspace
+        , env = Just (filter (\(k, _) -> k `notElem` scrubbedBilledEnvVars) parentEnv)
+        })
+prepareAcpProcess GrokAgent command = prepare `catchIOError` \_ ->
+  pure (Left (AcpSetupError "Cannot verify the Grok executable, private HOME, or configuration."))
+  where
+    prepare = do
+      home <- lookupEnv "HOME" >>= maybe (fail "Missing HOME.") pure
+      uid <- getEffectiveUserID
+      realHome <- canonicalizePath home
+      safeHome <- trustedPathEntry uid isDirectory realHome
+      unless safeHome (fail "Unsafe HOME.")
+      grokHome <- privateHachDirectory home >>= (`privateChild` "xai")
+      workspace <- case command of
+        Login -> getCurrentDirectory >>= canonicalizePath
+        AgentStdio dir -> canonicalizePath dir
+      (projectRoot, projectDirs) <- grokProjectDirectories workspace
+      let policyFiles = map (grokHome </>) ["config.toml", ".env", ".envrc", ".mcp.json", ".grok"] ++
+            [ dir </> name | dir <- [grokHome, "/etc/grok"], name <- ["managed_config.toml", "requirements.toml"] ]
+          projectFiles = case command of
+            Login -> []
+            AgentStdio _ -> grokProjectFiles projectDirs
+      hasPolicy <- or <$> traverse entryExists (projectFiles ++ policyFiles)
+      if hasPolicy
+        then pure (Left grokPolicyError)
+        else do
+          let outsideProject path = projectRoot == realHome || takeDirectory projectRoot == projectRoot ||
+                not (splitDirectories projectRoot `isPrefixOf` splitDirectories path)
+              runner = T.unpack (externalAgentRunner (externalAgentConfig GrokAgent))
+          paths <- getSearchPath >>= traverse canonicalizePath . filter isAbsolute
+          trustedPath <- filterM (trustedPathEntry uid isDirectory) (filter outsideProject paths)
+          candidates <- findExecutablesInDirectories trustedPath runner >>= traverse canonicalizePath
+          trusted <- filterM (trustedPathEntry uid isRegularFile) (filter outsideProject candidates)
+          case trusted of
+            [] -> pure (Left (AcpBinaryMissing runner))
+            exe : _ -> do
+              inherited <- catMaybes <$> traverse (\k -> fmap (k,) <$> lookupEnv k) grokEnvironment
+              let childEnv = [ ("PATH", intercalate [searchPathSeparator] trustedPath), ("HOME", realHome)
+                             , ("GROK_HOME", grokHome), ("GROK_DISABLE_AUTOUPDATER", "1")
+                             ] ++ disabledScanners ++ inherited
+              pure (Right (proc exe (acpArguments GrokAgent command)) { cwd = Just grokHome, env = Just childEnv })
+
+grokProjectDirectories :: FilePath -> IO (FilePath, [FilePath])
+grokProjectDirectories workspace = do
+  let parents = pathAncestors workspace
+  gitMarkers <- traverse (entryExists . (</> ".git")) parents
+  pure $ case break snd (zip parents gitMarkers) of
+    (children, (root, _) : _) -> (root, map fst children ++ [root])
+    _ -> (workspace, [workspace])
+
+grokProjectFiles :: [FilePath] -> [FilePath]
+grokProjectFiles dirs = [dir </> name | dir <- dirs, name <- [".grok", ".envrc", ".mcp.json"]]
+
+grokPolicyError :: AcpError
+grokPolicyError = AcpSetupError "Grok project configuration or managed policy could override OAuth or tool permissions."
+
+pathAncestors :: FilePath -> [FilePath]
+pathAncestors path =
+  let parent = takeDirectory path
+  in path : if parent == path then [] else pathAncestors parent
+
+-- A sticky system directory can contain a user-owned bin directory (e.g. in
+-- a private temporary HOME), but is unsafe as a PATH entry itself.
+trustedPathEntry :: UserID -> (FileStatus -> Bool) -> FilePath -> IO Bool
+trustedPathEntry uid expected path = check `catchIOError` const (pure False)
+  where
+    owned status = fileOwner status `elem` [uid, 0]
+    writable status = fileMode status `intersectFileModes` 0o022 /= 0
+    safeAncestor status = isDirectory status && owned status
+      && (not (writable status) || fileMode status `intersectFileModes` 0o1000 /= 0)
+    check = do
+      entry <- getSymbolicLinkStatus path
+      parents <- traverse getSymbolicLinkStatus (pathAncestors (takeDirectory path))
+      pure (expected entry && owned entry && not (writable entry) && all safeAncestor parents)
+
+-- An allowlist keeps vendor keys, custom endpoints, proxy settings and loader
+-- overrides out of both the interactive login and the inference process.
+grokEnvironment :: [String]
+grokEnvironment =
+  [ "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "USER", "LOGNAME"
+  , "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"
+  ]
+
+disabledScanners :: [(String, String)]
+disabledScanners =
+  [ ("GROK_" ++ source ++ "_" ++ feature ++ "_ENABLED", "0")
+  | source <- ["CLAUDE", "CURSOR"], feature <- ["AGENTS", "HOOKS", "MCPS", "RULES", "SKILLS"]
+  ]
+
+entryExists :: FilePath -> IO Bool
+entryExists path = (True <$ getSymbolicLinkStatus path) `catchIOError` \err ->
+  if isDoesNotExistError err then pure False else ioError err
+
+runAcpLogin :: IO (Either Text ())
+runAcpLogin = runAcpLoginFor AntigravityAgent
+
+runAcpLoginFor :: ExternalAgent -> IO (Either Text ())
+runAcpLoginFor agent = prepareAcpProcess agent Login >>= \case
+  Left err -> pure (Left (renderAcpErrorFor agent err))
+  Right command -> do
+    res <- try $ do
+      (_, _, _, ph) <- createProcess command
+        { std_in = Inherit, std_out = Inherit, std_err = Inherit }
+      waitForProcess ph
+    pure $ case (agent, res) of
+      (_, Right ExitSuccess) -> Right ()
+      (GrokAgent, _) -> Left "Grok OAuth login failed. Run `hach auth login xai` to retry."
+      (AntigravityAgent, Left (ex :: IOException)) ->
+        case cmdspec command of
+          RawCommand exe _
+            | isDoesNotExistError ex -> Left (renderAcpError (AcpBinaryMissing exe))
+            | otherwise -> Left ("Failed to start Antigravity login (" <> T.pack exe <> "): " <> T.pack (displayException ex))
+          _ -> Left "Failed to start Antigravity login."
+      (AntigravityAgent, Right (ExitFailure code)) ->
+        Left ("Antigravity login exited with code " <> T.pack (show code) <> ". Run `agy acp --login` to retry.")
 
 data AcpClient = AcpClient
-  { acWriteLock    :: !(MVar ())
+  { acAgent        :: !ExternalAgent
+  , acWriteLock    :: !(MVar ())
   , acPending      :: !(TVar (Map JsonRpcId (TMVar (Either (Int, Text, Maybe Value) Value))))
   , acOnUpdate     :: !(TVar (AcpSessionUpdate -> IO ()))
   , acOnPermission :: !(TVar (AcpPermissionRequest -> IO AcpPermissionOutcome))
@@ -119,39 +244,37 @@ data AcpClient = AcpClient
   }
 
 startAcpClient :: FilePath -> IO (Either AcpError AcpClient)
-startAcpClient workspaceDir = do
-  exe <- resolveAcpExecutable
-  parentEnv <- getEnvironment
-  let childEnv = filter (\(k, _) -> k `notElem` scrubbedBilledEnvVars) parentEnv
-  res <- try $ createProcess (proc exe ["acp", "--stdio"])
-    { cwd = Just workspaceDir
-    , env = Just childEnv
-    , std_in = CreatePipe
-    , std_out = CreatePipe
-    , std_err = CreatePipe
-    , create_group = True
-    }
-  case res of
-    Left (ex :: IOException)
-      | isDoesNotExistError ex -> pure (Left (AcpBinaryMissing exe))
-      | otherwise -> pure (Left (AcpProtocolError ("Failed to start `" <> T.pack exe <> " acp --stdio`: " <> T.pack (displayException ex))))
-    Right (Just inH, Just outH, Just errH, ph) -> do
-      mPid <- getPid ph
-      Right <$> initAcpClient inH outH (Just errH) (Just ph) mPid
-    Right _ ->
-      pure (Left (AcpProtocolError "Failed to create stdio pipes for Antigravity ACP subprocess."))
+startAcpClient = startAcpClientFor AntigravityAgent
+
+startAcpClientFor :: ExternalAgent -> FilePath -> IO (Either AcpError AcpClient)
+startAcpClientFor agent workspaceDir = prepareAcpProcess agent (AgentStdio workspaceDir) >>= \case
+  Left err -> pure (Left err)
+  Right command -> do
+    res <- try $ createProcess command
+      { std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe, create_group = True }
+    case res of
+      Left (ex :: IOException) -> pure $ Left $ case cmdspec command of
+        RawCommand exe _ | isDoesNotExistError ex -> AcpBinaryMissing exe
+        RawCommand exe _ | agent == AntigravityAgent ->
+          AcpProtocolError ("Failed to start `" <> T.pack exe <> " acp --stdio`: " <> T.pack (displayException ex))
+        _ -> AcpSetupError "Failed to start the ACP subprocess."
+      Right (Just inH, Just outH, Just errH, ph) -> do
+        mPid <- getPid ph
+        Right <$> initAcpClient agent inH outH (Just errH) (Just ph) mPid
+      Right _ -> pure (Left (AcpSetupError "Failed to create stdio pipes for the ACP subprocess."))
 
 startAcpClientWithHandles :: Handle -> Handle -> IO AcpClient
-startAcpClientWithHandles inH outH = initAcpClient inH outH Nothing Nothing Nothing
+startAcpClientWithHandles inH outH = initAcpClient AntigravityAgent inH outH Nothing Nothing Nothing
 
 initAcpClient
-  :: Handle
+  :: ExternalAgent
+  -> Handle
   -> Handle
   -> Maybe Handle
   -> Maybe ProcessHandle
   -> Maybe ProcessGroupID
   -> IO AcpClient
-initAcpClient inH outH mErrH mPh mPgid = do
+initAcpClient agent inH outH mErrH mPh mPgid = do
   hSetBinaryMode inH True
   hSetBinaryMode outH True
   hSetBuffering inH LineBuffering
@@ -171,7 +294,8 @@ initAcpClient inH outH mErrH mPh mPgid = do
     client <- takeMVar clientReady
     readerLoop client stderrAsync
   let client = AcpClient
-        { acWriteLock    = writeLock
+        { acAgent        = agent
+        , acWriteLock    = writeLock
         , acPending      = pendingVar
         , acOnUpdate     = onUpdateVar
         , acOnPermission = onPermVar
@@ -218,7 +342,7 @@ readerLoop client@AcpClient{..} mStderrAsync = go
           let line = stripCR rawLine
           if BS.null line
             then go
-            else case parseAcpMessage line of
+            else case parseAcpMessageFor acAgent line of
               Left err -> finish (Just (AcpProtocolError err))
               Right incoming -> do
                 dispatchIncoming client incoming
@@ -333,19 +457,64 @@ sendRpcRequest client@AcpClient{..} buildReq parseRes = do
               Right (Right val) -> either (Left . AcpProtocolError) Right (parseRes val)
 
 acpInitialize :: AcpClient -> IO (Either AcpError AcpInitResult)
-acpInitialize client = sendRpcRequest client encodeInitialize parseInitializeResult
+acpInitialize client = withSetupDeadline client $ do
+  initialized <- sendRpcRequest client encodeInitialize (parseInitializeResultFor (acAgent client))
+  case (acAgent client, initialized) of
+    (GrokAgent, Right info)
+      | airProtocolVersion info /= 1 ->
+          pure (Left (AcpSetupError "Grok must support ACP protocol version 1."))
+      | "cached_token" `notElem` airAuthMethods info ->
+          pure (Left (AcpAuthError ""))
+      | otherwise -> do
+          authenticated <- sendRpcRequest client encodeCachedTokenAuth parseCachedTokenAuthResult
+          pure (info <$ authenticated)
+    _ -> pure initialized
+
+withSetupDeadline :: AcpClient -> IO (Either AcpError a) -> IO (Either AcpError a)
+withSetupDeadline client action = case acAgent client of
+  AntigravityAgent -> action
+  GrokAgent -> do
+    outcome <- timeout 10000000 action
+    case outcome of
+      Just result -> pure result
+      Nothing -> do
+        let err = AcpSetupError "Grok ACP session setup timed out."
+        atomically $ modifyTVar' (acClosed client) (<|> Just err)
+        acpKillGroup client
+        pure (Left err)
+
+withSessionWorkspace
+  :: AcpClient
+  -> FilePath
+  -> (FilePath -> IO (Either AcpError a))
+  -> IO (Either AcpError a)
+withSessionWorkspace client workspace action = withSetupDeadline client $ case acAgent client of
+  AntigravityAgent -> action workspace
+  GrokAgent -> do
+    allowed <- try $ do
+      path <- canonicalizePath workspace
+      (_, dirs) <- grokProjectDirectories path
+      configured <- or <$> traverse entryExists (grokProjectFiles dirs)
+      pure (if configured then Nothing else Just path)
+    case allowed of
+      Right (Just path) -> action path
+      Right Nothing -> pure (Left grokPolicyError)
+      Left (_ :: IOException) -> pure (Left grokPolicyError)
 
 acpNewSession :: AcpClient -> FilePath -> IO (Either AcpError AcpSessionResult)
-acpNewSession client cwd = sendRpcRequest client (`encodeSessionNew` cwd) parseSessionResult
+acpNewSession client workspace = withSessionWorkspace client workspace $ \path ->
+  sendRpcRequest client (`encodeSessionNew` path) parseSessionResult
 
 acpLoadSession :: AcpClient -> Text -> FilePath -> IO (Either AcpError AcpSessionResult)
-acpLoadSession client sid cwd = sendRpcRequest client (\rid -> encodeSessionLoad rid sid cwd) (parseSessionLoadResult sid)
+acpLoadSession client sid workspace = withSessionWorkspace client workspace $ \path ->
+  sendRpcRequest client (\rid -> encodeSessionLoad rid sid path) (parseSessionLoadResult sid)
 
 acpCloseSession :: AcpClient -> Text -> IO (Either AcpError ())
 acpCloseSession client sid = sendRpcRequest client (`encodeSessionClose` sid) (const (Right ()))
 
 acpSetModel :: AcpClient -> Text -> Text -> IO (Either AcpError ())
-acpSetModel client sid modelId = sendRpcRequest client (\rid -> encodeSessionSetModel rid sid modelId) (const (Right ()))
+acpSetModel client sid modelId = withSetupDeadline client $
+  sendRpcRequest client (\rid -> encodeSessionSetModel rid sid modelId) (const (Right ()))
 
 acpPrompt :: AcpClient -> Text -> Text -> IO (Either AcpError AcpPromptResult)
 acpPrompt client sid promptText = sendRpcRequest client (\rid -> encodeSessionPrompt rid sid promptText) parsePromptResult

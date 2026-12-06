@@ -5,6 +5,10 @@ module Hach.Antigravity.Runner
   ( AntigravityRuntime
   , AntigravityLaunch(..)
   , AntigravityTurnResult(..)
+  , externalAgentLogin
+  , externalAgentModels
+  , startExternalRuntime
+  , currentExternalModelCatalog
   , antigravityLogin
   , antigravityModels
   , startAntigravityRuntime
@@ -23,6 +27,10 @@ import Hach.Interpreter.IO (IOEnv(..), currentIOPermissionMode)
 import Hach.Types
   ( AgentEvent(..)
   , AgentResult(..)
+  , ExternalAgent(..)
+  , externalAgentName
+  , externalAgentConfig
+  , externalAgentRunnerLabel
   , Message(..)
   , PermissionDenial(..)
   , PermissionMode(..)
@@ -43,7 +51,7 @@ import Control.Concurrent.STM
   , readTVarIO
   , writeTVar
   )
-import Control.Exception (bracket, onException)
+import Control.Exception (bracket, finally, onException)
 import Control.Monad (void, when)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -79,34 +87,35 @@ data AntigravityTurnResult = AntigravityTurnResult
   , atrSessionId  :: !Text
   } deriving (Show, Eq)
 
+externalAgentLogin :: ExternalAgent -> IO (Either Text ())
+externalAgentLogin = runAcpLoginFor
+
 antigravityLogin :: IO (Either Text ())
-antigravityLogin = runAcpLogin
+antigravityLogin = externalAgentLogin AntigravityAgent
 
 antigravityModels :: FilePath -> IO (Either Text [Text])
-antigravityModels workspace = do
-  clientRes <- startAcpClient workspace
-  case clientRes of
-    Left err -> pure (Left (renderAcpError err))
-    Right initialClient ->
-      bracket (pure initialClient) stopAcpClient $ \client -> do
-        initRes <- acpInitialize client
-        case initRes of
-          Left err -> pure (Left (renderAcpError err))
-          Right _ -> do
-            sessRes <- acpNewSession client workspace
-            case sessRes of
-              Left err -> pure (Left (renderAcpError err))
-              Right sess -> do
-                void (timeout 300000 (acpCloseSession client (asrSessionId sess)))
-                pure (Right (map amiModelId (asrAvailableModels sess)))
+antigravityModels = externalAgentModels AntigravityAgent
+
+externalAgentModels :: ExternalAgent -> FilePath -> IO (Either Text [Text])
+externalAgentModels agent workspace = do
+  launchRes <- startExternalRuntime agent workspace Nothing Nothing
+  case launchRes of
+    Left err -> pure (Left err)
+    Right launch -> (pure $ case alAvailableModels launch of
+      [] | agent == GrokAgent -> Left "Grok Build did not advertise a model catalog."
+      models -> Right models) `finally` stopAntigravityRuntime (alRuntime launch)
 
 startAntigravityRuntime :: FilePath -> Maybe Text -> Maybe Text -> IO (Either Text AntigravityLaunch)
-startAntigravityRuntime workspace mExistingSid mRequestedModel = do
-  clientRes <- startAcpClient workspace
+startAntigravityRuntime = startExternalRuntime AntigravityAgent
+
+startExternalRuntime :: ExternalAgent -> FilePath -> Maybe Text -> Maybe Text -> IO (Either Text AntigravityLaunch)
+startExternalRuntime agent workspace mExistingSid mRequestedModel = do
+  clientRes <- startAcpClientFor agent workspace
   case clientRes of
-    Left err -> pure (Left (renderAcpError err))
+    Left err -> pure (Left (renderAcpErrorFor agent err))
     Right client -> do
       res <- startAntigravityRuntimeWithClient client workspace mExistingSid mRequestedModel
+        `onException` stopAcpClient client
       case res of
         Left err -> stopAcpClient client >> pure (Left err)
         Right launch -> pure (Right launch)
@@ -124,7 +133,7 @@ startAntigravityRuntimeWithClient client workspace mExistingSid mRequestedModel 
     writeTVar (acOnPermission client) (const (pure AcpOutcomeCancelled))
   initRes <- acpInitialize client
   case initRes of
-    Left err -> pure (Left (renderAcpError err))
+    Left err -> pure (Left (renderAcpErrorFor (acAgent client) err))
     Right initInfo -> do
       sessEither <- case nonBlankText mExistingSid of
         Nothing -> acpNewSession client workspace
@@ -134,7 +143,7 @@ startAntigravityRuntimeWithClient client workspace mExistingSid mRequestedModel 
           | otherwise ->
               acpLoadSession client existingSid workspace
       case sessEither of
-        Left err -> pure (Left (renderAcpError err))
+        Left err -> pure (Left (renderAcpErrorFor (acAgent client) err))
         Right sess -> do
           let avail = map amiModelId (asrAvailableModels sess)
               sid = asrSessionId sess
@@ -167,17 +176,17 @@ resolveAndSetModel
   -> IO (Either Text Text)
 resolveAndSetModel client sid avail mCurrent mRequested =
   case nonBlankText mRequested of
-    Nothing ->
-      pure (Right (fromMaybe (fromMaybe "" (listToMaybe avail)) mCurrent))
+    Nothing | acAgent client == GrokAgent -> pure (Right (fromMaybe "" mCurrent))
+            | otherwise -> pure (Right (fromMaybe (fromMaybe "" (listToMaybe avail)) mCurrent))
     Just wanted
-      | not (null avail) && wanted `notElem` avail ->
-          pure (Left (renderAcpError (AcpModelUnavailable ("Unknown model ID: " <> wanted))))
+      | (acAgent client == GrokAgent || not (null avail)) && wanted `notElem` avail ->
+          pure (Left (renderAcpErrorFor (acAgent client) (AcpModelUnavailable ("Unknown model ID: " <> wanted))))
       | Just wanted == mCurrent && not (null avail) ->
           pure (Right wanted)
       | otherwise -> do
           res <- acpSetModel client sid wanted
           pure $ case res of
-            Left err -> Left (renderAcpError err)
+            Left err -> Left (renderAcpErrorFor (acAgent client) err)
             Right () -> Right wanted
 
 stopAntigravityRuntime :: AntigravityRuntime -> IO ()
@@ -196,39 +205,45 @@ setAntigravityModel rt rawModel = case nonBlankText (Just rawModel) of
     sid <- readTVarIO (arSessionId rt)
     avail <- readTVarIO (arAvailableModels rt)
     curModel <- readTVarIO (arModel rt)
-    if not (null avail) && wanted `notElem` avail
-      then pure (Left (renderAcpError (AcpModelUnavailable ("Unknown model ID: " <> wanted))))
-      else if wanted == curModel && not (null avail)
-        then pure (Right wanted)
-        else do
-          res <- acpSetModel (arClient rt) sid wanted
-          case res of
-            Left err -> pure (Left (renderAcpError err))
-            Right () -> do
-              atomically (writeTVar (arModel rt) wanted)
-              pure (Right wanted)
+    result <- resolveAndSetModel (arClient rt) sid avail (Just curModel) (Just wanted)
+    case result of
+      Left err -> pure (Left err)
+      Right model -> do
+        atomically (writeTVar (arModel rt) model)
+        pure (Right model)
+
+currentExternalModelCatalog :: AntigravityRuntime -> IO (Text, [Text])
+currentExternalModelCatalog rt = atomically $
+  (,) <$> readTVar (arModel rt) <*> readTVar (arAvailableModels rt)
 
 rotateAntigravitySession :: AntigravityRuntime -> IO (Either Text Text)
 rotateAntigravitySession rt = withMVar (arTurnLock rt) $ \_ -> do
+  let client = arClient rt
   oldSid <- readTVarIO (arSessionId rt)
   curModel <- readTVarIO (arModel rt)
-  void (timeout 300000 (acpCloseSession (arClient rt) oldSid))
-  sessRes <- acpNewSession (arClient rt) (arWorkspace rt)
+  when (acAgent client == AntigravityAgent) $ void (timeout 300000 (acpCloseSession client oldSid))
+  sessRes <- acpNewSession client (arWorkspace rt)
   case sessRes of
-    Left err -> pure (Left (renderAcpError err))
+    Left err -> pure (Left (renderAcpErrorFor (acAgent client) err))
     Right sess -> do
       let newSid = asrSessionId sess
           avail = map amiModelId (asrAvailableModels sess)
-      when (not (null avail)) $
-        atomically (writeTVar (arAvailableModels rt) avail)
-      let wanted = if T.null curModel then Nothing else Just curModel
+          wanted
+            | T.null curModel = Nothing
+            | acAgent client == GrokAgent && curModel `notElem` avail = Nothing
+            | otherwise = Just curModel
       modelRes <- resolveAndSetModel (arClient rt) newSid avail (asrCurrentModelId sess) wanted
       case modelRes of
-        Left err -> pure (Left err)
+        Left err -> do
+          void (timeout 300000 (acpCloseSession client newSid))
+          pure (Left err)
         Right resolved -> do
           atomically $ do
+            when (acAgent client == GrokAgent || not (null avail)) $
+              writeTVar (arAvailableModels rt) avail
             writeTVar (arSessionId rt) newSid
             writeTVar (arModel rt) resolved
+          when (acAgent client == GrokAgent && oldSid /= newSid) $ void (timeout 300000 (acpCloseSession client oldSid))
           pure (Right newSid)
 
 cancelAntigravityTurn :: AntigravityRuntime -> IO ()
@@ -253,7 +268,9 @@ runAntigravityTurn rt ioEnv emit prompt = withMVar (arTurnLock rt) $ \_ -> do
         let (st', evs) = applySessionUpdate upd st
         mapM_ emit evs
         pure (st', ())
-      onPermission req = handlePermissionRequest stateVar cancelVar ioEnv emit req
+      onPermission req
+        | aprSessionId req /= sid = pure AcpOutcomeCancelled
+        | otherwise = handlePermissionRequest (acAgent client) stateVar cancelVar ioEnv emit req
       install = atomically $ do
         writeTVar (arActiveCancel rt) (Just cancelVar)
         writeTVar (acOnUpdate client) onUpdate
@@ -283,7 +300,7 @@ runAntigravityTurn rt ioEnv emit prompt = withMVar (arTurnLock rt) $ \_ -> do
               Nothing -> do
                 acpKillGroup client
                 void (timeout 500000 (wait promptAsync))
-                pure (Left (AcpProcessExited Nothing "Antigravity turn cancelled."))
+                pure (Left (AcpProcessExited Nothing "Turn cancelled."))
       in (`onException` void gracefulStop) $ do
         raced <- race awaitCancel (wait promptAsync)
         case raced of
@@ -308,7 +325,7 @@ runAntigravityTurn rt ioEnv emit prompt = withMVar (arTurnLock rt) $ \_ -> do
             pure (AntigravityTurnResult (AgentFailed msg) msgs mUsage aprStopReason sid)
           "refusal" -> do
             let errText = if T.null (T.strip finalText)
-                  then "Antigravity refused the request."
+                  then externalAgentName (externalAgentConfig (acAgent client)) <> " refused the request."
                   else finalText
             emit (EvError errText)
             let msgs = buildTurnMessages prompt st False
@@ -329,7 +346,7 @@ runAntigravityTurn rt ioEnv emit prompt = withMVar (arTurnLock rt) $ \_ -> do
             let msgs = buildTurnMessages prompt st True
             pure (AntigravityTurnResult (AgentFailed msg) msgs Nothing "cancelled" sid)
           else do
-            let errText = renderAcpError acpErr
+            let errText = renderAcpErrorFor (acAgent client) acpErr
             emit (EvError errText)
             let msgs = buildTurnMessages prompt st False
             pure (AntigravityTurnResult (AgentFailed errText) msgs Nothing "error" sid)
@@ -338,18 +355,19 @@ cancelGraceMicros :: Int
 cancelGraceMicros = 1500000
 
 handlePermissionRequest
-  :: MVar TurnState
+  :: ExternalAgent
+  -> MVar TurnState
   -> TVar Bool
   -> IOEnv
   -> (AgentEvent -> IO ())
   -> AcpPermissionRequest
   -> IO AcpPermissionOutcome
-handlePermissionRequest stateVar cancelVar ioEnv emit AcpPermissionRequest{..} = do
+handlePermissionRequest agent stateVar cancelVar ioEnv emit AcpPermissionRequest{..} = do
   let tc = aprToolCall
       cid = atcToolCallId tc
       toolName = acpToolDisplayName tc
       argsTxt = acpToolArgsText tc
-      reasonTxt = buildPermissionReason toolName tc
+      reasonTxt = buildPermissionReason agent toolName tc
   modifyMVar stateVar $ \st -> do
     let (st', startEvs) = ensureToolStarted tc st
     mapM_ emit startEvs
@@ -385,13 +403,13 @@ handlePermissionRequest stateVar cancelVar ioEnv emit AcpPermissionRequest{..} =
         (atomically (readTVar cancelVar >>= check))
         (ioResolveAsk ioEnv toolName argsTxt reasonTxt)
 
-buildPermissionReason :: Text -> AcpToolCallData -> Text
-buildPermissionReason toolName AcpToolCallData{..} =
+buildPermissionReason :: ExternalAgent -> Text -> AcpToolCallData -> Text
+buildPermissionReason agent toolName AcpToolCallData{..} =
   case nonBlankText atcTitle of
     Just title | title /= toolName ->
-      "Antigravity (agy) requests permission to run " <> toolName <> ": " <> title
+      externalAgentRunnerLabel agent <> " requests permission to run " <> toolName <> ": " <> title
     _ ->
-      "Antigravity (agy) requests permission to run " <> toolName
+      externalAgentRunnerLabel agent <> " requests permission to run " <> toolName
 
 isAcpReadOnly :: AcpToolCallData -> Bool
 isAcpReadOnly AcpToolCallData{..} =

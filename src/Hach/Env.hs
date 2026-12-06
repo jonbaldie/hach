@@ -43,6 +43,7 @@ import Hach.Inference
   ( InferenceConnection
   , InferenceInterface(..)
   , antigravityEndpoint
+  , xaiEndpoint
   , mkInferenceConnection
   , openAIBaseUrl
   , openRouterBaseUrl
@@ -237,13 +238,8 @@ resolveWithSaved saved InferenceFlags{..} processEnv mDotEnvContent settings = d
         ((flagModel >>= nonBlank) <|> (setModel settings >>= nonBlank))
       conn <- except $ mkInferenceConnection iface openAIBaseUrl Nothing
       pure (EnvConfig conn model settings)
-    InterfaceAntigravity -> do
-      case flagBaseUrl of
-        Just _ -> except $ Left "--base-url cannot be used with Antigravity."
-        Nothing -> pure ()
-      let model = fromMaybe "" ((flagModel >>= nonBlank) <|> (setModel settings >>= nonBlank))
-      conn <- except $ mkInferenceConnection iface antigravityEndpoint Nothing
-      pure (EnvConfig conn model settings)
+    InterfaceAntigravity -> externalConfig iface "Antigravity" antigravityEndpoint
+    InterfaceXAI -> externalConfig iface "Grok Build" xaiEndpoint
     InterfaceOpenAICompatible -> do
       let baseUrl = fromMaybe openAIBaseUrl
             (flagBaseUrl <|> fromProcess "OPENAI_BASE_URL"
@@ -270,6 +266,13 @@ resolveWithSaved saved InferenceFlags{..} processEnv mDotEnvContent settings = d
       conn <- except $ connection "OPENROUTER_API_KEY" iface baseUrl (Just key)
       pure (EnvConfig conn model settings)
   where
+    externalConfig iface label endpoint = do
+      case flagBaseUrl of
+        Just _ -> except $ Left ("--base-url cannot be used with " <> label <> ".")
+        Nothing -> pure ()
+      let model = fromMaybe "" ((flagModel >>= nonBlank) <|> (setModel settings >>= nonBlank))
+      conn <- except $ mkInferenceConnection iface endpoint Nothing
+      pure (EnvConfig conn model settings)
     dotEnv = maybe Map.empty parseEnvContent mDotEnvContent
     fromProcess name = Map.lookup name processEnv
     fromDotEnv name = Map.lookup name dotEnv

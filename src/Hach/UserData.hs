@@ -1,7 +1,7 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 
-module Hach.UserData (accountHomeDirectory, outsideCheckout, privateChild, sessionStore, sessionStoreExclusion) where
+module Hach.UserData (accountHomeDirectory, outsideCheckout, privateChild, privateHachDirectory, sessionStore, sessionStoreExclusion) where
 
 import Control.Exception (bracket)
 import Control.Monad (unless, when)
@@ -61,12 +61,15 @@ privateChild parent name = do
     rejectGitMarker path
   pure path
 
-sessionStore :: FilePath -> IO FilePath
-sessionStore home = do
+privateHachDirectory :: FilePath -> IO FilePath
+privateHachDirectory home = do
   uid <- getEffectiveUserID
   st <- getSymbolicLinkStatus home
   unless (isAbsolute home && isDirectory st && fileOwner st == uid && fileMode st `intersectFileModes` 0o022 == 0) $
     fail "Unsafe session HOME."
   canonical <- canonicalizePath home
   outsideCheckout canonical
-  privateChild canonical ".hach" >>= (`privateChild` "sessions")
+  privateChild canonical ".hach"
+
+sessionStore :: FilePath -> IO FilePath
+sessionStore home = privateHachDirectory home >>= (`privateChild` "sessions")

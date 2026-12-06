@@ -3,6 +3,7 @@
 
 module Hach.TUI.App
   ( runTui
+  , runTuiWithExternalAgent
   , runTuiWithAntigravity
   , buildTuiSystemPrompt
   , vtyToUserKey
@@ -37,6 +38,7 @@ import Hach.Antigravity.Runner
   , AntigravityRuntime
   , AntigravityTurnResult(..)
   , cancelAntigravityTurn
+  , currentExternalModelCatalog
   , currentAntigravitySessionId
   , rotateAntigravitySession
   , runAntigravityTurn
@@ -218,7 +220,7 @@ interruptWorker = mapM_ $ \w -> void (async (cancel w))
 
 cancelActiveAgent :: TuiRuntime -> IO ()
 cancelActiveAgent runtime = do
-  mapM_ cancelAntigravityTurn (rtAntigravity runtime)
+  mapM_ cancelAntigravityTurn (rtExternalAgent runtime)
   mWorker <- takeWorker runtime
   forM_ mWorker $ \w -> do
     cancelPermissionAsk (workerPermission w)
@@ -296,7 +298,7 @@ data TuiRuntime = TuiRuntime
   , rtWorker :: !(TVar (Maybe TuiWorker))
   , rtCheckpoint :: !(IORef (Maybe PendingCheckpoint))
   , rtEnv :: !IOEnv
-  , rtAntigravity :: !(Maybe AntigravityRuntime)
+  , rtExternalAgent :: !(Maybe AntigravityRuntime)
   , rtSystemPrompt :: !Text
   , rtBudget :: !(Maybe Double)
   , rtAutoCompactLimit :: !(Maybe Int)
@@ -350,16 +352,22 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
     worker <- atomically (readTVar (rtWorker runtime))
     forM_ worker $ \w -> void (respondPermission (workerPermission w) askId approved)
   ActionSetExternalModel modelId ->
-    forM_ (rtAntigravity runtime) $ \agyRt -> do
+    forM_ (rtExternalAgent runtime) $ \agentRuntime -> do
       mWorker <- liftIO (atomically (readTVar (rtWorker runtime)))
+      state <- get
+      let owner = pcToolOwner (tsProviderCaps state)
       case mWorker of
         Nothing -> do
-          res <- liftIO (setAntigravityModel agyRt modelId)
+          res <- liftIO (setAntigravityModel agentRuntime modelId)
           case res of
+            Right model | owner == ExternalAgentTools GrokAgent ->
+              modify (\st -> (appendNotice ("Model switched to: " <> model) st) { tsModelName = model })
             Right _ -> pure ()
-            Left err -> modify (appendNotice ("Antigravity model switch failed: " <> err))
+            Left err -> modify (appendNotice ("Model switch failed: " <> err))
+        Just _ | owner == ExternalAgentTools GrokAgent ->
+          modify (appendNotice "Wait for the current turn to finish before switching models.")
         Just _ ->
-          liftIO (void (async (void (setAntigravityModel agyRt modelId))))
+          liftIO (void (async (void (setAntigravityModel agentRuntime modelId))))
   ActionDetachGoal -> liftIO (detachWorkerGoal runtime)
   ActionCancelAgent -> liftIO (cancelActiveAgent runtime)
   ActionRunAgent prompt -> startWorker True prompt
@@ -421,10 +429,11 @@ buildTuiSystemPrompt workspace extra = fst <$> loadProfilePrompt StandardTools w
 
 -- | Run the full modern TUI application.
 runTui :: Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> SessionDestination -> Text -> Maybe (SessionInfo, [Message]) -> Maybe Text -> IO ()
-runTui = runTuiWithAntigravity Nothing
+runTui = runTuiWithExternalAgent Nothing
 
-runTuiWithAntigravity :: Maybe AntigravityLaunch -> Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> SessionDestination -> Text -> Maybe (SessionInfo, [Message]) -> Maybe Text -> IO ()
-runTuiWithAntigravity mAgyLaunch mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme destination activeSid mLoadedSession mRestoredCondition = do
+runTuiWithAntigravity, runTuiWithExternalAgent :: Maybe AntigravityLaunch -> Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> SessionDestination -> Text -> Maybe (SessionInfo, [Message]) -> Maybe Text -> IO ()
+runTuiWithAntigravity = runTuiWithExternalAgent
+runTuiWithExternalAgent externalLaunch mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme destination activeSid mLoadedSession mRestoredCondition = do
   eventChan <- newBChan 100
   workerVar <- newTVarIO Nothing
   checkpointRef <- newIORef Nothing
@@ -432,7 +441,7 @@ runTuiWithAntigravity mAgyLaunch mouseEnabled ioEnv planModels initialPrompt mMa
   activeWorkspace <- currentIOWorkspace ioEnv
   skills <- discoverSkills activeWorkspace
   let caps = providerCapabilities (icInterface (ioConnection ioEnv))
-      mAgyRt = fmap alRuntime mAgyLaunch
+      externalRuntime = fmap alRuntime externalLaunch
   (sysPrompt, instructions) <- case pcToolOwner caps of
     HachOwnedTools -> loadProfilePrompt (ioToolProfile ioEnv) activeWorkspace mAppendPrompt
     ExternalAgentTools _ -> pure ("", Nothing)
@@ -456,7 +465,7 @@ runTuiWithAntigravity mAgyLaunch mouseEnabled ioEnv planModels initialPrompt mMa
         , tsProjectInstructions = instructions
         , tsCostPolicy = connectionCostPolicy (ioConnection ioEnv)
         , tsModelLimits = modelLimits
-        , tsPlanModels = planModels <|> fmap alAvailableModels mAgyLaunch
+        , tsPlanModels = planModels <|> fmap alAvailableModels externalLaunch
         , tsProviderCaps = caps
         }
       restoredState = case mRestoredCondition of
@@ -469,9 +478,10 @@ runTuiWithAntigravity mAgyLaunch mouseEnabled ioEnv planModels initialPrompt mMa
         TuiSessionSlot{..} <- readIORef sessionSlotRef
         let slotSpend = max 0 (tsIncurredSpendUsd state - ssSpendBaselineUsd)
         writer destination ssId (ioConnection ioEnv) (tsModelName state) ssLoadedInfo slotSpend (tsConversation state)
-        forM_ mAgyRt $ \agyRt ->
-          when (not (null (cleanHistoryForSession (tsConversation state)))) $ do
-            acpSid <- currentAntigravitySessionId agyRt
+        forM_ externalRuntime $ \agentRuntime ->
+          when (pcToolOwner caps == ExternalAgentTools AntigravityAgent &&
+                not (null (cleanHistoryForSession (tsConversation state)))) $ do
+            acpSid <- currentAntigravitySessionId agentRuntime
             saveSessionAcpId destination ssId acpSid `catchIOError` \err ->
               hPutStrLn stderr ("ACP session sidecar save error: " <> show err)
       saveGoalForSlot active = do
@@ -487,10 +497,10 @@ runTuiWithAntigravity mAgyLaunch mouseEnabled ioEnv planModels initialPrompt mMa
         TuiSessionSlot{..} <- readIORef sessionSlotRef
         newSid <- nextUniqueSessionId ssId
         writeIORef sessionSlotRef (TuiSessionSlot newSid Nothing (tsIncurredSpendUsd prevState))
-        case mAgyRt of
+        case externalRuntime of
           Nothing -> pure Nothing
-          Just agyRt -> either Just (const Nothing) <$> rotateAntigravitySession agyRt
-      runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv mAgyRt sysPrompt mMaxBudgetUsd mAutoCompactLimit
+          Just agentRuntime -> either Just (const Nothing) <$> rotateAntigravitySession agentRuntime
+      runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv externalRuntime sysPrompt mMaxBudgetUsd mAutoCompactLimit
         saveGoalForSlot (saveWith checkpointRunSession) (saveWith saveRunSession) rotateSession
 
       app :: App TuiState TuiEvent Name
@@ -516,7 +526,7 @@ runTuiWithAntigravity mAgyLaunch mouseEnabled ioEnv planModels initialPrompt mMa
   finalState <- withAsync (forever (threadDelay 1000000 >> writeBChan eventChan EvGoalTick)) $ \_ ->
     bracket buildVty Vty.shutdown (\initialVty -> customMain initialVty buildVty (Just eventChan) app startingState)
       `finally` do
-        mapM_ cancelAntigravityTurn mAgyRt
+        mapM_ cancelAntigravityTurn externalRuntime
         takeWorker runtime >>= mapM_ (\w -> cancelPermissionAsk (workerPermission w) >> cancel (workerThread w))
   saveWith saveRunSession finalState
 
@@ -600,9 +610,9 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
           { cfgAutoCompactLimit = rtAutoCompactLimit }
         priorHistory = tsConversation state
         finish history event = post (WorkerFinished history event)
-    worker <- async $ case rtAntigravity of
-      Just agyRt -> case activeTuiGoal state of
-        Just _ -> finish Nothing (EvError "/goal is not supported when Antigravity (agy) runs tools.")
+    worker <- async $ case rtExternalAgent of
+      Just agentRuntime -> case activeTuiGoal state of
+        Just _ -> finish Nothing (EvError "This external tool runner does not support /goal.")
         Nothing -> do
           prepared <- trySync $ if expand
             then currentIOWorkspace runEnv >>= flip expandSlashInvokedPrompt prompt
@@ -614,9 +624,11 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
                     EvDone{}  -> pure ()
                     EvError{} -> pure ()
                     ev        -> emit ev
-              res <- trySync (runAntigravityTurn agyRt runEnv emitNonTerminal finalPrompt)
+              res <- trySync (runAntigravityTurn agentRuntime runEnv emitNonTerminal finalPrompt)
               case res of
-                Left err -> finish Nothing (EvError (T.pack (show err)))
+                Left err -> finish Nothing (EvError (case pcToolOwner (tsProviderCaps state) of
+                  ExternalAgentTools GrokAgent -> "The Grok CLI turn failed."
+                  _ -> T.pack (show err)))
                 Right turnRes ->
                   finish (Just (priorHistory ++ atrMessages turnRes))
                     (runOutcomeEvent (runOutcome (atrResult turnRes) Nothing))
@@ -796,8 +808,14 @@ applyTransition runtime alreadySaved prev next actions = do
         liftIO (rtSaveGoal runtime newGoal)
       pure Nothing
   put next { tsHistoryWindowOrigin = Nothing }
-  forM_ mRotateErr $ \err ->
-    modify (appendNotice ("Antigravity session rotation failed: " <> err))
+  case (cleared, pcToolOwner (tsProviderCaps next), rtExternalAgent runtime, mRotateErr) of
+    (True, ExternalAgentTools GrokAgent, Just agentRuntime, Nothing) -> do
+      (model, catalog) <- liftIO (currentExternalModelCatalog agentRuntime)
+      modify (\st -> st { tsModelName = model, tsPlanModels = Just catalog })
+    (True, ExternalAgentTools GrokAgent, _, Just err) ->
+      liftIO (ioError (userError (T.unpack ("Grok session rotation failed: " <> err))))
+    (_, _, _, Just err) -> modify (appendNotice ("Antigravity session rotation failed: " <> err))
+    _ -> pure ()
   let entering = tsTranscriptScrollMode prev == FollowTail && tsTranscriptScrollMode next /= FollowTail
       selectedExpanded state = do
         let transcript = tsTranscript state

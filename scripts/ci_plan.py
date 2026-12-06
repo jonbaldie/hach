@@ -22,6 +22,7 @@ CLI = {
     'repro-goal-save-error.py': (),
     'repro-301.py': (),
     'test-chatgpt-plan.sh': ('scripts/chatgpt-plan/',),
+    'test-xai-oauth.py': ('scripts/xai/',),
 }
 LINUX_ONLY = {'repro-tui-scroll.py', 'test-approval-tui.py', 'test-chatgpt-plan.sh'}
 SCRIPTS = {

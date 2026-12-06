@@ -35,7 +35,7 @@ import Hach.Inference (ProviderCapabilities(..))
 import Hach.Settings (Settings(..))
 import Hach.Types
   ( AgentResult(..)
-  , ExternalAgent(..)
+  , externalAgentRunnerLabel
   , GoalState(..)
   , GoalStatus(..)
   , goalStatusName
@@ -357,7 +357,7 @@ cliFlags =
   , CliFlag ["-v", "--version"] Nothing "Print the version and exit"
   , CliFlag ["-m", "--model"] (Just "MODEL") "Model identifier to request, passed unchanged (overrides .env)"
   , CliFlag ["--provider"] (Just "PROVIDER")
-      "Inference provider: openrouter (default), openai-compatible, chatgpt, or antigravity"
+      "Inference provider: openrouter (default), openai-compatible, chatgpt, antigravity, or xai"
   , CliFlag ["--base-url"] (Just "URL")
       "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)"
   , CliFlag ["--slimline"] Nothing "Offer only bash; read project instructions on demand"
@@ -399,6 +399,8 @@ cliHelpText = unlines $
   , "OpenRouter: hach auth login openrouter"
   , "ChatGPT plan: hach auth login chatgpt; hach auth models chatgpt"
   , "  Use --provider chatgpt --model SLUG. Manage usage: https://chatgpt.com/settings/usage"
+  , "Grok Build: hach auth login xai; hach auth models xai"
+  , "  Use --provider xai [--model ID]. Grok runs tools. Hach cannot enforce permission rules or hooks."
   , "Antigravity (Google AI subscription): hach auth login antigravity; hach auth models antigravity"
   , "  Use --provider antigravity [--model ID]. Runs tools via Antigravity (agy)."
   , ""
@@ -460,17 +462,17 @@ validateProviderOptions ProviderCapabilities{..} CliOptions{..} Settings{..} = d
   rejectIf (not pcSupportsEffortLevel && isJust setEffortLevel) $
     "settings effort_level is not supported when " <> runnerLabel <> " runs."
   when (not pcSupportsHachPermissions) $ do
-    rejectIf (optPermissionMode == Just ModePlan)
-      "--permission-mode plan is not supported when Antigravity (agy) runs tools."
-    rejectIf (setPermissionMode == Just ModePlan)
-      "settings permission_mode=\"plan\" is not supported when Antigravity (agy) runs tools."
-    rejectIf (not (null setPermissionRules))
-      "Configured permission_rules are not supported when Antigravity (agy) runs tools."
-    rejectIf (any (not . null) (Map.elems setHooks))
-      "Configured hooks are not supported when Antigravity (agy) runs tools."
+    rejectIf (optPermissionMode == Just ModePlan) $
+      "--permission-mode plan is not supported when " <> runnerLabel <> " runs tools."
+    rejectIf (setPermissionMode == Just ModePlan) $
+      "settings permission_mode=\"plan\" is not supported when " <> runnerLabel <> " runs tools."
+    rejectIf (not (null setPermissionRules)) $
+      "Configured permission_rules are not supported when " <> runnerLabel <> " runs tools."
+    rejectIf (any (not . null) (Map.elems setHooks)) $
+      "Configured hooks are not supported when " <> runnerLabel <> " runs tools."
   where
     runnerLabel = case pcToolOwner of
-      ExternalAgentTools AntigravityAgent -> "Antigravity (agy)"
+      ExternalAgentTools agent -> T.unpack (externalAgentRunnerLabel agent)
       HachOwnedTools -> "this provider"
     rejectIf cond msg = if cond then Left msg else Right ()
 
