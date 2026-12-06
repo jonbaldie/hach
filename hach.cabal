@@ -1,10 +1,10 @@
 cabal-version:      3.0
 name:               hach
-version:            0.1.34.0
+version:            0.1.35.0
 synopsis:           A minimal agentic coding harness in Haskell
 license:            MIT
 author:             Jonathan Baldie
-maintainer:         jonathan@baldie.net
+maintainer:         jon@jonbaldie.com
 category:           Control, AI, Language
 build-type:         Simple
 license-files:
