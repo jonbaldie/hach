@@ -523,11 +523,11 @@ parseInitializeResultFor agent =
           pure (if kind == "agent" then Just methodId else Nothing)
 
 parseCachedTokenAuthResult :: Value -> Either Text ()
-parseCachedTokenAuthResult (Aeson.Object fields)
-  | KM.null (KM.delete "_meta" fields) = case KM.lookup "_meta" fields of
-      Nothing -> Right ()
-      Just (Aeson.Object _) -> Right ()
-      _ -> Left "Invalid ACP authenticate metadata."
+parseCachedTokenAuthResult (Aeson.Object fields) = case KM.lookup "_meta" fields of
+  Nothing -> Right ()
+  Just Aeson.Null -> Right ()
+  Just (Aeson.Object _) -> Right ()
+  _ -> Left "Invalid ACP authenticate metadata."
 parseCachedTokenAuthResult _ = Left "Invalid ACP authenticate result."
 
 parseSessionResult :: Value -> Either Text AcpSessionResult

@@ -21,16 +21,20 @@ home = Path(os.environ['GROK_HOME'])
 root = home.parents[2]
 mode = (root / 'fixture-mode').read_text(encoding='utf-8').strip()
 log({'argv': argv, 'home': str(home), 'cwd': os.getcwd(),
+     'parent_home': os.environ['HOME'],
      'inherited': sorted(k for k in os.environ if k in {
          'XAI_API_KEY', 'GROK_XAI_API_BASE_URL', 'GROK_MODELS_BASE_URL',
          'GROK_OIDC_ISSUER', 'OPENAI_API_KEY', 'CURSOR_API_KEY',
+         'HACH_PROVIDER', 'XDG_CONFIG_HOME', 'HTTPS_PROXY',
      })})
-if argv in (['login'], ['login', '--oauth']):
+if argv == ['login', '--oauth']:
     if mode == 'login-failed':
         sys.exit(9)
     (home / 'fixture-opt-in').touch()
+    print('Fixture OAuth completed')
     sys.exit(0)
-assert argv in (['agent', 'stdio'], ['--no-auto-update', 'agent', 'stdio'])
+assert argv == ['agent', 'stdio']
+assert os.environ['GROK_DISABLE_AUTOUPDATER'] == '1'
 
 authed = False
 sid = 'grok-fixture-session'
@@ -39,6 +43,7 @@ for line in sys.stdin:
     method, params = req['method'], req['params']
     log({'method': method, 'params': params})
     if method == 'initialize':
+        assert params['protocolVersion'] == 1 and params['clientCapabilities'] == {}
         auth = ['grok.com', 'xai.api_key']
         if (home / 'fixture-opt-in').exists() and mode != 'no-cached-method':
             auth += ['cached_token']
@@ -60,7 +65,7 @@ for line in sys.stdin:
         else:
             assert (home / 'fixture-opt-in').exists()
             authed = True
-            send(id=req['id'], result={})
+            send(id=req['id'], result={'_meta': None, 'fixtureExtension': 'ignored'} if mode == 'null-auth-metadata' else {})
     elif method in ('session/new', 'session/load'):
         assert authed and params['mcpServers'] == []
         if method == 'session/load':
@@ -70,7 +75,7 @@ for line in sys.stdin:
             'availableModels': [{'modelId': 'grok-fixture'}, {'modelId': 'grok-fixture-two'}],
         }})
     elif method == 'session/set_model':
-        assert authed and params['modelId'] == 'grok-fixture-two'
+        assert authed and params == {'sessionId': sid, 'modelId': 'grok-fixture-two'}
         send(id=req['id'], result={})
     elif method == 'session/prompt':
         assert authed and params['sessionId'] == sid
@@ -96,15 +101,24 @@ for line in sys.stdin:
                 'options': [{'optionId': 'yes', 'kind': 'allow_once'}, {'optionId': 'no', 'kind': 'reject_once'}],
             })
             permission = json.loads(sys.stdin.readline())
+            assert permission['jsonrpc'] == '2.0' and permission['id'] == 'permission'
             log({'permission': permission['result']['outcome']})
             text = 'Fixture tool declined' if permission['result']['outcome']['optionId'] == 'no' else 'Fixture tool approved'
         else:
-            text = 'Grok ACP fixture replied'
+            text = 'Grok ACP fixture '
+            send(method='session/update', params={'sessionId': sid, 'update': {
+                'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': text},
+            }})
+            text = 'replied'
         send(method='session/update', params={'sessionId': sid, 'update': {
             'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': text},
         }})
         send(id=req['id'], result={'stopReason': 'end_turn'})
     elif method == 'session/close':
-        send(id=req['id'], result={})
+        assert authed and params['sessionId'] == sid
+        if mode == 'unsupported-close':
+            send(id=req['id'], error={'code': -32601, 'message': 'Method not found'})
+        else:
+            send(id=req['id'], result={})
     else:
         raise ValueError(f'Unexpected method: {method}')

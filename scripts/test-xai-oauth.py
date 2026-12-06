@@ -23,7 +23,7 @@ def verify(binary, root):
                XAI_API_KEY=PROBE, OPENAI_API_KEY=PROBE, CURSOR_API_KEY=PROBE,
                GROK_XAI_API_BASE_URL='https://invalid.example',
                GROK_MODELS_BASE_URL='https://invalid.example',
-               GROK_OIDC_ISSUER='https://invalid.example')
+               GROK_OIDC_ISSUER='https://invalid.example', HTTPS_PROXY='http://127.0.0.1:9')
 
     def run(*args, mode='success', status=0, updates=None):
         log.write_text('', encoding='utf-8')
@@ -37,6 +37,7 @@ def verify(binary, root):
         assert not (root / 'wrong-home').exists(), 'inherited GROK_HOME was used'
         if entries:
             assert entries[0]['inherited'] == [], entries[0]
+            assert Path(entries[0]['parent_home']) == home, entries[0]
             assert Path(entries[0]['home']) == home / '.hach' / 'xai', entries[0]
             assert entries[0]['cwd'] == entries[0]['home'], entries[0]
             for entry in entries[1:]:
@@ -60,7 +61,8 @@ def verify(binary, root):
     _, entries = run('auth', 'login', 'xai', mode='login-failed', status=1)
     assert entries[0]['argv'] == ['login', '--oauth'], entries
     expect_error(['Hello'], 'hach auth login xai', ['initialize'])
-    _, entries = run('auth', 'login', 'xai')
+    result, entries = run('auth', 'login', 'xai')
+    assert 'Fixture OAuth completed' in result.stdout, result
     assert entries[0]['argv'] == ['login', '--oauth'], entries
     assert (home / '.hach' / 'xai').stat().st_mode & 0o077 == 0
 
@@ -70,7 +72,10 @@ def verify(binary, root):
     for mode in ('malformed-auth', 'dropped-auth'):
         result, observed = prompt('Hello', status=1, mode=mode)
         assert result['error'] and observed == auth, (result, observed)
-    result, entries = run('auth', 'models', 'xai')
+    result, entries = run('auth', 'models', 'xai', mode='expired', status=1)
+    assert [e['method'] for e in entries[1:]] == auth, entries
+    assert 'hach auth login xai' in result.stderr, result
+    result, entries = run('auth', 'models', 'xai', mode='unsupported-close')
     assert result.stdout.splitlines() == ['grok-fixture', 'grok-fixture-two'], result
     assert [e['method'] for e in entries[1:]] == session + ['session/close'], entries
 
@@ -95,7 +100,7 @@ def verify(binary, root):
     result, observed = prompt('--provider', 'xai', 'Hello')
     assert result == {'answer': 'Grok ACP fixture replied'}, result
     assert observed == session + ['session/prompt', 'session/close'], observed
-    result, observed = prompt('--model', 'grok-fixture-two', 'Hello')
+    result, observed = prompt('--model', 'grok-fixture-two', 'Hello', mode='null-auth-metadata')
     assert result == {'answer': 'Grok ACP fixture replied'}, result
     assert observed == session + ['session/set_model', 'session/prompt', 'session/close'], observed
     result, entries = run('--print', '--output-format', 'json', 'check permission')
@@ -106,7 +111,11 @@ def verify(binary, root):
     expect_error(['--continue', '--provider', 'openai-compatible', 'Hello'], 'resum', [])
     expect_error(['--continue', 'Hello'], 'resum', [])
 
-    for path in (workspace / '.grok', workspace / '.envrc', workspace / '.mcp.json',
+    project_config = workspace / '.grok'
+    project_config.mkdir()
+    expect_error(['Hello'], 'configuration', [])
+    project_config.rmdir()
+    for path in (workspace / '.envrc', workspace / '.mcp.json',
                  home / '.hach' / 'xai' / 'config.toml'):
         path.touch()
         expect_error(['Hello'], 'configuration', [])
@@ -114,6 +123,8 @@ def verify(binary, root):
     xai_home = home / '.hach' / 'xai'
     xai_home.chmod(0o755)
     expect_error(['Hello'], 'private HOME', [])
+    _, entries = run('auth', 'login', 'xai', status=1)
+    assert not entries, entries
     xai_home.chmod(0o700)
 
     expect_error(['Hello'], 'grok', [], updates={'PATH': os.defpath})
