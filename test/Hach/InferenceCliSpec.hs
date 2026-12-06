@@ -43,6 +43,7 @@ spec = describe "hach against an inference fixture" $ do
   baseUrlSpec
   requestShapeSpec
   toolCycleSpec
+  planPermissionSpec
   slimlineSpec
   checklistSpec
   responseSpec
@@ -77,6 +78,32 @@ chatGPTSelectionSpec = describe "ChatGPT subscription routing" $ do
       hrExit result `shouldNotBe` ExitSuccess
       output result `shouldSatisfy` isInfixOf "hach auth models chatgpt"
       shouldHaveNoRequests fx
+
+planPermissionSpec :: Spec
+planPermissionSpec = describe "plan mode with allow rules" $ do
+  let profiles =
+        [ ("Standard", [], "write_file", "write_file",
+            object ["path" .= ("marker.txt" :: Text), "content" .= ("CHECK" :: Text)])
+        , ("Slimline", ["--slimline"], "bash", "run_command",
+            object ["command" .= ("printf CHECK > marker.txt" :: Text)])
+        ]
+  forM_ profiles $ \(profile, flags, toolName, ruleName, args) ->
+    forM_ ["plan", "default"] $ \mode ->
+      it (profile <> " applies " <> mode <> " mode to an explicitly allowed mutation") $
+        withSandbox $ \ws -> withInferenceFixture
+          [toolCallCompletion [toolCall "mutation" toolName args] Nothing, completion "done"] $ \fx -> do
+            writeWorkspaceFile ws ".hach/settings.json" $
+              "{\"permission_rules\":[{\"action\":\"allow\",\"tool\":\"" <> ruleName <> "\"}]}"
+            result <- runWith ws [] (compatible fx <> flags <> ["--permission-mode", mode, "create marker.txt"])
+            hrExit result `shouldBe` ExitSuccess
+            let marker = ws </> "marker.txt"
+            if mode == "plan"
+              then do
+                doesFileExist marker `shouldReturn` False
+                [_, second] <- fixtureRequests fx
+                lookup "mutation" (toolResults second) `shouldBe`
+                  Just "Plan mode is read-only. Tool execution denied."
+              else BS.readFile marker `shouldReturn` "CHECK"
 
 slimlineSpec :: Spec
 slimlineSpec = describe "--slimline" $ do
