@@ -15,6 +15,7 @@ import Hach.Inference
   , openRouterConnection
   , openRouterModelsEndpoint
   , parseOpenRouterModels
+  , providerCapabilities
   , saveOpenRouterModelsCache
   , loadOpenRouterModelsCache
   )
@@ -57,6 +58,7 @@ import Hach.Types
   , HookEvent(..)
   , HookResult(..)
   , Message(..)
+  , PermissionMode(..)
   , SessionTokenUsage(..)
   , TokenUsage(..)
   , ToolCall(..)
@@ -2865,3 +2867,81 @@ spec = do
         (_, rdLarge) <- measureAlloc (pure $! length (renderTestRows (stLarge { tsFocus = FocusInput }) (100, 30)))
         let rdRatio = rdLarge / max 1 rdSmall
         rdRatio `shouldSatisfy` (< 3.0)
+
+    describe "Antigravity TUI streaming and capability guards" $ do
+      let agyBase = (initialTuiState "gemini-4-neon-high" Nothing)
+            { tsProviderCaps = providerCapabilities InterfaceAntigravity
+            , tsPlanModels = Just ["gemini-4-neon-high", "gemini-4-pro"]
+            }
+
+      it "accumulates EvPartialResponse chunks and clears on EvLLMResponse, EvDone, and EvError" $ do
+        let s1 = handleAgentEvent (EvPartialResponse "Hello ") (agyBase { tsStatus = StatusThinking })
+            s2 = handleAgentEvent (EvPartialResponse "world") s1
+        tsStreamingReply s2 `shouldBe` Just "Hello world"
+        isTranscriptAppendingEvent (EvPartialResponse "x") `shouldBe` True
+
+        let afterLlm = handleAgentEvent (EvLLMResponse (Just "Hello world") [ToolCall "c1" "view_file" "{}"] Nothing) s2
+        tsStreamingReply afterLlm `shouldBe` Nothing
+
+        let afterDone = handleAgentEvent (EvDone "final") s2
+        tsStreamingReply afterDone `shouldBe` Nothing
+
+        let afterErr = handleAgentEvent (EvError "boom") s2
+        tsStreamingReply afterErr `shouldBe` Nothing
+
+      it "commits non-empty streaming reply into transcript and conversation on Esc cancellation" $ do
+        let (started, _) = updateTui (EvSubmit "explain") agyBase
+            streaming = handleAgentEvent (EvPartialResponse "partial reply") started
+            (cancelled, actions) = updateTui (EvUserKey KeyEsc) streaming
+        actions `shouldBe` [ActionCancelAgent]
+        tsStreamingReply cancelled `shouldBe` Nothing
+        tsHistory cancelled `shouldContain` [TiAssistant "partial reply"]
+        tsConversation cancelled `shouldBe`
+          [UserMsg "explain", AssistantMsg (Just "partial reply") []]
+
+      it "gates unsupported Hach-owned slash commands and routes /model through ActionSetExternalModel" $ do
+        forM_ ["/goal", "/goal ship it", "/goal clear"] $ \cmd -> do
+          let (sGoal, aGoal) = updateTui (EvSubmit cmd) agyBase
+          aGoal `shouldBe` []
+          tsHistory sGoal `shouldContain`
+            [DiNotice "/goal is not supported when Antigravity (agy) runs tools."]
+
+        let (sCompact, aCompact) = updateTui (EvSubmit "/compact") agyBase
+        aCompact `shouldBe` []
+        tsHistory sCompact `shouldContain`
+          [DiNotice "Context compaction is managed by Antigravity (agy) for this provider."]
+
+        let (sPlan, aPlan) = updateTui (EvSubmit "/plan") agyBase
+        aPlan `shouldBe` []
+        tsPermissionMode sPlan `shouldBe` ModeDefault
+        tsHistory sPlan `shouldContain`
+          [DiNotice "Plan mode is not supported when Antigravity (agy) runs tools."]
+
+        forM_ ["/permissions", "/fewer-permission-prompts"] $ \cmd -> do
+          let (sPerm, aPerm) = updateTui (EvSubmit cmd) agyBase
+          aPerm `shouldBe` []
+          tsPermissionMode sPerm `shouldBe` ModeDefault
+          tsHistory sPerm `shouldContain`
+            [DiNotice "Permission rules are managed by Antigravity (agy) for this provider."]
+
+        let (sModels, aModels) = updateTui (EvSubmit "/model") agyBase
+        aModels `shouldBe` []
+        tsHistory sModels `shouldContain`
+          [DiNotice "Current model: gemini-4-neon-high\nAntigravity models: gemini-4-neon-high, gemini-4-pro"]
+
+        let (sBadModel, aBadModel) = updateTui (EvSubmit "/model bad-model") agyBase
+        aBadModel `shouldBe` []
+        tsModelName sBadModel `shouldBe` "gemini-4-neon-high"
+        tsHistory sBadModel `shouldContain`
+          [DiNotice "Model not available for Antigravity. Use /model to list models."]
+
+        let (sGoodModel, aGoodModel) = updateTui (EvSubmit "/model gemini-4-pro") agyBase
+        aGoodModel `shouldBe` [ActionSetExternalModel "gemini-4-pro"]
+        tsModelName sGoodModel `shouldBe` "gemini-4-pro"
+        tsHistory sGoodModel `shouldContain` [DiNotice "Model switched to: gemini-4-pro"]
+
+        let (sStatus, _) = updateTui (EvSubmit "/status") agyBase
+        tsHistory sStatus `shouldSatisfy` any (\case DiNotice n -> "Tool runner: Antigravity (agy)" `T.isInfixOf` n; _ -> False)
+
+        let (sConfig, _) = updateTui (EvSubmit "/config") agyBase
+        tsHistory sConfig `shouldSatisfy` any (\case DiNotice n -> "Tool runner: Antigravity (agy)" `T.isInfixOf` n; _ -> False)
