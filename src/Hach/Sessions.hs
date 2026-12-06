@@ -18,7 +18,9 @@ module Hach.Sessions
   , loadSessionGoal
   , saveSessionGoal
   , loadSessionAcpId
+  , loadSessionAcpRoute
   , saveSessionAcpId
+  , clearSessionAcpId
   , getLatestWorkspaceSessionId
   , currentTimestampIso8601
   , SessionDestination
@@ -46,6 +48,7 @@ import Control.Applicative (empty, (<|>))
 import Control.Monad (guard, join, unless, when)
 import Control.Monad.Trans.Maybe (MaybeT(..))
 import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import Data.List (isSuffixOf, sortBy)
@@ -336,23 +339,41 @@ saveSessionGoal dest sid active = do
     Just condition -> writeAtomicJsonSidecar path "goal.tmp" condition
 
 loadSessionAcpId :: SessionDestination -> Text -> IO (Maybe Text)
-loadSessionAcpId dest sid = do
+loadSessionAcpId dest sid = fmap fst <$> loadSessionAcpRoute dest sid
+
+-- Saved ACP IDs used to be bare strings. Those sessions predate mixed
+-- routes, so their tool calls can all be identified as ACP on import.
+loadSessionAcpRoute :: SessionDestination -> Text -> IO (Maybe (Text, Bool))
+loadSessionAcpRoute dest sid = do
   validateSessionId sid
   try (acpIdPath dest sid) >>= \case
     Left (_ :: IOException) -> pure Nothing
     Right path -> readStoredFile path >>= \case
       Nothing -> pure Nothing
-      Just bytes -> case Aeson.decodeStrict bytes of
-        Just acpId | not (T.null (T.strip acpId)) -> pure (Just acpId)
+      Just bytes -> case Aeson.decodeStrict bytes >>= AesonTypes.parseMaybe parseAcpRoute of
+        Just route@(acpId, _) | not (T.null (T.strip acpId)) -> pure (Just route)
         _ -> do
           hPutStrLn stderr "Ignoring invalid saved ACP session ID."
           pure Nothing
+  where
+    parseAcpRoute (Aeson.String acpId) = pure (acpId, False)
+    parseAcpRoute value = Aeson.withObject "ACP session" (\o -> do
+      acpId <- o Aeson..: "session_id"
+      tagged <- o Aeson..: "tool_origins_recorded"
+      pure (acpId, tagged)) value
 
 saveSessionAcpId :: SessionDestination -> Text -> Text -> IO ()
 saveSessionAcpId dest sid acpId = do
   when (T.null (T.strip acpId)) $ ioError (userError "Invalid ACP session ID.")
   path <- acpIdPath dest sid
-  writeAtomicJsonSidecar path "acp.tmp" acpId
+  writeAtomicJsonSidecar path "acp.tmp" $
+    Aeson.object ["session_id" Aeson..= acpId, "tool_origins_recorded" Aeson..= True]
+
+clearSessionAcpId :: SessionDestination -> Text -> IO ()
+clearSessionAcpId dest sid = do
+  path <- acpIdPath dest sid
+  removeFile path `catchIOError` \err ->
+    unless (isDoesNotExistError err) (ioError err)
 
 -- | Get ID of the most recently created session in the workspace.
 getLatestWorkspaceSessionId :: FilePath -> IO (Maybe Text)

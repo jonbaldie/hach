@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 
 def log(entry):
@@ -37,6 +38,7 @@ assert argv == ['agent', 'stdio']
 assert os.environ['GROK_DISABLE_AUTOUPDATER'] == '1'
 
 authed = False
+active_model = 'grok-fixture'
 sid = 'grok-fixture-session'
 for line in sys.stdin:
     req = json.loads(line)
@@ -76,11 +78,18 @@ for line in sys.stdin:
         }})
     elif method == 'session/set_model':
         assert authed and params == {'sessionId': sid, 'modelId': 'grok-fixture-two'}
+        active_model = params['modelId']
         send(id=req['id'], result={})
     elif method == 'session/prompt':
         assert authed and params['sessionId'] == sid
         text = params['prompt'][0]['text']
-        if mode == 'quota':
+        limited = mode == 'quota-recovery' and active_model == 'grok-fixture'
+        if limited:
+            deadline = time.monotonic() + 15
+            while not (root / 'release-quota').exists():
+                assert time.monotonic() < deadline, 'test did not release the quota response'
+                time.sleep(0.02)
+        if mode == 'quota' or limited:
             send(id=req['id'], error={'code': -32000, 'message': f'429 quota reached: {secret}'})
             continue
         if mode == 'drop-prompt':

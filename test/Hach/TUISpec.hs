@@ -30,7 +30,6 @@ import Hach.TUI.App
   , emitRunEnd
   , dialogueToMessages
   , goalAgentConfig
-  , runEnvForModel
   , initialTuiLaunch
   , messagesToTranscriptItems
   , reloadSkills
@@ -43,6 +42,7 @@ import Hach.TUI.App
   )
 import Test.QuickCheck
 import Hach.Tools (TaskCreateArgs(..), allToolDefs, executeTaskCreate, executeTaskList)
+import Hach.TUI.Models (ModelPicker(..), ModelTarget(..))
 import Hach.TUI.State
 import Hach.TUI.Types
 import Hach.TUI.UI (drawUI, formatCompactLimit, formatToolTarget, formatTokens, renderMaxTurns, tuiAttrMap)
@@ -2587,7 +2587,7 @@ spec = do
       it "registers all standard built-in slash commands" $ do
         let expected =
               [ "/clear", "/help", "/cost", "/compact", "/goal", "/exit", "/quit"
-              , "/model", "/config", "/context", "/resume", "/plan", "/diff"
+              , "/model", "/effort", "/config", "/context", "/resume", "/plan", "/diff"
               , "/tasks", "/theme", "/status", "/memory", "/init", "/permissions"
               , "/fewer-permission-prompts", "/doctor", "/copy", "/reload-skills"
               , "/mcp", "/plugin"
@@ -2603,25 +2603,13 @@ spec = do
         tsShouldQuit sQuit `shouldBe` True
         aQuit `shouldBe` [ActionQuit]
 
-      it "handles /model query and /model switch" $ do
-        let (sQuery, _) = updateTui (EvSubmit "/model") baseState
-        tsHistory sQuery `shouldContain` [DiNotice ("Current model: " <> tsModelName baseState)]
-
-        let (sSwitch, _) = updateTui (EvSubmit "/model ~openai/gpt-luna-latest") baseState
-        tsModelName sSwitch `shouldBe` "~openai/gpt-luna-latest"
-        tsHistory sSwitch `shouldContain` [DiNotice "Model switched to: ~openai/gpt-luna-latest"]
-
-      it "keeps the next agent run's model in sync with /model (Issue #61)" $ do
-        ioEnv <- newIOEnv "test" "startup-model" "/tmp" False
-        let st0 = initialTuiState (ioModel ioEnv) (Just 10)
-            (st1, _) = updateTui (EvSubmit "/model ~openai/gpt-luna-latest") st0
-            runEnv = runEnvForModel (tsModelName st1) ioEnv
-            cfg = goalAgentConfig runEnv "sys" (Just 10) Nothing
-        tsModelName st1 `shouldBe` "~openai/gpt-luna-latest"
-        cfgModel cfg `shouldBe` "~openai/gpt-luna-latest"
-        -- The interpreter builds the wire request from the run env's model, so
-        -- request and config must agree on the switched model.
-        ioModel runEnv `shouldBe` cfgModel cfg
+      it "opens the model picker and leaves the selection unchanged until activation" $ do
+        let (queried, queryActions) = updateTui (EvSubmit "/model") baseState
+        tsModelPicker queried `shouldBe` Just (PickModel "" 0)
+        queryActions `shouldBe` [ActionDiscoverModels]
+        let (switching, switchActions) = updateTui (EvSubmit "/model xai grok-model") baseState
+        tsModelName switching `shouldBe` tsModelName baseState
+        switchActions `shouldBe` [ActionSelectModel (ModelTarget InterfaceXAI "grok-model")]
 
       it "handles /config" $ do
         let (s, _) = updateTui (EvSubmit "/config") baseState
@@ -2871,7 +2859,7 @@ spec = do
     describe "Antigravity TUI streaming and capability guards" $ do
       let agyBase = (initialTuiState "gemini-4-neon-high" Nothing)
             { tsProviderCaps = providerCapabilities InterfaceAntigravity
-            , tsPlanModels = Just ["gemini-4-neon-high", "gemini-4-pro"]
+            , tsProvider = InterfaceAntigravity
             }
 
       it "accumulates EvPartialResponse chunks and clears on EvLLMResponse, EvDone, and EvError" $ do
@@ -2899,7 +2887,7 @@ spec = do
         tsConversation cancelled `shouldBe`
           [UserMsg "explain", AssistantMsg (Just "partial reply") []]
 
-      it "gates unsupported Hach-owned slash commands and routes /model through ActionSetExternalModel" $ do
+      it "gates unsupported Hach-owned slash commands while delegating model selection" $ do
         forM_ ["/goal", "/goal ship it", "/goal clear"] $ \cmd -> do
           let (sGoal, aGoal) = updateTui (EvSubmit cmd) agyBase
           aGoal `shouldBe` []
@@ -2925,20 +2913,12 @@ spec = do
             [DiNotice "Permission rules are managed by Antigravity (agy) for this provider."]
 
         let (sModels, aModels) = updateTui (EvSubmit "/model") agyBase
-        aModels `shouldBe` []
-        tsHistory sModels `shouldContain`
-          [DiNotice "Current model: gemini-4-neon-high\nAntigravity models: gemini-4-neon-high, gemini-4-pro"]
-
-        let (sBadModel, aBadModel) = updateTui (EvSubmit "/model bad-model") agyBase
-        aBadModel `shouldBe` []
-        tsModelName sBadModel `shouldBe` "gemini-4-neon-high"
-        tsHistory sBadModel `shouldContain`
-          [DiNotice "Model not available for Antigravity. Use /model to list models."]
+        aModels `shouldBe` [ActionDiscoverModels]
+        tsModelPicker sModels `shouldBe` Just (PickModel "" 0)
 
         let (sGoodModel, aGoodModel) = updateTui (EvSubmit "/model gemini-4-pro") agyBase
-        aGoodModel `shouldBe` [ActionSetExternalModel "gemini-4-pro"]
-        tsModelName sGoodModel `shouldBe` "gemini-4-pro"
-        tsHistory sGoodModel `shouldContain` [DiNotice "Model switched to: gemini-4-pro"]
+        aGoodModel `shouldBe` [ActionSelectModel (ModelTarget InterfaceAntigravity "gemini-4-pro")]
+        tsModelName sGoodModel `shouldBe` "gemini-4-neon-high"
 
         let (sStatus, _) = updateTui (EvSubmit "/status") agyBase
         tsHistory sStatus `shouldSatisfy` any (\case DiNotice n -> "Tool runner: Antigravity (agy)" `T.isInfixOf` n; _ -> False)

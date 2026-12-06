@@ -58,6 +58,7 @@ library
         Hach.TUI.State
         Hach.TUI.UI
         Hach.TUI.App
+        Hach.TUI.Models
         Hach.Skills
         Hach.Permissions
         Hach.Settings
