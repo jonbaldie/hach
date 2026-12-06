@@ -16,10 +16,10 @@ module Hach.Memory
   ) where
 
 import Hach.CredentialStore (readContextBytes)
+import Hach.Exception (trySync)
 import Hach.Paths (resolveWorkspacePath, workspaceAt)
 import Hach.Permissions (matchGlob)
-import Control.Exception (SomeException, bracket, displayException, try)
-import qualified Data.ByteString as BS
+import Control.Exception (bracket, displayException, try)
 import Data.Char (isSpace)
 import Data.Maybe (catMaybes)
 import Data.Text (Text)
@@ -163,7 +163,7 @@ resolveMemoryImports baseDir maxDepth path = do
       if not exists
         then pure ""
         else do
-          res <- try (readContextBytes safeFp) :: IO (Either SomeException BS.ByteString)
+          res <- trySync (readContextBytes safeFp)
           case res of
             Left _ -> pure ""
             Right bytes -> do
@@ -212,7 +212,7 @@ findInstructionsFile workspace = go ["AGENTS.md", "AGENT.md", "CLAUDE.md"]
 
 readFileUtf8 :: FilePath -> IO (Maybe Text)
 readFileUtf8 fp = do
-  res <- try (readContextBytes fp) :: IO (Either SomeException BS.ByteString)
+  res <- trySync (readContextBytes fp)
   case res of
     Left _ -> pure Nothing
     Right bytes -> pure (Just (TE.decodeUtf8With (\_ _ -> Just ' ') bytes))
@@ -251,7 +251,7 @@ loadRules root activeFiles = do
       if not exists
         then pure []
         else do
-          entriesRes <- try (listDirectory dir) :: IO (Either SomeException [FilePath])
+          entriesRes <- trySync (listDirectory dir)
           case entriesRes of
             Left _ -> pure []
             Right entries -> do
@@ -260,7 +260,7 @@ loadRules root activeFiles = do
               pure (catMaybes rules)
 
     loadOne fp = do
-      res <- try (readContextBytes fp) :: IO (Either SomeException BS.ByteString)
+      res <- trySync (readContextBytes fp)
       case res of
         Left _ -> pure Nothing
         Right bytes ->

@@ -36,6 +36,10 @@ class Impact(unittest.TestCase):
         p = plan(['src/Hach/TUI/UI.hs'])
         self.assertIn('check-wide-glyphs.py', p['scripts'])
 
+    def test_src_change_triggers_sync_exceptions_check(self):
+        p = plan(['src/Hach/Skills.hs'])
+        self.assertIn('check-sync-exceptions.py', p['scripts'])
+
     def test_full_fallback(self):
         for paths in (None, ['odd path\nwith whitespace'], ['cabal.project.freeze'],
                       ['.github/workflows/ci.yml'], ['scripts/ci_hspec.py']):

@@ -14,9 +14,8 @@ module Hach.Subagents
   , discoverAgents
   ) where
 
-import Control.Exception (SomeException, try)
+import Hach.Exception (trySync)
 import Data.Aeson (FromJSON, ToJSON)
-import qualified Data.ByteString as BS
 import Data.Char (isSpace)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -128,7 +127,7 @@ discoverAgents workspace = do
       if not exists
         then pure []
         else do
-          entriesRes <- try (listDirectory dir) :: IO (Either SomeException [FilePath])
+          entriesRes <- trySync (listDirectory dir)
           case entriesRes of
             Left _ -> pure []
             Right entries -> do
@@ -137,7 +136,7 @@ discoverAgents workspace = do
               pure (catMaybes defs)
 
     loadOne fp = do
-      res <- try (readContextBytes fp) :: IO (Either SomeException BS.ByteString)
+      res <- trySync (readContextBytes fp)
       case res of
         Left _ -> pure Nothing
         Right bytes ->

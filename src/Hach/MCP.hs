@@ -14,7 +14,7 @@ module Hach.MCP
 
 import Hach.Types
 import Control.Monad (guard)
-import Control.Exception (SomeException, try)
+import Hach.Exception (trySync)
 import Data.Aeson
   ( FromJSON(..), ToJSON(..), (.:?), (.!=), object, (.=), withObject
   )
@@ -123,7 +123,7 @@ loadMcpConfig workspace = do
   if not exists
     then pure Nothing
     else do
-      res <- try (BS.readFile path) :: IO (Either SomeException BS.ByteString)
+      res <- trySync (BS.readFile path)
       case res of
         Left _      -> pure Nothing
         Right bytes -> pure (Aeson.decodeStrict bytes)

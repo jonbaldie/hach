@@ -16,7 +16,7 @@ module Hach.Paths
 
 import Hach.CredentialStore (reservedCredentialName)
 import Hach.UserData (sessionStoreExclusion)
-import Control.Exception (SomeException, try)
+import Hach.Exception (trySync)
 import Data.List (isInfixOf, isPrefixOf, maximumBy, nub)
 import Data.Ord (comparing)
 import Data.Text (Text)
@@ -118,12 +118,12 @@ canonicalizeCandidateWithDepth depth path = do
 
 tryFollowSymlink :: FilePath -> IO (Maybe FilePath)
 tryFollowSymlink path = do
-  res <- try $ do
+  res <- trySync $ do
     isLink <- pathIsSymbolicLink path
     if isLink
       then Just <$> getSymbolicLinkTarget path
       else pure Nothing
-  pure $ case (res :: Either SomeException (Maybe FilePath)) of
+  pure $ case res of
     Right mTarget -> mTarget
     Left _        -> Nothing
 

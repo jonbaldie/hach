@@ -21,11 +21,10 @@ module Hach.Skills
   ) where
 
 import Hach.CredentialStore (readContextBytes)
+import Hach.Exception (trySync)
 import Hach.Paths (resolveWorkspacePath, workspaceAt)
 import Control.Applicative ((<|>))
-import Control.Exception (try, SomeException)
 import Control.Monad (guard)
-import qualified Data.ByteString as BS
 import Data.Char (isSpace, toLower)
 import Data.List (dropWhileEnd, nubBy, sort)
 import Data.Map.Strict (Map)
@@ -149,7 +148,7 @@ discoverSkillsFromDir source dir = do
   if not exists
     then pure []
     else do
-      subdirsRes <- try (listDirectory dir) :: IO (Either SomeException [FilePath])
+      subdirsRes <- trySync (listDirectory dir)
       case subdirsRes of
         Left _ -> pure []
         Right subdirs -> do
@@ -162,7 +161,7 @@ discoverSkillsFromDir source dir = do
       if not fileOk
         then pure Nothing
         else do
-          contentRes <- try (readContextBytes skillFile) :: IO (Either SomeException BS.ByteString)
+          contentRes <- trySync (readContextBytes skillFile)
           case contentRes of
             Left _ -> pure Nothing
             Right bytes ->
@@ -175,7 +174,7 @@ discoverSkillsFromDir source dir = do
 discoverSkills :: FilePath -> IO SkillCatalog
 discoverSkills workspace = do
   mCustomConfig <- lookupEnv "CLAUDE_CONFIG_DIR"
-  homeRes <- try getHomeDirectory :: IO (Either SomeException FilePath)
+  homeRes <- trySync getHomeDirectory
   globalSkills <- case mCustomConfig of
     Just configDir -> discoverGlobalSkills configDir
     Nothing -> case homeRes of
@@ -214,7 +213,7 @@ injectDynamicContext root raw = do
       | "!" `T.isPrefixOf` T.stripStart line = do
           let cmd = T.unpack (T.drop 1 (T.stripStart line))
               procSpec = (shell cmd) { cwd = Just root }
-          res <- try (readCreateProcessWithExitCode procSpec "") :: IO (Either SomeException (ExitCode, String, String))
+          res <- trySync (readCreateProcessWithExitCode procSpec "")
           pure $ case res of
             Right (ExitSuccess, out, _) -> T.stripEnd (T.pack out)
             _                           -> line
@@ -235,7 +234,7 @@ injectDynamicContext root raw = do
                   exists <- doesFileExist targetFp
                   if exists
                     then do
-                      bRes <- try (readContextBytes targetFp) :: IO (Either SomeException BS.ByteString)
+                      bRes <- trySync (readContextBytes targetFp)
                       case bRes of
                         Right bs -> pure (TE.decodeUtf8With (\_ _ -> Just ' ') bs)
                         Left _   -> pure ("{{file:" <> fpText <> "}}")

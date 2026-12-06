@@ -33,6 +33,7 @@ SCRIPTS = {
     'test-ci-hspec.py': (),
     'test-ci-plan.py': (),
     'check-wide-glyphs.py': ('src/Hach/TUI/UI.hs',),
+    'check-sync-exceptions.py': ('src/', 'app/'),
 }
 
 

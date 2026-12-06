@@ -171,7 +171,7 @@ import Hach.Version (userAgent)
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Concurrent.Async (wait, withAsync)
-import Control.Exception (IOException, SomeException, finally, onException, try)
+import Control.Exception (IOException, finally, onException, try)
 import Control.Monad (when)
 import Hach.Exception (trySync)
 import Data.Aeson
@@ -189,7 +189,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
 import System.IO.Unsafe (unsafePerformIO)
-import Network.HTTP.Client (Manager, Request(..), Response(..), httpLbs, newManager, parseRequest)
+import Network.HTTP.Client (Request(..), Response(..), httpLbs, newManager, parseRequest)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import System.Directory
   ( createDirectoryIfMissing
@@ -1185,7 +1185,7 @@ executeReadFile ws (ReadFileArgs path) = do
       if not exists
         then pure $ ToolError ("File not found: " <> T.pack path)
         else do
-          res <- try (readContextBytes fullPath) :: IO (Either SomeException BS.ByteString)
+          res <- trySync (readContextBytes fullPath)
           case res of
             Left ex -> pure $ ToolError ("Read error: " <> T.pack (show ex))
             Right bytes ->
@@ -1206,11 +1206,11 @@ executeWriteFile ws (WriteFileArgs path content) = do
           if protected
             then pure $ ToolError ("Protected path: write denied to " <> T.pack path)
             else do
-              res <- try $ do
+              res <- trySync $ do
                 createDirectoryIfMissing True (takeDirectory fullPath)
                 BS.writeFile fullPath (TE.encodeUtf8 content)
               case res of
-                Left (ex :: SomeException) ->
+                Left ex ->
                   pure $ ToolError ("Write error: " <> T.pack (show ex))
                 Right () ->
                   pure $ ToolSuccess ("Successfully wrote " <> T.pack (show (T.length content)) <> " characters to " <> T.pack path)
@@ -1235,7 +1235,7 @@ executeReplaceFileContent ws (ReplaceFileContentArgs path oldContent newContent)
                   if not exists
                     then pure $ ToolError ("File not found: " <> T.pack path)
                     else do
-                      readRes <- try (readContextBytes fullPath) :: IO (Either SomeException BS.ByteString)
+                      readRes <- trySync (readContextBytes fullPath)
                       case readRes of
                         Left ex -> pure $ ToolError ("Read error: " <> T.pack (show ex))
                         Right bytes -> do
@@ -1247,7 +1247,7 @@ executeReplaceFileContent ws (ReplaceFileContentArgs path oldContent newContent)
                               then pure $ ToolError ("Target content found multiple (" <> T.pack (show matches) <> ") times in '" <> T.pack path <> "'; replacement requires a unique match.")
                               else do
                                 let updated = T.replace oldContent newContent txt
-                                writeRes <- try (BS.writeFile fullPath (TE.encodeUtf8 updated)) :: IO (Either SomeException ())
+                                writeRes <- trySync (BS.writeFile fullPath (TE.encodeUtf8 updated))
                                 case writeRes of
                                   Left ex -> pure $ ToolError ("Write error: " <> T.pack (show ex))
                                   Right () -> pure $ ToolSuccess ("Successfully replaced content in " <> T.pack path <> ".")
@@ -1372,7 +1372,7 @@ executeListDir ws (ListDirArgs path) = do
       if not dirExists
         then pure $ ToolError ("Directory does not exist: " <> T.pack path)
         else do
-          res <- try (listDirectory fullPath) :: IO (Either SomeException [FilePath])
+          res <- trySync (listDirectory fullPath)
           case res of
             Left ex -> pure $ ToolError ("List directory error: " <> T.pack (show ex))
             Right entries ->
@@ -1409,7 +1409,7 @@ workspaceFiles ws start consume done initial = do
     ignoredDirs = [".git", "dist-newstyle", ".env", ".cabal-sandbox", "node_modules"]
 
     walk inSessionStore current acc = do
-      entriesRes <- try (listDirectory current) :: IO (Either SomeException [FilePath])
+      entriesRes <- trySync (listDirectory current)
       case entriesRes of
         Left _ -> pure acc
         Right entries -> visit inSessionStore current entries acc
@@ -1475,7 +1475,7 @@ executeGrepSearch ws (GrepSearchArgs query searchPath caseSensitive) = do
     -- Check the same binary prefix as the direct-file path before reading
     -- lines. The handle is bracketed even when the limit ends a search early.
     grepInFileLimited limit rel full = do
-      result <- try (withBinaryFile full ReadMode $ \handle -> do
+      result <- trySync (withBinaryFile full ReadMode $ \handle -> do
         prefix <- BS.hGet handle 1024
         if BS.any (== 0) prefix
           then pure []
@@ -1497,11 +1497,11 @@ executeGrepSearch ws (GrepSearchArgs query searchPath caseSensitive) = do
                           if matches
                             then loop (lineNum + 1) (remaining - 1) (formatted : acc)
                             else loop (lineNum + 1) remaining acc
-            loop (1 :: Int) limit []) :: IO (Either SomeException [Text])
+            loop (1 :: Int) limit [])
       pure (either (const []) id result)
 
     grepInFile rel full = do
-      res <- try (readContextBytes full) :: IO (Either SomeException BS.ByteString)
+      res <- trySync (readContextBytes full)
       case res of
         Left _ -> pure []
         Right bytes ->
@@ -1519,16 +1519,16 @@ executeGrepSearch ws (GrepSearchArgs query searchPath caseSensitive) = do
 
 executeWebFetch :: WebFetchArgs -> IO ToolResult
 executeWebFetch (WebFetchArgs url) = do
-  mgrRes <- try (newManager tlsManagerSettings) :: IO (Either SomeException Manager)
+  mgrRes <- trySync (newManager tlsManagerSettings)
   case mgrRes of
     Left ex -> pure $ ToolError ("Failed to create HTTP manager: " <> T.pack (show ex))
     Right mgr -> do
-      reqRes <- try (parseRequest (T.unpack url)) :: IO (Either SomeException Request)
+      reqRes <- trySync (parseRequest (T.unpack url))
       case reqRes of
         Left ex -> pure $ ToolError ("Invalid URL '" <> url <> "': " <> T.pack (show ex))
         Right req -> do
           let req' = req { requestHeaders = [("User-Agent", userAgent)] }
-          respRes <- try (httpLbs req' mgr) :: IO (Either SomeException (Response BSL.ByteString))
+          respRes <- trySync (httpLbs req' mgr)
           case respRes of
             Left ex -> pure $ ToolError ("HTTP fetch error: " <> T.pack (show ex))
             Right resp -> do
@@ -1544,11 +1544,11 @@ executeTodoWrite :: FilePath -> TodoWriteArgs -> IO ToolResult
 executeTodoWrite root (TodoWriteArgs tasks) = do
   let todoDir = root </> ".claude"
       todoFile = todoDir </> "todos.json"
-  result <- try $ do
+  result <- trySync $ do
     createDirectoryIfMissing True todoDir
     BS.writeFile todoFile (BSL.toStrict (Aeson.encode tasks))
   case result of
-    Left (ex :: SomeException) ->
+    Left ex ->
       pure $ ToolError ("TodoWrite error: " <> T.pack (show ex))
     Right () ->
       pure $ ToolSuccess ("Saved " <> T.pack (show (length tasks)) <> " todo items to .claude/todos.json.")
