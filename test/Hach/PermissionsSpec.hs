@@ -215,6 +215,14 @@ spec = describe "Hach.Permissions" $ do
             `shouldBe` PermDeny "Denied by permission rule for run_command"
         _ -> expectationFailure "Command alias did not resolve") calls
 
+    it "matches a configured command alias case-insensitively before a wildcard" $ do
+      let args = object ["command" .= ("cat AGENTS.md" :: String)]
+          wildcard = PermissionRule RuleAllow (Just "*") Nothing
+      mapM_ (\name ->
+        let deny = PermissionRule RuleDeny (Just name) Nothing
+        in evalPermission ModeDefault [deny, wildcard] "bash" args
+          `shouldBe` PermDeny "Denied by permission rule for run_command") ["bash", "BaSh"]
+
     it "classifies every web alias as read authority" $ do
       let calls =
             [ ToolCall "fetch" name "{\"url\":\"https://example.com\"}" | name <- ["WebFetch", "web_fetch", "webfetch"] ]
