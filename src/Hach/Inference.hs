@@ -47,6 +47,7 @@ module Hach.Inference
   ) where
 
 import Hach.Types
+import Hach.Exception (trySync)
 import Hach.Version (userAgent)
 import Hach.ChatGPT.Responses (encodeResponsesRequestWithMaxTokens, sendChatGPTResponsesWithMaxTokens)
 import Hach.Inference.Retry (withInferenceResponse)
@@ -390,11 +391,11 @@ openRouterCacheFilePath = do
   case mCustom of
     Just dir | not (null dir) -> pure (Just (dir </> "openrouter-models.json"))
     _ -> do
-      res <- try (getXdgDirectory XdgCache "hach") :: IO (Either SomeException FilePath)
+      res <- trySync (getXdgDirectory XdgCache "hach")
       case res of
         Right cacheDir -> pure (Just (cacheDir </> "openrouter-models.json"))
         Left _ -> do
-          homeRes <- try getHomeDirectory :: IO (Either SomeException FilePath)
+          homeRes <- trySync getHomeDirectory
           case homeRes of
             Right home -> pure (Just (home </> ".cache" </> "hach" </> "openrouter-models.json"))
             Left _     -> pure Nothing
@@ -430,17 +431,17 @@ fetchOpenRouterModels mgr conn = do
     Nothing -> pure Nothing
     Just endpoint -> do
       mCachePath <- openRouterCacheFilePath
-      netRes <- try (fetchWithTimeout endpoint) :: IO (Either SomeException (Maybe ModelLimits))
+      netRes <- trySync (fetchWithTimeout endpoint)
       case netRes of
         Right (Just limits) -> do
           forM_ mCachePath $ \cp ->
-            void (try (saveOpenRouterModelsCache cp limits) :: IO (Either SomeException ()))
+            void (trySync (saveOpenRouterModelsCache cp limits))
           pure (Just limits)
         _ -> do
           case mCachePath of
             Nothing -> pure Nothing
             Just cp -> do
-              cacheRes <- try (loadOpenRouterModelsCache cp) :: IO (Either SomeException (Maybe ModelLimits))
+              cacheRes <- trySync (loadOpenRouterModelsCache cp)
               pure (either (const Nothing) id cacheRes)
   where
     fetchWithTimeout endpoint = do

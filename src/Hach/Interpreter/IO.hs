@@ -32,6 +32,7 @@ import Hach.Hooks (executeHooks)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile, loadHierarchicalMemory, resolveMemoryImports)
 import Hach.Notifications (sendDesktopNotification)
 import Hach.Paths (Workspace(..), relativeToWorkspace, resolveWorkspacePath)
+import Hach.Exception (trySync)
 import Hach.Inference
 import Hach.Permissions (evalPermission, evalPermissionForAuthorityPaths, extractPathArg)
 import qualified Hach.Sessions as Sessions
@@ -41,7 +42,7 @@ import Hach.Types
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (race, wait, withAsync)
-import Control.Exception (IOException, SomeException, try)
+import Control.Exception (IOException, try)
 import Control.Monad (when)
 import qualified Data.Aeson as Aeson
 import Data.Aeson ((.:), (.:?))
@@ -667,10 +668,10 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
 
     resolvePermissionPaths :: Workspace -> FilePath -> IO [FilePath]
     resolvePermissionPaths ws rawPath = do
-      res <- try (resolveWorkspacePath ws rawPath) :: IO (Either SomeException (Either String FilePath))
+      res <- trySync (resolveWorkspacePath ws rawPath)
       case res of
         Right (Right fullPath) -> do
-          relRes <- try (relativeToWorkspace ws fullPath) :: IO (Either SomeException FilePath)
+          relRes <- trySync (relativeToWorkspace ws fullPath)
           pure $ case relRes of
             Right rel -> nub [rawPath, rel]
             Left _    -> [rawPath]

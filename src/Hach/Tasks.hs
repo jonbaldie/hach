@@ -21,10 +21,11 @@ module Hach.Tasks
   , signalGroup
   ) where
 
+import Hach.Exception (trySync)
 import Hach.Types
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, finally, try)
+import Control.Exception (finally)
 import Data.Aeson (FromJSON, ToJSON)
 import qualified Data.ByteString.Char8 as BS8
 import Data.Map.Strict (Map)
@@ -38,7 +39,6 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
 import GHC.Clock (getMonotonicTime)
 import GHC.Generics (Generic)
-import System.Exit (ExitCode)
 import System.IO (Handle, IOMode(ReadMode), hClose, hIsEOF, openFile)
 import System.Process
   ( CreateProcess(..)
@@ -163,12 +163,12 @@ spawnBackgroundProcess reg root cmd = do
     readStream h var = go `finally` hClose h
       where
         go = do
-          eof <- either (const True) id <$> (try (hIsEOF h) :: IO (Either SomeException Bool))
+          eof <- either (const True) id <$> trySync (hIsEOF h)
           if eof
             then pure ()
             else do
               -- Decode leniently so non-UTF-8 output cannot end the reader.
-              lineRes <- try (TE.decodeUtf8With TE.lenientDecode <$> BS8.hGetLine h) :: IO (Either SomeException Text)
+              lineRes <- trySync (TE.decodeUtf8With TE.lenientDecode <$> BS8.hGetLine h)
               case lineRes of
                 Left _ -> pure ()
                 Right line -> do
@@ -179,7 +179,7 @@ spawnBackgroundProcess reg root cmd = do
 -- foreign call that stalls every thread under the non-threaded RTS.
 awaitExit :: ProcessHandle -> IO ()
 awaitExit ph = do
-  res <- try (getProcessExitCode ph) :: IO (Either SomeException (Maybe ExitCode))
+  res <- trySync (getProcessExitCode ph)
   case res of
     Right Nothing -> threadDelay 50000 >> awaitExit ph
     _ -> pure ()
@@ -249,7 +249,7 @@ stopAllBackgroundProcesses reg = do
 -- | Send a signal to a whole process group, ignoring a group that has gone.
 signalGroup :: Signal -> ProcessGroupID -> IO ()
 signalGroup sig pgid = do
-  _ <- try (signalProcessGroup sig pgid) :: IO (Either SomeException ())
+  _ <- trySync (signalProcessGroup sig pgid)
   pure ()
 
 -- | SIGTERM a process group, then SIGKILL it if it outlives a grace period.
@@ -270,12 +270,12 @@ killProcessGroup pgid =
 -- so a dead but unreaped group leader does not count.
 groupAlive :: ProcessGroupID -> IO Bool
 groupAlive pgid = either (const False) (const True)
-  <$> (try (signalProcessGroup nullSignal pgid) :: IO (Either SomeException ()))
+  <$> trySync (signalProcessGroup nullSignal pgid)
 
 -- | Whether the process has exited and been reaped.
 reaped :: ProcessHandle -> IO Bool
 reaped ph = either (const True) (maybe False (const True))
-  <$> (try (getProcessExitCode ph) :: IO (Either SomeException (Maybe ExitCode)))
+  <$> trySync (getProcessExitCode ph)
 
 -- | Seconds a task gets to exit after each signal.
 gracePeriod :: Double

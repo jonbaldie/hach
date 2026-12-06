@@ -5,7 +5,7 @@ module Hach.Clipboard
   , clipboardCommands
   ) where
 
-import Control.Exception (SomeException, try)
+import Hach.Exception (trySync)
 import qualified Data.ByteString as BS
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
@@ -42,7 +42,7 @@ copyToClipboard text = do
     Nothing ->
       pure (Left ("no clipboard tool found (tried " <> T.intercalate ", " (map (T.pack . fst) clipboardCommands) <> ")"))
     Just (exe, args) -> do
-      res <- try (writeTo exe args) :: IO (Either SomeException ExitCode)
+      res <- trySync (writeTo exe args)
       pure $ case res of
         Right ExitSuccess     -> Right ()
         Right (ExitFailure n) -> Left (T.pack exe <> " exited with status " <> T.pack (show n))

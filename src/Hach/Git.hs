@@ -15,7 +15,7 @@ module Hach.Git
   ) where
 
 import Hach.Types
-import Control.Exception (SomeException, try)
+import Hach.Exception (trySync)
 import Control.Monad (unless, when)
 import qualified Data.ByteString as BS
 import Data.Char (digitToInt, isAlphaNum, isOctDigit, isSpace)
@@ -163,7 +163,7 @@ parsePorcelainStatus defaultBranch raw =
 runGit :: FilePath -> [String] -> IO (ExitCode, String, String)
 runGit root args = do
   let procSpec = (proc "git" args) { cwd = Just root }
-  res <- try (readCreateProcessWithExitCode procSpec "") :: IO (Either SomeException (ExitCode, String, String))
+  res <- trySync (readCreateProcessWithExitCode procSpec "")
   case res of
     Left ex -> pure (ExitFailure 1, "", show ex)
     Right (code, out, err) -> pure (code, out, err)
@@ -219,7 +219,7 @@ ensureWorktreesExcluded root = do
     let rel = T.unpack (T.strip (T.pack out))
         excludePath = if isAbsolute rel then rel else root </> rel
     createDirectoryIfMissing True (takeDirectory excludePath)
-    existing <- try (BS.readFile excludePath) :: IO (Either SomeException BS.ByteString)
+    existing <- trySync (BS.readFile excludePath)
     let content = case existing of
           Left _ -> ""
           Right bs -> case TE.decodeUtf8' bs of
@@ -308,7 +308,7 @@ isWorktreeDirectory dir = do
   if not isFile
     then pure False
     else do
-      res <- try (readFile (dir </> ".git")) :: IO (Either SomeException String)
+      res <- trySync (readFile (dir </> ".git"))
       case res of
         Left _ -> pure False
         Right content -> pure ("gitdir:" `isInfixOf` content && "worktrees" `isInfixOf` content)
@@ -347,7 +347,7 @@ removeWorktree root name
 createPullRequest :: FilePath -> Text -> Text -> IO (Either Text Text)
 createPullRequest root title body = do
   let procSpec = (proc "gh" ["pr", "create", "--title", T.unpack title, "--body", T.unpack body]) { cwd = Just root }
-  res <- try (readCreateProcessWithExitCode procSpec "") :: IO (Either SomeException (ExitCode, String, String))
+  res <- trySync (readCreateProcessWithExitCode procSpec "")
   case res of
     Left ex -> pure (Left ("PR creation failed: " <> T.pack (show ex)))
     Right (ExitSuccess, out, _) -> pure (Right (T.strip (T.pack out)))

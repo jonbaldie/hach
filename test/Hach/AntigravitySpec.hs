@@ -850,6 +850,7 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
         awaitPtyText tui "Streaming before cancel"
         sendPtyBytes tui "\ESC"
         awaitPtyText tui "✖ error: Turn cancelled"
+        awaitFileInfix logFile "method=session/cancel"
 
       logged <- readFile logFile
       logged `shouldContain` "method=session/set_model modelId=gemini-4-pro"
