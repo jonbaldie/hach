@@ -1,10 +1,15 @@
-module Hach.Inference.Retry (withInferenceResponse) where
+{-# LANGUAGE BangPatterns #-}
 
-import Control.Exception (fromException, throwIO, try, tryJust)
+module Hach.Inference.Retry
+  ( withInferenceResponse
+  , withInferenceResponseCounting
+  ) where
+
+import Control.Exception (fromException, throwIO, try)
 import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Network.HTTP.Client
   ( BodyReader, HttpException(..), HttpExceptionContent(..), Manager, Request
   , Response, responseBody, responseStatus, withResponse )
@@ -14,16 +19,30 @@ import System.Timeout (timeout)
 
 withInferenceResponse :: [IO Bool] -> Maybe Int -> Request -> Manager
                       -> (Response BodyReader -> IO a) -> IO a
-withInferenceResponse retries deadline request manager consume = go retries
+withInferenceResponse retries deadline request manager consume =
+  withInferenceResponseCounting retries deadline request manager consume
+    >>= either (throwIO . fst) pure
+
+withInferenceResponseCounting
+  :: [IO Bool] -> Maybe Int -> Request -> Manager
+  -> (Response BodyReader -> IO a)
+  -> IO (Either (HttpException, Int) a)
+withInferenceResponseCounting retries deadline request manager consume = go 0 retries
   where
-    go [] = attempt
-    go (permit : remaining) = do
-      result <- tryJust interrupted attempt
+    go !retried [] = do
+      result <- try attempt
+      pure $ case result of
+        Right reply -> Right reply
+        Left err -> Left (err, retried)
+    go !retried (permit : remaining) = do
+      result <- try attempt
       case result of
-        Right reply -> pure reply
-        Left err -> do
-          permitted <- permit
-          if permitted then go remaining else throwIO err
+        Right reply -> pure (Right reply)
+        Left err
+          | isJust (interrupted err) -> do
+              permitted <- permit
+              if permitted then go (retried + 1) remaining else pure (Left (err, retried))
+          | otherwise -> pure (Left (err, retried))
 
     attempt = do
       -- Once error headers arrive, a missing diagnostic body must not replay the POST.
