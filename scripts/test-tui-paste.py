@@ -63,7 +63,11 @@ def check(binary, home, server, term, split):
                     payload = b'\x1b[200~' + payload + b'\x1b[201~'
                 else:
                     payload = payload.replace(b'\r\n', b'\r').replace(b'\n', b'\r')
-                if split == 'end' and bracketed:
+                if split == 'start' and bracketed:
+                    os.write(master, payload[:5])
+                    time.sleep(.2)
+                    os.write(master, payload[5:])
+                elif split == 'end' and bracketed:
                     os.write(master, payload[:-3])
                     time.sleep(.2)
                     os.write(master, payload[-3:])
@@ -115,4 +119,5 @@ if __name__ == '__main__':
     else:
         verify(binary, 'xterm-256color')
         verify(binary, 'vt100')
+        verify(binary, 'xterm-256color', 'start')
         verify(binary, 'xterm-256color', 'end')
