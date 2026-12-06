@@ -15,7 +15,7 @@ module Hach.Permissions
 
 import Hach.Types
 import Hach.Paths (collapseLogicalPath, isProtectedPath, matchStarGlob)
-import Hach.Tools (resolveTool, resolveToolIdentity, resolvedToolAuthority, resolvedToolCanonicalName)
+import Hach.Tools (resolveTool, resolveToolIdentity, resolvedToolAuthority, resolvedToolCanonicalName, toolNameSpellings)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as BSL
@@ -116,7 +116,7 @@ matchRule :: PermissionRule -> Text -> Maybe FilePath -> Maybe PermissionDecisio
 matchRule PermissionRule{..} tool mPath =
   let toolMatches = case prTool of
         Nothing -> True
-        Just t  -> t == "*" || T.toLower t == T.toLower tool
+        Just t  -> t == "*" || T.toLower t `elem` map T.toLower (toolNameSpellings tool)
       pathMatches = case (prPathGlob, mPath) of
         (Nothing, _)        -> True
         (Just glob, Just p) ->
@@ -152,8 +152,7 @@ evalPermission mode rules tool args
       _ -> PermAsk ("Tool execution requires approval: " <> tool)
 
 -- | Evaluate a capability after the registry has resolved its authority.
--- Rules match the canonical tool name, so aliases cannot get a different
--- policy decision.
+-- Rules match every registered spelling of the resolved tool.
 evalPermissionForAuthority
   :: PermissionMode
   -> [PermissionRule]
