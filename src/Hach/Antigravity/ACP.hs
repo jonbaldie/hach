@@ -53,7 +53,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
-import System.Environment (lookupEnv)
+import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (ExitCode(..))
 import System.IO (BufferMode(LineBuffering), Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering)
 import System.IO.Error (isDoesNotExistError, isEOFError)
@@ -121,8 +121,11 @@ data AcpClient = AcpClient
 startAcpClient :: FilePath -> IO (Either AcpError AcpClient)
 startAcpClient workspaceDir = do
   exe <- resolveAcpExecutable
+  parentEnv <- getEnvironment
+  let childEnv = filter (\(k, _) -> k `notElem` scrubbedBilledEnvVars) parentEnv
   res <- try $ createProcess (proc exe ["acp", "--stdio"])
     { cwd = Just workspaceDir
+    , env = Just childEnv
     , std_in = CreatePipe
     , std_out = CreatePipe
     , std_err = CreatePipe
@@ -350,15 +353,25 @@ acpPrompt client sid promptText = sendRpcRequest client (\rid -> encodeSessionPr
 acpCancel :: AcpClient -> Text -> IO (Either AcpError ())
 acpCancel client sid = writeJsonLine client (encodeSessionCancel sid)
 
+scrubbedBilledEnvVars :: [String]
+scrubbedBilledEnvVars =
+  [ "GEMINI_API_KEY"
+  , "GOOGLE_API_KEY"
+  , "GOOGLE_APPLICATION_CREDENTIALS"
+  , "GOOGLE_CLOUD_PROJECT"
+  , "OPENROUTER_API_KEY"
+  , "OPENAI_API_KEY"
+  ]
+
 acpKillGroup :: AcpClient -> IO ()
 acpKillGroup AcpClient{..} = do
   atomically $ modifyTVar' acClosed (<|> Just (AcpProcessExited Nothing "Antigravity turn cancelled."))
-  withMVar acWriteLock $ \_ -> void (try (hClose acStdin) :: IO (Either IOException ()))
   mPgid <- readTVarIO acGroupVar
   forM_ mPgid $ \pgid -> do
     signalGroup sigTERM pgid
     termed <- waitUntil 300000 (not <$> groupAlive pgid)
     when (not termed) $ signalGroup sigKILL pgid
+  void $ timeout 200000 (withMVar acWriteLock $ \_ -> void (try (hClose acStdin) :: IO (Either IOException ())))
   forM_ acProcess $ \ph -> do
     code <- timeout 500000 (waitForProcess ph)
     when (code /= Nothing) $ atomically (writeTVar acGroupVar Nothing)
@@ -368,7 +381,7 @@ acpKillGroup AcpClient{..} = do
 stopAcpClient :: AcpClient -> IO ()
 stopAcpClient client@AcpClient{..} = do
   atomically $ modifyTVar' acClosed (<|> Just (AcpProcessExited Nothing "Antigravity ACP client stopped."))
-  withMVar acWriteLock $ \_ -> void (try (hClose acStdin) :: IO (Either IOException ()))
+  void $ timeout 200000 (withMVar acWriteLock $ \_ -> void (try (hClose acStdin) :: IO (Either IOException ())))
   forM_ acProcess $ \ph -> do
     exited <- timeout 500000 (waitForProcess ph)
     case exited of

@@ -1624,6 +1624,7 @@ cliModuleSpec = do
       rejects defaultCliOptions { optAddDir = ["/tmp"] } defaultSettings "--add-dir"
       rejects defaultCliOptions defaultSettings { setWorkingDirs = ["/tmp"] } "working_directories"
       rejects defaultCliOptions { optMaxTurns = Just 3 } defaultSettings "--max-turns"
+      rejects defaultCliOptions defaultSettings { setEffortLevel = Just "high" } "effort_level"
       rejects defaultCliOptions { optPermissionMode = Just ModePlan } defaultSettings "--permission-mode plan"
       rejects defaultCliOptions defaultSettings { setPermissionMode = Just ModePlan } "permission_mode=\"plan\""
       rejects defaultCliOptions defaultSettings { setPermissionRules = [sampleRule] } "permission_rules"

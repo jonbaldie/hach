@@ -457,6 +457,8 @@ validateProviderOptions ProviderCapabilities{..} CliOptions{..} Settings{..} = d
     "settings working_directories is not supported when " <> runnerLabel <> " runs tools."
   rejectIf (not pcSupportsMaxTurns && isJust optMaxTurns) $
     "--max-turns is not supported when " <> runnerLabel <> " runs tools."
+  rejectIf (not pcSupportsEffortLevel && isJust setEffortLevel) $
+    "settings effort_level is not supported when " <> runnerLabel <> " runs."
   when (not pcSupportsHachPermissions) $ do
     rejectIf (optPermissionMode == Just ModePlan)
       "--permission-mode plan is not supported when Antigravity (agy) runs tools."
