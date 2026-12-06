@@ -68,7 +68,9 @@ def check(binary, home, server, term, split):
                     time.sleep(.2)
                     os.write(master, payload[5:])
                 elif split == 'escape' and bracketed:
-                    os.write(master, b'\x1b' + payload)
+                    os.write(master, b'\x1b' + payload[:2])
+                    time.sleep(.2)
+                    os.write(master, payload[2:])
                 elif split == 'end' and bracketed:
                     os.write(master, payload[:-3])
                     time.sleep(.2)
