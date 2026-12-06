@@ -3,6 +3,7 @@
 
 module Hach.TUI.App
   ( runTui
+  , runTuiWithAntigravity
   , buildTuiSystemPrompt
   , vtyToUserKey
   , brickToUserKey
@@ -31,17 +32,42 @@ module Hach.TUI.App
   , awaitPermissionAsk
   ) where
 
+import Hach.Antigravity.Runner
+  ( AntigravityLaunch(..)
+  , AntigravityRuntime
+  , AntigravityTurnResult(..)
+  , cancelAntigravityTurn
+  , currentAntigravitySessionId
+  , rotateAntigravitySession
+  , runAntigravityTurn
+  , setAntigravityModel
+  )
 import Hach.Clipboard (copyToClipboard)
 import Hach.Core
 import Hach.CLI (renderRunOutcome)
 import Hach.Env (loadProfilePrompt)
 import Hach.Git (getGitDiff)
-import Hach.Inference (connectionCostPolicy, fetchOpenRouterModels)
+import Hach.Inference
+  ( InferenceConnection(icInterface)
+  , ProviderCapabilities(..)
+  , connectionCostPolicy
+  , fetchOpenRouterModels
+  , providerCapabilities
+  )
 import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
-import Hach.Sessions (SessionDestination, buildSessionHistory, checkpointRunSession, generateSessionId, saveRunSession, saveSessionGoal)
+import Hach.Sessions
+  ( SessionDestination
+  , buildSessionHistory
+  , checkpointRunSession
+  , cleanHistoryForSession
+  , generateSessionId
+  , saveRunSession
+  , saveSessionAcpId
+  , saveSessionGoal
+  )
 import Hach.Settings (goalUnavailable)
 import Hach.TUI.Conversation
   ( cancelledToolCallPlaceholder
@@ -57,6 +83,7 @@ import Hach.TUI.UI
 import Hach.Types
 import Brick
 import Brick.BChan (BChan, newBChan, writeBChan)
+import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, cancel, race, withAsync)
 import Control.Concurrent.STM
@@ -76,7 +103,8 @@ import Control.Concurrent.STM
 import Control.Exception (SomeException, bracket, finally)
 import Hach.Exception (trySync)
 import Control.Monad (forM_, forever, void, when)
-import System.IO.Error (tryIOError)
+import System.IO (hPutStrLn, stderr)
+import System.IO.Error (catchIOError, tryIOError)
 import System.Timeout (timeout)
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
@@ -188,6 +216,14 @@ cancelPermissionAsk gate = atomically $ do
 interruptWorker :: Maybe (Async ()) -> IO ()
 interruptWorker = mapM_ $ \w -> void (async (cancel w))
 
+cancelActiveAgent :: TuiRuntime -> IO ()
+cancelActiveAgent runtime = do
+  mapM_ cancelAntigravityTurn (rtAntigravity runtime)
+  mWorker <- takeWorker runtime
+  forM_ mWorker $ \w -> do
+    cancelPermissionAsk (workerPermission w)
+    interruptWorker (Just (workerThread w))
+
 awaitPermissionAsk :: PermissionGate -> Int -> IO (Maybe (Int, Text, Text, Text))
 awaitPermissionAsk gate usec = do
   timeout usec $ atomically $ do
@@ -260,13 +296,14 @@ data TuiRuntime = TuiRuntime
   , rtWorker :: !(TVar (Maybe TuiWorker))
   , rtCheckpoint :: !(IORef (Maybe PendingCheckpoint))
   , rtEnv :: !IOEnv
+  , rtAntigravity :: !(Maybe AntigravityRuntime)
   , rtSystemPrompt :: !Text
   , rtBudget :: !(Maybe Double)
   , rtAutoCompactLimit :: !(Maybe Int)
   , rtSaveGoal :: !(Maybe Text -> IO ())
   , rtSaveSession :: !(TuiState -> IO ())
   , rtPersistSession :: !(TuiState -> IO ())
-  , rtRotateSession :: !(TuiState -> IO ())
+  , rtRotateSession :: !(TuiState -> IO (Maybe Text))
   }
 
 takeWorker :: TuiRuntime -> IO (Maybe TuiWorker)
@@ -312,8 +349,19 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
   ActionRespondPermission askId approved -> liftIO $ do
     worker <- atomically (readTVar (rtWorker runtime))
     forM_ worker $ \w -> void (respondPermission (workerPermission w) askId approved)
+  ActionSetExternalModel modelId ->
+    forM_ (rtAntigravity runtime) $ \agyRt -> do
+      mWorker <- liftIO (atomically (readTVar (rtWorker runtime)))
+      case mWorker of
+        Nothing -> do
+          res <- liftIO (setAntigravityModel agyRt modelId)
+          case res of
+            Right _ -> pure ()
+            Left err -> modify (appendNotice ("Antigravity model switch failed: " <> err))
+        Just _ ->
+          liftIO (void (async (void (setAntigravityModel agyRt modelId))))
   ActionDetachGoal -> liftIO (detachWorkerGoal runtime)
-  ActionCancelAgent -> liftIO (takeWorker runtime >>= interruptWorker . fmap workerThread)
+  ActionCancelAgent -> liftIO (cancelActiveAgent runtime)
   ActionRunAgent prompt -> startWorker True prompt
   ActionKickoffGoal prompt -> startWorker False prompt
   ActionSetGoal condition -> do
@@ -373,14 +421,21 @@ buildTuiSystemPrompt workspace extra = fst <$> loadProfilePrompt StandardTools w
 
 -- | Run the full modern TUI application.
 runTui :: Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> SessionDestination -> Text -> Maybe (SessionInfo, [Message]) -> Maybe Text -> IO ()
-runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme destination activeSid mLoadedSession mRestoredCondition = do
+runTui = runTuiWithAntigravity Nothing
+
+runTuiWithAntigravity :: Maybe AntigravityLaunch -> Bool -> IOEnv -> Maybe [Text] -> Maybe Text -> Maybe Int -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> SessionDestination -> Text -> Maybe (SessionInfo, [Message]) -> Maybe Text -> IO ()
+runTuiWithAntigravity mAgyLaunch mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme destination activeSid mLoadedSession mRestoredCondition = do
   eventChan <- newBChan 100
   workerVar <- newTVarIO Nothing
   checkpointRef <- newIORef Nothing
   sessionSlotRef <- newIORef (TuiSessionSlot activeSid (fmap fst mLoadedSession) 0)
   activeWorkspace <- currentIOWorkspace ioEnv
   skills <- discoverSkills activeWorkspace
-  (sysPrompt, instructions) <- loadProfilePrompt (ioToolProfile ioEnv) activeWorkspace mAppendPrompt
+  let caps = providerCapabilities (icInterface (ioConnection ioEnv))
+      mAgyRt = fmap alRuntime mAgyLaunch
+  (sysPrompt, instructions) <- case pcToolOwner caps of
+    HachOwnedTools -> loadProfilePrompt (ioToolProfile ioEnv) activeWorkspace mAppendPrompt
+    ExternalAgentTools _ -> pure ("", Nothing)
   initialMode <- currentIOPermissionMode ioEnv
 
   let loadedConversation = maybe [] snd mLoadedSession
@@ -401,20 +456,24 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
         , tsProjectInstructions = instructions
         , tsCostPolicy = connectionCostPolicy (ioConnection ioEnv)
         , tsModelLimits = modelLimits
-        , tsPlanModels = planModels
+        , tsPlanModels = planModels <|> fmap alAvailableModels mAgyLaunch
+        , tsProviderCaps = caps
         }
       restoredState = case mRestoredCondition of
         Nothing -> baseState
         Just condition -> (appendNotice ("Goal restored: " <> condition) baseState)
           { tsGoalState = Just (goalStateAt now (initialGoalState condition)) }
-      readyState = case planModels of
-        Nothing -> restoredState
-        Just _ -> appendNotice "Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage" restoredState
+      readyState = maybe restoredState (`appendNotice` restoredState) (pcStartupNotice caps)
       (startingState, initialActions) = initialTuiLaunch initialPrompt readyState
       saveWith writer state = do
         TuiSessionSlot{..} <- readIORef sessionSlotRef
         let slotSpend = max 0 (tsIncurredSpendUsd state - ssSpendBaselineUsd)
         writer destination ssId (ioConnection ioEnv) (tsModelName state) ssLoadedInfo slotSpend (tsConversation state)
+        forM_ mAgyRt $ \agyRt ->
+          when (not (null (cleanHistoryForSession (tsConversation state)))) $ do
+            acpSid <- currentAntigravitySessionId agyRt
+            saveSessionAcpId destination ssId acpSid `catchIOError` \err ->
+              hPutStrLn stderr ("ACP session sidecar save error: " <> show err)
       saveGoalForSlot active = do
         TuiSessionSlot{..} <- readIORef sessionSlotRef
         saveSessionGoal destination ssId active
@@ -428,7 +487,10 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
         TuiSessionSlot{..} <- readIORef sessionSlotRef
         newSid <- nextUniqueSessionId ssId
         writeIORef sessionSlotRef (TuiSessionSlot newSid Nothing (tsIncurredSpendUsd prevState))
-      runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv sysPrompt mMaxBudgetUsd mAutoCompactLimit
+        case mAgyRt of
+          Nothing -> pure Nothing
+          Just agyRt -> either Just (const Nothing) <$> rotateAntigravitySession agyRt
+      runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv mAgyRt sysPrompt mMaxBudgetUsd mAutoCompactLimit
         saveGoalForSlot (saveWith checkpointRunSession) (saveWith saveRunSession) rotateSession
 
       app :: App TuiState TuiEvent Name
@@ -453,7 +515,9 @@ runTui mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAuto
   let buildVty = buildTuiVty mouseEnabled
   finalState <- withAsync (forever (threadDelay 1000000 >> writeBChan eventChan EvGoalTick)) $ \_ ->
     bracket buildVty Vty.shutdown (\initialVty -> customMain initialVty buildVty (Just eventChan) app startingState)
-      `finally` (takeWorker runtime >>= mapM_ (cancel . workerThread))
+      `finally` do
+        mapM_ cancelAntigravityTurn mAgyRt
+        takeWorker runtime >>= mapM_ (\w -> cancelPermissionAsk (workerPermission w) >> cancel (workerThread w))
   saveWith saveRunSession finalState
 
 -- | Collapse a run of same-role text items with one intercalate so the
@@ -536,22 +600,42 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
           { cfgAutoCompactLimit = rtAutoCompactLimit }
         priorHistory = tsConversation state
         finish history event = post (WorkerFinished history event)
-    worker <- async $ do
-      let goal = activeTuiGoal state
-      blocked <- maybe (pure Nothing) (const (checkGoalAvailability runEnv)) goal
-      case blocked of
-        Just reason -> finish Nothing (EvError reason)
+    worker <- async $ case rtAntigravity of
+      Just agyRt -> case activeTuiGoal state of
+        Just _ -> finish Nothing (EvError "/goal is not supported when Antigravity (agy) runs tools.")
         Nothing -> do
           prepared <- trySync $ if expand
             then currentIOWorkspace runEnv >>= flip expandSlashInvokedPrompt prompt
             else pure prompt
           case prepared of
             Left err -> finish Nothing (EvError (T.pack (show err)))
-            Right finalPrompt -> case goal of
-              Nothing -> runAgentWorker (ioToolProfile runEnv) algebra config finalPrompt priorHistory finish
-              Just gs -> do
-                cap <- goalBlockCap
-                runLiveGoal (ioToolProfile runEnv) post detached algebra config cap gs finalPrompt priorHistory
+            Right finalPrompt -> do
+              let emitNonTerminal = \case
+                    EvDone{}  -> pure ()
+                    EvError{} -> pure ()
+                    ev        -> emit ev
+              res <- trySync (runAntigravityTurn agyRt runEnv emitNonTerminal finalPrompt)
+              case res of
+                Left err -> finish Nothing (EvError (T.pack (show err)))
+                Right turnRes ->
+                  finish (Just (priorHistory ++ atrMessages turnRes))
+                    (runOutcomeEvent (runOutcome (atrResult turnRes) Nothing))
+      Nothing -> do
+        let goal = activeTuiGoal state
+        blocked <- maybe (pure Nothing) (const (checkGoalAvailability runEnv)) goal
+        case blocked of
+          Just reason -> finish Nothing (EvError reason)
+          Nothing -> do
+            prepared <- trySync $ if expand
+              then currentIOWorkspace runEnv >>= flip expandSlashInvokedPrompt prompt
+              else pure prompt
+            case prepared of
+              Left err -> finish Nothing (EvError (T.pack (show err)))
+              Right finalPrompt -> case goal of
+                Nothing -> runAgentWorker (ioToolProfile runEnv) algebra config finalPrompt priorHistory finish
+                Just gs -> do
+                  cap <- goalBlockCap
+                  runLiveGoal (ioToolProfile runEnv) post detached algebra config cap gs finalPrompt priorHistory
     atomically $ writeTVar rtWorker (Just (TuiWorker worker gate detached checkpoint))
 
 runLiveGoal
@@ -699,7 +783,9 @@ applyTransition runtime alreadySaved prev next actions = do
       shouldPersist =
         not alreadySaved && not goalSaved && (tsConversation next /= tsConversation prev || runEndedWithSpend)
   when detached (liftIO (detachWorkerGoal runtime))
-  if cleared
+  when (cleared && ActionCancelAgent `elem` actions) $
+    liftIO (cancelActiveAgent runtime)
+  mRotateErr <- if cleared
     then liftIO (rtRotateSession runtime prev)
     else do
       when goalSaved $
@@ -708,7 +794,10 @@ applyTransition runtime alreadySaved prev next actions = do
         liftIO (rtPersistSession runtime next)
       when (oldGoal /= newGoal || interrupted) $
         liftIO (rtSaveGoal runtime newGoal)
+      pure Nothing
   put next { tsHistoryWindowOrigin = Nothing }
+  forM_ mRotateErr $ \err ->
+    modify (appendNotice ("Antigravity session rotation failed: " <> err))
   let entering = tsTranscriptScrollMode prev == FollowTail && tsTranscriptScrollMode next /= FollowTail
       selectedExpanded state = do
         let transcript = tsTranscript state
@@ -737,12 +826,14 @@ applyTransition runtime alreadySaved prev next actions = do
     vScrollToBeginning (viewportScroll VpHelp)
   let runAction action = case action of
         ActionDetachGoal -> pure ()
+        ActionCancelAgent | cleared -> pure ()
         ActionScrollTranscript _ | selecting -> pure () -- The selected card requests visibility.
         _ -> runTuiAction runtime (tsTranscriptScrollMode prev) action
   mapM_ runAction actions
   final <- get
   let transcriptChanged = trVersion (tsTranscript final) /= trVersion (tsTranscript prev)
       changed = transcriptChanged
+             || tsStreamingReply final /= tsStreamingReply prev
              || tsFocus final /= tsFocus prev
              || tsSelectedToolIndex final /= tsSelectedToolIndex prev
              || tsTranscriptScrollMode final /= tsTranscriptScrollMode prev

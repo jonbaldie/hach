@@ -20,10 +20,11 @@ module Hach.TUI.UI
   , installWideGlyphWidths
   ) where
 
+import Hach.Inference (ProviderCapabilities(..))
 import Hach.TUI.Prompt (PromptBuffer, displayColWidth, displayWidth, promptLength, promptWindow)
 import Hach.TUI.Types
 import Hach.Tools (TaskCreateArgs(..), parseTaskCreateArgs, resolveToolIdentity, toolTarget)
-import Hach.Types (GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolResult(..), contextSaturationPercent, goalDurationText)
+import Hach.Types (ExternalAgent(..), GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolExecutionOwner(..), ToolResult(..), contextSaturationPercent, goalDurationText)
 import Brick
 import Brick.Widgets.Border
 import Brick.Widgets.Border.Style
@@ -31,7 +32,7 @@ import Brick.Widgets.Center
 import Control.Exception (handle)
 import Data.Char (ord)
 import Data.List (find, intersperse)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Graphics.Vty as Vty
@@ -166,7 +167,7 @@ tuiAttrMap = attrMap Vty.defAttr
 drawUI :: TuiState -> [Widget Name]
 drawUI state@TuiState{..} =
   case tsPendingAsk of
-    Just prompt -> [permissionOverlay prompt, baseLayout state]
+    Just prompt -> [permissionOverlay (pcToolOwner tsProviderCaps) prompt, baseLayout state]
     Nothing | tsShowHelp -> [helpOverlay, baseLayout state]
     Nothing -> [baseLayout state]
 
@@ -263,7 +264,8 @@ renderHeader :: TuiState -> Widget Name
 renderHeader state@TuiState{..} = Widget Greedy Fixed $ do
   ctx <- getContext
   let width = ctx ^. availWidthL
-      prefix = " ✻ agent │ "
+      badgeText = fromMaybe " ✻ agent " (pcRunnerBadge tsProviderCaps)
+      prefix = badgeText <> "│ "
       gap = " │ "
       modelLabel = "model: "
       turnLabel = "turn: "
@@ -278,7 +280,7 @@ renderHeader state@TuiState{..} = Widget Greedy Fixed $ do
       inline = modelStart + displayWidth modelName + displayWidth gap + metricsWidth <= width
       (statusAttr, statusText) = renderStatus tsStatus
       status = withAttr statusAttr (fixedHeaderField statusWidth statusText)
-      identity = withAttr brandAttr (txt " ✻ agent ") <+> withAttr dimAttr (txt "│ ")
+      identity = withAttr brandAttr (txt badgeText) <+> withAttr dimAttr (txt "│ ")
       divider = withAttr dimAttr (txt gap)
       model = withAttr modelAttr (txt (elideDisplay (width - modelStart) modelName))
       top = identity <+> status <+> divider <+> withAttr dimAttr (txt modelLabel) <+> model
@@ -323,12 +325,19 @@ renderTranscriptPanel state@TuiState{..} =
            TranscriptWindow start size = transcriptWindow (ctx ^. windowHeightL) state
            end = min (start + size) (transcriptLength tsTranscript)
            selected = selectedTranscriptItem state
+           streamingBlock = case tsStreamingReply of
+             Just streamText | not (T.null (T.strip streamText)) -> Just (renderAssistant streamText)
+             _ -> Nothing
+           atTail = end == transcriptLength tsTranscript
+           tailWidgets = case streamingBlock of
+             Just w | atTail ->
+               [withAttr inactiveBorderAttr hBorder | not (transcriptNull tsTranscript)] ++ [w]
+             _ -> [renderThinkingLine | tsStatus == StatusThinking && atTail]
            items
-             | transcriptNull tsTranscript && tsStatus /= StatusThinking =
+             | transcriptNull tsTranscript && tsStatus /= StatusThinking && not (isJust streamingBlock) =
                  [padAll 1 (withAttr dimAttr (txtWrap "No dialogue yet. Type a prompt below and press Enter to start."))]
              | otherwise =
-                 renderTranscriptItems state selected start end
-                   ++ [renderThinkingLine | tsStatus == StatusThinking && end == transcriptLength tsTranscript]
+                 renderTranscriptItems state selected start end ++ tailWidgets
            -- Brick redraws at the new dimensions before dispatching EvResize.
            content
              | tsTranscriptScrollMode /= FollowTail && size > twCapacity tsHistoryWindow = vBox items
@@ -722,13 +731,16 @@ formatApprovalTarget name rawArgs
   , not (T.null (T.strip command)) = taskName <> "\n" <> command
   | otherwise = formatToolTarget name rawArgs
 
-permissionOverlay :: PermissionPrompt -> Widget Name
-permissionOverlay PermissionPrompt{..} = Widget Greedy Greedy $ do
+permissionOverlay :: ToolExecutionOwner -> PermissionPrompt -> Widget Name
+permissionOverlay owner PermissionPrompt{..} = Widget Greedy Greedy $ do
   ctx <- getContext
   let width = max 1 (ctx ^. availWidthL - 6)
       wrap = concatMap (wrapToDisplayWidth width) . T.splitOn "\n"
       commandRows = wrap (formatApprovalTarget ppTool ppArgs)
       reasonRows = wrap ppReason
+      title = case owner of
+        ExternalAgentTools AntigravityAgent -> " Antigravity approval required "
+        HachOwnedTools -> " Approval required "
       -- Border and padding use six rows; reserve the remaining fixed content
       -- before sizing the command viewport so approval controls stay visible.
       commandHeight = max 1 (ctx ^. availHeightL - 11 - length reasonRows)
@@ -738,7 +750,7 @@ permissionOverlay PermissionPrompt{..} = Widget Greedy Greedy $ do
   render $ centerLayer $
     withBorderStyle unicodeBold $
     withAttr activeBorderAttr $
-    borderWithLabel (withAttr brandAttr (txt " Approval required ")) $
+    borderWithLabel (withAttr brandAttr (txt title)) $
     padAll 2 $
     vBox
       [ withAttr toolNameAttr (txt ppTool)

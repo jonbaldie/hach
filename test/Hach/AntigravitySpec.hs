@@ -5,36 +5,45 @@ module Hach.AntigravitySpec (spec) where
 import Hach.Antigravity.ACP
 import Hach.Antigravity.Protocol
 import Hach.Antigravity.Runner
+import Hach.ExecutableFixture (HachResult(..), HachRun(..), hachExecutable, hachRun, runHach)
 import Hach.Inference
-import Hach.InferenceFixture (withSandbox, sandboxSessionsDir)
+import Hach.InferenceFixture (fixtureBaseUrl, fixtureRequests, sandboxEnvironment, sandboxSessionsDir, withInferenceFixture, withSandbox, writeWorkspaceFile)
 import Hach.Interpreter.IO (IOEnv(..), IOEnvPermissions(..), newIOEnvWithPermissions, defaultIOEnvPermissions, setIOPermissionMode)
-import Hach.Sessions (loadSessionAcpId, resolveSessionLoad, saveSessionAcpId, SessionTarget(..))
+import Hach.Sessions (listSessions, loadSessionAcpId, resolveSessionLoad, saveSessionAcpId, SessionTarget(..))
 import Hach.TUI.State (handleAgentEvent)
 import Hach.TUI.Types (ToolCard(..), ToolLifecycle(..), Transcript(..), TranscriptItem(..), TuiState(tsTranscript), initialTuiState, transcriptItems)
 import Hach.Types
-import Control.Concurrent (MVar, newEmptyMVar, putMVar, takeMVar)
-import Control.Concurrent.Async (async, link, wait)
+import Control.Concurrent (MVar, newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Concurrent.Async (async, link, wait, withAsync)
 import Control.Concurrent.STM (STM, TVar, atomically, newTVarIO, readTVar, readTVarIO, retry, writeTVar)
 import qualified Control.Exception as Ex
-import Control.Exception (bracket)
-import Control.Monad (void)
+import Control.Exception (SomeException, bracket)
+import Control.Monad (unless, void)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as LBS
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.List (isInfixOf)
+import Data.Maybe (isJust)
 import qualified Data.Sequence as Seq
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import System.Directory (getPermissions, setOwnerExecutable, setPermissions)
+import qualified Data.Text.Encoding.Error as TEE
+import System.Directory (doesFileExist, getPermissions, removeFile, setOwnerExecutable, setPermissions)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
+import System.Exit (ExitCode(..))
 import System.FilePath ((</>), takeDirectory)
-import System.IO (BufferMode(LineBuffering), Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering)
+import System.IO (BufferMode(LineBuffering, NoBuffering), Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering)
 import System.IO.Error (isEOFError)
 import System.Posix.Files (fileMode, getFileStatus)
-import System.Process (createPipe)
+import System.Posix.IO (fdToHandle)
+import System.Posix.Terminal (openPseudoTerminal)
+import System.Process (CreateProcess(..), StdStream(UseHandle), createPipe, createProcess, getProcessExitCode, proc, terminateProcess)
+import System.Timeout (timeout)
 import Test.Hspec
 
 spec :: Spec
@@ -44,6 +53,7 @@ spec = describe "Hach.Antigravity" $ do
   protocolSpec
   acpTransportSpec
   runnerSpec
+  cliAndTuiAcceptanceSpec
 
 inferenceCapabilitiesSpec :: Spec
 inferenceCapabilitiesSpec = describe "Inference interface and capabilities" $ do
@@ -651,6 +661,364 @@ runnerSpec = describe "Runner lifecycle, FIFO buffering, permissions, and cancel
       wait server
       atrResult turnRes `shouldBe` AgentFailed "Turn cancelled by user."
       atrStopReason turnRes `shouldBe` "cancelled"
+
+cliAndTuiAcceptanceSpec :: Spec
+cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI integration" $ do
+  let installFakeAgy homePath = do
+        let scriptPath = homePath </> "fake-agy.py"
+        writeFile scriptPath fakeAgyPython
+        perms <- getPermissions scriptPath
+        setPermissions scriptPath (setOwnerExecutable True perms)
+        pure scriptPath
+
+  it "dispatches auth login, auth models, and auth usage help" $
+    withSandbox $ \ws -> do
+      agyBin <- installFakeAgy (takeDirectory ws)
+      let logFile = takeDirectory ws </> "agy.log"
+          baseEnv = [("HACH_AGY_BIN", agyBin), ("FAKE_AGY_LOG", logFile)]
+
+      loginOk <- runHach (hachRun ws ["auth", "login", "antigravity"]) { hrEnv = baseEnv }
+      hrExit loginOk `shouldBe` ExitSuccess
+      hrStdout loginOk `shouldContain` "hach auth models antigravity"
+
+      loginFail <- runHach (hachRun ws ["auth", "login", "antigravity"]) { hrEnv = ("FAKE_AGY_MODE", "login-fail") : baseEnv }
+      hrExit loginFail `shouldBe` ExitFailure 1
+
+      modelsOk <- runHach (hachRun ws ["auth", "models", "antigravity"]) { hrEnv = baseEnv }
+      hrExit modelsOk `shouldBe` ExitSuccess
+      lines (hrStdout modelsOk) `shouldBe` ["gemini-4-neon-high", "gemini-4-pro"]
+
+      badAuth <- runHach (hachRun ws ["auth", "bogus"]) { hrEnv = baseEnv }
+      hrExit badAuth `shouldBe` ExitFailure 1
+      hrStderr badAuth `shouldContain` "Usage: hach auth login {openrouter|chatgpt|antigravity}; hach auth models {chatgpt|antigravity}"
+
+      logged <- readFile logFile
+      logged `shouldContain` "argv=['acp', '--login']"
+
+  it "rejects unsupported CLI options, settings, and /goal before launching agy" $
+    withSandbox $ \ws -> do
+      let logFile = takeDirectory ws </> "agy-never.log"
+          agyBin = takeDirectory ws </> "fake-agy.py"
+      _ <- installFakeAgy (takeDirectory ws)
+      let runJson envExtra args =
+            runHach (hachRun ws (["--print", "--output-format", "json", "--provider", "antigravity"] ++ args))
+              { hrEnv = [("HACH_AGY_BIN", agyBin), ("FAKE_AGY_LOG", logFile)] ++ envExtra }
+          expectJsonErrorNeedle needle res = do
+            hrExit res `shouldBe` ExitFailure 1
+            case Aeson.decode (LBS.fromStrict (TE.encodeUtf8 (T.pack (hrStdout res)))) of
+              Just (Aeson.Object obj) -> case KM.lookup "error" obj of
+                Just (Aeson.String msg) -> T.unpack msg `shouldContain` needle
+                other -> expectationFailure ("Expected JSON error string, got " <> show other)
+              other -> expectationFailure ("Expected JSON object, got " <> show other <> " stdout=" <> hrStdout res)
+
+      runJson [] ["--max-turns", "2", "hi"] >>= expectJsonErrorNeedle "--max-turns"
+      runJson [] ["--max-budget-usd", "1.0", "hi"] >>= expectJsonErrorNeedle "--max-budget-usd"
+      runJson [] ["--autocompact", "50k", "hi"] >>= expectJsonErrorNeedle "--autocompact"
+      runJson [] ["--slimline", "hi"] >>= expectJsonErrorNeedle "--slimline"
+      runJson [] ["--append-system-prompt", "sys", "hi"] >>= expectJsonErrorNeedle "--append-system-prompt"
+      runJson [] ["--add-dir", "/tmp", "hi"] >>= expectJsonErrorNeedle "--add-dir"
+      runJson [] ["--permission-mode", "plan", "hi"] >>= expectJsonErrorNeedle "--permission-mode plan"
+      runJson [] ["/goal", "finish"] >>= expectJsonErrorNeedle "/goal"
+
+      writeWorkspaceFile ws ".hach/settings.json" "{\"permission_rules\":[{\"action\":\"allow\",\"tool\":\"bash\"}]}"
+      runJson [] ["hi"] >>= expectJsonErrorNeedle "permission_rules"
+      removeFile (ws </> ".hach/settings.json")
+
+      doesFileExist logFile `shouldReturn` False
+
+  it "runs headless turns, saves ACP sidecars, resumes via session/load, and enforces provider locks" $
+    withTempHomeSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
+      agyBin <- installFakeAgy (takeDirectory ws)
+      let logFile = takeDirectory ws </> "agy-session.log"
+          envVars =
+            [ ("HACH_AGY_BIN", agyBin)
+            , ("FAKE_AGY_LOG", logFile)
+            , ("OPENROUTER_API_KEY", "billing-canary")
+            ]
+
+      res1 <- runHach (hachRun ws ["--no-tui", "--provider", "antigravity", "--permission-mode", "dontAsk", "run task"])
+        { hrEnv = envVars }
+      hrExit res1 `shouldBe` ExitSuccess
+      hrStdout res1 `shouldContain` "Provider:    Antigravity (Google AI subscription)"
+      hrStdout res1 `shouldContain` "Tool runner: Antigravity (agy)"
+      hrStdout res1 `shouldContain` "Hello from agy"
+
+      sessionsDir <- sandboxSessionsDir ws
+      infos <- listSessions sessionsDir
+      length infos `shouldBe` 1
+      info <- case infos of
+        [x] -> pure x
+        other -> fail ("Expected 1 session, got " <> show (length other))
+      let sid = siId info
+      siProvider info `shouldBe` Just "antigravity"
+      Right (dest, _) <- resolveSessionLoad ws (SessionSpecific sid)
+      loadSessionAcpId dest sid `shouldReturn` Just "acp-sess-1"
+
+      res2 <- runHach (hachRun ws ["--print", "--provider", "antigravity", "--continue", "follow up"])
+        { hrEnv = envVars }
+      hrExit res2 `shouldBe` ExitSuccess
+      hrStdout res2 `shouldContain` "Resumed acp-sess-1"
+
+      switchOut <- runHach (hachRun ws ["--print", "--provider", "openrouter", "--continue", "--base-url", T.unpack (fixtureBaseUrl fx), "switch"])
+        { hrEnv = envVars }
+      hrExit switchOut `shouldBe` ExitFailure 1
+      hrStdout switchOut `shouldContain` "This session uses Antigravity. Start a new session to use another provider."
+      fixtureRequests fx `shouldReturn` []
+
+      removeFile (sessionsDir </> T.unpack sid <> ".acp.json")
+      missingSidecar <- runHach (hachRun ws ["--print", "--provider", "antigravity", "--continue", "after delete"])
+        { hrEnv = envVars }
+      hrExit missingSidecar `shouldBe` ExitFailure 1
+      hrStdout missingSidecar `shouldContain` "no saved ACP session ID"
+
+      writeWorkspaceFile ws ".agents/sessions/or-sess.meta.json"
+        "{\"id\":\"or-sess\",\"created_at\":\"2099-01-01\",\"model\":\"or-model\",\"provider\":\"openrouter\",\"turns\":1}"
+      writeWorkspaceFile ws ".agents/sessions/or-sess.jsonl"
+        "{\"role\":\"assistant\",\"content\":\"or reply\"}\n"
+      switchIn <- runHach (hachRun ws ["--print", "--provider", "antigravity", "--session-id", "or-sess", "switch in"])
+        { hrEnv = envVars }
+      hrExit switchIn `shouldBe` ExitFailure 1
+      hrStdout switchIn `shouldContain` "This session uses openrouter. Start a new session to use Antigravity."
+
+  it "surfaces auth and quota errors without API-key fallback or empty session creation (Issue #436)" $
+    withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
+      agyBin <- installFakeAgy (takeDirectory ws)
+      writeWorkspaceFile ws ".agents/sessions/prior.meta.json"
+        "{\"id\":\"prior\",\"created_at\":\"2020-01-01\",\"model\":\"billed-model\",\"provider\":\"openrouter\",\"turns\":1}"
+      writeWorkspaceFile ws ".agents/sessions/prior.jsonl"
+        "{\"role\":\"assistant\",\"content\":\"prior reply\"}\n"
+      let baseEnv =
+            [ ("HACH_AGY_BIN", agyBin)
+            , ("OPENROUTER_API_KEY", "billing-canary")
+            , ("OPENROUTER_MODEL", "billed-model")
+            , ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl fx))
+            ]
+
+      authRes <- runHach (hachRun ws ["--print", "--output-format", "json", "--provider", "antigravity", "hi"])
+        { hrEnv = ("FAKE_AGY_MODE", "auth-error") : baseEnv }
+      hrExit authRes `shouldBe` ExitFailure 1
+      hrStdout authRes `shouldContain` "hach auth login antigravity"
+      hrStdout authRes `shouldContain` "will not fall back to another provider or a billed API key"
+
+      quotaRes <- runHach (hachRun ws ["--print", "--output-format", "json", "--provider", "antigravity", "hi"])
+        { hrEnv = ("FAKE_AGY_MODE", "quota-error") : baseEnv }
+      hrExit quotaRes `shouldBe` ExitFailure 1
+      hrStdout quotaRes `shouldContain` "quota"
+      hrStdout quotaRes `shouldContain` "will not fall back to a billed API key"
+
+      fixtureRequests fx `shouldReturn` []
+      sessionsDir <- sandboxSessionsDir ws
+      listSessions sessionsDir `shouldReturn` []
+
+  it "streams replies, mediates approvals, switches models, rotates sessions, and cancels in a PTY TUI" $
+    withSandbox $ \ws -> do
+      agyBin <- installFakeAgy (takeDirectory ws)
+      let logFile = takeDirectory ws </> "agy-tui.log"
+          extraEnv =
+            [ ("HACH_AGY_BIN", agyBin)
+            , ("FAKE_AGY_LOG", logFile)
+            , ("FAKE_AGY_MODE", "tui")
+            , ("TERM", "xterm-256color")
+            ]
+      withAgyPtyTui ws extraEnv ["--provider", "antigravity"] $ \tui -> do
+        awaitPtyText tui "✻ agy"
+        awaitPtyText tui "Tools are executed by Antigravity (agy), not Hach."
+
+        submitPtyLine tui "/status"
+        awaitPtyText tui "Tool runner: Antigravity (agy)"
+
+        submitPtyLine tui "/goal test"
+        awaitPtyText tui "/goal is not supported when Antigravity (agy) runs tools."
+
+        submitPtyLine tui "/plan"
+        awaitPtyText tui "Plan mode is not supported when Antigravity (agy) runs tools."
+
+        submitPtyLine tui "run tool"
+        awaitPtyText tui "Antigravity approval required"
+        sendPtyBytes tui "y"
+        awaitPtyText tui "TUI turn done"
+        awaitPtyText tui "run_command"
+        awaitPtyText tui "✓ success"
+
+        submitPtyLine tui "/model gemini-4-pro"
+        awaitPtyText tui "Model switched to: gemini-4-pro"
+
+        submitPtyLine tui "/clear"
+        awaitFileInfix logFile "method=session/close"
+
+        submitPtyLine tui "hang now"
+        awaitPtyText tui "Streaming before cancel"
+        sendPtyBytes tui "\ESC"
+        awaitPtyText tui "✖ error: Turn cancelled"
+
+      logged <- readFile logFile
+      logged `shouldContain` "method=session/set_model modelId=gemini-4-pro"
+      logged `shouldContain` "method=session/close"
+      logged `shouldContain` "method=session/cancel"
+
+withAgyPtyTui :: FilePath -> [(String, String)] -> [String] -> (PtyTui -> IO a) -> IO a
+withAgyPtyTui ws extraEnv args action = do
+  executable <- hachExecutable
+  environment <- sandboxEnvironment ws extraEnv
+  (master, slave) <- openPseudoTerminal
+  masterH <- fdToHandle master
+  slaveH <- fdToHandle slave
+  mapM_ (\h -> hSetBinaryMode h True >> hSetBuffering h NoBuffering) [masterH, slaveH]
+  let command = (proc "/bin/sh" (["-c", "stty rows 50 cols 200 && exec \"$0\" \"$@\"", executable] ++ args))
+        { cwd = Just ws
+        , env = Just environment
+        , std_in = UseHandle slaveH
+        , std_out = UseHandle slaveH
+        , std_err = UseHandle slaveH
+        , new_session = True
+        }
+  buffer <- newIORef BS.empty
+  let pump = do
+        chunk <- Ex.try (BS.hGetSome masterH 65536) :: IO (Either SomeException BS.ByteString)
+        case chunk of
+          Right bytes | not (BS.null bytes) -> atomicModifyIORef' buffer (\b -> (b <> bytes, ())) >> pump
+          _ -> pure ()
+  bracket (createProcess command) (stop masterH) $ \(_, _, _, ph) ->
+    withAsync pump $ \_ -> do
+      let tui = PtyTui masterH buffer
+      result <- action tui
+      sendPtyBytes tui "\DC1"
+      exited <- timeout 10000000 (awaitExit ph)
+      unless (isJust exited) (expectationFailure "hach TUI did not exit after Ctrl+Q")
+      pure result
+  where
+    stop masterH (_, _, _, ph) = do
+      terminateProcess ph
+      void (Ex.try (hClose masterH) :: IO (Either SomeException ()))
+      void (timeout 5000000 (awaitExit ph))
+    awaitExit ph = getProcessExitCode ph >>= maybe (threadDelay 20000 >> awaitExit ph) pure
+
+data PtyTui = PtyTui
+  { ptyInput  :: !Handle
+  , ptyOutput :: !(IORef BS.ByteString)
+  }
+
+sendPtyBytes :: PtyTui -> BS.ByteString -> IO ()
+sendPtyBytes tui bytes = BS.hPut (ptyInput tui) bytes >> hFlush (ptyInput tui)
+
+submitPtyLine :: PtyTui -> Text -> IO ()
+submitPtyLine tui line = do
+  sendPtyBytes tui (TE.encodeUtf8 line)
+  sendPtyBytes tui "\r"
+
+awaitPtyText :: PtyTui -> String -> IO ()
+awaitPtyText tui needle = do
+  found <- timeout 30000000 loop
+  unless (isJust found) $ do
+    screen <- stripAnsi . T.unpack . TE.decodeUtf8With TEE.lenientDecode <$> readIORef (ptyOutput tui)
+    expectationFailure ("PTY TUI never showed " <> show needle <> "; tail:\n" <> drop (max 0 (length screen - 3000)) screen)
+  where
+    loop = do
+      screen <- stripAnsi . T.unpack . TE.decodeUtf8With TEE.lenientDecode <$> readIORef (ptyOutput tui)
+      unless (needle `isInfixOf` screen) (threadDelay 20000 >> loop)
+
+awaitFileInfix :: FilePath -> String -> IO ()
+awaitFileInfix path needle = do
+  found <- timeout 10000000 loop
+  unless (isJust found) $
+    expectationFailure ("Log file never recorded " <> show needle)
+  where
+    loop = do
+      exists <- doesFileExist path
+      matched <- if exists then (needle `isInfixOf`) <$> readFile path else pure False
+      unless matched (threadDelay 20000 >> loop)
+
+stripAnsi :: String -> String
+stripAnsi = go
+  where
+    go ('\ESC' : '[' : rest) = go (drop 1 (dropWhile (not . isFinal) rest))
+    go ('\ESC' : ']' : rest) = go (drop 1 (dropWhile (/= '\BEL') rest))
+    go ('\ESC' : c : _ : rest) | c `elem` ("()*+" :: String) = go rest
+    go ('\ESC' : _ : rest) = go rest
+    go (c : rest) = c : go rest
+    go [] = []
+    isFinal c = c >= '@' && c <= '~'
+
+fakeAgyPython :: String
+fakeAgyPython = unlines
+  [ "#!/usr/bin/env python3"
+  , "import json, os, sys"
+  , ""
+  , "log_path = os.environ.get('FAKE_AGY_LOG')"
+  , "mode = os.environ.get('FAKE_AGY_MODE', 'normal')"
+  , ""
+  , "def log(msg):"
+  , "    if log_path:"
+  , "        with open(log_path, 'a', encoding='utf-8') as f:"
+  , "            f.write(msg + '\\n')"
+  , ""
+  , "def send(obj):"
+  , "    sys.stdout.write(json.dumps(obj) + '\\n')"
+  , "    sys.stdout.flush()"
+  , ""
+  , "log(f'argv={sys.argv[1:]}')"
+  , "if sys.argv[1:] == ['acp', '--login']:"
+  , "    sys.exit(1 if mode == 'login-fail' else 0)"
+  , ""
+  , "session_counter = 0"
+  , "current_sid = 'acp-sess-1'"
+  , "for raw in sys.stdin:"
+  , "    line = raw.strip()"
+  , "    if not line:"
+  , "        continue"
+  , "    msg = json.loads(line)"
+  , "    method = msg.get('method')"
+  , "    rid = msg.get('id')"
+  , "    params = msg.get('params') or {}"
+  , "    if method == 'initialize':"
+  , "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}}})"
+  , "    elif method == 'session/new':"
+  , "        session_counter += 1"
+  , "        current_sid = f'acp-sess-{session_counter}'"
+  , "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': current_sid, 'models': {'availableModels': [{'modelId': 'gemini-4-neon-high'}, {'modelId': 'gemini-4-pro'}], 'currentModelId': 'gemini-4-neon-high'}}})"
+  , "    elif method == 'session/load':"
+  , "        current_sid = params.get('sessionId', 'loaded')"
+  , "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': current_sid, 'models': {'availableModels': [{'modelId': 'gemini-4-neon-high'}, {'modelId': 'gemini-4-pro'}], 'currentModelId': 'gemini-4-neon-high'}}})"
+  , "    elif method == 'session/set_model':"
+  , "        log(f\"method=session/set_model modelId={params.get('modelId')}\")"
+  , "        send({'jsonrpc': '2.0', 'id': rid, 'result': {}})"
+  , "    elif method == 'session/close':"
+  , "        log('method=session/close')"
+  , "        send({'jsonrpc': '2.0', 'id': rid, 'result': {}})"
+  , "    elif method == 'session/cancel':"
+  , "        log('method=session/cancel')"
+  , "    elif method == 'session/prompt':"
+  , "        sid = params.get('sessionId', current_sid)"
+  , "        prompt_text = ''.join(p.get('text', '') for p in params.get('prompt', []))"
+  , "        if mode == 'auth-error':"
+  , "            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'Authentication required'}})"
+  , "        elif mode == 'quota-error':"
+  , "            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32603, 'message': 'RESOURCE_EXHAUSTED: 429 quota exceeded'}})"
+  , "        elif mode == 'tui':"
+  , "            if 'hang' in prompt_text:"
+  , "                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Streaming before cancel'}}}})"
+  , "                while True:"
+  , "                    nxt = sys.stdin.readline()"
+  , "                    if not nxt:"
+  , "                        break"
+  , "                    nmsg = json.loads(nxt)"
+  , "                    if nmsg.get('method') == 'session/cancel':"
+  , "                        log('method=session/cancel')"
+  , "                        send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'cancelled'}})"
+  , "                        break"
+  , "            else:"
+  , "                send({'jsonrpc': '2.0', 'id': 'perm-1', 'method': 'session/request_permission', 'params': {'sessionId': sid, 'toolCall': {'toolCallId': 'tc-1', 'name': 'run_command', 'kind': 'execute', 'status': 'pending', 'rawInput': {'command': 'echo ok'}}, 'options': [{'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'}, {'optionId': 'deny', 'name': 'Deny', 'kind': 'reject_once'}]}})"
+  , "                perm_resp = json.loads(sys.stdin.readline())"
+  , "                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'tool_call_update', 'toolCallId': 'tc-1', 'status': 'completed', 'rawOutput': 'ok\\n'}}})"
+  , "                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'TUI turn done'}}}})"
+  , "                send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})"
+  , "        elif 'follow up' in prompt_text:"
+  , "            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': f'Resumed {sid}'}}}})"
+  , "            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})"
+  , "        else:"
+  , "            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Hello from agy'}}}})"
+  , "            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})"
+  ]
 
 withTempHomeSandbox :: (FilePath -> IO a) -> IO a
 withTempHomeSandbox action = withSandbox $ \ws ->

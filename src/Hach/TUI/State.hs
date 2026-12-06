@@ -15,7 +15,7 @@ module Hach.TUI.State
   , isTranscriptAppendingEvent
   ) where
 
-import Hach.Inference (CostPolicy(..))
+import Hach.Inference (CostPolicy(..), ProviderCapabilities(..))
 import Hach.GoalCommand (GoalCommand(..), parseGoalCommand)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (parseSkillInvocations, skillName)
@@ -26,12 +26,14 @@ import Hach.TUI.Types
 import Hach.TUI.UI (formatTokens)
 import Hach.Types
   ( AgentEvent(..)
+  , ExternalAgent(..)
   , GoalState(..)
   , Message(..)
   , GoalStatus(..)
   , SessionTokenUsage(..)
   , TokenUsage(..)
   , ToolCall(..)
+  , ToolExecutionOwner(..)
   , addUsageToSession
   , contextSaturationPercent
   , goalKickoff
@@ -263,6 +265,7 @@ startRun items prompt state =
              , tsStatus = StatusThinking
              , tsCancelRequested = False
              , tsPendingAsk = Nothing
+             , tsStreamingReply = Nothing
              }
      , [ActionRunAgent prompt]
      )
@@ -326,6 +329,7 @@ handleSubmitPrompt rawPrompt state
               , tsTokenUsage = Nothing
               , tsUsageStatus = UsageVerified
               , tsPendingAsk = Nothing
+              , tsStreamingReply = Nothing
               }
          , actions
          )
@@ -344,29 +348,50 @@ handleSubmitPrompt rawPrompt state
           newTranscript = appendTranscript [DiNotice costNotice] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/compact" =
-      (compactVisibleConversation submitted, [])
+      if pcSupportsCompaction (tsProviderCaps state)
+        then (compactVisibleConversation submitted, [])
+        else (appendNotice "Context compaction is managed by Antigravity (agy) for this provider." submitted, [])
   | trimmed `elem` ["/exit", "/quit"] =
       (submitted { tsShouldQuit = True }, [ActionQuit])
   | trimmed == "/model" =
-      let catalog = maybe "" (\models -> "\nChatGPT plan models: " <> T.intercalate ", " models) (tsPlanModels state)
+      let catalogLabel = case pcToolOwner (tsProviderCaps state) of
+            ExternalAgentTools AntigravityAgent -> "Antigravity models: "
+            HachOwnedTools -> "ChatGPT plan models: "
+          catalog = case tsPlanModels state of
+            Just models
+              | pcToolOwner (tsProviderCaps state) == ExternalAgentTools AntigravityAgent && null models -> ""
+              | otherwise -> "\n" <> catalogLabel <> T.intercalate ", " models
+            Nothing -> ""
           newTranscript = appendTranscript [DiNotice ("Current model: " <> tsModelName state <> catalog)] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | T.isPrefixOf "/model " trimmed =
       let mName = T.strip (T.drop 7 trimmed)
-          (newModel, notice)
-            | T.null mName = (tsModelName state, "Usage: /model <model_name>")
-            | Just models <- tsPlanModels state, mName `notElem` models =
-                (tsModelName state, "Model not available for this ChatGPT plan. Use /model to list models.")
-            | otherwise = (mName, "Model switched to: " <> mName)
+          isExternalAgy = pcToolOwner (tsProviderCaps state) == ExternalAgentTools AntigravityAgent
+          (newModel, notice, actions)
+            | T.null mName = (tsModelName state, "Usage: /model <model_name>", [])
+            | Just models <- tsPlanModels state
+            , isExternalAgy
+            , not (null models)
+            , mName `notElem` models =
+                (tsModelName state, "Model not available for Antigravity. Use /model to list models.", [])
+            | Just models <- tsPlanModels state
+            , not isExternalAgy
+            , mName `notElem` models =
+                (tsModelName state, "Model not available for this ChatGPT plan. Use /model to list models.", [])
+            | otherwise =
+                (mName, "Model switched to: " <> mName, [ActionSetExternalModel mName | isExternalAgy])
           newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
       in ( submitted
               { tsTranscript = newTranscript
               , tsModelName = newModel
               }
-         , []
+         , actions
          )
   | trimmed == "/config" =
-      let notice = "Configuration: model=" <> tsModelName state <> ", maxTurns=" <> renderMaxTurns (tsMaxTurns state)
+      let runnerPart = case pcToolOwner (tsProviderCaps state) of
+            ExternalAgentTools AntigravityAgent -> ", Tool runner: Antigravity (agy)"
+            HachOwnedTools -> ""
+          notice = "Configuration: model=" <> tsModelName state <> ", maxTurns=" <> renderMaxTurns (tsMaxTurns state) <> runnerPart
           newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/context" =
@@ -377,13 +402,16 @@ handleSubmitPrompt rawPrompt state
       let newTranscript = appendTranscript [DiNotice "/resume is not available inside the TUI. Restart with hach --continue to resume the latest session in this workspace, or hach --session-id <ID> for a specific one."] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/plan" =
-      let newTranscript = appendTranscript [DiNotice "Plan mode activated. Read-only actions allowed."] (tsTranscript state)
-      in ( submitted
-              { tsTranscript = newTranscript
-              , tsPermissionMode = ModePlan
-              }
-         , [ActionSetPermissionMode ModePlan]
-         )
+      if pcSupportsHachPermissions (tsProviderCaps state)
+        then
+          let newTranscript = appendTranscript [DiNotice "Plan mode activated. Read-only actions allowed."] (tsTranscript state)
+          in ( submitted
+                  { tsTranscript = newTranscript
+                  , tsPermissionMode = ModePlan
+                  }
+             , [ActionSetPermissionMode ModePlan]
+             )
+        else (appendNotice "Plan mode is not supported when Antigravity (agy) runs tools." submitted, [])
   | trimmed == "/diff" =
       (submitted, [ActionShowDiff])
   | trimmed == "/tasks" =
@@ -392,7 +420,10 @@ handleSubmitPrompt rawPrompt state
       let newTranscript = appendTranscript [DiNotice (themeNotice (tsTheme state))] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/status" =
-      let notice = "Status: " <> (if isBusy (tsStatus state) then "busy" else "idle") <> " | Model: " <> tsModelName state <> " | Turn: " <> T.pack (show (tsCurrentTurn state)) <> "/" <> renderMaxTurns (tsMaxTurns state)
+      let runnerPart = case pcToolOwner (tsProviderCaps state) of
+            ExternalAgentTools AntigravityAgent -> " | Tool runner: Antigravity (agy)"
+            HachOwnedTools -> ""
+          notice = "Status: " <> (if isBusy (tsStatus state) then "busy" else "idle") <> " | Model: " <> tsModelName state <> " | Turn: " <> T.pack (show (tsCurrentTurn state)) <> "/" <> renderMaxTurns (tsMaxTurns state) <> runnerPart
           goalLine = maybe "" (\goal -> "\nGoal active (" <> goalSummaryText goal <> "): " <> gsCondition goal) (activeTuiGoal state)
           newTranscript = appendTranscript [DiNotice (notice <> goalLine)] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
@@ -402,17 +433,23 @@ handleSubmitPrompt rawPrompt state
   | trimmed == "/init" =
       (submitted, [ActionInitializeProject])
   | trimmed == "/permissions" =
-      let notice = "Permissions policy: " <> permissionModeName (tsPermissionMode state)
-          newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
+      if pcSupportsHachPermissions (tsProviderCaps state)
+        then
+          let notice = "Permissions policy: " <> permissionModeName (tsPermissionMode state)
+              newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
+          in (submitted { tsTranscript = newTranscript }, [])
+        else (appendNotice "Permission rules are managed by Antigravity (agy) for this provider." submitted, [])
   | trimmed == "/fewer-permission-prompts" =
-      let newTranscript = appendTranscript [DiNotice "Permissions set to acceptEdits: Auto-approving file edits."] (tsTranscript state)
-      in ( submitted
-              { tsTranscript = newTranscript
-              , tsPermissionMode = ModeAcceptEdits
-              }
-         , [ActionSetPermissionMode ModeAcceptEdits]
-         )
+      if pcSupportsHachPermissions (tsProviderCaps state)
+        then
+          let newTranscript = appendTranscript [DiNotice "Permissions set to acceptEdits: Auto-approving file edits."] (tsTranscript state)
+          in ( submitted
+                  { tsTranscript = newTranscript
+                  , tsPermissionMode = ModeAcceptEdits
+                  }
+             , [ActionSetPermissionMode ModeAcceptEdits]
+             )
+        else (appendNotice "Permission rules are managed by Antigravity (agy) for this provider." submitted, [])
   | trimmed == "/doctor" =
       let newTranscript = appendTranscript [DiNotice "/doctor is not implemented: no health checks were run."] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
@@ -432,12 +469,15 @@ handleSubmitPrompt rawPrompt state
       let newTranscript = appendTranscript [DiNotice "/plugin is not implemented: Hach has no plugin system yet."] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | Just command <- parseGoalCommand trimmed =
-      let tell notice = (appendNotice notice submitted, [])
-      in case command of
-        GoalStatusQuery -> tell (goalStatusText (activeTuiGoal state <|> tsLastAchievedGoal state))
-        ClearGoal -> clearGoal submitted
-        InvalidGoal notice -> tell notice
-        SetGoal condition -> (submitted, [ActionSetGoal condition])
+      if not (pcSupportsGoals (tsProviderCaps state))
+        then (appendNotice "/goal is not supported when Antigravity (agy) runs tools." submitted, [])
+        else
+          let tell notice = (appendNotice notice submitted, [])
+          in case command of
+            GoalStatusQuery -> tell (goalStatusText (activeTuiGoal state <|> tsLastAchievedGoal state))
+            ClearGoal -> clearGoal submitted
+            InvalidGoal notice -> tell notice
+            SetGoal condition -> (submitted, [ActionSetGoal condition])
   | otherwise =
       let (_, invokedSkills) = parseSkillInvocations (tsSkills state) trimmed
           skillNotices = [ DiNotice ("Activated skill: " <> skillName s) | s <- invokedSkills ]
@@ -460,7 +500,11 @@ leaveToolFollow mode = mode
 
 interruptRun :: TuiStatus -> TuiState -> TuiState
 interruptRun status state =
-  let cancelledTranscript = transcriptCancelUnresolved (tsTranscript state)
+  let withPartial = case tsStreamingReply state of
+        Just partial | not (T.null (T.strip partial)) ->
+          appendTranscript [TiAssistant partial] (tsTranscript state)
+        _ -> tsTranscript state
+      cancelledTranscript = transcriptCancelUnresolved withPartial
       committedConversation =
         commitInterruptedTurn (tsRunTranscriptStart state) cancelledTranscript (tsConversation state)
   in state
@@ -475,6 +519,7 @@ interruptRun status state =
        , tsTranscript = cancelledTranscript
        , tsConversation = committedConversation
        , tsPendingAsk = Nothing
+       , tsStreamingReply = Nothing
        }
 
 -- | Process user keypress events.
@@ -602,6 +647,7 @@ asciiBoundary l r = printableAscii l && printableAscii r
 isTranscriptAppendingEvent :: AgentEvent -> Bool
 isTranscriptAppendingEvent = \case
   EvLLMResponse{}          -> True
+  EvPartialResponse{}      -> True
   EvDone{}                 -> True
   EvError{}                -> True
   EvToolCall{}             -> True
@@ -735,7 +781,7 @@ handleTranscriptKey key state@TuiState{..} = case key of
           (state, [])
       | otherwise ->
           -- Clear transcript and reset context window tokens when explicitly idle.
-          (state { tsTranscript = emptyTranscript, tsConversation = [], tsSessionEpoch = tsSessionEpoch + 1, tsGoalState = Nothing, tsLastAchievedGoal = Nothing, tsRunTranscriptStart = Nothing, tsTranscriptScroll = 0, tsTranscriptScrollMode = FollowTail, tsSelectedToolIndex = 0, tsContextTokens = 0, tsTokenUsage = Nothing, tsUsageStatus = UsageVerified }, [])
+          (state { tsTranscript = emptyTranscript, tsConversation = [], tsSessionEpoch = tsSessionEpoch + 1, tsGoalState = Nothing, tsLastAchievedGoal = Nothing, tsRunTranscriptStart = Nothing, tsTranscriptScroll = 0, tsTranscriptScrollMode = FollowTail, tsSelectedToolIndex = 0, tsContextTokens = 0, tsTokenUsage = Nothing, tsUsageStatus = UsageVerified, tsStreamingReply = Nothing }, [])
 
     _ ->
       (state, [])
@@ -804,11 +850,12 @@ handleAgentEvent event state@TuiState{..}
           Just u  -> (tuTotalTokens u, Just u, UsageVerified)
           Nothing -> (tsContextTokens, tsTokenUsage, UsageMissing)
     in state
-         { tsTranscript    = newTranscript
-         , tsStatus        = newStatus
-         , tsContextTokens = newContextTokens
-         , tsTokenUsage    = newUsage
-         , tsUsageStatus   = newUsageStatus
+         { tsTranscript     = newTranscript
+         , tsStatus         = newStatus
+         , tsContextTokens  = newContextTokens
+         , tsTokenUsage     = newUsage
+         , tsUsageStatus    = newUsageStatus
+         , tsStreamingReply = Nothing
          }
 
   EvToolCall name args ->
@@ -842,6 +889,7 @@ handleAgentEvent event state@TuiState{..}
       , tsFocus = FocusInput
       , tsTranscriptScrollMode = leaveToolFollow tsTranscriptScrollMode
       , tsPendingAsk = Nothing
+      , tsStreamingReply = Nothing
       }
 
   EvError err ->
@@ -851,6 +899,7 @@ handleAgentEvent event state@TuiState{..}
       , tsFocus      = FocusInput
       , tsTranscriptScrollMode = leaveToolFollow tsTranscriptScrollMode
       , tsPendingAsk = Nothing
+      , tsStreamingReply = Nothing
       }
 
   EvTurnComplete _ ->
@@ -874,7 +923,10 @@ handleAgentEvent event state@TuiState{..}
   EvGoalCleared{} -> state
   EvGoalBlocked{} -> state
 
-  EvPartialResponse _ -> state
+  EvPartialResponse delta
+    | T.null delta -> state
+    | otherwise ->
+        state { tsStreamingReply = Just (fromMaybe "" tsStreamingReply <> delta) }
   EvToolCallDelta _ -> state
   EvPermissionDenied tool reason ->
     let updatedTranscript = transcriptDenyRunning reason tsTranscript

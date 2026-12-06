@@ -78,7 +78,7 @@ module Hach.TUI.Types
   ) where
 
 import Hach.Compaction (toolResultExcerpt)
-import Hach.Inference (CostPolicy(..))
+import Hach.Inference (CostPolicy(..), InferenceInterface(InterfaceOpenRouter), ProviderCapabilities(..), providerCapabilities)
 import Hach.Skills (SkillCatalog, inputSlashCompletion)
 import Hach.TUI.Prompt (PromptBuffer, promptBuffer, promptText, caretFromEnd, leftCharsReversed)
 import Hach.Types (AgentEvent, GoalState(..), GoalStatus(..), Message, PermissionMode (..), SessionTokenUsage, TokenUsage, ToolResult, initialSessionTokenUsage, modelContextLimit, toolResultToText)
@@ -526,6 +526,8 @@ data TuiState = TuiState
     -- from the connection at launch, not guessed from the model name.
   , tsModelLimits        :: !(Map Text Int)
   , tsPlanModels         :: !(Maybe [Text])
+  , tsProviderCaps       :: !ProviderCapabilities
+  , tsStreamingReply     :: !(Maybe Text)
     -- ^ Model metadata context limits.
   } deriving (Show, Eq)
 
@@ -594,6 +596,8 @@ initialTuiState model maxTurns = TuiState
   , tsCostPolicy         = CostReportedOnly
   , tsModelLimits        = Map.empty
   , tsPlanModels         = Nothing
+  , tsProviderCaps       = providerCapabilities InterfaceOpenRouter
+  , tsStreamingReply     = Nothing
   }
 
 tsInputCaretFromEnd :: TuiState -> Int
@@ -686,6 +690,7 @@ data TuiAction
   | ActionScrollHelp !Int
   | ActionSetPermissionMode !PermissionMode
   | ActionRespondPermission !Int !Bool
+  | ActionSetExternalModel !Text
   deriving (Show, Eq)
 
 renderMaxTurns :: Maybe Int -> Text
@@ -724,5 +729,5 @@ builtinCommands =
 pattern ActionScrollHistory :: Int -> TuiAction
 pattern ActionScrollHistory delta = ActionScrollTranscript delta
 
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission #-}
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionSetExternalModel #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionSetExternalModel #-}

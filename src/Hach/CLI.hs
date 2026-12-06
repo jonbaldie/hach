@@ -16,6 +16,7 @@ module Hach.CLI
   , cliFlags
   , cliHelpText
   , cliUsageHint
+  , validateProviderOptions
   , StartupIntent(..)
   , startupIntent
   , headlessEmitsBanners
@@ -30,14 +31,21 @@ module Hach.CLI
   ) where
 
 import Hach.Core (RunFailure(..), RunOutcome(..), StopReason(..), runOutcome)
+import Hach.Inference (ProviderCapabilities(..))
+import Hach.Settings (Settings(..))
 import Hach.Types
   ( AgentResult(..)
+  , ExternalAgent(..)
   , GoalState(..)
   , GoalStatus(..)
   , goalStatusName
   , PermissionMode(..)
+  , ToolExecutionOwner(..)
   , ToolProfile(..)
   )
+import Control.Monad (when)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
 import System.Exit (ExitCode(..))
 import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
@@ -349,7 +357,7 @@ cliFlags =
   , CliFlag ["-v", "--version"] Nothing "Print the version and exit"
   , CliFlag ["-m", "--model"] (Just "MODEL") "Model identifier to request, passed unchanged (overrides .env)"
   , CliFlag ["--provider"] (Just "PROVIDER")
-      "Inference provider: openrouter (default), openai-compatible, or chatgpt"
+      "Inference provider: openrouter (default), openai-compatible, chatgpt, or antigravity"
   , CliFlag ["--base-url"] (Just "URL")
       "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)"
   , CliFlag ["--slimline"] Nothing "Offer only bash; read project instructions on demand"
@@ -391,6 +399,8 @@ cliHelpText = unlines $
   , "OpenRouter: hach auth login openrouter"
   , "ChatGPT plan: hach auth login chatgpt; hach auth models chatgpt"
   , "  Use --provider chatgpt --model SLUG. Manage usage: https://chatgpt.com/settings/usage"
+  , "Antigravity (Google AI subscription): hach auth login antigravity; hach auth models antigravity"
+  , "  Use --provider antigravity [--model ID]. Runs tools via Antigravity (agy)."
   , ""
   , "Workspace /goal approval:"
   , "  hach goal trust    Save approval for the current directory after reviewing it."
@@ -422,6 +432,45 @@ isFlagLike val = "--" `isPrefixOf` val || val `elem` concatMap cliFlagNames cliF
 -- | Usage shown after an argument error.
 cliUsageHint :: String
 cliUsageHint = "Usage: hach [options] [task prompt...]\nRun 'hach --help' to list every option."
+
+-- | Reject CLI flags and settings that the active provider's capability model
+-- cannot enforce so unsupported Hach-owned features fail closed.
+validateProviderOptions :: ProviderCapabilities -> CliOptions -> Settings -> Either String ()
+validateProviderOptions ProviderCapabilities{..} CliOptions{..} Settings{..} = do
+  rejectIf (not pcSupportsCustomBaseUrl && isJust optBaseUrl) $
+    "--base-url cannot be used with " <> runnerLabel <> "."
+  rejectIf (not pcSupportsMaxBudgetUsd && isJust optMaxBudgetUsd) $
+    "--max-budget-usd is not supported when " <> runnerLabel <> " runs."
+  rejectIf (not pcSupportsMaxBudgetUsd && isJust setMaxBudgetUsd) $
+    "settings max_budget_usd is not supported when " <> runnerLabel <> " runs."
+  rejectIf (not pcSupportsCompaction && isJust optAutoCompactLimit) $
+    "--autocompact is not supported; context compaction is managed by " <> runnerLabel <> "."
+  rejectIf (not pcSupportsCompaction && isJust setAutoCompactLimit) $
+    "settings auto_compact_limit is not supported; context compaction is managed by " <> runnerLabel <> "."
+  rejectIf (not pcSupportsToolProfiles && optToolProfile /= StandardTools) $
+    "--slimline is not supported when " <> runnerLabel <> " owns tools."
+  rejectIf (not pcSupportsAppendSystemPrompt && isJust optAppendSystemPrompt) $
+    "--append-system-prompt is not supported when " <> runnerLabel <> " owns the session prompt."
+  rejectIf (not pcSupportsAddDir && not (null optAddDir)) $
+    "--add-dir is not supported when " <> runnerLabel <> " runs tools."
+  rejectIf (not pcSupportsAddDir && not (null setWorkingDirs)) $
+    "settings working_directories is not supported when " <> runnerLabel <> " runs tools."
+  rejectIf (not pcSupportsMaxTurns && isJust optMaxTurns) $
+    "--max-turns is not supported when " <> runnerLabel <> " runs tools."
+  when (not pcSupportsHachPermissions) $ do
+    rejectIf (optPermissionMode == Just ModePlan)
+      "--permission-mode plan is not supported when Antigravity (agy) runs tools."
+    rejectIf (setPermissionMode == Just ModePlan)
+      "settings permission_mode=\"plan\" is not supported when Antigravity (agy) runs tools."
+    rejectIf (not (null setPermissionRules))
+      "Configured permission_rules are not supported when Antigravity (agy) runs tools."
+    rejectIf (any (not . null) (Map.elems setHooks))
+      "Configured hooks are not supported when Antigravity (agy) runs tools."
+  where
+    runnerLabel = case pcToolOwner of
+      ExternalAgentTools AntigravityAgent -> "Antigravity (agy)"
+      HachOwnedTools -> "this provider"
+    rejectIf cond msg = if cond then Left msg else Right ()
 
 -- | Parse command line arguments into 'CliOptions'.
 parseCliArgs :: [String] -> Either String CliOptions

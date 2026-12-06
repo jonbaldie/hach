@@ -26,6 +26,7 @@ module Hach.Sessions
   , resolveSessionTarget
   , resolveSessionLoad
   , buildSessionHistory
+  , cleanHistoryForSession
   , saveRunSession
   , checkpointRunSession
   ) where

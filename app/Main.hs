@@ -3,6 +3,15 @@
 
 module Main (main) where
 
+import Hach.Antigravity.Runner
+  ( AntigravityLaunch(..)
+  , AntigravityTurnResult(..)
+  , antigravityLogin
+  , antigravityModels
+  , runAntigravityTurn
+  , startAntigravityRuntime
+  , stopAntigravityRuntime
+  )
 import Hach.Core
 import Hach.ChatGPT.Auth (chatGPTLogin, chatGPTModels)
 import Hach.CLI
@@ -11,15 +20,26 @@ import Hach.Env
 import Hach.GoalCommand
 import Hach.GoalTrust (GoalTrustChange(..), changeGoalTrust)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile)
-import Hach.Inference (InferenceConnection(..), InferenceInterface(..), interfaceName)
+import Hach.Inference
+  ( InferenceConnection(..)
+  , InferenceInterface(..)
+  , ProviderCapabilities(..)
+  , interfaceLabel
+  , interfaceName
+  , parseInferenceInterface
+  , providerCapabilities
+  )
 import qualified Hach.Git as Git
 import Hach.Interpreter.IO
 import Hach.Sessions
   ( SessionDestination
   , buildSessionHistory
   , checkpointRunSession
+  , cleanHistoryForSession
   , generateSessionId
+  , loadSessionAcpId
   , loadSessionGoal
+  , saveSessionAcpId
   , saveSessionGoal
   , resolveSessionLoad
   , resolveSessionTarget
@@ -28,7 +48,7 @@ import Hach.Sessions
 import Hach.Skills (expandSlashInvokedPrompt)
 import Hach.Settings (Settings (..), goalUnavailable)
 import Hach.Tools
-import Hach.TUI.App (runTui)
+import Hach.TUI.App (runTui, runTuiWithAntigravity)
 import Hach.Types
 import Control.Exception (finally, tryJust)
 import Control.Monad (when)
@@ -40,7 +60,7 @@ import System.Environment (getArgs)
 import Data.Version (showVersion)
 import qualified Paths_hach as Paths
 import System.Exit (ExitCode(..), exitFailure, exitSuccess, exitWith)
-import System.IO (hSetEncoding, stderr, stdout, utf8)
+import System.IO (hFlush, hPutStrLn, hSetEncoding, stderr, stdout, utf8)
 import System.IO.Error (catchIOError, isEOFError, tryIOError)
 
 -- | Background tasks run in their own process groups, so nothing else would
@@ -54,8 +74,10 @@ runHach = do
   case rawArgs of
     ["auth", "login", "openrouter"] -> runAuth loginOpenRouter (const (putStrLn "Saved OpenRouter key for this user."))
     ["auth", "login", "chatgpt"] -> runAuth chatGPTLogin (const (putStrLn "Connected. Run hach auth models chatgpt to choose a model."))
+    ["auth", "login", "antigravity"] -> runAuth antigravityLogin (const (putStrLn "Connected. Run hach auth models antigravity to choose a model."))
     ["auth", "models", "chatgpt"] -> runAuth chatGPTModels (mapM_ TIO.putStrLn)
-    "auth" : _ -> dieCommand "Usage: hach auth login {openrouter|chatgpt}; hach auth models chatgpt"
+    ["auth", "models", "antigravity"] -> runAuth (getCurrentDirectory >>= antigravityModels) (mapM_ TIO.putStrLn)
+    "auth" : _ -> dieCommand "Usage: hach auth login {openrouter|chatgpt|antigravity}; hach auth models {chatgpt|antigravity}"
     ["goal", "trust"] -> runGoalTrust TrustWorkspace "Saved /goal approval for "
     ["goal", "untrust"] -> runGoalTrust UntrustWorkspace "Removed saved /goal approval for "
     "goal" : action : _ | action `elem` ["trust", "untrust"] ->
@@ -127,23 +149,45 @@ runHach = do
     loadSessionGoal destination activeSid `catchIOError` \_ -> failConfiguration "Cannot restore the saved session goal."
     else pure Nothing
 
+  let cliOrLockedAgy =
+        fmap siProvider mPrevInfo == Just (Just "antigravity")
+          || fmap parseInferenceInterface optProvider == Just (Right InterfaceAntigravity)
+
   headlessTurn <- case intent of
     IntentHeadless -> do
       mapM_ (TIO.hPutStrLn stderr . ("Goal restored: " <>)) restored
-      Just <$> prepareHeadlessTurn opts cwd activeWorkspace destination activeSid restored
+      Just <$> prepareHeadlessTurn (not cliOrLockedAgy) opts cwd activeWorkspace destination activeSid restored
     _ -> pure Nothing
 
   flags <- case mPrevInfo of
-    Just info | siProvider info == Just "chatgpt" -> do
-      when (maybe False ((/= "chatgpt") . T.strip) optProvider) $
-        failConfiguration "This session uses the ChatGPT plan. Start a new session to use another provider."
+    Just info | Just locked <- siProvider info, locked `elem` ["chatgpt", "antigravity"] -> do
+      let label = if locked == "chatgpt" then "the ChatGPT plan" else "Antigravity"
+      when (maybe False ((/= locked) . T.strip) optProvider) $
+        failConfiguration ("This session uses " <> label <> ". Start a new session to use another provider.")
       let model = case optModel of
             Just requested | not (T.null (T.strip requested)) -> requested
             _ -> siModel info
-      pure (InferenceFlags (Just "chatgpt") optBaseUrl (Just model))
+      pure (InferenceFlags (Just locked) optBaseUrl (Just model))
     _ -> pure (InferenceFlags optProvider optBaseUrl optModel)
   envRes <- resolveEnvConfig flags (Just ".env")
   EnvConfig{..} <- either (failConfiguration . renderEnvError) pure envRes
+
+  case mPrevInfo of
+    Just info
+      | Just prev <- siProvider info
+      , prev /= "antigravity"
+      , icInterface envConnection == InterfaceAntigravity ->
+          failConfiguration ("This session uses " <> T.unpack prev <> ". Start a new session to use Antigravity.")
+    _ -> pure ()
+
+  let caps = providerCapabilities (icInterface envConnection)
+  either failConfiguration pure (validateProviderOptions caps opts envSettings)
+  case headlessTurn of
+    Just (NewGoal _) | not (pcSupportsGoals caps) ->
+      failConfiguration "/goal is not supported when Antigravity (agy) runs tools."
+    Just (UserTurn _ (Just _)) | not (pcSupportsGoals caps) ->
+      failConfiguration "/goal is not supported when Antigravity (agy) runs tools."
+    _ -> pure ()
 
   planModels <- if icInterface envConnection /= InterfaceChatGPT then pure Nothing else do
     available <- chatGPTModels >>= either (failConfiguration . T.unpack) pure
@@ -174,76 +218,133 @@ runHach = do
   let maxBudgetUsd = resolveMaxBudgetUsd optMaxBudgetUsd envSettings
       autoCompactLimit = resolveAutoCompactLimit optAutoCompactLimit envSettings
 
-  case headlessTurn of
-    Nothing -> runTui optMouse ioEnv planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) destination activeSid mLoadedSession restored
-    Just turn -> do
-      currentWorkspace <- currentIOWorkspace ioEnv
-      when (headlessEmitsBanners opts) $ do
-        putStrLn "========================================================"
-        putStrLn "  Haskell Agentic Coding Harness (hach)                 "
-        putStrLn "========================================================"
-        putStrLn ("Workspace: " <> currentWorkspace)
-        putStrLn ("Provider:  " <> T.unpack (interfaceName (icInterface envConnection))
-                    <> " (" <> T.unpack (icEndpoint envConnection) <> ")")
-        putStrLn ("Model:     " <> T.unpack envModel)
-        putStrLn ("Permissions: " <> T.unpack (permissionModeName (iopInitialMode perms)))
-        putStrLn "========================================================"
-
-      case turn of
-        UserTurn input _ | T.null input -> failConfiguration "Empty task prompt provided. Exiting."
+  if icInterface envConnection == InterfaceAntigravity
+    then do
+      case headlessTurn of
+        Just (UserTurn input _) | T.null input ->
+          failConfiguration "Empty task prompt provided. Exiting."
         _ -> pure ()
-      prompt <- case turn of
-        NewGoal c -> pure (goalKickoff c)
-        UserTurn input _ -> expandSlashInvokedPrompt currentWorkspace input
-      (sysPrompt, _) <- loadProfilePrompt optToolProfile currentWorkspace optAppendSystemPrompt
-      let tools = toolsForProfile optToolProfile
-          agentConfig = AgentConfig envModel (Just sysPrompt) optMaxTurns maxBudgetUsd autoCompactLimit
-          initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
-          goalCheckpoint action = action `catchIOError` \err ->
-            failConfiguration ("Goal checkpoint failed: " <> show err)
-          save spent history = goalCheckpoint (checkpointRunSession destination activeSid envConnection envModel mPrevInfo spent history)
-          saveGoal condition = goalCheckpoint (saveSessionGoal destination activeSid condition)
-
-      let goalRun = case turn of
-            NewGoal c -> Just (goalLoop agentConfig tools c)
-            UserTurn _ condition -> goalLoopFrom agentConfig tools . initialGoalState <$> condition
-      case goalRun of
-        Just run -> do
-          case turn of
-            NewGoal c -> do
-              saveGoal (Just c)
-              save 0 initialHistory
-            _ -> pure ()
-          cap <- goalBlockCap
-          let algebra = ioAlgebra ioEnv
-              checkpoint ev = case ev of
-                EvGoalCheckpoint goal history spent -> do
-                  save spent history
-                  when (gsStatus goal /= GoalActive) (saveGoal Nothing)
-                _ -> interpLog algebra ev
-          (result, finalHistory, goalState, spentUsd) <-
-            foldAgentProgram algebra { interpLog = checkpoint } (run cap initialHistory)
-          when (gsStatus goalState == GoalActive) (save spentUsd finalHistory)
-
-          if optPrint
-            then TIO.putStrLn (formatPrintGoalResult optOutputFormat goalState result)
-            else do
-              reportHeadlessOutcome "Task completed." finalHistory (runOutcome result (Just goalState))
-              printGoalSummary goalState
-
-          exitOnHeadlessFailureWith (Just goalState) result
-
-        Nothing -> do
+      mAcpSid <- case mLoadedSession of
+        Nothing -> pure Nothing
+        Just _ -> do
+          mId <- loadSessionAcpId destination activeSid
+          case mId of
+            Nothing -> failConfiguration "Cannot resume this session with Antigravity: no saved ACP session ID was found."
+            Just acpSid -> pure (Just acpSid)
+      let mRequestedModel = if T.null (T.strip envModel) then Nothing else Just envModel
+      launch <- startAntigravityRuntime activeWorkspace mAcpSid mRequestedModel
+        >>= either (failConfiguration . T.unpack) pure
+      let ioEnv' = ioEnv { ioModel = alModel launch }
+      (`finally` stopAntigravityRuntime (alRuntime launch)) $ case headlessTurn of
+        Nothing ->
+          runTuiWithAntigravity (Just launch) optMouse ioEnv' planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) destination activeSid mLoadedSession restored
+        Just turn -> do
+          currentWorkspace <- currentIOWorkspace ioEnv'
+          when (headlessEmitsBanners opts) $
+            printHeadlessBanner currentWorkspace
+              [ "Provider:    " <> T.unpack (interfaceLabel (icInterface envConnection))
+              , "Tool runner: Antigravity (agy)"
+              ]
+              (ioModel ioEnv') (iopInitialMode perms)
+          rawPrompt <- case turn of
+            NewGoal _ -> failConfiguration "/goal is not supported when Antigravity (agy) runs tools."
+            UserTurn input _ -> expandSlashInvokedPrompt currentWorkspace input
           when (not optPrint) $
-            putStrLn ("\nStarting agent loop for task: " <> T.unpack prompt)
-          (result, finalHistory, spentUsd) <- runIO ioEnv (agentLoop agentConfig tools initialHistory)
-          saveRunSession destination activeSid envConnection envModel mPrevInfo spentUsd finalHistory
-
+            putStrLn ("\nStarting Antigravity (agy) turn for task: " <> T.unpack rawPrompt)
+          let emitEvent ev = do
+                renderEventIO (headlessVerbose opts) ev
+                case ev of
+                  EvPartialResponse _ | headlessVerbose opts -> hFlush stdout
+                  _ -> pure ()
+          turnRes <- runAntigravityTurn (alRuntime launch) ioEnv' emitEvent rawPrompt
+          let priorHistory = maybe [] cleanHistoryForSession mLoadedHistory
+              fullHistory = priorHistory ++ atrMessages turnRes
+              hasSessionHistory = not (null (cleanHistoryForSession fullHistory))
+          saveRunSession destination activeSid envConnection (ioModel ioEnv') mPrevInfo 0 fullHistory
+          when hasSessionHistory $
+            saveSessionAcpId destination activeSid (atrSessionId turnRes)
+              `catchIOError` \err -> hPutStrLn stderr ("ACP session sidecar save error: " <> show err)
           if optPrint
-            then TIO.putStrLn (formatPrintResult optOutputFormat result)
-            else reportHeadlessOutcome "Task successfully completed!" finalHistory (runOutcome result Nothing)
+            then TIO.putStrLn (formatPrintResult optOutputFormat (atrResult turnRes))
+            else reportHeadlessOutcome "Task successfully completed!" fullHistory (runOutcome (atrResult turnRes) Nothing)
+          exitOnHeadlessFailure (atrResult turnRes)
+    else case headlessTurn of
+      Nothing -> runTui optMouse ioEnv planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) destination activeSid mLoadedSession restored
+      Just turn -> do
+        currentWorkspace <- currentIOWorkspace ioEnv
+        when (headlessEmitsBanners opts) $
+          printHeadlessBanner currentWorkspace
+            [ "Provider:  " <> T.unpack (interfaceName (icInterface envConnection))
+                <> " (" <> T.unpack (icEndpoint envConnection) <> ")"
+            ]
+            envModel (iopInitialMode perms)
 
-          exitOnHeadlessFailure result
+        case turn of
+          UserTurn input _ | T.null input -> failConfiguration "Empty task prompt provided. Exiting."
+          _ -> pure ()
+        prompt <- case turn of
+          NewGoal c -> pure (goalKickoff c)
+          UserTurn input _ -> expandSlashInvokedPrompt currentWorkspace input
+        (sysPrompt, _) <- loadProfilePrompt optToolProfile currentWorkspace optAppendSystemPrompt
+        let tools = toolsForProfile optToolProfile
+            agentConfig = AgentConfig envModel (Just sysPrompt) optMaxTurns maxBudgetUsd autoCompactLimit
+            initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
+            goalCheckpoint action = action `catchIOError` \err ->
+              failConfiguration ("Goal checkpoint failed: " <> show err)
+            save spent history = goalCheckpoint (checkpointRunSession destination activeSid envConnection envModel mPrevInfo spent history)
+            saveGoal condition = goalCheckpoint (saveSessionGoal destination activeSid condition)
+
+        let goalRun = case turn of
+              NewGoal c -> Just (goalLoop agentConfig tools c)
+              UserTurn _ condition -> goalLoopFrom agentConfig tools . initialGoalState <$> condition
+        case goalRun of
+          Just run -> do
+            case turn of
+              NewGoal c -> do
+                saveGoal (Just c)
+                save 0 initialHistory
+              _ -> pure ()
+            cap <- goalBlockCap
+            let algebra = ioAlgebra ioEnv
+                checkpoint ev = case ev of
+                  EvGoalCheckpoint goal history spent -> do
+                    save spent history
+                    when (gsStatus goal /= GoalActive) (saveGoal Nothing)
+                  _ -> interpLog algebra ev
+            (result, finalHistory, goalState, spentUsd) <-
+              foldAgentProgram algebra { interpLog = checkpoint } (run cap initialHistory)
+            when (gsStatus goalState == GoalActive) (save spentUsd finalHistory)
+
+            if optPrint
+              then TIO.putStrLn (formatPrintGoalResult optOutputFormat goalState result)
+              else do
+                reportHeadlessOutcome "Task completed." finalHistory (runOutcome result (Just goalState))
+                printGoalSummary goalState
+
+            exitOnHeadlessFailureWith (Just goalState) result
+
+          Nothing -> do
+            when (not optPrint) $
+              putStrLn ("\nStarting agent loop for task: " <> T.unpack prompt)
+            (result, finalHistory, spentUsd) <- runIO ioEnv (agentLoop agentConfig tools initialHistory)
+            saveRunSession destination activeSid envConnection envModel mPrevInfo spentUsd finalHistory
+
+            if optPrint
+              then TIO.putStrLn (formatPrintResult optOutputFormat result)
+              else reportHeadlessOutcome "Task successfully completed!" finalHistory (runOutcome result Nothing)
+
+            exitOnHeadlessFailure result
+
+printHeadlessBanner :: FilePath -> [String] -> T.Text -> PermissionMode -> IO ()
+printHeadlessBanner workspace providerLines model permMode = do
+  putStrLn "========================================================"
+  putStrLn "  Haskell Agentic Coding Harness (hach)                 "
+  putStrLn "========================================================"
+  putStrLn ("Workspace: " <> workspace)
+  mapM_ putStrLn providerLines
+  putStrLn ("Model:     " <> T.unpack model)
+  putStrLn ("Permissions: " <> T.unpack (permissionModeName permMode))
+  putStrLn "========================================================"
 
 runAuth :: IO (Either T.Text a) -> (a -> IO ()) -> IO b
 runAuth action render = action >>= either dieCommand (\value -> render value >> exitSuccess)
@@ -262,8 +363,8 @@ data HeadlessTurn = NewGoal T.Text | UserTurn T.Text (Maybe T.Text)
 
 -- Status and clear are session commands, not inference requests. They also
 -- work without a configured model or credential.
-prepareHeadlessTurn :: CliOptions -> FilePath -> FilePath -> SessionDestination -> T.Text -> Maybe T.Text -> IO HeadlessTurn
-prepareHeadlessTurn CliOptions{..} startup workspace destination sid restored = do
+prepareHeadlessTurn :: Bool -> CliOptions -> FilePath -> FilePath -> SessionDestination -> T.Text -> Maybe T.Text -> IO HeadlessTurn
+prepareHeadlessTurn goalsAllowed CliOptions{..} startup workspace destination sid restored = do
   input <- case optPrompt of
     Just p -> pure p
     Nothing -> do
@@ -287,10 +388,10 @@ prepareHeadlessTurn CliOptions{..} startup workspace destination sid restored = 
       report (AgentCompleted (maybe "No goal set" ("Goal cleared: " <>) restored))
     Just (InvalidGoal err) -> report (AgentFailed err)
     Just (SetGoal condition) -> do
-      requireGoal
+      when goalsAllowed requireGoal
       pure (NewGoal condition)
     Nothing -> do
-      when (isJust restored) requireGoal
+      when (isJust restored && goalsAllowed) requireGoal
       pure (UserTurn (T.strip input) restored)
 
 -- | Print how a headless (non-'--print') run ended, from its classified
