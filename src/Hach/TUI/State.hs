@@ -612,6 +612,7 @@ handleModelPicker key picker state = case picker of
       KeyBackspace -> set (T.dropEnd 1 query) 0
       KeyCtrl 'u' -> set "" 0
       KeyChar c | T.length query < 220 && c /= '\n' -> set (T.snoc query c) 0
+      KeyPaste text -> set (T.take 220 (query <> T.takeWhile (\c -> c /= '\n' && c /= '\t') text)) 0
       _ | Just delta <- overlayScrollDelta key -> set query (clamp (length rows) (index + delta))
         | otherwise -> (state, [])
   PickEffort index -> case key of
@@ -781,6 +782,7 @@ handleInputKey key state@TuiState{..} = case key of
   KeyEnd -> moveCaret 0
 
   KeyChar c -> edit 0 0 [c]
+  KeyPaste text | not (T.null text) -> edit 0 0 (T.unpack text)
   KeyBackspace | offset < inputLength -> backspace
   KeyWordBackspace | offset < inputLength -> edit (wordStep leftClusters) 0 []
   KeyDelete

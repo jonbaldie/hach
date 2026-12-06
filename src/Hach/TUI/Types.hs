@@ -652,6 +652,7 @@ promptCompletion TuiState{..}
 -- | Simplified user keystroke events abstracted from Vty.
 data UserKey
   = KeyChar !Char
+  | KeyPaste !Text
   | KeyEnter
   | KeyBackspace
   | KeyWordBackspace
