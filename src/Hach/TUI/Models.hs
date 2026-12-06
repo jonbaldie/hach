@@ -21,7 +21,7 @@ import qualified Data.Aeson as Aeson
 import Data.Aeson ((.:), (.=))
 import qualified Data.ByteString.Lazy as LBS
 import Control.Monad (join)
-import Data.Char (isControl, isSpace)
+import Data.Char (GeneralCategory(Format), generalCategory, isControl, isSpace)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -61,7 +61,7 @@ data ModelChoice = ListedModel !ModelTarget !(Maybe Text) | ManualModel !Inferen
 
 validModelId :: Text -> Bool
 validModelId model = not (T.null model) && T.length model <= 200
-  && not (T.any (\c -> isSpace c || isControl c) model)
+  && not (T.any (\c -> isSpace c || isControl c || generalCategory c == Format) model)
 
 modelTarget :: InferenceInterface -> Text -> Maybe ModelTarget
 modelTarget current input = case T.words input of

@@ -20,6 +20,7 @@ module Hach.Sessions
   , loadSessionAcpId
   , loadSessionAcpRoute
   , saveSessionAcpId
+  , clearSessionAcpId
   , getLatestWorkspaceSessionId
   , currentTimestampIso8601
   , SessionDestination
@@ -367,6 +368,12 @@ saveSessionAcpId dest sid acpId = do
   path <- acpIdPath dest sid
   writeAtomicJsonSidecar path "acp.tmp" $
     Aeson.object ["session_id" Aeson..= acpId, "tool_origins_recorded" Aeson..= True]
+
+clearSessionAcpId :: SessionDestination -> Text -> IO ()
+clearSessionAcpId dest sid = do
+  path <- acpIdPath dest sid
+  removeFile path `catchIOError` \err ->
+    unless (isDoesNotExistError err) (ioError err)
 
 -- | Get ID of the most recently created session in the workspace.
 getLatestWorkspaceSessionId :: FilePath -> IO (Maybe Text)

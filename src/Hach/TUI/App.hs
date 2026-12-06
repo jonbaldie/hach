@@ -35,7 +35,6 @@ import Hach.Antigravity.Runner
   ( AntigravityLaunch(..)
   , AntigravityRuntime
   , AntigravityTurnResult(..)
-  , cancelAntigravityTurn
   , currentExternalModelCatalog
   , externalAgentModels
   , externalRuntimeHealthy
@@ -75,6 +74,7 @@ import Hach.Sessions
   , generateSessionId
   , saveRunSession
   , saveSessionAcpId
+  , clearSessionAcpId
   , saveSessionGoal
   )
 import Hach.Settings (goalUnavailable)
@@ -122,7 +122,8 @@ import System.IO.Error (catchIOError, tryIOError)
 import System.Timeout (timeout)
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.List (findIndex)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Clock (getMonotonicTime)
@@ -233,7 +234,6 @@ interruptWorker = mapM_ $ \w -> void (async (cancel w))
 
 cancelActiveAgent :: TuiRuntime -> IO ()
 cancelActiveAgent runtime = do
-  readIORef (rtRoute runtime) >>= mapM_ cancelAntigravityTurn . routeExternal
   mWorker <- takeWorker runtime
   forM_ mWorker $ \w -> do
     cancelPermissionAsk (workerPermission w)
@@ -385,8 +385,9 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
   ActionDiscoverModels -> do
     state <- get
     unless (tsDiscoveringModels state) $ do
-      modify (\st -> st { tsDiscoveringModels = True })
-      liftIO (discoverModels runtime)
+      let generation = tsCatalogGeneration state + 1
+      put state { tsDiscoveringModels = True, tsCatalogGeneration = generation }
+      liftIO (discoverModels runtime generation)
   ActionSelectModel target -> do
     state <- get
     switched <- liftIO (switchModel runtime state target)
@@ -397,10 +398,13 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
       Left _ -> modify (appendNotice "Could not save model favorites.")
       Right favorites -> modify $ \state ->
         let notice = if target `elem` favorites then "Favorite added: " else "Favorite removed: "
-            updated = case tsModelPicker state of
-              Just (PickModel query _) -> state { tsModelPicker = Just (PickModel query 0) }
-              _ -> appendNotice (notice <> targetLabel target) state
-        in updated { tsModelFavorites = favorites }
+            updated = state { tsModelFavorites = favorites }
+            isTarget (ListedModel candidate _) = candidate == target
+            isTarget ManualModel{} = False
+        in case tsModelPicker state of
+          Just (PickModel query index) -> updated { tsModelPicker = Just (PickModel query
+            (fromMaybe index (findIndex isTarget (tuiModelChoices updated query)))) }
+          _ -> appendNotice (notice <> targetLabel target) updated
   ActionEffort requested -> do
     state <- get
     liftIO (changeEffort runtime state requested) >>= put
@@ -483,8 +487,8 @@ resolveRouteEnv runtime old (ModelTarget iface model)
     current = routeEnv old
     launch = rtEnv runtime
 
-discoverModels :: TuiRuntime -> IO ()
-discoverModels runtime@TuiRuntime{..} = do
+discoverModels :: TuiRuntime -> Int -> IO ()
+discoverModels runtime@TuiRuntime{..} generation = do
   route <- readIORef rtRoute
   temp <- getTemporaryDirectory
   let active = icInterface (ioConnection (routeEnv route))
@@ -503,8 +507,8 @@ discoverModels runtime@TuiRuntime{..} = do
             case configured of
               Left _ -> pure Nothing
               Right env -> either (const Nothing) Just <$> httpCatalog env
-        forM_ (either (const Nothing) id result) (writeBChan rtEvents . EvProviderModels iface)
-  probe <- async (mapConcurrently_ discover [minBound ..] >> writeBChan rtEvents EvModelDiscoveryDone)
+        forM_ (either (const Nothing) id result) (writeBChan rtEvents . EvProviderModels generation iface)
+  probe <- async (mapConcurrently_ discover [minBound ..] >> writeBChan rtEvents (EvModelDiscoveryDone generation))
   writeIORef rtCatalogProbe (Just probe)
 
 switchModel :: TuiRuntime -> TuiState -> ModelTarget -> IO TuiState
@@ -524,6 +528,9 @@ switchModel runtime@TuiRuntime{..} state target@(ModelTarget iface model)
             Left _ -> pure (failed "Could not prepare the selected provider.")
             Right (Left err) -> pure (failed err)
             Right (Right (route, catalog, instructions, replaced)) -> do
+              probe <- atomicModifyIORef' rtCatalogProbe (\running -> (Nothing, running))
+              -- A probe may be blocked publishing into the TUI event queue.
+              interruptWorker probe
               writeIORef rtRoute route
               when replaced (mapM_ (void . trySync . stopAntigravityRuntime) (routeExternal old))
               let env = routeEnv route
@@ -534,6 +541,8 @@ switchModel runtime@TuiRuntime{..} state target@(ModelTarget iface model)
                     , tsEffortChoices = maybe [] pure (ioEffortLevel env)
                     , tsProviderCaps = caps
                     , tsProjectInstructions = instructions
+                    , tsCatalogGeneration = tsCatalogGeneration state + 1
+                    , tsDiscoveringModels = False
                     , tsModelCatalogs = Map.insert iface catalog (tsModelCatalogs state)
                     , tsModelLimits = limitsAfterSwitch catalog
                     , tsContextTokens = 0
@@ -580,14 +589,8 @@ switchModel runtime@TuiRuntime{..} state target@(ModelTarget iface model)
                       workspace <- currentIOWorkspace env
                       loadProfilePrompt (ioToolProfile env) workspace rtAppendPrompt
                   replay <- newIORef Nothing
-                  let listed = listToMaybe [entry | entry <- providerModels catalog, miId entry == model]
-                      effort
-                        | Just entry <- listed =
-                            candidate >>= \level -> if level `elem` miEfforts entry then Just level else Nothing
-                        | sameProvider = ioEffortLevel (routeEnv old)
-                        | iface == icInterface (ioConnection rtEnv) = ioEffortLevel rtEnv
-                        | otherwise = Nothing
-                      candidate = if sameProvider then ioEffortLevel (routeEnv old) else ioEffortLevel rtEnv
+                  let effort | sameProvider && model == ioModel (routeEnv old) = ioEffortLevel (routeEnv old)
+                             | otherwise = Nothing
                   pure (Right (HachRoute env { ioEffortLevel = effort, ioPlanReplay = replay } systemPrompt, catalog, instructions, True))
         ExternalAgentTools agent -> do
           let fresh = do
@@ -707,9 +710,11 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
             (connection, model, savedAcpId) = ssRoute
             slotSpend = max 0 (tsIncurredSpendUsd state - ssSpendBaselineUsd)
         writer destination ssId connection model ssLoadedInfo slotSpend history
-        when (icInterface connection == InterfaceAntigravity && not (null clean)) $
-          forM_ savedAcpId $ \acpSid -> saveSessionAcpId destination ssId acpSid `catchIOError` \_ ->
-            hPutStrLn stderr "ACP session sidecar save error."
+        unless (null clean) $
+          (if icInterface connection == InterfaceAntigravity
+            then forM_ savedAcpId (saveSessionAcpId destination ssId)
+            else clearSessionAcpId destination ssId) `catchIOError` \_ ->
+              hPutStrLn stderr "ACP session sidecar update error."
       commitSessionRoute = do
         route <- readIORef routeRef
         let env = routeEnv route
@@ -771,7 +776,6 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
   let buildVty = buildTuiVty mouseEnabled
       stopRuntime = do
         route <- readIORef routeRef
-        mapM_ cancelAntigravityTurn (routeExternal route)
         takeWorker runtime >>= mapM_ (\w -> cancelPermissionAsk (workerPermission w) >> cancel (workerThread w))
         readIORef catalogProbe >>= mapM_ cancel
         mapM_ stopAntigravityRuntime (routeExternal route)
@@ -870,17 +874,18 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
           case prepared of
             Left err -> finish Nothing (EvError (T.pack (show err)))
             Right finalPrompt -> do
-              let emitNonTerminal = \case
+              let accepted ev = writeIORef pending Nothing >> emit ev
+                  emitNonTerminal = \case
                     EvDone{}  -> pure ()
                     EvError{} -> pure ()
-                    EvLLMResponse answer calls usage -> emit (EvLLMResponse answer (map markAcpCall calls) usage)
-                    ev        -> emit ev
+                    EvLLMResponse answer calls usage -> accepted (EvLLMResponse answer (map markAcpCall calls) usage)
+                    ev -> accepted ev
               context <- readIORef pending
               res <- trySync (runAntigravityTurnWithContext agentRuntime runEnv emitNonTerminal context finalPrompt)
               case res of
                 Left _ -> finish Nothing (EvError "The external agent turn failed.")
                 Right turnRes -> do
-                  unless (atrStopReason turnRes `elem` ["error", "cancelled"]) $
+                  unless (atrStopReason turnRes == "error") $
                     writeIORef pending Nothing
                   finish (Just (priorHistory ++ map markAcpMessage (atrMessages turnRes)))
                     (runOutcomeEvent (runOutcome (atrResult turnRes) Nothing))

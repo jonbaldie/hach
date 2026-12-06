@@ -27,7 +27,9 @@ class Endpoint(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.calls.append(('GET', self.path, self.headers.get('Authorization'), None))
         if self.server.catalog_status == 200:
-            self.respond({'data': [{'id': self.server.catalog_model, 'supported_reasoning_efforts': ['high']}]})
+            self.respond({'data': [None, {'id': 'broken\nid'},
+                                   {'id': self.server.catalog_model, 'supported_reasoning_efforts': ['high'],
+                                    'name': False, 'context_length': 'unknown'}]})
         else:
             self.respond({}, self.server.catalog_status)
 
@@ -115,6 +117,13 @@ def verify(binary, root, stack):
         assert json.loads(meta.read_text())['provider'] == 'openai-compatible'
         if dest := os.environ.get('HACH_TUI_CAPTURE'):
             Path(dest).write_text(pane, encoding='utf-8')
+        submit('/model same-provider-manual')
+        wait('Model switched to: same-provider-manual')
+        second.receipt = 'EFFORT RESET RECEIPT 5510'
+        submit('Use defaults on the new model')
+        wait(second.receipt)
+        reset = [call[3] for call in second.calls if call[0] == 'POST'][-1]
+        assert reset['model'] == 'same-provider-manual' and 'reasoning_effort' not in reset, reset
         submit('/model openrouter manual-fixture-id')
         wait('Model switched to: manual-fixture-id')
         second.catalog_status = 401

@@ -7,7 +7,7 @@ import Hach.Antigravity.Protocol
 import Hach.Antigravity.Runner
 import Hach.ExecutableFixture (HachResult(..), HachRun(..), hachExecutable, hachRun, runHach)
 import Hach.Inference
-import Hach.InferenceFixture (CapturedRequest(..), completion, fixtureBaseUrl, fixtureRequests, sandboxEnvironment, sandboxSessionsDir, withInferenceFixture, withSandbox, writeWorkspaceFile)
+import Hach.InferenceFixture (CapturedRequest(..), completion, replyJson, fixtureBaseUrl, fixtureRequests, sandboxEnvironment, sandboxSessionsDir, withInferenceFixture, withSandbox, writeWorkspaceFile)
 import Hach.Interpreter.IO (IOEnv(..), IOEnvPermissions(..), newIOEnvWithPermissions, defaultIOEnvPermissions, setIOPermissionMode)
 import Hach.Sessions (defaultSessionsDir, listSessions, loadSession, saveSession, loadSessionAcpId, resolveSessionLoad, saveSessionAcpId, SessionTarget(..))
 import Hach.TUI.State (handleAgentEvent)
@@ -858,7 +858,7 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
       logged `shouldContain` "method=session/cancel"
 
   it "hands history to fresh ACP once and renders older ACP tools as history on HTTP" $
-    withTempHomeSandbox $ \ws -> withInferenceFixture [completion "HTTP shared-history reply"] $ \fx -> do
+    withTempHomeSandbox $ \ws -> withInferenceFixture [replyJson 200 (Aeson.object ["data" Aeson..= ([] :: [Aeson.Value])]), completion "HTTP shared-history reply"] $ \fx -> do
       agyBin <- installFakeAgy (takeDirectory ws)
       let logFile = takeDirectory ws </> "agy-mixed.log"
           sid = "legacy-agy"
@@ -879,6 +879,7 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
         awaitPtyText tui "Model switched to: hach-fixture"
         submitPtyLine tui "continue on HTTP"
         awaitPtyText tui "HTTP shared-history reply"
+        doesFileExist (sessionsDir </> T.unpack sid <> ".acp.json") `shouldReturn` False
         submitPtyLine tui "/model antigravity gemini-4-pro"
         awaitPtyText tui "Model switched to: gemini-4-pro"
         submitPtyLine tui "fresh ACP prompt"

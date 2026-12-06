@@ -162,8 +162,8 @@ modelOptions raw = maybe (Left "ChatGPT returned an invalid model catalog.") Rig
           if all (\value -> not (T.null (T.strip value)) && T.length value <= 200) [slug, label]
              && T.all (\ch -> isAscii ch && not (isControl ch || isSpace ch)) slug
             then do
-              levels <- obj .:? "supported_reasoning_levels"
-              let efforts = [level | Just entries <- [levels], entry <- entries
+              let levels = KM.lookup "supported_reasoning_levels" obj >>= parseMaybe (parseJSON :: Value -> Parser [Value])
+                  efforts = [level | Just entries <- [levels], entry <- entries
                     , Just rawLevel <- [parseMaybe (withObject "effort" (.: "effort")) entry]
                     , Right level <- [parseEffortLevel rawLevel]]
               pure (Just (slug, efforts))

@@ -536,6 +536,7 @@ data TuiState = TuiState
   , tsModelCatalogs      :: !(Map InferenceInterface ProviderModels)
   , tsModelFavorites     :: ![ModelTarget]
   , tsModelPicker        :: !(Maybe ModelPicker)
+  , tsCatalogGeneration :: !Int
   , tsDiscoveringModels  :: !Bool
   , tsProviderCaps       :: !ProviderCapabilities
   , tsStreamingReply     :: !(Maybe Text)
@@ -625,6 +626,7 @@ initialTuiState model maxTurns = TuiState
   , tsModelCatalogs      = Map.empty
   , tsModelFavorites     = []
   , tsModelPicker        = Nothing
+  , tsCatalogGeneration = 0
   , tsDiscoveringModels  = False
   , tsProviderCaps       = providerCapabilities InterfaceOpenRouter
   , tsStreamingReply     = Nothing
@@ -678,8 +680,8 @@ data TuiEvent
   | EvConversation ![Message]
   | EvWorker !Int !WorkerEvent
   | EvGoalTick
-  | EvProviderModels !InferenceInterface !ProviderModels
-  | EvModelDiscoveryDone
+  | EvProviderModels !Int !InferenceInterface !ProviderModels
+  | EvModelDiscoveryDone !Int
   | EvSubmit !Text
   deriving (Show, Eq)
 

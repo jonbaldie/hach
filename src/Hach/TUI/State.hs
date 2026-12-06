@@ -159,7 +159,7 @@ updateTui event state = case event of
 
   EvGoalTick -> (state, [])
 
-  EvProviderModels iface catalog ->
+  EvProviderModels generation iface catalog | generation == tsCatalogGeneration state ->
     let limits = Map.fromList [(miId m, n) | m <- providerModels catalog, Just n <- [miContext m]]
         updated = state
           { tsModelCatalogs = Map.insert iface catalog (tsModelCatalogs state)
@@ -176,7 +176,10 @@ updateTui event state = case event of
           other -> other
     in (updated { tsModelPicker = picker }, [])
 
-  EvModelDiscoveryDone -> (state { tsDiscoveringModels = False }, [])
+  EvModelDiscoveryDone generation | generation == tsCatalogGeneration state ->
+    (state { tsDiscoveringModels = False }, [])
+  EvProviderModels{} -> (state, [])
+  EvModelDiscoveryDone{} -> (state, [])
 
 applyWorkerEvent :: AgentEvent -> TuiState -> TuiState
 applyWorkerEvent event state = case event of
