@@ -63,6 +63,9 @@ module Hach.TUI.Types
   , tsHistoryScroll
   , tuiModelContextLimit
   , UsageStatus(..)
+  , tuiModelTarget
+  , tuiModelChoices
+  , tuiEffortChoices
 
     -- * Events and Actions
   , UserKey(..)
@@ -78,12 +81,14 @@ module Hach.TUI.Types
   ) where
 
 import Hach.Compaction (toolResultExcerpt)
-import Hach.Inference (CostPolicy(..), InferenceInterface(InterfaceOpenRouter), ProviderCapabilities(..), providerCapabilities)
+import Hach.Inference (CostPolicy(..), InferenceInterface(InterfaceOpenRouter), ModelInfo(..), ProviderCapabilities(..), providerCapabilities)
 import Hach.Skills (SkillCatalog, inputSlashCompletion)
+import Hach.TUI.Models
 import Hach.TUI.Prompt (PromptBuffer, promptBuffer, promptText, caretFromEnd, leftCharsReversed)
-import Hach.Types (AgentEvent, GoalState(..), GoalStatus(..), Message, PermissionMode (..), SessionTokenUsage, TokenUsage, ToolResult, initialSessionTokenUsage, modelContextLimit, toolResultToText)
+import Hach.Types (AgentEvent, EffortLevel, GoalState(..), GoalStatus(..), Message, PermissionMode (..), SessionTokenUsage, TokenUsage, ToolResult, initialSessionTokenUsage, modelContextLimit, toolResultToText)
 import Control.Applicative ((<|>))
 import Data.Foldable (toList)
+import Data.List (find, nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Sequence (Seq, ViewL(..), ViewR(..), (|>))
@@ -525,7 +530,14 @@ data TuiState = TuiState
     -- ^ How @/cost@ treats cost the endpoint did not report. Non-secret; set
     -- from the connection at launch, not guessed from the model name.
   , tsModelLimits        :: !(Map Text Int)
-  , tsPlanModels         :: !(Maybe [Text])
+  , tsProvider           :: !InferenceInterface
+  , tsEffort             :: !(Maybe EffortLevel)
+  , tsEffortChoices      :: ![EffortLevel]
+  , tsModelCatalogs      :: !(Map InferenceInterface ProviderModels)
+  , tsModelFavorites     :: ![ModelTarget]
+  , tsModelPicker        :: !(Maybe ModelPicker)
+  , tsCatalogGeneration :: !Int
+  , tsDiscoveringModels  :: !Bool
   , tsProviderCaps       :: !ProviderCapabilities
   , tsStreamingReply     :: !(Maybe Text)
     -- ^ Model metadata context limits.
@@ -535,6 +547,19 @@ activeTuiGoal :: TuiState -> Maybe GoalState
 activeTuiGoal state = case tsGoalState state of
   Just goal | gsStatus goal == GoalActive -> Just goal
   _ -> Nothing
+
+tuiModelTarget :: TuiState -> ModelTarget
+tuiModelTarget state = ModelTarget (tsProvider state) (tsModelName state)
+
+tuiModelChoices :: TuiState -> Text -> [ModelChoice]
+tuiModelChoices state = modelChoices (tuiModelTarget state) (tsModelFavorites state) (tsModelCatalogs state)
+
+tuiEffortChoices :: TuiState -> [Maybe EffortLevel]
+tuiEffortChoices state = Nothing : map Just (nub (tsEffortChoices state ++ advertised))
+  where
+    advertised = maybe [] miEfforts $ do
+      catalog <- Map.lookup (tsProvider state) (tsModelCatalogs state)
+      find ((== tsModelName state) . miId) (providerModels catalog)
 
 -- | Resolve the active model's context limit in the TUI, if known.
 tuiModelContextLimit :: TuiState -> Maybe Int
@@ -595,7 +620,14 @@ initialTuiState model maxTurns = TuiState
   , tsProjectInstructions = Nothing
   , tsCostPolicy         = CostReportedOnly
   , tsModelLimits        = Map.empty
-  , tsPlanModels         = Nothing
+  , tsProvider           = InterfaceOpenRouter
+  , tsEffort             = Nothing
+  , tsEffortChoices      = []
+  , tsModelCatalogs      = Map.empty
+  , tsModelFavorites     = []
+  , tsModelPicker        = Nothing
+  , tsCatalogGeneration = 0
+  , tsDiscoveringModels  = False
   , tsProviderCaps       = providerCapabilities InterfaceOpenRouter
   , tsStreamingReply     = Nothing
   }
@@ -648,6 +680,8 @@ data TuiEvent
   | EvConversation ![Message]
   | EvWorker !Int !WorkerEvent
   | EvGoalTick
+  | EvProviderModels !Int !InferenceInterface !ProviderModels
+  | EvModelDiscoveryDone !Int
   | EvSubmit !Text
   deriving (Show, Eq)
 
@@ -690,7 +724,10 @@ data TuiAction
   | ActionScrollHelp !Int
   | ActionSetPermissionMode !PermissionMode
   | ActionRespondPermission !Int !Bool
-  | ActionSetExternalModel !Text
+  | ActionDiscoverModels
+  | ActionSelectModel !ModelTarget
+  | ActionToggleFavorite !ModelTarget
+  | ActionEffort !(Maybe Text)
   deriving (Show, Eq)
 
 renderMaxTurns :: Maybe Int -> Text
@@ -707,6 +744,7 @@ builtinCommands =
   , "/exit"
   , "/quit"
   , "/model"
+  , "/effort"
   , "/config"
   , "/context"
   , "/resume"
@@ -729,5 +767,5 @@ builtinCommands =
 pattern ActionScrollHistory :: Int -> TuiAction
 pattern ActionScrollHistory delta = ActionScrollTranscript delta
 
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionSetExternalModel #-}
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionSetExternalModel #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionDiscoverModels, ActionSelectModel, ActionToggleFavorite, ActionEffort #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionDiscoverModels, ActionSelectModel, ActionToggleFavorite, ActionEffort #-}

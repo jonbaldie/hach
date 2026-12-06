@@ -449,6 +449,16 @@ class Suite:
                        pane.bottom(marker) and not pane.shows(TOOL), pane)
 
     def narrow_help(self, terminal):
+        def page_to_last_shortcut(pane):
+            for _ in range(30):
+                previous = pane.text
+                terminal.key("PageDown")
+                pane = terminal.wait(lambda p: KEYBOARD_GUIDE in p.text and p.text != previous,
+                                     "PageDown to advance the guide")
+                if "Quit application" in pane.text:
+                    return pane
+            raise CheckError("PageDown did not reach the last shortcut")
+
         with terminal.open():
             terminal.type("draft stays put")
             terminal.tmux("resize-window", "-x", "36", "-y", "12")
@@ -460,8 +470,7 @@ class Suite:
             pane = terminal.wait(lambda p: KEYBOARD_GUIDE in p.text, "the narrow guide")
             self.check("the guide starts at the first section and shows how to scroll",
                        "Navigation & Global" in pane.text and "Esc close" in pane.text, pane)
-            terminal.key(*(["PageDown"] * 10))
-            pane = terminal.wait(lambda p: "Quit application" in p.text, "the last shortcut")
+            pane = page_to_last_shortcut(pane)
             self.check("PageDown reaches the last shortcut with dismissal still visible",
                        "Esc close" in pane.text, pane)
             terminal.key("Escape")
@@ -470,8 +479,7 @@ class Suite:
             terminal.key("F1")
             pane = terminal.wait(lambda p: KEYBOARD_GUIDE in p.text, "the guide to reopen")
             self.check("reopening the guide resets scroll", "Navigation & Global" in pane.text, pane)
-            terminal.key(*(["PageDown"] * 10))
-            terminal.wait(lambda p: "Quit application" in p.text, "the last shortcut again")
+            page_to_last_shortcut(pane)
             terminal.tmux("resize-window", "-x", "80", "-y", "12")
             terminal.wait(lambda p: KEYBOARD_GUIDE in p.text and "Navigation & Global" in p.text,
                           "the reflowed guide to reset scroll after widening")

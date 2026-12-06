@@ -8,12 +8,13 @@ import Hach.Antigravity.Runner
   , AntigravityTurnResult(..)
   , externalAgentLogin
   , externalAgentModels
+  , markAcpMessage
   , runAntigravityTurn
   , startExternalRuntime
   , stopAntigravityRuntime
   )
 import Hach.Core
-import Hach.ChatGPT.Auth (chatGPTLogin, chatGPTModels)
+import Hach.ChatGPT.Auth (chatGPTLogin, chatGPTModelOptions, chatGPTModels)
 import Hach.CLI
 import Hach.OpenRouterAuth (loginOpenRouter)
 import Hach.Env
@@ -37,7 +38,7 @@ import Hach.Sessions
   , checkpointRunSession
   , cleanHistoryForSession
   , generateSessionId
-  , loadSessionAcpId
+  , loadSessionAcpRoute
   , loadSessionGoal
   , saveSessionAcpId
   , saveSessionGoal
@@ -48,7 +49,7 @@ import Hach.Sessions
 import Hach.Skills (expandSlashInvokedPrompt)
 import Hach.Settings (Settings (..), goalUnavailable)
 import Hach.Tools
-import Hach.TUI.App (runTui, runTuiWithExternalAgent)
+import Hach.TUI.App (runTui)
 import Hach.Types
 import Control.Exception (finally, tryJust)
 import Control.Monad (when)
@@ -197,8 +198,8 @@ runHach = do
     _ -> pure ()
 
   planModels <- if icInterface envConnection /= InterfaceChatGPT then pure Nothing else do
-    available <- chatGPTModels >>= either (failConfiguration . T.unpack) pure
-    when (envModel `notElem` available) $
+    available <- chatGPTModelOptions >>= either (failConfiguration . T.unpack) pure
+    when (envModel `notElem` map fst available) $
       failConfiguration "Model not available for this ChatGPT plan. Run hach auth models chatgpt."
     pure (Just available)
 
@@ -224,6 +225,8 @@ runHach = do
 
   let maxBudgetUsd = resolveMaxBudgetUsd optMaxBudgetUsd envSettings
       autoCompactLimit = resolveAutoCompactLimit optAutoCompactLimit envSettings
+      modelPolicy targetCaps = validateProviderOptions targetCaps opts { optBaseUrl = Nothing }
+        envSettings { setEffortLevel = Nothing }
 
   case pcToolOwner caps of
     ExternalAgentTools agent -> do
@@ -231,21 +234,25 @@ runHach = do
         Just (UserTurn input _) | T.null input ->
           failConfiguration "Empty task prompt provided. Exiting."
         _ -> pure ()
-      mAcpSid <- case mLoadedSession of
+      mAcpRoute <- case mLoadedSession of
         Nothing -> pure Nothing
         Just _ -> do
-          mId <- loadSessionAcpId destination activeSid
-          case mId of
+          saved <- loadSessionAcpRoute destination activeSid
+          case saved of
             Nothing -> failConfiguration "Cannot resume this session with Antigravity: no saved ACP session ID was found."
-            Just acpSid -> pure (Just acpSid)
-      let mRequestedModel = if T.null (T.strip envModel) then Nothing else Just envModel
+            Just route -> pure (Just route)
+      let mAcpSid = fst <$> mAcpRoute
+          loadedExternal = case mAcpRoute of
+            Just (_, False) -> fmap (fmap (map markAcpMessage)) mLoadedSession
+            _ -> mLoadedSession
+          mRequestedModel = if T.null (T.strip envModel) then Nothing else Just envModel
       launch <- startExternalRuntime agent activeWorkspace mAcpSid mRequestedModel
         >>= either (failConfiguration . T.unpack) pure
       let ioEnv' = ioEnv { ioModel = alModel launch }
-      (`finally` stopAntigravityRuntime (alRuntime launch)) $ case headlessTurn of
+      case headlessTurn of
         Nothing ->
-          runTuiWithExternalAgent (Just launch) optMouse ioEnv' planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) destination activeSid mLoadedSession restored
-        Just turn -> do
+          runTui (Just launch) modelPolicy optMouse ioEnv' planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) destination activeSid loadedExternal restored
+        Just turn -> flip finally (stopAntigravityRuntime (alRuntime launch)) $ do
           currentWorkspace <- currentIOWorkspace ioEnv'
           when (headlessEmitsBanners opts) $
             printHeadlessBanner currentWorkspace
@@ -264,8 +271,8 @@ runHach = do
                   EvPartialResponse _ | headlessVerbose opts -> hFlush stdout
                   _ -> pure ()
           turnRes <- runAntigravityTurn (alRuntime launch) ioEnv' emitEvent rawPrompt
-          let priorHistory = maybe [] cleanHistoryForSession mLoadedHistory
-              fullHistory = priorHistory ++ atrMessages turnRes
+          let priorHistory = maybe [] (cleanHistoryForSession . snd) loadedExternal
+              fullHistory = priorHistory ++ map markAcpMessage (atrMessages turnRes)
               hasSessionHistory = not (null (cleanHistoryForSession fullHistory))
           saveRunSession destination activeSid envConnection (ioModel ioEnv') mPrevInfo 0 fullHistory
           when (agent == AntigravityAgent && hasSessionHistory) $
@@ -276,7 +283,7 @@ runHach = do
             else reportHeadlessOutcome "Task successfully completed!" fullHistory (runOutcome (atrResult turnRes) Nothing)
           exitOnHeadlessFailure (atrResult turnRes)
     HachOwnedTools -> case headlessTurn of
-      Nothing -> runTui optMouse ioEnv planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) destination activeSid mLoadedSession restored
+      Nothing -> runTui Nothing modelPolicy optMouse ioEnv planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) destination activeSid mLoadedSession restored
       Just turn -> do
         currentWorkspace <- currentIOWorkspace ioEnv
         when (headlessEmitsBanners opts) $

@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 
@@ -21,6 +22,7 @@ module Hach.Env
   , resolveConfigWith
   , resolveConfigWithSettings
   , resolveEnvConfig
+  , resolveTuiModelConfig
   , loadEnvConfig
   , loadProjectInstructions
   , loadProjectInstructionsFile
@@ -37,11 +39,13 @@ import Hach.Settings
   , SettingsError
   , defaultSettings
   , loadLayeredSettings
+  , loadUserSettings
   , renderSettingsError
   )
 import Hach.Inference
   ( InferenceConnection
   , InferenceInterface(..)
+  , interfaceName
   , antigravityEndpoint
   , xaiEndpoint
   , mkInferenceConnection
@@ -346,13 +350,33 @@ resolveEnvConfig
   -> Maybe FilePath   -- ^ Optional path to .env file
   -> IO (Either EnvError EnvConfig)
 resolveEnvConfig flags mDotEnvPath = do
-  processEnv <- fmap (Map.fromList . catMaybes) . for inferenceEnvNames $ \name ->
-    fmap ((,) name . T.pack) <$> lookupEnv (T.unpack name)
-  mDotEnvContent <- maybe (pure Nothing) readDotEnv mDotEnvPath
-  settingsRes <- loadLayeredSettings "."
-  case settingsRes of
+  processEnv <- readInferenceEnv
+  content <- maybe (pure Nothing) readDotEnv mDotEnvPath
+  loadLayeredSettings "." >>= \case
     Left err -> pure (Left (EnvSettingsInvalid err))
-    Right settings -> first EnvConfigUnresolved <$> resolveStoredInferenceConfig flags processEnv mDotEnvContent settings
+    Right settings -> first EnvConfigUnresolved <$> resolveStoredInferenceConfig flags processEnv content settings
+
+-- An alternate catalog must not send process or saved credentials to an
+-- endpoint supplied by the workspace. The startup connection is reused as-is.
+resolveTuiModelConfig :: InferenceInterface -> Text -> IO (Either EnvError EnvConfig)
+resolveTuiModelConfig iface model = do
+  env <- readInferenceEnv
+  loadUserSettings >>= \case
+    Left err -> pure (Left (EnvSettingsInvalid err))
+    Right settings
+      | iface == InterfaceOpenAICompatible && not (configured env settings) ->
+          pure (Left (EnvConfigUnresolved "Configure openai-compatible with OPENAI_BASE_URL or OPENAI_API_KEY first."))
+      | otherwise -> first EnvConfigUnresolved <$> resolveStoredInferenceConfig flags env Nothing settings
+  where
+    flags = noInferenceFlags { flagProvider = Just (interfaceName iface), flagModel = Just model }
+    configured env settings =
+      any (maybe False (not . T.null . T.strip) . (`Map.lookup` env)) ["OPENAI_BASE_URL", "OPENAI_API_KEY"]
+        || (T.strip <$> Map.lookup "HACH_PROVIDER" env) == Just "openai-compatible"
+        || (T.strip <$> setLlmProvider settings) == Just "openai-compatible"
+
+readInferenceEnv :: IO (Map Text Text)
+readInferenceEnv = fmap (Map.fromList . catMaybes) . for inferenceEnvNames $ \name ->
+  fmap ((,) name . T.pack) <$> lookupEnv (T.unpack name)
 
 readDotEnv :: FilePath -> IO (Maybe Text)
 readDotEnv path = do

@@ -26,6 +26,8 @@ module Hach.Inference
   , providerCapabilities
     -- * Model metadata & context limits
   , ModelLimits
+  , ModelInfo(..)
+  , fetchHttpModels
   , openRouterModelsEndpoint
   , parseOpenRouterModels
   , openRouterCacheFilePath
@@ -63,13 +65,13 @@ import Data.Aeson
 import qualified Data.Aeson as Aeson
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
-import Control.Monad (forM, forM_, void)
+import Control.Monad (forM, forM_, guard, void)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString.Lazy as LBS
-import Data.Char (isAlphaNum, isAscii, isControl, isDigit, isHexDigit, isSpace)
+import Data.Char (GeneralCategory(Format, LineSeparator, ParagraphSeparator), generalCategory, isAlphaNum, isAscii, isControl, isDigit, isHexDigit, isSpace)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -110,7 +112,7 @@ data InferenceInterface
   | InterfaceChatGPT
   | InterfaceAntigravity
   | InterfaceXAI
-  deriving (Show, Eq, Enum, Bounded)
+  deriving (Show, Eq, Ord, Enum, Bounded)
 
 -- | Canonical configuration name, as accepted by @--provider@.
 interfaceName :: InferenceInterface -> Text
@@ -384,6 +386,63 @@ parseOpenRouterModels bs = do
         pure [ (k, clen) | Just clen <- [mClen], k <- mid : maybe [] pure mSlug ]
       pure (Map.fromList (concat entries))
 
+-- Discovery can report a usable ID without supplying context or reasoning metadata.
+data ModelInfo = ModelInfo
+  { miId :: !Text
+  , miLabel :: !(Maybe Text)
+  , miContext :: !(Maybe Int)
+  , miEfforts :: ![EffortLevel]
+  } deriving (Show, Eq)
+
+fetchHttpModels :: Manager -> InferenceConnection -> IO (Either Text (Maybe [ModelInfo]))
+fetchHttpModels manager conn = case T.stripSuffix "/chat/completions" (icEndpoint conn) of
+  Just base | icInterface conn `elem` [InterfaceOpenRouter, InterfaceOpenAICompatible] -> do
+    result <- trySync (requestModels manager conn (base <> "/models"))
+    pure $ case result of
+      Right (status, _) | status == 401 || status == 403 ->
+        Left "The provider rejected the model catalog credentials."
+      Right (_, body) -> Right (body >>= parseCatalog)
+      Left _ -> Right Nothing
+  _ -> pure (Right Nothing)
+  where
+    parseCatalog bytes = do
+      value <- Aeson.decode bytes
+      AesonTypes.parseMaybe (withObject "model catalog" (\o -> mapMaybe (AesonTypes.parseMaybe parseModel) <$> o .: "data")) value
+    parseModel = withObject "model" $ \o -> do
+      model <- o .: "id"
+      guard (not (T.null model) && T.length model <= 200 && not (T.any invalidIdChar model))
+      guard (redact model == model)
+      let label = sanitizeLabel . redact <$> optional o "name"
+          ctx = optional o "context_length"
+          params = fromMaybe [] (optional o "supported_parameters" :: Maybe [Text])
+          efforts = case optional o "supported_reasoning_efforts" of
+            Just values -> [level | Right level <- map parseEffortLevel values]
+            Nothing | any (`elem` params) ["reasoning", "reasoning_effort"] ->
+              [EffortLow, EffortMedium, EffortHigh]
+            Nothing -> []
+      pure (ModelInfo model label ctx efforts)
+    optional obj key = joinMaybe (AesonTypes.parseMaybe (.:? key) obj)
+    joinMaybe = fromMaybe Nothing
+    invalidIdChar ch = isSpace ch || isControl ch || generalCategory ch == Format
+    sanitizeLabel = T.take 200 . T.filter (\ch -> not (isControl ch || generalCategory ch `elem` [Format, LineSeparator, ParagraphSeparator]))
+    redact value = case icApiKey conn of
+      Just key | not (T.null key) -> T.replace key "[REDACTED]" value
+      _ -> value
+
+requestModels :: Manager -> InferenceConnection -> Text -> IO (Int, Maybe LBS.ByteString)
+requestModels mgr conn endpoint = do
+  req0 <- parseRequest (T.unpack endpoint)
+  let req = req0
+        { requestHeaders = [("User-Agent", userAgent), ("Accept", "application/json")]
+            ++ maybe [] (\k -> [(hAuthorization, "Bearer " <> TE.encodeUtf8 k)]) (icApiKey conn)
+        , responseTimeout = responseTimeoutMicro 3000000
+        , redirectCount = 0
+        , checkResponse = \_ _ -> pure ()
+        }
+  resp <- httpLbs req mgr
+  let status = statusCode (responseStatus resp)
+  pure (status, if status >= 200 && status < 300 then Just (responseBody resp) else Nothing)
+
 -- | Determine cache file path for OpenRouter model metadata.
 openRouterCacheFilePath :: IO (Maybe FilePath)
 openRouterCacheFilePath = do
@@ -430,7 +489,7 @@ fetchOpenRouterModels mgr conn = do
   case openRouterModelsEndpoint conn of
     Nothing -> pure Nothing
     Just endpoint -> do
-      mCachePath <- openRouterCacheFilePath
+      mCachePath <- if endpoint == openRouterBaseUrl <> "/models" then openRouterCacheFilePath else pure Nothing
       netRes <- trySync (fetchWithTimeout endpoint)
       case netRes of
         Right (Just limits) -> do
@@ -445,21 +504,8 @@ fetchOpenRouterModels mgr conn = do
               pure (either (const Nothing) id cacheRes)
   where
     fetchWithTimeout endpoint = do
-      req0 <- parseRequest (T.unpack endpoint)
-      let req = req0
-            { requestHeaders =
-                [ ("User-Agent", userAgent)
-                , ("Accept", "application/json")
-                ] ++ maybe [] (\k -> [("Authorization", "Bearer " <> TE.encodeUtf8 k)]) (icApiKey conn)
-            , responseTimeout = responseTimeoutMicro 3000000
-            }
-      resp <- httpLbs req mgr
-      let status = statusCode (responseStatus resp)
-      if status >= 200 && status < 300
-        then case parseOpenRouterModels (responseBody resp) of
-          Right limits -> pure (Just limits)
-          Left _       -> pure Nothing
-        else pure Nothing
+      (_, bytes) <- requestModels mgr conn endpoint
+      pure (bytes >>= either (const Nothing) Just . parseOpenRouterModels)
 
 --------------------------------------------------------------------------------
 -- Requests
