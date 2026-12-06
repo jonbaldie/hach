@@ -472,7 +472,7 @@ renderUser u =
         , withAttr userAttr (txt "You")
         ]
     , padLeft (Pad 2) $
-      withAttr userTextAttr (txtWrap u)
+      withAttr userTextAttr (txtWrap (expandPromptTabs u))
     ]
 
 tintBand :: Vty.Color -> [AttrName] -> Widget Name -> Widget Name

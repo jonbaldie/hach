@@ -46,6 +46,12 @@ def check(binary, home, server, term, split):
 
             try:
                 wait(b'Type a task prompt')
+                if term == 'xterm-256color' and not split and paste_mode in screen:
+                    os.write(master, b'/model\r')
+                    wait(b'Enter select')
+                    os.write(master, b'\x1b[200~fixture-model-id\x1b[201~')
+                    wait(b'fixture-model-id')
+                    os.write(master, b'\x1b')
 
                 os.write(master, b'prefix suffix' + b'\x1b[D' * 6)
                 wait(b'prefix suffix')
@@ -61,6 +67,8 @@ def check(binary, home, server, term, split):
                 else:
                     os.write(master, payload)
                 wait(b'fourth-paste-')
+                if paste_mode in screen:
+                    wait(b'    third-paste')
                 read_output(.25)
                 assert not server.requests, f'{len(server.requests)} provider requests before Enter'
                 assert paste_mode in screen, 'terminal did not enable bracketed paste'
