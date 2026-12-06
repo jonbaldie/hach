@@ -4,6 +4,8 @@ import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, bracket, try)
 import Hach.CLI
 import Hach.GoalCommand
+import Hach.Inference (InferenceInterface(..), providerCapabilities)
+import Hach.Settings (Settings(..), defaultSettings)
 import Hach.ExecutableFixture (hachExecutable)
 import Hach.InferenceFixture (FixtureReply, fixtureBaseUrl, fixtureRequests, replyJson, withInferenceFixture, withSandbox)
 import Hach.Core
@@ -12,6 +14,7 @@ import Control.Monad (forM_, when)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy.Char8 as LBS
+import qualified Data.Map.Strict as Map
 import Data.Aeson (object, (.=))
 import Data.Either (isLeft, isRight)
 import Data.List (intercalate, isPrefixOf, isSuffixOf)
@@ -1380,7 +1383,8 @@ cliModuleSpec = do
 
     it "explains provider selection, credentials, defaults, precedence and the base URL" $
       forM_
-        [ "HACH_PROVIDER", "openrouter", "openai-compatible"
+        [ "HACH_PROVIDER", "openrouter", "openai-compatible", "chatgpt", "antigravity"
+        , "hach auth login antigravity", "hach auth models antigravity"
         , "OPENROUTER_API_KEY", "OPENROUTER_MODEL"
         , "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"
         , "llm_provider", "llm_base_url", "https://openrouter.ai/api/v1", "https://api.openai.com/v1"
@@ -1597,3 +1601,63 @@ cliModuleSpec = do
       parseGoalCommand ("/goal " <> condition) `shouldBe` Just (SetGoal condition)
       parseGoalCommand ("/goal " <> condition <> "!") `shouldBe`
         Just (InvalidGoal "Goal condition is limited to 4000 characters (got 4001)")
+
+  describe "validateProviderOptions" $ do
+    let agyCaps = providerCapabilities InterfaceAntigravity
+        openRouterCaps = providerCapabilities InterfaceOpenRouter
+        compatCaps = providerCapabilities InterfaceOpenAICompatible
+        chatgptCaps = providerCapabilities InterfaceChatGPT
+        sampleRule = PermissionRule RuleAllow (Just "bash") Nothing
+        sampleHook = HookHandler (HookCommand "true") Nothing False
+
+    it "rejects every unsupported CLI flag and Hach-owned setting for Antigravity" $ do
+      let rejects opts settings needle = case validateProviderOptions agyCaps opts settings of
+            Left err -> err `shouldContain` needle
+            Right () -> expectationFailure ("Expected rejection containing " <> show needle)
+      rejects defaultCliOptions { optBaseUrl = Just "http://localhost:8080/v1" } defaultSettings "--base-url"
+      rejects defaultCliOptions { optMaxBudgetUsd = Just 1.0 } defaultSettings "--max-budget-usd"
+      rejects defaultCliOptions defaultSettings { setMaxBudgetUsd = Just 1.0 } "max_budget_usd"
+      rejects defaultCliOptions { optAutoCompactLimit = Just 10000 } defaultSettings "--autocompact"
+      rejects defaultCliOptions defaultSettings { setAutoCompactLimit = Just 10000 } "auto_compact_limit"
+      rejects defaultCliOptions { optToolProfile = Slimline } defaultSettings "--slimline"
+      rejects defaultCliOptions { optAppendSystemPrompt = Just "extra" } defaultSettings "--append-system-prompt"
+      rejects defaultCliOptions { optAddDir = ["/tmp"] } defaultSettings "--add-dir"
+      rejects defaultCliOptions defaultSettings { setWorkingDirs = ["/tmp"] } "working_directories"
+      rejects defaultCliOptions { optMaxTurns = Just 3 } defaultSettings "--max-turns"
+      rejects defaultCliOptions defaultSettings { setEffortLevel = Just "high" } "effort_level"
+      rejects defaultCliOptions { optPermissionMode = Just ModePlan } defaultSettings "--permission-mode plan"
+      rejects defaultCliOptions defaultSettings { setPermissionMode = Just ModePlan } "permission_mode=\"plan\""
+      rejects defaultCliOptions defaultSettings { setPermissionRules = [sampleRule] } "permission_rules"
+      rejects defaultCliOptions defaultSettings { setHooks = Map.singleton HookPreToolUse [sampleHook] } "hooks"
+
+    it "allows supported permission modes and empty hook maps for Antigravity" $ do
+      forM_ [ModeDefault, ModeAcceptEdits, ModeDontAsk, ModeAuto, ModeBypassPermissions] $ \mode ->
+        validateProviderOptions agyCaps defaultCliOptions { optPermissionMode = Just mode } defaultSettings
+          `shouldBe` Right ()
+      validateProviderOptions agyCaps defaultCliOptions { optDangerouslySkipPerms = True }
+        defaultSettings { setHooks = Map.singleton HookPreToolUse [] }
+        `shouldBe` Right ()
+
+    it "allows standard options on Hach-owned providers and checks ChatGPT base URL" $ do
+      let fullOpts = defaultCliOptions
+            { optBaseUrl = Just "http://localhost:8080/v1"
+            , optMaxBudgetUsd = Just 2.0
+            , optAutoCompactLimit = Just 50000
+            , optToolProfile = Slimline
+            , optAppendSystemPrompt = Just "be concise"
+            , optAddDir = ["/tmp"]
+            , optMaxTurns = Just 5
+            , optPermissionMode = Just ModePlan
+            }
+          fullSettings = defaultSettings
+            { setMaxBudgetUsd = Just 2.0
+            , setAutoCompactLimit = Just 50000
+            , setWorkingDirs = ["/tmp"]
+            , setPermissionMode = Just ModePlan
+            , setPermissionRules = [sampleRule]
+            , setHooks = Map.singleton HookPreToolUse [sampleHook]
+            }
+      validateProviderOptions openRouterCaps fullOpts fullSettings `shouldBe` Right ()
+      validateProviderOptions compatCaps fullOpts fullSettings `shouldBe` Right ()
+      validateProviderOptions chatgptCaps fullOpts { optBaseUrl = Nothing } fullSettings `shouldBe` Right ()
+      validateProviderOptions chatgptCaps fullOpts fullSettings `shouldSatisfy` isLeft

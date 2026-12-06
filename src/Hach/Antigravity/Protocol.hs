@@ -1,0 +1,598 @@
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RecordWildCards #-}
+
+module Hach.Antigravity.Protocol
+  ( JsonRpcId(..)
+  , AcpError(..)
+  , classifyRpcError
+  , classifyStderrError
+  , renderAcpError
+  , AcpInitResult(..)
+  , AcpModelInfo(..)
+  , AcpSessionResult(..)
+  , AcpPromptUsage(..)
+  , AcpPromptResult(..)
+  , AcpToolStatus(..)
+  , AcpToolCallData(..)
+  , AcpSessionUpdate(..)
+  , AcpPermissionOption(..)
+  , AcpPermissionRequest(..)
+  , AcpPermissionOutcome(..)
+  , AcpIncoming(..)
+  , encodeInitialize
+  , encodeSessionNew
+  , encodeSessionLoad
+  , encodeSessionClose
+  , encodeSessionSetModel
+  , encodeSessionPrompt
+  , encodeSessionCancel
+  , encodePermissionSelected
+  , encodePermissionCancelled
+  , parseAcpMessage
+  , parseInitializeResult
+  , parseSessionResult
+  , parseSessionLoadResult
+  , parsePromptResult
+  , selectPermissionOption
+  , promptUsageToTokenUsage
+  , acpToolDisplayName
+  , acpToolArgsText
+  , acpToolOutputText
+  ) where
+
+import Hach.Types (TokenUsage(..))
+import Control.Applicative ((<|>))
+import Data.Aeson
+  ( FromJSON(..), ToJSON(..), Value, object, withObject, (.:), (.:?), (.!=), (.=)
+  )
+import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KM
+import Data.Aeson.Types (Parser, parseEither)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as LBS
+import qualified Data.Foldable as Foldable
+import Data.Int (Int64)
+import Data.List (find)
+import Data.Maybe (fromMaybe)
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Data.Version (showVersion)
+import qualified Paths_hach as Paths
+import System.Exit (ExitCode(..))
+
+data JsonRpcId
+  = RpcInt !Int64
+  | RpcText !Text
+  deriving (Show, Eq, Ord)
+
+instance ToJSON JsonRpcId where
+  toJSON (RpcInt n)  = toJSON n
+  toJSON (RpcText t) = toJSON t
+
+instance FromJSON JsonRpcId where
+  parseJSON = \case
+    v@(Aeson.Number _) -> RpcInt <$> parseJSON v
+    Aeson.String t     -> pure (RpcText t)
+    _                  -> fail "Expected JSON-RPC id to be integer or string"
+
+data AcpError
+  = AcpBinaryMissing !FilePath
+  | AcpProcessExited !(Maybe ExitCode) !Text
+  | AcpProtocolError !Text
+  | AcpRpcError !Int !Text !(Maybe Value)
+  | AcpAuthError !Text
+  | AcpQuotaError !Text
+  | AcpModelUnavailable !Text
+  deriving (Show, Eq)
+
+classifyRpcError :: Int -> Text -> Maybe Value -> AcpError
+classifyRpcError code msg mData
+  | matchesAny quotaPhrases = AcpQuotaError detail
+  | matchesAny modelPhrases || (code == -32602 && "model" `T.isInfixOf` lower) =
+      AcpModelUnavailable detail
+  | code == -32000 || matchesAny authPhrases = AcpAuthError detail
+  | otherwise = AcpRpcError code msg mData
+  where
+    extra = case mData of
+      Just v | v /= Aeson.Null -> T.strip (valueText v)
+      _ -> ""
+    detail
+      | T.null extra || extra == T.strip msg = msg
+      | otherwise = msg <> " (" <> extra <> ")"
+    lower = T.toLower detail
+    matchesAny = any (`T.isInfixOf` lower)
+
+classifyStderrError :: Text -> Maybe AcpError
+classifyStderrError raw
+  | T.null trimmed = Nothing
+  | matchesAny quotaPhrases = Just (AcpQuotaError trimmed)
+  | matchesAny authPhrases = Just (AcpAuthError trimmed)
+  | matchesAny modelPhrases = Just (AcpModelUnavailable trimmed)
+  | otherwise = Nothing
+  where
+    trimmed = T.strip raw
+    lower = T.toLower trimmed
+    matchesAny = any (`T.isInfixOf` lower)
+
+quotaPhrases, authPhrases, modelPhrases :: [Text]
+quotaPhrases =
+  [ "quota"
+  , "rate limit"
+  , "rate_limit"
+  , "ratelimit"
+  , "resource_exhausted"
+  , "resource exhausted"
+  , "too many requests"
+  , "429"
+  , "usage limit"
+  , "plan limit"
+  , "capacity exhausted"
+  ]
+
+authPhrases =
+  [ "authentication"
+  , "auth_required"
+  , "auth required"
+  , "unauthenticated"
+  , "unauthorized"
+  , "unauthorised"
+  , "not logged in"
+  , "login required"
+  , "please log in"
+  , "please sign in"
+  , "invalid credentials"
+  , "credentials"
+  , "oauth"
+  , "agy acp --login"
+  , "401"
+  ]
+
+modelPhrases =
+  [ "unknown model"
+  , "model not found"
+  , "model_not_found"
+  , "model unavailable"
+  , "model is not available"
+  , "no such model"
+  , "unsupported model"
+  , "invalid model"
+  ]
+
+renderAcpError :: AcpError -> Text
+renderAcpError = \case
+  AcpBinaryMissing path ->
+    "Antigravity CLI binary not found (`" <> T.pack path
+      <> "`). Install `agy` or set HACH_AGY_BIN, then run `hach auth login antigravity`."
+  AcpProcessExited mCode stderrTxt ->
+    let statusTxt = case mCode of
+          Nothing -> "terminated"
+          Just ExitSuccess -> "exited (status 0)"
+          Just (ExitFailure c) -> "exited with code " <> T.pack (show c)
+    in "Antigravity (agy) process " <> statusTxt <> withDetail stderrTxt <> "."
+  AcpProtocolError detail ->
+    "Antigravity ACP protocol error: " <> detail
+  AcpRpcError code msg mData ->
+    let dataSuffix = case mData of
+          Just v | v /= Aeson.Null -> " (" <> valueText v <> ")"
+          _ -> ""
+    in "Antigravity ACP error (" <> T.pack (show code) <> "): " <> msg <> dataSuffix
+  AcpAuthError detail ->
+    "Antigravity authentication required" <> withDetail detail
+      <> ". Run `hach auth login antigravity` or `agy acp --login`. Hach will not fall back to another provider or a billed API key."
+  AcpQuotaError detail ->
+    "Antigravity Google AI subscription quota or rate limit reached" <> withDetail detail
+      <> ". Hach will not fall back to a billed API key."
+  AcpModelUnavailable detail ->
+    "Antigravity model unavailable" <> withDetail detail
+      <> ". Run `hach auth models antigravity` to list available models."
+  where
+    withDetail t =
+      let s = T.dropWhileEnd (== '.') (T.strip t)
+      in if T.null s then "" else ": " <> s
+
+data AcpInitResult = AcpInitResult
+  { airProtocolVersion :: !Int
+  , airLoadSession     :: !Bool
+  , airAgentName       :: !(Maybe Text)
+  , airAgentVersion    :: !(Maybe Text)
+  , airAuthMethods     :: ![Text]
+  } deriving (Show, Eq)
+
+data AcpModelInfo = AcpModelInfo
+  { amiModelId :: !Text
+  , amiName    :: !(Maybe Text)
+  } deriving (Show, Eq)
+
+data AcpSessionResult = AcpSessionResult
+  { asrSessionId       :: !Text
+  , asrAvailableModels :: ![AcpModelInfo]
+  , asrCurrentModelId  :: !(Maybe Text)
+  } deriving (Show, Eq)
+
+data AcpPromptUsage = AcpPromptUsage
+  { apuInputTokens       :: !Int
+  , apuOutputTokens      :: !Int
+  , apuCachedReadTokens  :: !Int
+  , apuCachedWriteTokens :: !Int
+  , apuThoughtTokens     :: !Int
+  , apuTotalTokens       :: !Int
+  } deriving (Show, Eq)
+
+data AcpPromptResult = AcpPromptResult
+  { aprStopReason :: !Text
+  , aprUsage      :: !(Maybe AcpPromptUsage)
+  } deriving (Show, Eq)
+
+data AcpToolStatus
+  = AcpToolPending
+  | AcpToolInProgress
+  | AcpToolCompleted
+  | AcpToolFailed
+  | AcpToolCancelled
+  | AcpToolUnknownStatus !Text
+  deriving (Show, Eq)
+
+data AcpToolCallData = AcpToolCallData
+  { atcToolCallId  :: !Text
+  , atcName        :: !(Maybe Text)
+  , atcTitle       :: !(Maybe Text)
+  , atcKind        :: !(Maybe Text)
+  , atcStatus      :: !(Maybe AcpToolStatus)
+  , atcRawInput    :: !(Maybe Value)
+  , atcRawOutput   :: !(Maybe Value)
+  , atcContentText :: !(Maybe Text)
+  } deriving (Show, Eq)
+
+data AcpSessionUpdate
+  = AcpAgentMessageChunk !Text
+  | AcpAgentThoughtChunk !Text
+  | AcpToolCall !AcpToolCallData
+  | AcpToolCallUpdate !AcpToolCallData
+  | AcpUsageUpdate !Int !(Maybe Int)
+  | AcpOtherUpdate !Text !Value
+  deriving (Show, Eq)
+
+data AcpPermissionOption = AcpPermissionOption
+  { apoOptionId :: !Text
+  , apoName     :: !Text
+  , apoKind     :: !Text
+  } deriving (Show, Eq)
+
+data AcpPermissionRequest = AcpPermissionRequest
+  { aprSessionId :: !Text
+  , aprToolCall  :: !AcpToolCallData
+  , aprOptions   :: ![AcpPermissionOption]
+  } deriving (Show, Eq)
+
+data AcpPermissionOutcome
+  = AcpOutcomeSelected !Text
+  | AcpOutcomeCancelled
+  deriving (Show, Eq)
+
+data AcpIncoming
+  = AcpIncomingResponse !JsonRpcId !(Either (Int, Text, Maybe Value) Value)
+  | AcpIncomingUpdate !Text !AcpSessionUpdate
+  | AcpIncomingPermission !JsonRpcId !AcpPermissionRequest
+  | AcpIncomingOtherNotification !Text !Value
+  deriving (Show, Eq)
+
+encodeInitialize :: JsonRpcId -> Value
+encodeInitialize rid = rpcRequest rid "initialize" $ object
+  [ "protocolVersion" .= (1 :: Int)
+  , "clientCapabilities" .= object []
+  , "clientInfo" .= object
+      [ "name" .= ("hach" :: Text)
+      , "version" .= T.pack (showVersion Paths.version)
+      ]
+  ]
+
+encodeSessionNew :: JsonRpcId -> FilePath -> Value
+encodeSessionNew rid cwd = rpcRequest rid "session/new" $ object
+  [ "cwd" .= T.pack cwd
+  , "mcpServers" .= ([] :: [Value])
+  ]
+
+encodeSessionLoad :: JsonRpcId -> Text -> FilePath -> Value
+encodeSessionLoad rid sessionId cwd = rpcRequest rid "session/load" $ object
+  [ "sessionId" .= sessionId
+  , "cwd" .= T.pack cwd
+  , "mcpServers" .= ([] :: [Value])
+  ]
+
+encodeSessionClose :: JsonRpcId -> Text -> Value
+encodeSessionClose rid sessionId = rpcRequest rid "session/close" $ object
+  [ "sessionId" .= sessionId
+  ]
+
+encodeSessionSetModel :: JsonRpcId -> Text -> Text -> Value
+encodeSessionSetModel rid sessionId modelId = rpcRequest rid "session/set_model" $ object
+  [ "sessionId" .= sessionId
+  , "modelId" .= modelId
+  ]
+
+encodeSessionPrompt :: JsonRpcId -> Text -> Text -> Value
+encodeSessionPrompt rid sessionId promptText = rpcRequest rid "session/prompt" $ object
+  [ "sessionId" .= sessionId
+  , "prompt" .= [object ["type" .= ("text" :: Text), "text" .= promptText]]
+  ]
+
+encodeSessionCancel :: Text -> Value
+encodeSessionCancel sessionId = object
+  [ "jsonrpc" .= ("2.0" :: Text)
+  , "method" .= ("session/cancel" :: Text)
+  , "params" .= object ["sessionId" .= sessionId]
+  ]
+
+encodePermissionSelected :: JsonRpcId -> Text -> Value
+encodePermissionSelected rid optionId = object
+  [ "jsonrpc" .= ("2.0" :: Text)
+  , "id" .= rid
+  , "result" .= object
+      [ "outcome" .= object
+          [ "outcome" .= ("selected" :: Text)
+          , "optionId" .= optionId
+          ]
+      ]
+  ]
+
+encodePermissionCancelled :: JsonRpcId -> Value
+encodePermissionCancelled rid = object
+  [ "jsonrpc" .= ("2.0" :: Text)
+  , "id" .= rid
+  , "result" .= object
+      [ "outcome" .= object
+          [ "outcome" .= ("cancelled" :: Text)
+          ]
+      ]
+  ]
+
+rpcRequest :: JsonRpcId -> Text -> Value -> Value
+rpcRequest rid method params = object
+  [ "jsonrpc" .= ("2.0" :: Text)
+  , "id" .= rid
+  , "method" .= method
+  , "params" .= params
+  ]
+
+parseAcpMessage :: BS.ByteString -> Either Text AcpIncoming
+parseAcpMessage raw = do
+  val <- either (Left . ("Invalid ACP JSON: " <>) . T.pack) Right (Aeson.eitherDecodeStrict raw)
+  either (Left . ("Invalid ACP JSON-RPC message: " <>) . T.pack) Right (parseEither parseIncoming val)
+
+parseIncoming :: Value -> Parser AcpIncoming
+parseIncoming = withObject "AcpIncoming" $ \o -> do
+  mMethod <- o .:? "method" :: Parser (Maybe Text)
+  mId <- case KM.lookup "id" o of
+    Nothing         -> pure Nothing
+    Just Aeson.Null -> pure Nothing
+    Just v          -> Just <$> parseJSON v
+  case (mMethod, mId) of
+    (Nothing, Just rid) -> do
+      case KM.lookup "error" o of
+        Just errVal | errVal /= Aeson.Null -> do
+          errObj <- withObject "JsonRpcError" (\e -> (,,) <$> e .: "code" <*> e .: "message" <*> e .:? "data") errVal
+          pure (AcpIncomingResponse rid (Left errObj))
+        _ -> case KM.lookup "result" o of
+          Just resVal -> pure (AcpIncomingResponse rid (Right resVal))
+          Nothing     -> fail "JSON-RPC response missing result and error"
+    (Just "session/request_permission", Just rid) -> do
+      params <- o .: "params"
+      req <- parsePermissionRequest params
+      pure (AcpIncomingPermission rid req)
+    (Just method, Just _) ->
+      fail ("Unsupported ACP server request: " <> T.unpack method)
+    (Just "session/update", Nothing) -> do
+      params <- o .: "params"
+      withObject "SessionUpdateParams" (\p -> do
+        sid <- p .: "sessionId"
+        upd <- p .: "update" >>= parseSessionUpdate
+        pure (AcpIncomingUpdate sid upd)) params
+    (Just method, Nothing) -> do
+      mParams <- o .:? "params"
+      pure (AcpIncomingOtherNotification method (fromMaybe Aeson.Null mParams))
+    (Nothing, Nothing) ->
+      fail "JSON-RPC message missing both method and id"
+
+parsePermissionRequest :: Value -> Parser AcpPermissionRequest
+parsePermissionRequest = withObject "AcpPermissionRequest" $ \o -> do
+  sid <- o .: "sessionId"
+  tc <- o .: "toolCall" >>= parseToolCallDataValue
+  opts <- o .:? "options" .!= [] >>= mapM parsePermissionOption
+  pure (AcpPermissionRequest sid tc opts)
+
+parsePermissionOption :: Value -> Parser AcpPermissionOption
+parsePermissionOption = withObject "AcpPermissionOption" $ \o ->
+  AcpPermissionOption
+    <$> o .: "optionId"
+    <*> o .:? "name" .!= ""
+    <*> o .:? "kind" .!= ""
+
+parseSessionUpdate :: Value -> Parser AcpSessionUpdate
+parseSessionUpdate = withObject "AcpSessionUpdate" $ \o -> do
+  kind <- o .: "sessionUpdate"
+  case (kind :: Text) of
+    "agent_message_chunk" ->
+      AcpAgentMessageChunk . maybe "" extractContentText <$> o .:? "content"
+    "agent_thought_chunk" ->
+      AcpAgentThoughtChunk . maybe "" extractContentText <$> o .:? "content"
+    "tool_call" ->
+      AcpToolCall <$> parseToolCallDataObj o
+    "tool_call_update" ->
+      AcpToolCallUpdate <$> parseToolCallDataObj o
+    "usage_update" ->
+      AcpUsageUpdate <$> o .:? "used" .!= 0 <*> o .:? "size"
+    other ->
+      pure (AcpOtherUpdate other (Aeson.Object o))
+
+parseToolCallDataValue :: Value -> Parser AcpToolCallData
+parseToolCallDataValue = withObject "AcpToolCallData" parseToolCallDataObj
+
+parseToolCallDataObj :: Aeson.Object -> Parser AcpToolCallData
+parseToolCallDataObj o = do
+  tcId <- o .: "toolCallId"
+  tcName <- o .:? "name"
+  tcTitle <- o .:? "title"
+  tcKind <- o .:? "kind"
+  tcStatus <- fmap parseToolStatus <$> o .:? "status"
+  tcInput <- (<|>) <$> o .:? "rawInput" <*> o .:? "args"
+  tcOutput <- o .:? "rawOutput"
+  tcContent <- (>>= extractMaybeContentText) <$> o .:? "content"
+  pure AcpToolCallData
+    { atcToolCallId  = tcId
+    , atcName        = tcName
+    , atcTitle       = tcTitle
+    , atcKind        = tcKind
+    , atcStatus      = tcStatus
+    , atcRawInput    = tcInput
+    , atcRawOutput   = tcOutput
+    , atcContentText = tcContent
+    }
+
+parseToolStatus :: Text -> AcpToolStatus
+parseToolStatus = \case
+  "pending"     -> AcpToolPending
+  "in_progress" -> AcpToolInProgress
+  "completed"   -> AcpToolCompleted
+  "failed"      -> AcpToolFailed
+  "cancelled"   -> AcpToolCancelled
+  other         -> AcpToolUnknownStatus other
+
+parseInitializeResult :: Value -> Either Text AcpInitResult
+parseInitializeResult =
+  either (Left . ("Invalid ACP initialize result: " <>) . T.pack) Right . parseEither parser
+  where
+    parser = withObject "AcpInitResult" $ \o -> do
+      proto <- o .: "protocolVersion"
+      caps <- o .:? "agentCapabilities"
+      loadSess <- case caps of
+        Just (Aeson.Object c) ->
+          fromMaybe False <$> ((<|>) <$> c .:? "loadSession" <*> c .:? "load_session")
+        _ -> pure False
+      info <- o .:? "agentInfo"
+      (agentName, agentVer) <- case info of
+        Just (Aeson.Object i) -> (,) <$> i .:? "name" <*> i .:? "version"
+        _ -> pure (Nothing, Nothing)
+      authVals <- o .:? "authMethods" .!= []
+      authIds <- mapM (withObject "AuthMethod" (.: "id")) authVals
+      pure (AcpInitResult proto loadSess agentName agentVer authIds)
+
+parseSessionResult :: Value -> Either Text AcpSessionResult
+parseSessionResult = parseSessionWith Nothing
+
+parseSessionLoadResult :: Text -> Value -> Either Text AcpSessionResult
+parseSessionLoadResult fallbackSid = parseSessionWith (Just fallbackSid)
+
+parseSessionWith :: Maybe Text -> Value -> Either Text AcpSessionResult
+parseSessionWith fallbackSid =
+  either (Left . ("Invalid ACP session result: " <>) . T.pack) Right . parseEither parser
+  where
+    parser = withObject "AcpSessionResult" $ \o -> do
+      sid <- case fallbackSid of
+        Nothing -> o .: "sessionId"
+        Just s  -> fromMaybe s <$> o .:? "sessionId"
+      mModels <- o .:? "models"
+      (avail, curModel) <- case mModels of
+        Just (Aeson.Object m) -> do
+          rawAvail <- m .:? "availableModels" .!= []
+          models <- mapM parseModelInfo rawAvail
+          cur <- m .:? "currentModelId"
+          pure (models, cur)
+        _ -> pure ([], Nothing)
+      pure (AcpSessionResult sid avail curModel)
+    parseModelInfo = withObject "AcpModelInfo" $ \m ->
+      AcpModelInfo <$> m .: "modelId" <*> m .:? "name"
+
+parsePromptResult :: Value -> Either Text AcpPromptResult
+parsePromptResult =
+  either (Left . ("Invalid ACP session/prompt result: " <>) . T.pack) Right . parseEither parser
+  where
+    parser = withObject "AcpPromptResult" $ \o -> do
+      stopReason <- o .: "stopReason"
+      mUsage <- o .:? "usage" >>= traverse parseUsage
+      pure (AcpPromptResult stopReason mUsage)
+    parseUsage = withObject "AcpPromptUsage" $ \u ->
+      AcpPromptUsage
+        <$> u .:? "inputTokens" .!= 0
+        <*> u .:? "outputTokens" .!= 0
+        <*> u .:? "cachedReadTokens" .!= 0
+        <*> u .:? "cachedWriteTokens" .!= 0
+        <*> u .:? "thoughtTokens" .!= 0
+        <*> u .:? "totalTokens" .!= 0
+
+selectPermissionOption :: Bool -> [AcpPermissionOption] -> Maybe Text
+selectPermissionOption approve opts =
+  fmap apoOptionId (firstMatch priorities)
+  where
+    priorities
+      | approve   = [exact "allow_once", exact "allow_always", prefix "allow"]
+      | otherwise = [exact "reject_once", exact "reject_always", prefixAny ["deny", "reject"]]
+    firstMatch []     = Nothing
+    firstMatch (p:ps) = find (p . T.toLower . apoKind) opts <|> firstMatch ps
+    exact k v = v == k
+    prefix p v = p `T.isPrefixOf` v
+    prefixAny ps v = any (`T.isPrefixOf` v) ps
+
+promptUsageToTokenUsage :: AcpPromptUsage -> TokenUsage
+promptUsageToTokenUsage AcpPromptUsage{..} = TokenUsage
+  { tuPromptTokens     = apuInputTokens + apuCachedReadTokens
+  , tuCompletionTokens = apuOutputTokens
+  , tuTotalTokens      = if apuTotalTokens > 0 then apuTotalTokens else apuInputTokens + apuCachedReadTokens + apuOutputTokens
+  , tuCachedTokens     = apuCachedReadTokens
+  , tuCost             = Nothing
+  }
+
+acpToolDisplayName :: AcpToolCallData -> Text
+acpToolDisplayName AcpToolCallData{..} =
+  fromMaybe "tool" (nonBlank atcName <|> nonBlank atcTitle <|> nonBlank atcKind)
+  where
+    nonBlank = (>>= \t -> let s = T.strip t in if T.null s then Nothing else Just s)
+
+acpToolArgsText :: AcpToolCallData -> Text
+acpToolArgsText AcpToolCallData{..} = case atcRawInput of
+  Nothing              -> "{}"
+  Just (Aeson.String t) -> t
+  Just val             -> encodeCompact val
+
+acpToolOutputText :: AcpToolCallData -> Text
+acpToolOutputText AcpToolCallData{..} =
+  fromMaybe rawFallback atcContentText
+  where
+    rawFallback = case atcRawOutput of
+      Nothing               -> ""
+      Just (Aeson.String t) -> t
+      Just (Aeson.Object o) ->
+        fromMaybe (encodeCompact (Aeson.Object o))
+          (lookupText "output" o <|> lookupText "error" o <|> lookupText "message" o <|> lookupText "text" o)
+      Just val -> encodeCompact val
+    lookupText key obj = case KM.lookup (Key.fromText key) obj of
+      Just (Aeson.String t) -> Just t
+      _                     -> Nothing
+
+extractMaybeContentText :: Value -> Maybe Text
+extractMaybeContentText v =
+  let txt = extractContentText v
+  in if T.null txt then Nothing else Just txt
+
+extractContentText :: Value -> Text
+extractContentText = \case
+  Aeson.String t -> t
+  Aeson.Array arr -> T.concat (map extractContentText (Foldable.toList arr))
+  Aeson.Object o -> case KM.lookup "text" o of
+    Just (Aeson.String t) -> t
+    _ -> case KM.lookup "content" o of
+      Just inner -> extractContentText inner
+      Nothing -> case KM.lookup "type" o of
+        Just (Aeson.String "diff") -> case KM.lookup "path" o of
+          Just (Aeson.String p) -> "Modified " <> p
+          _ -> ""
+        _ -> ""
+  _ -> ""
+
+valueText :: Value -> Text
+valueText (Aeson.String t) = t
+valueText val = encodeCompact val
+
+encodeCompact :: Value -> Text
+encodeCompact = TE.decodeUtf8 . LBS.toStrict . Aeson.encode

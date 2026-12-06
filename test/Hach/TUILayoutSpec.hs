@@ -3,6 +3,7 @@
 -- | Render the real widget tree and measure rows in terminal columns.
 module Hach.TUILayoutSpec (spec) where
 
+import Hach.Inference (InferenceInterface(..), providerCapabilities)
 import Hach.TUI.Types
 import Hach.TUI.UI (drawUI, installWideGlyphWidths, tuiAttrMap, wideGlyphs)
 import Hach.Types (GoalState(..), SessionTokenUsage(..), ToolResult(..), initialGoalState, initialSessionTokenUsage)
@@ -249,3 +250,50 @@ spec = do
                              ++ "▸◌●⚙✓✔✖✦✻❯∞"
           stray = sort [c | c <- chars, c > '\x7F', c `notElem` known]
       stray `shouldBe` []
+
+  describe "antigravity TUI layout" $ do
+    it "displays the 9-column agy runner badge in the header without shifting telemetry" $ do
+      let agyCaps = providerCapabilities InterfaceAntigravity
+          stdState = (sampleState (Just 10))
+            { tsModelLimits = Map.singleton "test/model" 128000
+            , tsContextTokens = 12300
+            }
+          agyState = stdState { tsProviderCaps = agyCaps }
+          stdHeader = take 2 (renderStateRows stdState (120, 24))
+          agyHeader = take 2 (renderStateRows agyState (120, 24))
+          colOf label rows = case [(row, T.length prefix) | (row, line) <- zip [0 :: Int ..] rows,
+                                   let (prefix, rest) = T.breakOn label line, not (T.null rest)] of
+            first : _ -> Just first
+            [] -> Nothing
+      agyHeader `shouldSatisfy` any (T.isInfixOf " ✻ agy   ")
+      agyHeader `shouldNotSatisfy` any (T.isInfixOf " ✻ agent ")
+      map (`colOf` agyHeader) ["model:", "turn:", "ctx:", "ses:"]
+        `shouldBe` map (`colOf` stdHeader) ["model:", "turn:", "ctx:", "ses:"]
+
+    it "renders streaming reply text only when viewing the transcript tail" $ do
+      let historyItems = concatMap (\i -> [TiUser ("q" <> T.pack (show i)), TiAssistant ("a" <> T.pack (show i))]) [1 :: Int .. 50]
+          base = (initialTuiState "gemini-4-neon-high" Nothing)
+            { tsProviderCaps = providerCapabilities InterfaceAntigravity
+            , tsStatus = StatusThinking
+            , tsTranscript = transcriptFromList (historyItems ++ [TiUser "second"])
+            , tsStreamingReply = Just "streaming chunk now"
+            }
+          tailRows = renderStateRows base (100, 24)
+          scrolledOffTail = base
+            { tsTranscriptScrollMode = BrowseHistory
+            , tsHistoryWindow = TranscriptWindow 0 40
+            }
+          browseRows = renderStateRows scrolledOffTail (100, 24)
+      tailRows `shouldSatisfy` any (T.isInfixOf "streaming chunk now")
+      browseRows `shouldNotSatisfy` any (T.isInfixOf "streaming chunk now")
+
+    it "titles the permission overlay for Antigravity when an external agent requests approval" $ do
+      let ask = PermissionPrompt 1 "run_command" "{\"command\":\"ls\"}" "Antigravity (agy) requests permission"
+          agyAsk = (initialTuiState "gemini-4-neon-high" Nothing)
+            { tsProviderCaps = providerCapabilities InterfaceAntigravity
+            , tsPendingAsk = Just ask
+            }
+          stdAsk = (initialTuiState "test/model" Nothing) { tsPendingAsk = Just ask }
+      renderStateRows agyAsk (100, 30) `shouldSatisfy` any (T.isInfixOf "Antigravity approval required")
+      renderStateRows stdAsk (100, 30) `shouldSatisfy` any (T.isInfixOf "Approval required")
+      renderStateRows stdAsk (100, 30) `shouldNotSatisfy` any (T.isInfixOf "Antigravity approval required")

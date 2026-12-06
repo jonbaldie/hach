@@ -14,12 +14,15 @@ module Hach.Inference
   , InferenceConnection(..)
   , openRouterBaseUrl
   , openAIBaseUrl
+  , antigravityEndpoint
   , mkInferenceConnection
   , openRouterConnection
   , chatCompletionsEndpoint
   , validateApiKey
   , CostPolicy(..)
   , connectionCostPolicy
+  , ProviderCapabilities(..)
+  , providerCapabilities
     -- * Model metadata & context limits
   , ModelLimits
   , openRouterModelsEndpoint
@@ -103,6 +106,7 @@ data InferenceInterface
   = InterfaceOpenRouter
   | InterfaceOpenAICompatible
   | InterfaceChatGPT
+  | InterfaceAntigravity
   deriving (Show, Eq, Enum, Bounded)
 
 -- | Canonical configuration name, as accepted by @--provider@.
@@ -110,12 +114,14 @@ interfaceName :: InferenceInterface -> Text
 interfaceName InterfaceChatGPT          = "chatgpt"
 interfaceName InterfaceOpenRouter       = "openrouter"
 interfaceName InterfaceOpenAICompatible = "openai-compatible"
+interfaceName InterfaceAntigravity      = "antigravity"
 
 -- | Human-readable name used in diagnostics.
 interfaceLabel :: InferenceInterface -> Text
 interfaceLabel InterfaceChatGPT          = "ChatGPT plan"
 interfaceLabel InterfaceOpenRouter       = "OpenRouter"
 interfaceLabel InterfaceOpenAICompatible = "OpenAI-compatible API"
+interfaceLabel InterfaceAntigravity      = "Antigravity (Google AI subscription)"
 
 -- | Parse a configured interface name. Surrounding whitespace is ignored;
 -- anything but a canonical name, including a blank value, is rejected.
@@ -127,7 +133,7 @@ parseInferenceInterface raw =
       | T.null (T.strip raw) -> Left ("provider is blank. " <> supported)
       | otherwise -> Left ("unknown provider " <> show (T.strip raw) <> ". " <> supported)
   where
-    supported = "Supported providers: openrouter, openai-compatible, chatgpt."
+    supported = "Supported providers: openrouter, openai-compatible, chatgpt, antigravity."
 
 -- | Everything the transport needs to reach one endpoint. The key is never
 -- shown.
@@ -150,6 +156,10 @@ openRouterBaseUrl = "https://openrouter.ai/api/v1"
 openAIBaseUrl :: Text
 openAIBaseUrl = "https://api.openai.com/v1"
 
+-- | Fixed ACP stdio command for Antigravity.
+antigravityEndpoint :: Text
+antigravityEndpoint = "agy acp --stdio"
+
 -- | Build a connection from an API root and optional key, validating both
 -- before any request can be made.
 mkInferenceConnection
@@ -157,6 +167,9 @@ mkInferenceConnection
 mkInferenceConnection InterfaceChatGPT baseUrl key
   | baseUrl == openAIBaseUrl && key == Nothing = Right (InferenceConnection InterfaceChatGPT (openAIBaseUrl <> "/responses") Nothing)
   | otherwise = Left "The ChatGPT plan uses its own sign-in and a fixed OpenAI endpoint."
+mkInferenceConnection InterfaceAntigravity baseUrl key
+  | baseUrl == antigravityEndpoint && key == Nothing = Right (InferenceConnection InterfaceAntigravity antigravityEndpoint Nothing)
+  | otherwise = Left "Antigravity uses its own Google sign-in via agy and does not accept a custom base URL or API key."
 mkInferenceConnection iface baseUrl mKey =
   InferenceConnection iface
     <$> chatCompletionsEndpoint baseUrl
@@ -253,6 +266,70 @@ data CostPolicy
 
 connectionCostPolicy :: InferenceConnection -> CostPolicy
 connectionCostPolicy _ = CostReportedOnly
+
+data ProviderCapabilities = ProviderCapabilities
+  { pcToolOwner                 :: !ToolExecutionOwner
+  , pcSupportsCustomBaseUrl     :: !Bool
+  , pcSupportsApiKey            :: !Bool
+  , pcSupportsGoals             :: !Bool
+  , pcSupportsCompaction        :: !Bool
+  , pcSupportsHachPermissions   :: !Bool
+  , pcSupportsToolProfiles      :: !Bool
+  , pcSupportsAppendSystemPrompt :: !Bool
+  , pcSupportsAddDir            :: !Bool
+  , pcSupportsMaxTurns          :: !Bool
+  , pcSupportsMaxBudgetUsd      :: !Bool
+  , pcSupportsEffortLevel       :: !Bool
+  , pcProviderLockedSessions    :: !Bool
+  , pcStartupNotice             :: !(Maybe Text)
+  , pcRunnerBadge               :: !(Maybe Text)
+  } deriving (Show, Eq)
+
+providerCapabilities :: InferenceInterface -> ProviderCapabilities
+providerCapabilities = \case
+  InterfaceOpenRouter -> standardCaps
+  InterfaceOpenAICompatible -> standardCaps
+  InterfaceChatGPT -> standardCaps
+    { pcSupportsCustomBaseUrl = False
+    , pcSupportsApiKey = False
+    , pcProviderLockedSessions = True
+    , pcStartupNotice = Just "Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage"
+    }
+  InterfaceAntigravity -> ProviderCapabilities
+    { pcToolOwner = ExternalAgentTools AntigravityAgent
+    , pcSupportsCustomBaseUrl = False
+    , pcSupportsApiKey = False
+    , pcSupportsGoals = False
+    , pcSupportsCompaction = False
+    , pcSupportsHachPermissions = False
+    , pcSupportsToolProfiles = False
+    , pcSupportsAppendSystemPrompt = False
+    , pcSupportsAddDir = False
+    , pcSupportsMaxTurns = False
+    , pcSupportsMaxBudgetUsd = False
+    , pcSupportsEffortLevel = False
+    , pcProviderLockedSessions = True
+    , pcStartupNotice = Just "Using Antigravity (Google AI subscription). Tools are executed by Antigravity (agy), not Hach."
+    , pcRunnerBadge = Just " ✻ agy   "
+    }
+  where
+    standardCaps = ProviderCapabilities
+      { pcToolOwner = HachOwnedTools
+      , pcSupportsCustomBaseUrl = True
+      , pcSupportsApiKey = True
+      , pcSupportsGoals = True
+      , pcSupportsCompaction = True
+      , pcSupportsHachPermissions = True
+      , pcSupportsToolProfiles = True
+      , pcSupportsAppendSystemPrompt = True
+      , pcSupportsAddDir = True
+      , pcSupportsMaxTurns = True
+      , pcSupportsMaxBudgetUsd = True
+      , pcSupportsEffortLevel = True
+      , pcProviderLockedSessions = False
+      , pcStartupNotice = Nothing
+      , pcRunnerBadge = Nothing
+      }
 
 --------------------------------------------------------------------------------
 -- OpenRouter Model Metadata & Context Limits
@@ -484,6 +561,7 @@ apiErrorPrefix :: InferenceInterface -> Text
 apiErrorPrefix InterfaceChatGPT          = "ChatGPT plan error"
 apiErrorPrefix InterfaceOpenRouter       = "OpenRouter API error"
 apiErrorPrefix InterfaceOpenAICompatible = "OpenAI-compatible API error"
+apiErrorPrefix InterfaceAntigravity      = "Antigravity error"
 
 -- | The useful message in an error envelope, if the body is one.
 errorPayloadMessage :: Aeson.Object -> Maybe Text
@@ -555,6 +633,8 @@ sendInferenceWithMaxTokens = sendInferenceRequest [] . Just
 sendInferenceRequest
   :: [IO Bool] -> Maybe Int -> Manager -> InferenceConnection -> ChatRequest
   -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
+sendInferenceRequest _ _ _ InferenceConnection{icInterface = InterfaceAntigravity} _ =
+  pure (Left ("Antigravity runs through ACP, not Hach HTTP inference.", Nothing))
 sendInferenceRequest onRetry _ mgr InferenceConnection{icInterface = InterfaceChatGPT} ChatRequest{..} =
   fmap fst <$> sendChatGPTResponsesWithRetry onRetry Nothing mgr reqModel reqMessages reqTools reqToolChoice reqEffort
 sendInferenceRequest onRetry maxTokens mgr InferenceConnection{..} chatReq = do

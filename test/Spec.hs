@@ -9,6 +9,7 @@ import System.Exit (die)
 import Test.Hspec
 import qualified Hach.ExecutableFixture as ExecutableFixture
 import qualified Hach.ExecutableFixtureSpec as ExecutableFixtureSpec
+import qualified Hach.AntigravitySpec as AntigravitySpec
 import qualified Hach.ChatGPTAuthSpec as ChatGPTAuthSpec
 import qualified Hach.ChatGPTResponsesSpec as ChatGPTResponsesSpec
 import qualified Hach.CoreSpec as CoreSpec
@@ -73,6 +74,7 @@ specs =
   , ("Hach.EnvSpec", describe "Hach.Env" EnvSpec.spec)
   , ("Hach.CoreSpec", describe "Hach.Core" CoreSpec.spec)
   , ("Hach.ToolsSpec", describe "Hach.Tools" ToolsSpec.spec)
+  , ("Hach.AntigravitySpec", describe "Antigravity ACP" AntigravitySpec.spec)
   , ("Hach.ChatGPTAuthSpec", describe "ChatGPT authentication" ChatGPTAuthSpec.spec)
   , ("Hach.ChatGPTResponsesSpec", describe "ChatGPT Responses" ChatGPTResponsesSpec.spec)
   , ("Hach.InferenceSpec", describe "Hach.Inference" InferenceSpec.spec)
