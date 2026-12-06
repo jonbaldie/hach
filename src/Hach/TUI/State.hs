@@ -354,7 +354,11 @@ handleSubmitPrompt rawPrompt state
       if pcSupportsCompaction (tsProviderCaps state)
         then
           let compacted = compactVisibleConversation submitted
-          in (compacted { tsManualCompactions = tsManualCompactions compacted + 1 }, [])
+              compactions =
+                if tsConversation compacted /= tsConversation submitted
+                  then tsManualCompactions compacted + 1
+                  else tsManualCompactions compacted
+          in (compacted { tsManualCompactions = compactions }, [])
         else (appendNotice ("Context compaction is managed by " <> runnerLabel <> " for this provider.") submitted, [])
   | trimmed `elem` ["/exit", "/quit"] =
       (submitted { tsShouldQuit = True }, [ActionQuit])

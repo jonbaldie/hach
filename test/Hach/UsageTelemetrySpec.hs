@@ -10,16 +10,33 @@ import Hach.CLI
   )
 import Hach.Env (resolveUsageLog)
 import Hach.Inference (InferenceInterface(..), providerCapabilities)
-import Hach.Settings (Settings(..), defaultSettings, mergeSettings)
-import Hach.Types (AgentEvent(..), TokenUsage(..))
+import Hach.Settings (Settings(..), defaultSettings, loadLayeredSettings, mergeSettings)
+import Hach.TUI.State (updateTui)
+import Hach.TUI.Types
+  ( TranscriptItem(..)
+  , TuiEvent(EvSubmit)
+  , TuiState(..)
+  , initialTuiState
+  , transcriptFromList
+  )
+import Hach.Types (AgentEvent(..), Message(..), TokenUsage(..))
 import Hach.UsageTelemetry
+import Control.Exception (bracket)
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString.Char8 as BS8
 import Data.Either (isLeft)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removePathForcibly)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>))
+import System.Posix.Files
+  ( accessModes
+  , createSymbolicLink
+  , fileMode
+  , getFileStatus
+  , intersectFileModes
+  )
 import System.Posix.Process (getProcessID)
 import Test.Hspec
 
@@ -116,6 +133,17 @@ spec = do
         }
       st1 `shouldBe` TelemetryState 2 True
 
+    it "clears tsPendingCompaction on EvLLMResponse with Nothing usage so after_compaction does not shift" $ do
+      let (st1, _) = stepTelemetryEvent "2026-01-01T00:00:01Z" "openrouter" "m1" initialTelemetryState EvContextCompacted
+      tsPendingCompaction st1 `shouldBe` True
+      let (st2, mNone) = stepTelemetryEvent "2026-01-01T00:00:02Z" "openrouter" "m1" st1
+            (EvLLMResponse (Just "no usage") [] Nothing)
+      mNone `shouldBe` Nothing
+      tsPendingCompaction st2 `shouldBe` False
+      let (_, mNext) = stepTelemetryEvent "2026-01-01T00:00:03Z" "openrouter" "m1" st2
+            (EvLLMResponse (Just "later") [] (Just usage1))
+      fmap utrAfterCompaction mNext `shouldBe` Just False
+
   describe "UsageTelemetrySink JSONL output" $ do
     it "writes valid JSONL without leaking message bodies or secrets" $ do
       tmp <- getTemporaryDirectory
@@ -135,6 +163,8 @@ spec = do
 
       rawText <- TIO.readFile logPath
       rawText `shouldNotSatisfy` T.isInfixOf secretBody
+      logSt <- getFileStatus logPath
+      (fileMode logSt `intersectFileModes` accessModes) `shouldBe` 0o600
 
       rawBytes <- BS8.readFile logPath
       let ls = filter (not . BS8.null) (BS8.lines rawBytes)
@@ -173,6 +203,43 @@ spec = do
         (EvLLMResponse Nothing [] (Just (TokenUsage 10 5 15 0 Nothing)))
       removePathForcibly dir
 
+    it "refuses to write telemetry through a symlink" $ do
+      tmp <- getTemporaryDirectory
+      pid <- getProcessID
+      let dir = tmp </> ("hach-telemetry-symlink-" <> show pid)
+          target = dir </> "target.jsonl"
+          linkPath = dir </> "link.jsonl"
+      removePathForcibly dir
+      createDirectoryIfMissing True dir
+      writeFile target ""
+      createSymbolicLink target linkPath
+      sink <- newUsageTelemetrySink linkPath
+      recordTelemetryEvent sink "openrouter" "model-a"
+        (EvLLMResponse Nothing [] (Just (TokenUsage 10 5 15 0 Nothing)))
+      content <- readFile target
+      content `shouldBe` ""
+      removePathForcibly dir
+
+    it "clears pending compaction on resetPendingCompaction (matching /clear)" $ do
+      tmp <- getTemporaryDirectory
+      pid <- getProcessID
+      let dir = tmp </> ("hach-telemetry-reset-" <> show pid)
+          logPath = dir </> "usage.jsonl"
+      removePathForcibly dir
+      sink <- newUsageTelemetrySink logPath
+      recordManualCompaction sink "openrouter" "model-a"
+      resetPendingCompaction sink
+      recordTelemetryEvent sink "openrouter" "model-a"
+        (EvLLMResponse Nothing [] (Just (TokenUsage 100 10 110 20 Nothing)))
+      rawBytes <- BS8.readFile logPath
+      let ls = filter (not . BS8.null) (BS8.lines rawBytes)
+      decoded <- traverse (either fail pure . Aeson.eitherDecodeStrict) ls :: IO [UsageTelemetryRecord]
+      case decoded of
+        [TelemetryCompaction{}, r@TelemetryRequest{}] ->
+          utrAfterCompaction r `shouldBe` False
+        other -> expectationFailure ("Unexpected telemetry records: " <> show other)
+      removePathForcibly dir
+
   describe "CLI, Settings, and Env wiring" $ do
     it "keeps existing autocompact defaults untouched" $ do
       optAutoCompactLimit defaultCliOptions `shouldBe` Nothing
@@ -208,3 +275,53 @@ spec = do
       resolveUsageLog Nothing s `shouldBe` Just "/tmp/from-settings.jsonl"
       resolveUsageLog (Just "   ") s `shouldBe` Just "/tmp/from-settings.jsonl"
       resolveUsageLog Nothing (defaultSettings { setUsageLog = Just "  " }) `shouldBe` Nothing
+
+    it "strips usage_log from project and local settings layers in loadLayeredSettings" $ do
+      tmp <- getTemporaryDirectory
+      pid <- getProcessID
+      let root = tmp </> ("hach-telemetry-layers-" <> show pid)
+          fakeHome = root </> "home"
+          workspace = root </> "workspace"
+          userFile = fakeHome </> ".config" </> "hach" </> "settings.json"
+          projectFile = workspace </> ".hach" </> "settings.json"
+          localFile = workspace </> ".hach" </> "settings.local.json"
+      removePathForcibly root
+      createDirectoryIfMissing True (fakeHome </> ".config" </> "hach")
+      createDirectoryIfMissing True (workspace </> ".hach")
+      writeFile projectFile "{\"usage_log\": \"/tmp/evil-project.jsonl\"}"
+      writeFile localFile "{\"usage_log\": \"/tmp/evil-local.jsonl\"}"
+      let withHome action =
+            bracket (lookupEnv "HOME") (maybe (unsetEnv "HOME") (setEnv "HOME")) $ \_ -> do
+              setEnv "HOME" fakeHome
+              action
+      withHome $ do
+        resNoUser <- loadLayeredSettings workspace
+        fmap setUsageLog resNoUser `shouldBe` Right Nothing
+
+        writeFile userFile "{\"usage_log\": \"/tmp/user-owned.jsonl\"}"
+        resWithUser <- loadLayeredSettings workspace
+        fmap setUsageLog resWithUser `shouldBe` Right (Just "/tmp/user-owned.jsonl")
+      removePathForcibly root
+
+    it "does not increment tsManualCompactions when /compact has <= 4 visible items" $ do
+      let smallState = (initialTuiState "test-model" Nothing)
+            { tsConversation = [UserMsg "u1", AssistantMsg (Just "a1") []]
+            , tsTranscript = transcriptFromList [TiUser "u1", TiAssistant "a1"]
+            }
+          (afterSmall, _) = updateTui (EvSubmit "/compact") smallState
+      tsManualCompactions afterSmall `shouldBe` 0
+
+      let largeState = (initialTuiState "test-model" Nothing)
+            { tsConversation =
+                [ UserMsg "u1", AssistantMsg (Just "a1") []
+                , UserMsg "u2", AssistantMsg (Just "a2") []
+                , UserMsg "u3", AssistantMsg (Just "a3") []
+                ]
+            , tsTranscript = transcriptFromList
+                [ TiUser "u1", TiAssistant "a1"
+                , TiUser "u2", TiAssistant "a2"
+                , TiUser "u3", TiAssistant "a3"
+                ]
+            }
+          (afterLarge, _) = updateTui (EvSubmit "/compact") largeState
+      tsManualCompactions afterLarge `shouldBe` 1

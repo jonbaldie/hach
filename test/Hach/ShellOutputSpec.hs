@@ -10,6 +10,8 @@ import Data.List (isPrefixOf)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import System.Directory (doesFileExist, getTemporaryDirectory, removeFile)
+import System.FilePath (takeDirectory)
+import System.Posix.Files (accessModes, fileMode, getFileStatus, intersectFileModes)
 import Test.Hspec
 
 spec :: Spec
@@ -54,8 +56,27 @@ spec = do
       T.length summary `shouldSatisfy` (< 4500)
       summary `shouldSatisfy` T.isInfixOf "Full output saved to: /tmp/hach-shell-logs/huge.log"
 
+    it "falls back to full output when spill fails (mLogPath is Nothing)" $ do
+      let linesOut = ["row-" <> T.pack (show i) | i <- [1 .. 120 :: Int]]
+          outTxt = T.unlines linesOut
+      needsShellSpill outTxt "" `shouldBe` True
+      let rendered = formatShellResult 0 outTxt "" Nothing
+      rendered `shouldSatisfy` T.isInfixOf "row-1"
+      rendered `shouldSatisfy` T.isInfixOf "row-60"
+      rendered `shouldSatisfy` T.isInfixOf "row-120"
+      rendered `shouldNotSatisfy` T.isInfixOf "lines omitted"
+
+    it "preserves tail summary lines even when opening lines are very long" $ do
+      let longHead = [T.pack (show i) <> "-" <> T.replicate 200 "a" | i <- [1 .. 30 :: Int]]
+          middle = ["mid-" <> T.pack (show i) | i <- [1 .. 80 :: Int]]
+          tailLines = ["FINAL_TEST_SUMMARY: 42 passed, 0 failed"]
+          outTxt = T.unlines (longHead ++ middle ++ tailLines)
+          summary = formatShellResult 0 outTxt "" (Just "/tmp/hach-shell-logs/long-head.log")
+      T.length summary `shouldSatisfy` (< 4500)
+      summary `shouldSatisfy` T.isInfixOf "FINAL_TEST_SUMMARY: 42 passed, 0 failed"
+
   describe "Hach.ShellOutput disk spill and tool integration" $ do
-    it "writes complete untruncated output to disk via spillShellOutput" $ do
+    it "writes complete untruncated output to a 0600 file in a 0700 directory via spillShellOutput" $ do
       let fullOut = T.unlines ["row-" <> T.pack (show i) | i <- [1 .. 120 :: Int]]
           fullErr = "fatal error on step 99\n"
       mPath <- spillShellOutput 2 fullOut fullErr
@@ -64,6 +85,10 @@ spec = do
         Just path -> do
           exists <- doesFileExist path
           exists `shouldBe` True
+          dirSt <- getFileStatus (takeDirectory path)
+          fileSt <- getFileStatus path
+          (fileMode dirSt `intersectFileModes` accessModes) `shouldBe` 0o700
+          (fileMode fileSt `intersectFileModes` accessModes) `shouldBe` 0o600
           diskContent <- TIO.readFile path
           diskContent `shouldSatisfy` T.isInfixOf "Exit Code: 2"
           diskContent `shouldSatisfy` T.isInfixOf fullOut

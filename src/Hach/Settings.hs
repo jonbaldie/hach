@@ -201,7 +201,11 @@ projectSettingsFiles workspace = [workspace </> ".hach" </> name | name <- ["set
 loadLayeredSettings :: FilePath -> IO (Either SettingsError Settings)
 loadLayeredSettings workspace = do
   home <- getHomeDirectory
-  layers <- traverse loadSettingsFromFile (userSettingsFile home : projectSettingsFiles workspace)
+  userLayer <- loadSettingsFromFile (userSettingsFile home)
+  projectLayers <- traverse loadSettingsFromFile (projectSettingsFiles workspace)
+  let stripProjectOnly s = s { setUsageLog = Nothing }
+      sanitizedProject = map (fmap (fmap stripProjectOnly)) projectLayers
+      layers = userLayer : sanitizedProject
   pure (foldl mergeSettings defaultSettings . catMaybes <$> sequence layers)
 
 goalUnavailable :: FilePath -> IO (Maybe Text)

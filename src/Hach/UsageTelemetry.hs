@@ -13,11 +13,12 @@ module Hach.UsageTelemetry
   , newUsageTelemetrySink
   , recordTelemetryEvent
   , recordManualCompaction
+  , resetPendingCompaction
   ) where
 
 import Hach.Types (AgentEvent(..), TokenUsage(..))
 import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar)
-import Control.Exception (IOException, catch)
+import Control.Exception (IOException, bracket, bracketOnError, catch)
 import Control.Monad (unless)
 import Data.Aeson
   ( FromJSON(..)
@@ -37,7 +38,16 @@ import Data.Time.Clock (getCurrentTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath (takeDirectory)
-import System.IO (IOMode(AppendMode), hFlush, withFile)
+import System.IO (Handle, hClose, hFlush)
+import System.Posix.Files (getFdStatus, isRegularFile)
+import System.Posix.IO
+  ( OpenFileFlags(..)
+  , OpenMode(WriteOnly)
+  , closeFd
+  , defaultFileFlags
+  , fdToHandle
+  , openFd
+  )
 
 data RequestCategory
   = CategoryMain
@@ -196,6 +206,8 @@ stepTelemetryEvent timestampUtc provider model st = \case
     let rec = mkRequestRecord timestampUtc (tsNextSeq st) CategoryMain provider model usage (tsPendingCompaction st)
         next = TelemetryState (tsNextSeq st + 1) False
     in (next, Just rec)
+  EvLLMResponse _ _ Nothing ->
+    (st { tsPendingCompaction = False }, Nothing)
   EvGoalEvaluationUsage usage ->
     let rec = mkRequestRecord timestampUtc (tsNextSeq st) CategoryGoalEvaluator provider model usage False
         next = st { tsNextSeq = tsNextSeq st + 1 }
@@ -240,10 +252,10 @@ newUsageTelemetrySink path = UsageTelemetrySink path <$> newMVar initialTelemetr
 recordTelemetryEvent :: UsageTelemetrySink -> Text -> Text -> AgentEvent -> IO ()
 recordTelemetryEvent sink provider model ev =
   case ev of
-    EvLLMResponse _ _ (Just _) -> writeStep
-    EvGoalEvaluationUsage _    -> writeStep
-    EvContextCompacted         -> writeStep
-    _                          -> pure ()
+    EvLLMResponse{}         -> writeStep
+    EvGoalEvaluationUsage _ -> writeStep
+    EvContextCompacted      -> writeStep
+    _                       -> pure ()
   where
     writeStep =
       modifyMVar_ (utsState sink) $ \st -> do
@@ -260,6 +272,10 @@ recordManualCompaction sink provider model =
     appendTelemetryRecord (utsPath sink) rec
     pure next
 
+resetPendingCompaction :: UsageTelemetrySink -> IO ()
+resetPendingCompaction sink =
+  modifyMVar_ (utsState sink) $ \st -> pure st { tsPendingCompaction = False }
+
 currentUtcTimestamp :: IO Text
 currentUtcTimestamp =
   T.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" <$> getCurrentTime
@@ -268,9 +284,25 @@ appendTelemetryRecord :: FilePath -> UsageTelemetryRecord -> IO ()
 appendTelemetryRecord path rec =
   writeLine `catch` (\(_ :: IOException) -> pure ())
   where
+    flags = defaultFileFlags
+      { append   = True
+      , nofollow = True
+      , nonBlock = True
+      , cloexec  = True
+      , creat    = Just 0o600
+      }
+
+    openRegularHandle :: IO Handle
+    openRegularHandle =
+      bracketOnError (openFd path WriteOnly flags) closeFd $ \fd -> do
+        st <- getFdStatus fd
+        unless (isRegularFile st) $
+          ioError (userError "usage_log target must be a regular file")
+        fdToHandle fd
+
     writeLine = do
       let dir = takeDirectory path
       unless (null dir || dir == ".") (createDirectoryIfMissing True dir)
-      withFile path AppendMode $ \h -> do
+      bracket openRegularHandle hClose $ \h -> do
         LBS.hPut h (Aeson.encode rec <> "\n")
         hFlush h
