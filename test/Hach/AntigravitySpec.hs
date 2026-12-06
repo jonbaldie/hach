@@ -1,0 +1,770 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Hach.AntigravitySpec (spec) where
+
+import Hach.Antigravity.ACP
+import Hach.Antigravity.Protocol
+import Hach.Antigravity.Runner
+import Hach.Inference
+import Hach.InferenceFixture (withSandbox, sandboxSessionsDir)
+import Hach.Interpreter.IO (IOEnv(..), IOEnvPermissions(..), newIOEnvWithPermissions, defaultIOEnvPermissions, setIOPermissionMode)
+import Hach.Sessions (loadSessionAcpId, resolveSessionLoad, saveSessionAcpId, SessionTarget(..))
+import Hach.TUI.State (handleAgentEvent)
+import Hach.TUI.Types (ToolCard(..), ToolLifecycle(..), Transcript(..), TranscriptItem(..), TuiState(tsTranscript), initialTuiState, transcriptItems)
+import Hach.Types
+import Control.Concurrent (MVar, newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.Async (async, link, wait)
+import Control.Concurrent.STM (STM, TVar, atomically, newTVarIO, readTVar, readTVarIO, retry, writeTVar)
+import qualified Control.Exception as Ex
+import Control.Exception (bracket)
+import Control.Monad (void)
+import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.KeyMap as KM
+import Data.Bits ((.&.))
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BC
+import qualified Data.ByteString.Lazy as LBS
+import qualified Data.Sequence as Seq
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import System.Directory (getPermissions, setOwnerExecutable, setPermissions)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
+import System.FilePath ((</>), takeDirectory)
+import System.IO (BufferMode(LineBuffering), Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering)
+import System.IO.Error (isEOFError)
+import System.Posix.Files (fileMode, getFileStatus)
+import System.Process (createPipe)
+import Test.Hspec
+
+spec :: Spec
+spec = describe "Hach.Antigravity" $ do
+  inferenceCapabilitiesSpec
+  sidecarPersistenceSpec
+  protocolSpec
+  acpTransportSpec
+  runnerSpec
+
+inferenceCapabilitiesSpec :: Spec
+inferenceCapabilitiesSpec = describe "Inference interface and capabilities" $ do
+  it "parses antigravity and lists all supported providers on error" $ do
+    parseInferenceInterface "antigravity" `shouldBe` Right InterfaceAntigravity
+    parseInferenceInterface "  antigravity  " `shouldBe` Right InterfaceAntigravity
+    interfaceName InterfaceAntigravity `shouldBe` "antigravity"
+    interfaceLabel InterfaceAntigravity `shouldBe` "Antigravity (Google AI subscription)"
+    case parseInferenceInterface "unknown" of
+      Left err -> err `shouldContain` "Supported providers: openrouter, openai-compatible, chatgpt, antigravity."
+      Right ok -> expectationFailure ("Expected Left, got " <> show ok)
+
+  it "accepts only the fixed agy endpoint without an API key" $ do
+    mkInferenceConnection InterfaceAntigravity antigravityEndpoint Nothing
+      `shouldBe` Right (InferenceConnection InterfaceAntigravity "agy acp --stdio" Nothing)
+    mkInferenceConnection InterfaceAntigravity "https://example.com" Nothing `shouldSatisfy` isLeft
+    mkInferenceConnection InterfaceAntigravity antigravityEndpoint (Just "secret") `shouldSatisfy` isLeft
+
+  it "rejects direct HTTP inference requests for Antigravity" $ do
+    mgr <- newInferenceManager
+    conn <- either fail pure (mkInferenceConnection InterfaceAntigravity antigravityEndpoint Nothing)
+    let req = ChatRequest "gemini-4-neon-high" [UserMsg "hi"] [] Nothing Nothing
+    res <- sendInferenceWithMaxTokens 100 mgr conn req
+    res `shouldBe` Left ("Antigravity runs through ACP, not Hach HTTP inference.", Nothing)
+
+  it "exposes accurate ProviderCapabilities across providers" $ do
+    let openRouterCaps = providerCapabilities InterfaceOpenRouter
+        compatCaps = providerCapabilities InterfaceOpenAICompatible
+        chatgptCaps = providerCapabilities InterfaceChatGPT
+        agyCaps = providerCapabilities InterfaceAntigravity
+
+    pcToolOwner openRouterCaps `shouldBe` HachOwnedTools
+    pcSupportsGoals openRouterCaps `shouldBe` True
+    pcSupportsCompaction openRouterCaps `shouldBe` True
+    pcProviderLockedSessions openRouterCaps `shouldBe` False
+    pcRunnerBadge openRouterCaps `shouldBe` Nothing
+    compatCaps `shouldBe` openRouterCaps
+
+    pcToolOwner chatgptCaps `shouldBe` HachOwnedTools
+    pcSupportsCustomBaseUrl chatgptCaps `shouldBe` False
+    pcSupportsApiKey chatgptCaps `shouldBe` False
+    pcSupportsGoals chatgptCaps `shouldBe` True
+    pcProviderLockedSessions chatgptCaps `shouldBe` True
+    pcStartupNotice chatgptCaps `shouldBe` Just "Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage"
+    pcRunnerBadge chatgptCaps `shouldBe` Nothing
+
+    pcToolOwner agyCaps `shouldBe` ExternalAgentTools AntigravityAgent
+    pcSupportsCustomBaseUrl agyCaps `shouldBe` False
+    pcSupportsApiKey agyCaps `shouldBe` False
+    pcSupportsGoals agyCaps `shouldBe` False
+    pcSupportsCompaction agyCaps `shouldBe` False
+    pcSupportsHachPermissions agyCaps `shouldBe` False
+    pcSupportsToolProfiles agyCaps `shouldBe` False
+    pcSupportsAppendSystemPrompt agyCaps `shouldBe` False
+    pcSupportsAddDir agyCaps `shouldBe` False
+    pcSupportsMaxTurns agyCaps `shouldBe` False
+    pcSupportsMaxBudgetUsd agyCaps `shouldBe` False
+    pcSupportsEffortLevel agyCaps `shouldBe` False
+    pcProviderLockedSessions agyCaps `shouldBe` True
+    pcRunnerBadge agyCaps `shouldBe` Just " ✻ agy   "
+    pcStartupNotice agyCaps `shouldBe` Just "Using Antigravity (Google AI subscription). Tools are executed by Antigravity (agy), not Hach."
+
+sidecarPersistenceSpec :: Spec
+sidecarPersistenceSpec = describe "ACP session sidecar persistence" $
+  around withTempHomeSandbox $ do
+    it "saves and loads <sid>.acp.json privately outside the workspace" $ \ws -> do
+      Right (dest, _) <- resolveSessionLoad ws SessionNone
+      loadSessionAcpId dest "sess-acp-1" `shouldReturn` Nothing
+      saveSessionAcpId dest "sess-acp-1" "acp-uuid-123"
+      loadSessionAcpId dest "sess-acp-1" `shouldReturn` Just "acp-uuid-123"
+      saveSessionAcpId dest "sess-acp-1" "acp-uuid-456"
+      loadSessionAcpId dest "sess-acp-1" `shouldReturn` Just "acp-uuid-456"
+      dir <- sandboxSessionsDir ws
+      st <- getFileStatus (dir </> "sess-acp-1.acp.json")
+      fileMode st .&. 0o077 `shouldBe` 0
+
+    it "rejects path traversal and blank ACP session IDs" $ \ws -> do
+      Right (dest, _) <- resolveSessionLoad ws SessionNone
+      loadSessionAcpId dest "../escape" `shouldThrow` anyIOException
+      saveSessionAcpId dest "../escape" "acp-1" `shouldThrow` anyIOException
+      saveSessionAcpId dest "sess-acp-2" "   " `shouldThrow` anyIOException
+
+protocolSpec :: Spec
+protocolSpec = describe "Protocol codecs and error classification" $ do
+  it "round-trips integer and string JSON-RPC IDs" $ do
+    Aeson.decode (Aeson.encode (RpcInt 42)) `shouldBe` Just (RpcInt 42)
+    Aeson.decode (Aeson.encode (RpcText "1")) `shouldBe` Just (RpcText "1")
+
+  it "encodes ACP requests, cancel notifications without id, and permission outcomes" $ do
+    let cancelVal = encodeSessionCancel "sess-1"
+    case cancelVal of
+      Aeson.Object o -> do
+        KM.lookup "id" o `shouldBe` Nothing
+        KM.lookup "method" o `shouldBe` Just (Aeson.String "session/cancel")
+      _ -> expectationFailure "Expected Object"
+    case encodePermissionSelected (RpcText "1") "allow" of
+      Aeson.Object o -> KM.lookup "id" o `shouldBe` Just (Aeson.String "1")
+      _ -> expectationFailure "Expected Object"
+    case encodePermissionCancelled (RpcInt 9) of
+      Aeson.Object o -> KM.lookup "id" o `shouldBe` Just (Aeson.Number 9)
+      _ -> expectationFailure "Expected Object"
+
+  it "parses live agy 1.5.25 wire messages" $ do
+    let chunkLine = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hello\"}}}}"
+        thoughtLine = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Thinking\"}}}}"
+        toolLine = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_1\",\"name\":\"run_command\",\"args\":{\"CommandLine\":\"echo hi\"},\"status\":\"in_progress\",\"kind\":\"execute\",\"title\":\"echo hi\",\"rawInput\":{\"CommandLine\":\"echo hi\"}}}}"
+        updateLine = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_1\",\"status\":\"completed\",\"rawOutput\":{\"output\":\"hi\\n\",\"exit_code\":0},\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"hi\\n\"}}]}}}"
+        usageLine = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":12670,\"size\":1048576}}}"
+        otherLine = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[]}}}"
+        permLine = "{\"jsonrpc\":\"2.0\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_1\",\"name\":\"run_command\",\"status\":\"pending\",\"kind\":\"execute\",\"title\":\"echo hi\",\"rawInput\":{\"CommandLine\":\"echo hi\"}},\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]},\"id\":\"1\"}"
+
+    parseAcpMessage chunkLine `shouldBe` Right (AcpIncomingUpdate "s1" (AcpAgentMessageChunk "Hello"))
+    parseAcpMessage thoughtLine `shouldBe` Right (AcpIncomingUpdate "s1" (AcpAgentThoughtChunk "Thinking"))
+    case parseAcpMessage toolLine of
+      Right (AcpIncomingUpdate "s1" (AcpToolCall tc)) -> do
+        atcToolCallId tc `shouldBe` "call_1"
+        atcName tc `shouldBe` Just "run_command"
+        atcStatus tc `shouldBe` Just AcpToolInProgress
+      other -> expectationFailure ("Unexpected tool_call parse: " <> show other)
+    case parseAcpMessage updateLine of
+      Right (AcpIncomingUpdate "s1" (AcpToolCallUpdate tc)) -> do
+        atcStatus tc `shouldBe` Just AcpToolCompleted
+        acpToolOutputText tc `shouldBe` "hi\n"
+      other -> expectationFailure ("Unexpected tool_call_update parse: " <> show other)
+    parseAcpMessage usageLine `shouldBe` Right (AcpIncomingUpdate "s1" (AcpUsageUpdate 12670 (Just 1048576)))
+    case parseAcpMessage otherLine of
+      Right (AcpIncomingUpdate "s1" (AcpOtherUpdate "available_commands_update" _)) -> pure ()
+      other -> expectationFailure ("Unexpected other update parse: " <> show other)
+    case parseAcpMessage permLine of
+      Right (AcpIncomingPermission (RpcText "1") req) -> do
+        aprSessionId req `shouldBe` "s1"
+        length (aprOptions req) `shouldBe` 2
+      other -> expectationFailure ("Unexpected permission parse: " <> show other)
+
+  it "parses initialize, session/new, and session/prompt results" $ do
+    let initJson = "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true},\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.25\"},\"authMethods\":[{\"id\":\"oauth-personal\"}]}"
+        sessJson = "{\"sessionId\":\"sid-1\",\"models\":{\"availableModels\":[{\"modelId\":\"gemini-4-neon-high\",\"name\":\"Gemini 4 Neon\"}],\"currentModelId\":\"gemini-4-neon-high\"}}"
+        promptJson = "{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":6497,\"outputTokens\":109,\"cachedReadTokens\":18669,\"cachedWriteTokens\":0,\"thoughtTokens\":54,\"totalTokens\":25275}}"
+    Right initVal <- pure (Aeson.eitherDecodeStrict initJson)
+    parseInitializeResult initVal `shouldBe`
+      Right (AcpInitResult 1 True (Just "Antigravity ACP Server") (Just "1.5.25") ["oauth-personal"])
+    Right sessVal <- pure (Aeson.eitherDecodeStrict sessJson)
+    parseSessionResult sessVal `shouldBe`
+      Right (AcpSessionResult "sid-1" [AcpModelInfo "gemini-4-neon-high" (Just "Gemini 4 Neon")] (Just "gemini-4-neon-high"))
+    Right promptVal <- pure (Aeson.eitherDecodeStrict promptJson)
+    case parsePromptResult promptVal of
+      Right (AcpPromptResult "end_turn" (Just u)) -> do
+        let tu = promptUsageToTokenUsage u
+        tuPromptTokens tu `shouldBe` 6497 + 18669
+        tuCompletionTokens tu `shouldBe` 109
+        tuCachedTokens tu `shouldBe` 18669
+        tuTotalTokens tu `shouldBe` 25275
+        tuCost tu `shouldBe` Nothing
+      other -> expectationFailure ("Unexpected prompt parse: " <> show other)
+
+  it "selects permission options by priority order" $ do
+    let opts =
+          [ AcpPermissionOption "allow-prefix" "Allow" "allow_custom"
+          , AcpPermissionOption "allow-always" "Always" "allow_always"
+          , AcpPermissionOption "allow-once" "Once" "allow_once"
+          , AcpPermissionOption "deny-prefix" "Deny" "deny_custom"
+          , AcpPermissionOption "reject-always" "Reject Always" "reject_always"
+          , AcpPermissionOption "reject-once" "Reject Once" "reject_once"
+          ]
+    selectPermissionOption True opts `shouldBe` Just "allow-once"
+    selectPermissionOption True (filter ((/= "allow-once") . apoOptionId) opts) `shouldBe` Just "allow-always"
+    selectPermissionOption True [AcpPermissionOption "a" "A" "allow_custom"] `shouldBe` Just "a"
+    selectPermissionOption False opts `shouldBe` Just "reject-once"
+    selectPermissionOption False (filter ((/= "reject-once") . apoOptionId) opts) `shouldBe` Just "reject-always"
+    selectPermissionOption False [AcpPermissionOption "d" "D" "deny_custom"] `shouldBe` Just "d"
+    selectPermissionOption False [AcpPermissionOption "r" "R" "reject_custom"] `shouldBe` Just "r"
+    selectPermissionOption True [AcpPermissionOption "r" "R" "reject_once"] `shouldBe` Nothing
+
+  it "classifies auth, quota, model, and generic RPC errors cleanly without fallback" $ do
+    let authErr = classifyRpcError (-32000) "Authentication required" Nothing
+        quotaErr = classifyRpcError (-32603) "RESOURCE_EXHAUSTED: 429 quota exceeded" Nothing
+        modelErr = classifyRpcError (-32602) "Unknown model ID: gemini-nope" Nothing
+        rpcErr = classifyRpcError (-32002) "Session not found: xyz" Nothing
+
+    authErr `shouldBe` AcpAuthError "Authentication required"
+    renderAcpError authErr `shouldSatisfy` T.isInfixOf "hach auth login antigravity"
+    renderAcpError authErr `shouldSatisfy` T.isInfixOf "agy acp --login"
+    renderAcpError authErr `shouldSatisfy` T.isInfixOf "will not fall back"
+
+    quotaErr `shouldBe` AcpQuotaError "RESOURCE_EXHAUSTED: 429 quota exceeded"
+    renderAcpError quotaErr `shouldSatisfy` T.isInfixOf "quota"
+    renderAcpError quotaErr `shouldSatisfy` T.isInfixOf "will not fall back to a billed API key"
+
+    modelErr `shouldBe` AcpModelUnavailable "Unknown model ID: gemini-nope"
+    renderAcpError modelErr `shouldSatisfy` T.isInfixOf "hach auth models antigravity"
+
+    rpcErr `shouldBe` AcpRpcError (-32002) "Session not found: xyz" Nothing
+    classifyStderrError "Not logged in: run agy acp --login" `shouldBe` Just (AcpAuthError "Not logged in: run agy acp --login")
+    classifyStderrError "HTTP 429 Too Many Requests: quota limit reached" `shouldBe` Just (AcpQuotaError "HTTP 429 Too Many Requests: quota limit reached")
+    classifyStderrError "debug trace line" `shouldBe` Nothing
+
+acpTransportSpec :: Spec
+acpTransportSpec = describe "ACP pipe transport" $ do
+  it "handles initialize, session/new, concurrent session/request_permission, session/update, and session/cancel without deadlock" $ do
+    withPipeClient $ \client serverIn serverOut -> do
+      permRequested <- newEmptyMVar
+      permGate <- newEmptyMVar
+      prompt2Seen <- newEmptyMVar
+      updatesVar <- newTVarIO ([] :: [AcpSessionUpdate])
+
+      atomically $ do
+        writeTVar (acOnUpdate client) (\u -> atomically (modifyTVarList updatesVar u))
+        writeTVar (acOnPermission client) $ \req -> do
+          putMVar permRequested req
+          takeMVar permGate
+
+      server <- async $ do
+        Just initReq <- readJsonObj serverIn
+        rid1 <- requireField "id" initReq
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text)
+          , "id" Aeson..= rid1
+          , "result" Aeson..= Aeson.object
+              [ "protocolVersion" Aeson..= (1 :: Int)
+              , "agentCapabilities" Aeson..= Aeson.object ["loadSession" Aeson..= True]
+              ]
+          ]
+        Just newReq <- readJsonObj serverIn
+        rid2 <- requireField "id" newReq
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text)
+          , "id" Aeson..= rid2
+          , "result" Aeson..= Aeson.object
+              [ "sessionId" Aeson..= ("sess-pipe-1" :: Text)
+              , "models" Aeson..= Aeson.object
+                  [ "availableModels" Aeson..= [Aeson.object ["modelId" Aeson..= ("gemini-4-neon-high" :: Text)]]
+                  , "currentModelId" Aeson..= ("gemini-4-neon-high" :: Text)
+                  ]
+              ]
+          ]
+
+        Just promptReq1 <- readJsonObj serverIn
+        rid3 <- requireField "id" promptReq1
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text)
+          , "id" Aeson..= ("perm-1" :: Text)
+          , "method" Aeson..= ("session/request_permission" :: Text)
+          , "params" Aeson..= Aeson.object
+              [ "sessionId" Aeson..= ("sess-pipe-1" :: Text)
+              , "toolCall" Aeson..= Aeson.object
+                  [ "toolCallId" Aeson..= ("tc-1" :: Text)
+                  , "name" Aeson..= ("run_command" :: Text)
+                  , "kind" Aeson..= ("execute" :: Text)
+                  , "status" Aeson..= ("pending" :: Text)
+                  ]
+              , "options" Aeson..= [Aeson.object ["optionId" Aeson..= ("allow" :: Text), "name" Aeson..= ("Allow" :: Text), "kind" Aeson..= ("allow_once" :: Text)]]
+              ]
+          ]
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text)
+          , "method" Aeson..= ("session/update" :: Text)
+          , "params" Aeson..= Aeson.object
+              [ "sessionId" Aeson..= ("sess-pipe-1" :: Text)
+              , "update" Aeson..= Aeson.object
+                  [ "sessionUpdate" Aeson..= ("agent_message_chunk" :: Text)
+                  , "content" Aeson..= Aeson.object ["type" Aeson..= ("text" :: Text), "text" Aeson..= ("Working..." :: Text)]
+                  ]
+              ]
+          ]
+        Just permResp <- readJsonObj serverIn
+        KM.lookup "id" permResp `shouldBe` Just (Aeson.String "perm-1")
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text)
+          , "id" Aeson..= rid3
+          , "result" Aeson..= Aeson.object ["stopReason" Aeson..= ("end_turn" :: Text)]
+          ]
+
+        Just promptReq2 <- readJsonObj serverIn
+        rid4 <- requireField "id" promptReq2
+        putMVar prompt2Seen ()
+        Just cancelNotif <- readJsonObj serverIn
+        KM.lookup "method" cancelNotif `shouldBe` Just (Aeson.String "session/cancel")
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text)
+          , "id" Aeson..= rid4
+          , "result" Aeson..= Aeson.object ["stopReason" Aeson..= ("cancelled" :: Text)]
+          ]
+      link server
+
+      _ <- acpInitialize client
+      Right sess <- acpNewSession client "/tmp"
+      asrSessionId sess `shouldBe` "sess-pipe-1"
+
+      promptTask <- async (acpPrompt client "sess-pipe-1" "Do work")
+      req <- takeMVar permRequested
+      atcToolCallId (aprToolCall req) `shouldBe` "tc-1"
+      waitUntilUpdates updatesVar 1
+      putMVar permGate (AcpOutcomeSelected "allow")
+      Right res1 <- wait promptTask
+      aprStopReason res1 `shouldBe` "end_turn"
+
+      promptTask2 <- async (acpPrompt client "sess-pipe-1" "Cancel me")
+      takeMVar prompt2Seen
+      void (acpCancel client "sess-pipe-1")
+      Right res2 <- wait promptTask2
+      aprStopReason res2 `shouldBe` "cancelled"
+      wait server
+
+  it "reports AcpBinaryMissing when HACH_AGY_BIN does not exist" $ do
+    bracket (lookupEnv "HACH_AGY_BIN") (maybe (unsetEnv "HACH_AGY_BIN") (setEnv "HACH_AGY_BIN")) $ \_ -> do
+      setEnv "HACH_AGY_BIN" "/nonexistent/path/to/agy-missing-bin"
+      res <- startAcpClient "/tmp"
+      case res of
+        Left (AcpBinaryMissing bin) -> bin `shouldBe` "/nonexistent/path/to/agy-missing-bin"
+        other -> expectationFailure ("Expected AcpBinaryMissing, got " <> show (fmap (const ()) other))
+
+  it "runs antigravityModels and captures >16KiB stderr auth diagnostics from a real subprocess" $ do
+    withSandbox $ \ws ->
+      bracket (lookupEnv "HACH_AGY_BIN") (maybe (unsetEnv "HACH_AGY_BIN") (setEnv "HACH_AGY_BIN")) $ \_ -> do
+        let okScript = ws </> "fake-agy-ok.sh"
+        writeFile okScript $ unlines
+          [ "#!/bin/sh"
+          , "read -r line1"
+          , "printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}\\n'"
+          , "read -r line2"
+          , "printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sub-1\",\"models\":{\"availableModels\":[{\"modelId\":\"gemini-4-neon-high\"}],\"currentModelId\":\"gemini-4-neon-high\"}}}\\n'"
+          , "read -r line3"
+          , "printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\\n'"
+          ]
+        permsOk <- getPermissions okScript
+        setPermissions okScript (setOwnerExecutable True permsOk)
+        setEnv "HACH_AGY_BIN" okScript
+        antigravityModels ws `shouldReturn` Right ["gemini-4-neon-high"]
+
+        let errScript = ws </> "fake-agy-auth-fail.sh"
+        writeFile errScript $ unlines
+          [ "#!/usr/bin/env python3"
+          , "import sys"
+          , "sys.stderr.write('x' * 24000 + '\\nAuthentication required: run agy acp --login\\n')"
+          , "sys.stderr.flush()"
+          , "sys.exit(1)"
+          ]
+        permsErr <- getPermissions errScript
+        setPermissions errScript (setOwnerExecutable True permsErr)
+        setEnv "HACH_AGY_BIN" errScript
+        res <- antigravityModels ws
+        case res of
+          Left err -> do
+            err `shouldSatisfy` T.isInfixOf "hach auth login antigravity"
+            err `shouldSatisfy` T.isInfixOf "will not fall back"
+          Right ok -> expectationFailure ("Expected auth error, got " <> show ok)
+
+runnerSpec :: Spec
+runnerSpec = describe "Runner lifecycle, FIFO buffering, permissions, and cancellation" $ do
+  it "suppresses replay updates on session/load and rejects unknown models" $ do
+    withPipeClient $ \client serverIn serverOut -> do
+      server <- async $ do
+        Just r1 <- readJsonObj serverIn
+        rid1 <- requireField "id" r1
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= rid1
+          , "result" Aeson..= Aeson.object
+              [ "protocolVersion" Aeson..= (1 :: Int)
+              , "agentCapabilities" Aeson..= Aeson.object ["loadSession" Aeson..= True]
+              ]
+          ]
+        Just r2 <- readJsonObj serverIn
+        rid2 <- requireField "id" r2
+        KM.lookup "method" r2 `shouldBe` Just (Aeson.String "session/load")
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text), "method" Aeson..= ("session/update" :: Text)
+          , "params" Aeson..= Aeson.object
+              [ "sessionId" Aeson..= ("old-acp-1" :: Text)
+              , "update" Aeson..= Aeson.object
+                  [ "sessionUpdate" Aeson..= ("agent_message_chunk" :: Text)
+                  , "content" Aeson..= Aeson.object ["type" Aeson..= ("text" :: Text), "text" Aeson..= ("REPLAYED" :: Text)]
+                  ]
+              ]
+          ]
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= rid2
+          , "result" Aeson..= Aeson.object
+              [ "sessionId" Aeson..= ("old-acp-1" :: Text)
+              , "models" Aeson..= Aeson.object
+                  [ "availableModels" Aeson..= [Aeson.object ["modelId" Aeson..= ("gemini-4-neon-high" :: Text)]]
+                  , "currentModelId" Aeson..= ("gemini-4-neon-high" :: Text)
+                  ]
+              ]
+          ]
+      link server
+
+      Right launch <- startAntigravityRuntimeWithClient client "/tmp" (Just "old-acp-1") Nothing
+      alSessionId launch `shouldBe` "old-acp-1"
+      alModel launch `shouldBe` "gemini-4-neon-high"
+      setAntigravityModel (alRuntime launch) "nonexistent-model" >>= \case
+        Left err -> err `shouldSatisfy` T.isInfixOf "hach auth models antigravity"
+        Right ok -> expectationFailure ("Expected unknown model failure, got " <> show ok)
+      wait server
+
+  it "buffers out-of-order tool completions so Transcript FIFO invariants and history hold" $ do
+    withPipeClient $ \client serverIn serverOut -> do
+      server <- async $ do
+        handshakeServer serverIn serverOut "sess-fifo"
+        Just pReq <- readJsonObj serverIn
+        rid <- requireField "id" pReq
+        let upd u = sendJson serverOut $ Aeson.object
+              [ "jsonrpc" Aeson..= ("2.0" :: Text), "method" Aeson..= ("session/update" :: Text)
+              , "params" Aeson..= Aeson.object ["sessionId" Aeson..= ("sess-fifo" :: Text), "update" Aeson..= u]
+              ]
+        upd $ Aeson.object ["sessionUpdate" Aeson..= ("agent_message_chunk" :: Text), "content" Aeson..= Aeson.object ["type" Aeson..= ("text" :: Text), "text" Aeson..= ("Checking both files." :: Text)]]
+        upd $ Aeson.object ["sessionUpdate" Aeson..= ("tool_call" :: Text), "toolCallId" Aeson..= ("call-A" :: Text), "name" Aeson..= ("view_file" :: Text), "kind" Aeson..= ("read" :: Text), "status" Aeson..= ("in_progress" :: Text), "rawInput" Aeson..= Aeson.object ["path" Aeson..= ("A.hs" :: Text)]]
+        upd $ Aeson.object ["sessionUpdate" Aeson..= ("tool_call" :: Text), "toolCallId" Aeson..= ("call-B" :: Text), "name" Aeson..= ("view_file" :: Text), "kind" Aeson..= ("read" :: Text), "status" Aeson..= ("in_progress" :: Text), "rawInput" Aeson..= Aeson.object ["path" Aeson..= ("B.hs" :: Text)]]
+        upd $ Aeson.object ["sessionUpdate" Aeson..= ("tool_call_update" :: Text), "toolCallId" Aeson..= ("call-B" :: Text), "status" Aeson..= ("completed" :: Text), "rawOutput" Aeson..= ("content-B" :: Text)]
+        upd $ Aeson.object ["sessionUpdate" Aeson..= ("tool_call_update" :: Text), "toolCallId" Aeson..= ("call-A" :: Text), "status" Aeson..= ("completed" :: Text), "rawOutput" Aeson..= ("content-A" :: Text)]
+        upd $ Aeson.object ["sessionUpdate" Aeson..= ("agent_message_chunk" :: Text), "content" Aeson..= Aeson.object ["type" Aeson..= ("text" :: Text), "text" Aeson..= ("Done." :: Text)]]
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= rid
+          , "result" Aeson..= Aeson.object ["stopReason" Aeson..= ("end_turn" :: Text)]
+          ]
+      link server
+
+      Right launch <- startAntigravityRuntimeWithClient client "/tmp" Nothing Nothing
+      ioEnv <- dummyIOEnv ModeDefault (\_ _ _ -> pure Nothing)
+      eventsVar <- newTVarIO ([] :: [AgentEvent])
+      turnRes <- runAntigravityTurn (alRuntime launch) ioEnv (\ev -> atomically (modifyTVarList eventsVar ev)) "Read A and B"
+      wait server
+
+      events <- reverse <$> readTVarIO eventsVar
+      atrResult turnRes `shouldBe` AgentCompleted "Done."
+      let finalTui = foldl (flip handleAgentEvent) (initialTuiState "gemini-4-neon-high" Nothing) events
+          cards = [tc | TiToolCard tc <- transcriptItems (tsTranscript finalTui)]
+      Seq.null (trRunningTools (tsTranscript finalTui)) `shouldBe` True
+      map (\c -> (tcId c, tcLifecycle c)) cards `shouldBe`
+        [ ("call-A", Finished (ToolSuccess "content-A"))
+        , ("call-B", Finished (ToolSuccess "content-B"))
+        ]
+      atrMessages turnRes `shouldBe`
+        [ UserMsg "Read A and B"
+        , AssistantMsg (Just "Checking both files.") [ToolCall "call-A" "view_file" "{\"path\":\"A.hs\"}"]
+        , ToolMsg "call-A" "view_file" "content-A"
+        , AssistantMsg Nothing [ToolCall "call-B" "view_file" "{\"path\":\"B.hs\"}"]
+        , ToolMsg "call-B" "view_file" "content-B"
+        , AssistantMsg (Just "Done.") []
+        ]
+
+  it "enforces ModeDefault, ModeAcceptEdits, and ModeDontAsk across session/request_permission" $ do
+    withPipeClient $ \client serverIn serverOut -> do
+      askedToolsVar <- newTVarIO ([] :: [Text])
+      server <- async $ do
+        handshakeServer serverIn serverOut "sess-perm"
+        Just p1 <- readJsonObj serverIn
+        rid1 <- requireField "id" p1
+        sendPermReq serverOut "p1" "sess-perm" "tc-cmd-1" "run_command" "execute"
+        Just r1 <- readJsonObj serverIn
+        let expectedDeny = Aeson.object ["outcome" Aeson..= Aeson.object ["outcome" Aeson..= ("selected" :: Text), "optionId" Aeson..= ("deny" :: Text)]]
+        KM.lookup "result" r1 `shouldBe` Just expectedDeny
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text), "method" Aeson..= ("session/update" :: Text)
+          , "params" Aeson..= Aeson.object
+              [ "sessionId" Aeson..= ("sess-perm" :: Text)
+              , "update" Aeson..= Aeson.object
+                  [ "sessionUpdate" Aeson..= ("tool_call_update" :: Text)
+                  , "toolCallId" Aeson..= ("tc-cmd-1" :: Text), "status" Aeson..= ("failed" :: Text), "rawOutput" Aeson..= ("denied" :: Text)
+                  ]
+              ]
+          ]
+        sendJson serverOut $ Aeson.object ["jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= rid1, "result" Aeson..= Aeson.object ["stopReason" Aeson..= ("end_turn" :: Text)]]
+
+        Just p2 <- readJsonObj serverIn
+        rid2 <- requireField "id" p2
+        sendPermReq serverOut "p2" "sess-perm" "tc-edit-1" "write_to_file" "edit"
+        Just r2a <- readJsonObj serverIn
+        let expectedAllow = Aeson.object ["outcome" Aeson..= Aeson.object ["outcome" Aeson..= ("selected" :: Text), "optionId" Aeson..= ("allow" :: Text)]]
+        KM.lookup "result" r2a `shouldBe` Just expectedAllow
+        sendPermReq serverOut "p3" "sess-perm" "tc-cmd-2" "run_command" "execute"
+        Just r2b <- readJsonObj serverIn
+        KM.lookup "result" r2b `shouldBe` Just expectedAllow
+        sendJson serverOut $ Aeson.object ["jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= rid2, "result" Aeson..= Aeson.object ["stopReason" Aeson..= ("end_turn" :: Text)]]
+
+        Just p3 <- readJsonObj serverIn
+        rid3 <- requireField "id" p3
+        sendPermReq serverOut "p4" "sess-perm" "tc-cmd-3" "run_command" "execute"
+        Just r3 <- readJsonObj serverIn
+        KM.lookup "result" r3 `shouldBe` Just expectedAllow
+        sendJson serverOut $ Aeson.object ["jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= rid3, "result" Aeson..= Aeson.object ["stopReason" Aeson..= ("end_turn" :: Text)]]
+      link server
+
+      Right launch <- startAntigravityRuntimeWithClient client "/tmp" Nothing Nothing
+      let denyReason = "User denied"
+      shouldDenyVar <- newTVarIO True
+      ioEnv' <- dummyIOEnv ModeDefault $ \tool _ _ -> do
+        atomically (modifyTVarList askedToolsVar tool)
+        d <- readTVarIO shouldDenyVar
+        pure $ if d then Just (ApprovalDenied denyReason) else Nothing
+
+      events1Var <- newTVarIO ([] :: [AgentEvent])
+      res1 <- runAntigravityTurn (alRuntime launch) ioEnv' (\ev -> atomically (modifyTVarList events1Var ev)) "Run cmd"
+      events1 <- reverse <$> readTVarIO events1Var
+      any (\case EvPermissionDenied "run_command" r -> r == denyReason; _ -> False) events1 `shouldBe` True
+      atrMessages res1 `shouldBe`
+        [ UserMsg "Run cmd"
+        , AssistantMsg Nothing [ToolCall "tc-cmd-1" "run_command" "{}"]
+        , ToolOutcomeMsg ToolOutcomeDenied "tc-cmd-1" "run_command" denyReason
+        ]
+
+      atomically (writeTVar shouldDenyVar False)
+      setIOPermissionMode ioEnv' ModeAcceptEdits
+      _ <- runAntigravityTurn (alRuntime launch) ioEnv' (\_ -> pure ()) "Edit then cmd"
+
+      setIOPermissionMode ioEnv' ModeDontAsk
+      _ <- runAntigravityTurn (alRuntime launch) ioEnv' (\_ -> pure ()) "Auto cmd"
+
+      wait server
+      asked <- reverse <$> readTVarIO askedToolsVar
+      asked `shouldBe` ["run_command", "run_command"]
+
+  it "kills a hung ACP peer after the 1.5s cancel grace period" $ do
+    withPipeClient $ \client serverIn serverOut -> do
+      promptReceived <- newEmptyMVar
+      doneGate <- newEmptyMVar
+      server <- async $ do
+        handshakeServer serverIn serverOut "sess-hang"
+        Just _ <- readJsonObj serverIn
+        putMVar promptReceived ()
+        Just cancelReq <- readJsonObj serverIn
+        KM.lookup "method" cancelReq `shouldBe` Just (Aeson.String "session/cancel")
+        takeMVar (doneGate :: MVar ())
+      link server
+
+      Right launch <- startAntigravityRuntimeWithClient client "/tmp" Nothing Nothing
+      ioEnv <- dummyIOEnv ModeDefault (\_ _ _ -> pure Nothing)
+      turnTask <- async (runAntigravityTurn (alRuntime launch) ioEnv (\_ -> pure ()) "Hang")
+      takeMVar promptReceived
+      cancelAntigravityTurn (alRuntime launch)
+      turnRes <- wait turnTask
+      atrResult turnRes `shouldBe` AgentFailed "Turn cancelled by user."
+      atrStopReason turnRes `shouldBe` "cancelled"
+      putMVar doneGate ()
+      wait server
+
+  it "rotates ACP sessions and auto-approves in ModeBypassPermissions" $ do
+    withPipeClient $ \client serverIn serverOut -> do
+      askedVar <- newTVarIO (0 :: Int)
+      server <- async $ do
+        handshakeServer serverIn serverOut "sess-rot-1"
+        Just cReq <- readJsonObj serverIn
+        ridC <- requireField "id" cReq
+        KM.lookup "method" cReq `shouldBe` Just (Aeson.String "session/close")
+        sendJson serverOut $ Aeson.object ["jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= ridC, "result" Aeson..= Aeson.object []]
+        Just nReq <- readJsonObj serverIn
+        ridN <- requireField "id" nReq
+        KM.lookup "method" nReq `shouldBe` Just (Aeson.String "session/new")
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= ridN
+          , "result" Aeson..= Aeson.object
+              [ "sessionId" Aeson..= ("sess-rot-2" :: Text)
+              , "models" Aeson..= Aeson.object
+                  [ "availableModels" Aeson..= [Aeson.object ["modelId" Aeson..= ("gemini-4-neon-high" :: Text)]]
+                  , "currentModelId" Aeson..= ("gemini-4-neon-high" :: Text)
+                  ]
+              ]
+          ]
+        Just pReq <- readJsonObj serverIn
+        ridP <- requireField "id" pReq
+        sendPermReq serverOut "pb-1" "sess-rot-2" "tc-b-1" "run_command" "execute"
+        Just rPerm <- readJsonObj serverIn
+        KM.lookup "result" rPerm `shouldBe` Just (Aeson.object ["outcome" Aeson..= Aeson.object ["outcome" Aeson..= ("selected" :: Text), "optionId" Aeson..= ("allow" :: Text)]])
+        sendJson serverOut $ Aeson.object ["jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= ridP, "result" Aeson..= Aeson.object ["stopReason" Aeson..= ("end_turn" :: Text)]]
+      link server
+
+      Right launch <- startAntigravityRuntimeWithClient client "/tmp" Nothing Nothing
+      let rt = alRuntime launch
+      currentAntigravitySessionId rt `shouldReturn` "sess-rot-1"
+      rotateAntigravitySession rt `shouldReturn` Right "sess-rot-2"
+      currentAntigravitySessionId rt `shouldReturn` "sess-rot-2"
+      ioEnv <- dummyIOEnv ModeBypassPermissions (\_ _ _ -> atomically (modifyTVarCount askedVar) >> pure Nothing)
+      _ <- runAntigravityTurn rt ioEnv (\_ -> pure ()) "Bypass"
+      readTVarIO askedVar `shouldReturn` 0
+      wait server
+
+  it "unblocks a pending ioResolveAsk and replies outcome=cancelled on turn cancellation" $ do
+    withPipeClient $ \client serverIn serverOut -> do
+      askEntered <- newEmptyMVar
+      askRelease <- newEmptyMVar
+      server <- async $ do
+        handshakeServer serverIn serverOut "sess-perm-cancel"
+        Just pReq <- readJsonObj serverIn
+        rid <- requireField "id" pReq
+        sendPermReq serverOut "pc-1" "sess-perm-cancel" "tc-pc-1" "run_command" "execute"
+        Just m1 <- readJsonObj serverIn
+        Just m2 <- readJsonObj serverIn
+        let isPermResp o = KM.lookup "id" o == Just (Aeson.String "pc-1")
+              && KM.lookup "result" o == Just (Aeson.object ["outcome" Aeson..= Aeson.object ["outcome" Aeson..= ("cancelled" :: Text)]])
+            isCancel o = KM.lookup "method" o == Just (Aeson.String "session/cancel")
+        any isPermResp [m1, m2] `shouldBe` True
+        any isCancel [m1, m2] `shouldBe` True
+        sendJson serverOut $ Aeson.object ["jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= rid, "result" Aeson..= Aeson.object ["stopReason" Aeson..= ("cancelled" :: Text)]]
+      link server
+
+      Right launch <- startAntigravityRuntimeWithClient client "/tmp" Nothing Nothing
+      ioEnv <- dummyIOEnv ModeDefault $ \_ _ _ -> do
+        putMVar askEntered ()
+        takeMVar askRelease
+        pure Nothing
+      turnTask <- async (runAntigravityTurn (alRuntime launch) ioEnv (\_ -> pure ()) "Ask then cancel")
+      takeMVar askEntered
+      cancelAntigravityTurn (alRuntime launch)
+      turnRes <- wait turnTask
+      putMVar askRelease ()
+      wait server
+      atrResult turnRes `shouldBe` AgentFailed "Turn cancelled by user."
+      atrStopReason turnRes `shouldBe` "cancelled"
+
+withTempHomeSandbox :: (FilePath -> IO a) -> IO a
+withTempHomeSandbox action = withSandbox $ \ws ->
+  bracket (lookupEnv "HOME") (maybe (unsetEnv "HOME") (setEnv "HOME")) $ \_ -> do
+    setEnv "HOME" (takeDirectory ws)
+    action ws
+
+withPipeClient :: (AcpClient -> Handle -> Handle -> IO a) -> IO a
+withPipeClient action = do
+  (serverIn, clientIn) <- createPipe
+  (clientOut, serverOut) <- createPipe
+  hSetBinaryMode serverIn True
+  hSetBinaryMode serverOut True
+  hSetBuffering serverOut LineBuffering
+  client <- startAcpClientWithHandles clientIn clientOut
+  action client serverIn serverOut
+    `finally` (stopAcpClient client >> hCloseSafe serverIn >> hCloseSafe serverOut)
+  where
+    hCloseSafe h = void (tryIO (hClose h))
+    finally a b = bracket (pure ()) (const b) (const a)
+
+tryIO :: IO a -> IO (Either IOError a)
+tryIO = Ex.try
+
+dummyIOEnv :: PermissionMode -> (Text -> Text -> Text -> IO (Maybe PermissionDenial)) -> IO IOEnv
+dummyIOEnv mode resolver = do
+  let perms = defaultIOEnvPermissions { iopInitialMode = mode }
+  conn <- either fail pure (mkInferenceConnection InterfaceAntigravity antigravityEndpoint Nothing)
+  env <- newIOEnvWithPermissions perms conn "gemini-4-neon-high" "/tmp" False
+  pure env { ioResolveAsk = resolver }
+
+handshakeServer :: Handle -> Handle -> Text -> IO ()
+handshakeServer serverIn serverOut sid = do
+  Just r1 <- readJsonObj serverIn
+  rid1 <- requireField "id" r1
+  sendJson serverOut $ Aeson.object
+    [ "jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= rid1
+    , "result" Aeson..= Aeson.object
+        [ "protocolVersion" Aeson..= (1 :: Int)
+        , "agentCapabilities" Aeson..= Aeson.object ["loadSession" Aeson..= True]
+        ]
+    ]
+  Just r2 <- readJsonObj serverIn
+  rid2 <- requireField "id" r2
+  sendJson serverOut $ Aeson.object
+    [ "jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= rid2
+    , "result" Aeson..= Aeson.object
+        [ "sessionId" Aeson..= sid
+        , "models" Aeson..= Aeson.object
+            [ "availableModels" Aeson..= [Aeson.object ["modelId" Aeson..= ("gemini-4-neon-high" :: Text)]]
+            , "currentModelId" Aeson..= ("gemini-4-neon-high" :: Text)
+            ]
+        ]
+    ]
+
+sendPermReq :: Handle -> Text -> Text -> Text -> Text -> Text -> IO ()
+sendPermReq serverOut reqId sid tcId tName kind =
+  sendJson serverOut $ Aeson.object
+    [ "jsonrpc" Aeson..= ("2.0" :: Text)
+    , "id" Aeson..= reqId
+    , "method" Aeson..= ("session/request_permission" :: Text)
+    , "params" Aeson..= Aeson.object
+        [ "sessionId" Aeson..= sid
+        , "toolCall" Aeson..= Aeson.object
+            [ "toolCallId" Aeson..= tcId
+            , "name" Aeson..= tName
+            , "kind" Aeson..= kind
+            , "status" Aeson..= ("pending" :: Text)
+            ]
+        , "options" Aeson..=
+            [ Aeson.object ["optionId" Aeson..= ("allow" :: Text), "name" Aeson..= ("Allow" :: Text), "kind" Aeson..= ("allow_once" :: Text)]
+            , Aeson.object ["optionId" Aeson..= ("deny" :: Text), "name" Aeson..= ("Deny" :: Text), "kind" Aeson..= ("reject_once" :: Text)]
+            ]
+        ]
+    ]
+
+sendJson :: Handle -> Aeson.Value -> IO ()
+sendJson h v = do
+  BS.hPut h (LBS.toStrict (Aeson.encode v) <> "\n")
+  hFlush h
+
+readJsonObj :: Handle -> IO (Maybe Aeson.Object)
+readJsonObj h = do
+  res <- tryIO (BC.hGetLine h)
+  case res of
+    Left e | isEOFError e -> pure Nothing
+           | otherwise -> fail ("Pipe read failed: " <> show e)
+    Right line -> case Aeson.eitherDecodeStrict line of
+      Right (Aeson.Object o) -> pure (Just o)
+      other -> fail ("Expected JSON object on pipe, got " <> show other <> " from " <> T.unpack (TE.decodeUtf8 line))
+
+requireField :: Aeson.Key -> Aeson.Object -> IO Aeson.Value
+requireField k o = case KM.lookup k o of
+  Just v -> pure v
+  Nothing -> fail ("Missing key in JSON object: " <> show k)
+
+modifyTVarList :: TVar [a] -> a -> STM ()
+modifyTVarList var x = atomicallyModifyTVarList var x
+
+modifyTVarCount :: TVar Int -> STM ()
+modifyTVarCount var = do
+  n <- readTVar var
+  writeTVar var (n + 1)
+
+atomicallyModifyTVarList :: TVar [a] -> a -> STM ()
+atomicallyModifyTVarList var x = do
+  xs <- readTVar var
+  writeTVar var (x : xs)
+
+waitUntilUpdates :: TVar [AcpSessionUpdate] -> Int -> IO ()
+waitUntilUpdates var n = atomically $ do
+  xs <- readTVar var
+  if length xs >= n then pure () else retry
+
+isLeft :: Either a b -> Bool
+isLeft (Left _) = True
+isLeft _ = False

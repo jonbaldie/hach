@@ -42,6 +42,7 @@ import Hach.Settings
 import Hach.Inference
   ( InferenceConnection
   , InferenceInterface(..)
+  , antigravityEndpoint
   , mkInferenceConnection
   , openAIBaseUrl
   , openRouterBaseUrl
@@ -235,6 +236,13 @@ resolveWithSaved saved InferenceFlags{..} processEnv mDotEnvContent settings = d
       model <- except $ maybe (Left "Choose a ChatGPT plan model with --model. Run hach auth models chatgpt to list available models.") Right
         ((flagModel >>= nonBlank) <|> (setModel settings >>= nonBlank))
       conn <- except $ mkInferenceConnection iface openAIBaseUrl Nothing
+      pure (EnvConfig conn model settings)
+    InterfaceAntigravity -> do
+      case flagBaseUrl of
+        Just _ -> except $ Left "--base-url cannot be used with Antigravity."
+        Nothing -> pure ()
+      let model = fromMaybe "" ((flagModel >>= nonBlank) <|> (setModel settings >>= nonBlank))
+      conn <- except $ mkInferenceConnection iface antigravityEndpoint Nothing
       pure (EnvConfig conn model settings)
     InterfaceOpenAICompatible -> do
       let baseUrl = fromMaybe openAIBaseUrl

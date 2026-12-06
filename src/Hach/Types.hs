@@ -51,6 +51,8 @@ module Hach.Types
   , goalLengthError
 
     -- * Agent Configuration & Results
+  , ExternalAgent(..)
+  , ToolExecutionOwner(..)
   , AgentConfig(..)
   , AgentResult(..)
   , AgentEvent(..)
@@ -736,6 +738,14 @@ goalLength = T.foldl' (\n c -> n + if c > '\xFFFF' then 2 else 1) 0
 goalLengthError :: Text -> Text
 goalLengthError condition = "Goal condition is limited to " <> showText maxGoalConditionLength
   <> " characters (got " <> showText (goalLength condition) <> ")"
+
+data ExternalAgent = AntigravityAgent
+  deriving (Show, Eq, Ord, Enum, Bounded, Generic)
+
+data ToolExecutionOwner
+  = HachOwnedTools
+  | ExternalAgentTools !ExternalAgent
+  deriving (Show, Eq, Generic)
 
 -- | Configuration parameters for the agent.
 data AgentConfig = AgentConfig

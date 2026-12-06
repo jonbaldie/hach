@@ -17,6 +17,8 @@ module Hach.Sessions
   , loadWorkspaceSession
   , loadSessionGoal
   , saveSessionGoal
+  , loadSessionAcpId
+  , saveSessionAcpId
   , getLatestWorkspaceSessionId
   , currentTimestampIso8601
   , SessionDestination
@@ -290,11 +292,26 @@ loadById sid ws = do
 
 -- Store only the active condition. Runtime counters and achieved summaries
 -- belong to the current process, not a resumed session.
-goalPath :: SessionDestination -> Text -> IO FilePath
-goalPath dest sid = do
+sidecarPath :: String -> SessionDestination -> Text -> IO FilePath
+sidecarPath ext dest sid = do
   validateSessionId sid
   dir <- privateSessionsDir dest
-  pure (dir </> (T.unpack sid <.> "goal.json"))
+  pure (dir </> (T.unpack sid <.> ext))
+
+goalPath :: SessionDestination -> Text -> IO FilePath
+goalPath = sidecarPath "goal.json"
+
+acpIdPath :: SessionDestination -> Text -> IO FilePath
+acpIdPath = sidecarPath "acp.json"
+
+writeAtomicJsonSidecar :: Aeson.ToJSON a => FilePath -> String -> a -> IO ()
+writeAtomicJsonSidecar path prefix value = do
+  let dir = takeDirectory path
+  bracketOnError (openBinaryTempFile dir prefix)
+    (\(tmp, h) -> hClose h >> removeFile tmp) $ \(tmp, h) -> do
+      BSL.hPut h (Aeson.encode value)
+      hClose h
+      renameFile tmp path
 
 loadSessionGoal :: SessionDestination -> Text -> IO (Maybe Text)
 loadSessionGoal dest sid = do
@@ -315,13 +332,26 @@ saveSessionGoal dest sid active = do
   case active of
     Nothing -> removeFile path `catchIOError` \e ->
       if isDoesNotExistError e then pure () else ioError e
-    Just condition -> do
-      let dir = takeDirectory path
-      bracketOnError (openBinaryTempFile dir "goal.tmp")
-        (\(tmp, h) -> hClose h >> removeFile tmp) $ \(tmp, h) -> do
-          BSL.hPut h (Aeson.encode condition)
-          hClose h
-          renameFile tmp path
+    Just condition -> writeAtomicJsonSidecar path "goal.tmp" condition
+
+loadSessionAcpId :: SessionDestination -> Text -> IO (Maybe Text)
+loadSessionAcpId dest sid = do
+  validateSessionId sid
+  try (acpIdPath dest sid) >>= \case
+    Left (_ :: IOException) -> pure Nothing
+    Right path -> readStoredFile path >>= \case
+      Nothing -> pure Nothing
+      Just bytes -> case Aeson.decodeStrict bytes of
+        Just acpId | not (T.null (T.strip acpId)) -> pure (Just acpId)
+        _ -> do
+          hPutStrLn stderr "Ignoring invalid saved ACP session ID."
+          pure Nothing
+
+saveSessionAcpId :: SessionDestination -> Text -> Text -> IO ()
+saveSessionAcpId dest sid acpId = do
+  when (T.null (T.strip acpId)) $ ioError (userError "Invalid ACP session ID.")
+  path <- acpIdPath dest sid
+  writeAtomicJsonSidecar path "acp.tmp" acpId
 
 -- | Get ID of the most recently created session in the workspace.
 getLatestWorkspaceSessionId :: FilePath -> IO (Maybe Text)
