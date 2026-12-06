@@ -54,6 +54,7 @@ import Hach.Inference
   , ProviderCapabilities(..)
   , connectionCostPolicy
   , fetchOpenRouterModels
+  , interfaceName
   , providerCapabilities
   )
 import Hach.Interpreter.IO
@@ -83,6 +84,7 @@ import Hach.TUI.Terminal (buildTuiVty)
 import Hach.TUI.Types
 import Hach.TUI.UI
 import Hach.Types
+import Hach.UsageTelemetry (recordManualCompaction)
 import Brick
 import Brick.BChan (BChan, newBChan, writeBChan)
 import Control.Applicative ((<|>))
@@ -794,6 +796,9 @@ applyTransition runtime alreadySaved prev next actions = do
           _                        -> False
       shouldPersist =
         not alreadySaved && not goalSaved && (tsConversation next /= tsConversation prev || runEndedWithSpend)
+  when (tsManualCompactions next /= tsManualCompactions prev) $
+    forM_ (ioUsageTelemetry (rtEnv runtime)) $ \sink ->
+      liftIO (recordManualCompaction sink (interfaceName (icInterface (ioConnection (rtEnv runtime)))) (tsModelName next))
   when detached (liftIO (detachWorkerGoal runtime))
   when (cleared && ActionCancelAgent `elem` actions) $
     liftIO (cancelActiveAgent runtime)

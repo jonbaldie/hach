@@ -39,6 +39,7 @@ import qualified Hach.Sessions as Sessions
 import Hach.Settings (defaultSettings)
 import Hach.Tools
 import Hach.Types
+import Hach.UsageTelemetry (UsageTelemetrySink, recordTelemetryEvent)
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (race, wait, withAsync)
@@ -105,6 +106,7 @@ data IOEnv = IOEnv
   , ioVerbose          :: !Bool
   , ioPerms            :: !PermissionRuntime
   , ioEffortLevel      :: !(Maybe EffortLevel)
+  , ioUsageTelemetry   :: !(Maybe UsageTelemetrySink)
   , ioResolveAsk       :: Text -> Text -> Text -> IO (Maybe PermissionDenial)
   }
 
@@ -137,6 +139,7 @@ newIOEnvWithPermissions perms conn model workspace verbose = do
     , ioVerbose          = verbose
     , ioPerms            = PermissionRuntime modeRef modeBeforePlanRef (iopRules perms) (iopHooks perms)
     , ioEffortLevel      = Nothing
+    , ioUsageTelemetry   = Nothing
     , ioResolveAsk       = \tool args _ -> do
         mode <- readIORef modeRef
         let auth = case resolveTool (ToolCall "" tool args) of
@@ -575,7 +578,9 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
             scope <- currentIOWorkspaceScope env
             executeCodingTool scope call
 
-  , interpLog = logger
+  , interpLog = \ev -> do
+      mapM_ (\sink -> recordTelemetryEvent sink (interfaceName (icInterface ioConnection)) ioModel ev) ioUsageTelemetry
+      logger ev
 
   , interpEvaluate = evaluateGoalIO env
   , interpGoalAttached = pure True

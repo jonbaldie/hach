@@ -79,6 +79,7 @@ data CliOptions = CliOptions
   , optMaxTurns             :: !(Maybe Int)
   , optMaxBudgetUsd         :: !(Maybe Double)
   , optAutoCompactLimit     :: !(Maybe Int)
+  , optUsageLog             :: !(Maybe FilePath)
   , optAppendSystemPrompt   :: !(Maybe Text)
   , optAddDir               :: ![FilePath]
   , optWorktree             :: !(Maybe Text)
@@ -109,6 +110,7 @@ defaultCliOptions = CliOptions
   , optMaxTurns             = Nothing
   , optMaxBudgetUsd         = Nothing
   , optAutoCompactLimit     = Nothing
+  , optUsageLog             = Nothing
   , optAppendSystemPrompt   = Nothing
   , optAddDir               = []
   , optWorktree             = Nothing
@@ -372,6 +374,7 @@ cliFlags =
   , CliFlag ["--max-turns"] (Just "N") "Stop the agent after N turns"
   , CliFlag ["--max-budget-usd"] (Just "USD") "Stop the agent after spending this many US dollars"
   , CliFlag ["--autocompact"] (Just "TOKENS") "Compact conversation history at this token threshold (e.g. 150k)"
+  , CliFlag ["--usage-log"] (Just "PATH") "Append per-request token and cache telemetry JSONL to PATH"
   , CliFlag ["--append-system-prompt"] (Just "TEXT") "Append TEXT to the system prompt"
   , CliFlag ["--add-dir"] (Just "DIR") "Add a working directory tools may reach (repeatable)"
   , CliFlag ["-w", "--worktree"] (Just "NAME") "Work in the git worktree NAME, creating it if needed"
@@ -449,6 +452,10 @@ validateProviderOptions ProviderCapabilities{..} CliOptions{..} Settings{..} = d
     "--autocompact is not supported; context compaction is managed by " <> runnerLabel <> "."
   rejectIf (not pcSupportsCompaction && isJust setAutoCompactLimit) $
     "settings auto_compact_limit is not supported; context compaction is managed by " <> runnerLabel <> "."
+  rejectIf (pcToolOwner /= HachOwnedTools && isJust optUsageLog) $
+    "--usage-log is not supported when " <> runnerLabel <> " runs tools."
+  rejectIf (pcToolOwner /= HachOwnedTools && isJust setUsageLog) $
+    "settings usage_log is not supported when " <> runnerLabel <> " runs tools."
   rejectIf (not pcSupportsToolProfiles && optToolProfile /= StandardTools) $
     "--slimline is not supported when " <> runnerLabel <> " owns tools."
   rejectIf (not pcSupportsAppendSystemPrompt && isJust optAppendSystemPrompt) $
@@ -631,6 +638,20 @@ parseCliArgs args = go args defaultCliOptions []
 
       | Just val <- stripPrefix "--autocompact=" arg =
           setAutoCompact val rest opts promptWords
+
+      | arg == "--usage-log" =
+          case rest of
+            (val : rest')
+              | null (dropWhile isSpace val) -> Left "--usage-log requires a non-empty argument"
+              | isFlagLike val -> Left "--usage-log requires a non-flag argument"
+              | otherwise ->
+                  go rest' opts { optUsageLog = Just (T.unpack (T.strip (T.pack val))) } promptWords
+            [] -> Left "--usage-log requires an argument"
+
+      | Just val <- stripPrefix "--usage-log=" arg =
+          if null (dropWhile isSpace val)
+            then Left "--usage-log= requires a non-empty argument"
+            else go rest opts { optUsageLog = Just (T.unpack (T.strip (T.pack val))) } promptWords
 
       | arg == "--max-budget-usd" =
           case rest of

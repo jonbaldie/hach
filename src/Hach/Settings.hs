@@ -62,6 +62,7 @@ data Settings = Settings
   , setWorkingDirs      :: ![FilePath]
   , setOutputStyle      :: !(Maybe OutputStyle)
   , setAutoCompactLimit :: !(Maybe Int)
+  , setUsageLog         :: !(Maybe FilePath)
   , setLlmProvider      :: !(Maybe Text)
   , setLlmBaseUrl       :: !(Maybe Text)
   } deriving (Show, Eq, Generic)
@@ -83,6 +84,7 @@ defaultSettings = Settings
   , setWorkingDirs      = []
   , setOutputStyle      = Nothing
   , setAutoCompactLimit = Nothing
+  , setUsageLog         = Nothing
   , setLlmProvider      = Nothing
   , setLlmBaseUrl       = Nothing
   }
@@ -103,6 +105,7 @@ instance ToJSON Settings where
     , "working_directories" .= setWorkingDirs
     , "output_style"        .= setOutputStyle
     , "auto_compact_limit"  .= setAutoCompactLimit
+    , "usage_log"           .= setUsageLog
     , "llm_provider"        .= setLlmProvider
     , "llm_base_url"        .= setLlmBaseUrl
     ]
@@ -124,6 +127,7 @@ instance FromJSON Settings where
       <*> o .:? "working_directories" .!= []
       <*> o .:? "output_style"
       <*> o .:? "auto_compact_limit"
+      <*> o .:? "usage_log"
       <*> explicitParseFieldMaybe (checkedText parseInferenceInterface) o "llm_provider"
       <*> explicitParseFieldMaybe (checkedText chatCompletionsEndpoint) o "llm_base_url"
     where
@@ -153,6 +157,7 @@ mergeSettings earlier later = Settings
   , setWorkingDirs      = ordNub (setWorkingDirs later ++ setWorkingDirs earlier)
   , setOutputStyle      = setOutputStyle later <|> setOutputStyle earlier
   , setAutoCompactLimit = setAutoCompactLimit later <|> setAutoCompactLimit earlier
+  , setUsageLog         = setUsageLog later <|> setUsageLog earlier
   , setLlmProvider      = setLlmProvider later <|> setLlmProvider earlier
   , setLlmBaseUrl       = setLlmBaseUrl later <|> setLlmBaseUrl earlier
   }

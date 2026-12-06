@@ -485,6 +485,8 @@ data TuiState = TuiState
   , tsSessionEpoch       :: !Int
     -- ^ Incremented on @/clear@ (or unfocused @c@) so the TUI runtime rotates
     -- to a fresh session id instead of overwriting the previous saved session.
+  , tsManualCompactions  :: !Int
+    -- ^ Incremented when the user runs @/compact@ so telemetry can record it.
   , tsIncurredSpendUsd   :: !Double
     -- ^ Reported cost of every billed request observed in this TUI, including
     -- requests of interrupted runs. Saved as the session's spend; @/cost reset@
@@ -565,6 +567,7 @@ initialTuiState model maxTurns = TuiState
   , tsTranscript         = emptyTranscript
   , tsConversation       = []
   , tsSessionEpoch       = 0
+  , tsManualCompactions  = 0
   , tsIncurredSpendUsd   = 0
   , tsTranscriptScroll   = 0
   , tsMouseReporting = False
