@@ -52,6 +52,9 @@ module Hach.Types
 
     -- * Agent Configuration & Results
   , ExternalAgent(..)
+  , ExternalAgentConfig(..)
+  , externalAgentConfig
+  , externalAgentRunnerLabel
   , ToolExecutionOwner(..)
   , AgentConfig(..)
   , AgentResult(..)
@@ -739,8 +742,26 @@ goalLengthError :: Text -> Text
 goalLengthError condition = "Goal condition is limited to " <> showText maxGoalConditionLength
   <> " characters (got " <> showText (goalLength condition) <> ")"
 
-data ExternalAgent = AntigravityAgent
+data ExternalAgent = AntigravityAgent | GrokAgent
   deriving (Show, Eq, Ord, Enum, Bounded, Generic)
+
+data ExternalAgentConfig = ExternalAgentConfig
+  { externalAgentProvider :: !Text
+  , externalAgentName :: !Text
+  , externalAgentRunner :: !Text
+  , externalAgentLoginArgs :: ![String]
+  , externalAgentStdioArgs :: ![String]
+  }
+
+externalAgentConfig :: ExternalAgent -> ExternalAgentConfig
+externalAgentConfig AntigravityAgent =
+  ExternalAgentConfig "antigravity" "Antigravity" "agy" ["acp", "--login"] ["acp", "--stdio"]
+externalAgentConfig GrokAgent =
+  ExternalAgentConfig "xai" "Grok Build" "grok" ["login", "--oauth"] ["agent", "stdio"]
+
+externalAgentRunnerLabel :: ExternalAgent -> Text
+externalAgentRunnerLabel agent = externalAgentName config <> " (" <> externalAgentRunner config <> ")"
+  where config = externalAgentConfig agent
 
 data ToolExecutionOwner
   = HachOwnedTools

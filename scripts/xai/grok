@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Credential-free stand-in for Grok's public CLI and ACP protocol."""
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def log(entry):
+    with (root / 'rpc.jsonl').open('a', encoding='utf-8') as f:
+        f.write(json.dumps(entry) + '\n')
+
+
+def send(**fields):
+    print(json.dumps(dict(jsonrpc='2.0', **fields)), flush=True)
+
+
+secret = 'fixture-credential-must-not-be-printed'
+argv = sys.argv[1:]
+home = Path(os.environ['GROK_HOME'])
+root = home.parents[2]
+mode = (root / 'fixture-mode').read_text(encoding='utf-8').strip()
+log({'argv': argv, 'home': str(home), 'cwd': os.getcwd(),
+     'inherited': sorted(k for k in os.environ if k in {
+         'XAI_API_KEY', 'GROK_XAI_API_BASE_URL', 'GROK_MODELS_BASE_URL',
+         'GROK_OIDC_ISSUER', 'OPENAI_API_KEY', 'CURSOR_API_KEY',
+     })})
+if argv in (['login'], ['login', '--oauth']):
+    if mode == 'login-failed':
+        sys.exit(9)
+    (home / 'fixture-opt-in').touch()
+    sys.exit(0)
+assert argv in (['agent', 'stdio'], ['--no-auto-update', 'agent', 'stdio'])
+
+authed = False
+sid = 'grok-fixture-session'
+for line in sys.stdin:
+    req = json.loads(line)
+    method, params = req['method'], req['params']
+    log({'method': method, 'params': params})
+    if method == 'initialize':
+        auth = ['grok.com', 'xai.api_key']
+        if (home / 'fixture-opt-in').exists() and mode != 'no-cached-method':
+            auth += ['cached_token']
+        send(id=req['id'], result={
+            'protocolVersion': 9 if mode == 'wrong-version' else 1,
+            'agentCapabilities': {'loadSession': mode != 'no-load'},
+            'authMethods': [{'id': name} for name in auth],
+        })
+    elif method == 'authenticate':
+        assert params == {'methodId': 'cached_token', '_meta': {'headless': True}}
+        if mode == 'dropped-auth':
+            print(secret, file=sys.stderr, flush=True)
+            sys.exit(4)
+        if mode == 'malformed-auth':
+            print(f'not-json {secret}', flush=True)
+            continue
+        if mode == 'expired':
+            send(id=req['id'], error={'code': -32000, 'message': f'Authentication required: {secret}'})
+        else:
+            assert (home / 'fixture-opt-in').exists()
+            authed = True
+            send(id=req['id'], result={})
+    elif method in ('session/new', 'session/load'):
+        assert authed and params['mcpServers'] == []
+        if method == 'session/load':
+            assert params['sessionId'] == sid
+        send(id=req['id'], result={'sessionId': sid, 'models': {
+            'currentModelId': 'grok-fixture',
+            'availableModels': [{'modelId': 'grok-fixture'}, {'modelId': 'grok-fixture-two'}],
+        }})
+    elif method == 'session/set_model':
+        assert authed and params['modelId'] == 'grok-fixture-two'
+        send(id=req['id'], result={})
+    elif method == 'session/prompt':
+        assert authed and params['sessionId'] == sid
+        text = params['prompt'][0]['text']
+        if mode == 'quota':
+            send(id=req['id'], error={'code': -32000, 'message': f'429 quota reached: {secret}'})
+            continue
+        if mode == 'drop-prompt':
+            sys.exit(10)
+        if text == 'check cancel':
+            send(method='session/update', params={'sessionId': sid, 'update': {
+                'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Fixture streaming before cancel'},
+            }})
+            cancel = json.loads(sys.stdin.readline())
+            assert cancel['method'] == 'session/cancel' and cancel['params']['sessionId'] == sid
+            log({'method': 'session/cancel', 'params': cancel['params']})
+            send(id=req['id'], result={'stopReason': 'cancelled'})
+            continue
+        if text == 'check permission':
+            send(id='permission', method='session/request_permission', params={
+                'sessionId': sid,
+                'toolCall': {'toolCallId': 'tc', 'title': 'Fixture command', 'kind': 'execute', 'status': 'pending'},
+                'options': [{'optionId': 'yes', 'kind': 'allow_once'}, {'optionId': 'no', 'kind': 'reject_once'}],
+            })
+            permission = json.loads(sys.stdin.readline())
+            log({'permission': permission['result']['outcome']})
+            text = 'Fixture tool declined' if permission['result']['outcome']['optionId'] == 'no' else 'Fixture tool approved'
+        else:
+            text = 'Grok ACP fixture replied'
+        send(method='session/update', params={'sessionId': sid, 'update': {
+            'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': text},
+        }})
+        send(id=req['id'], result={'stopReason': 'end_turn'})
+    elif method == 'session/close':
+        send(id=req['id'], result={})
+    else:
+        raise ValueError(f'Unexpected method: {method}')

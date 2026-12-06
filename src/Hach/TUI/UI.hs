@@ -24,7 +24,7 @@ import Hach.Inference (ProviderCapabilities(..))
 import Hach.TUI.Prompt (PromptBuffer, displayColWidth, displayWidth, promptLength, promptWindow)
 import Hach.TUI.Types
 import Hach.Tools (TaskCreateArgs(..), parseTaskCreateArgs, resolveToolIdentity, toolTarget)
-import Hach.Types (ExternalAgent(..), GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolExecutionOwner(..), ToolResult(..), contextSaturationPercent, goalDurationText)
+import Hach.Types (externalAgentConfig, externalAgentName, GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolExecutionOwner(..), ToolResult(..), contextSaturationPercent, goalDurationText)
 import Brick
 import Brick.Widgets.Border
 import Brick.Widgets.Border.Style
@@ -739,7 +739,7 @@ permissionOverlay owner PermissionPrompt{..} = Widget Greedy Greedy $ do
       commandRows = wrap (formatApprovalTarget ppTool ppArgs)
       reasonRows = wrap ppReason
       title = case owner of
-        ExternalAgentTools AntigravityAgent -> " Antigravity approval required "
+        ExternalAgentTools agent -> " " <> externalAgentName (externalAgentConfig agent) <> " approval required "
         HachOwnedTools -> " Approval required "
       -- Border and padding use six rows; reserve the remaining fixed content
       -- before sizing the command viewport so approval controls stay visible.

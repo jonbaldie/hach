@@ -63,7 +63,7 @@ inferenceCapabilitiesSpec = describe "Inference interface and capabilities" $ do
     interfaceName InterfaceAntigravity `shouldBe` "antigravity"
     interfaceLabel InterfaceAntigravity `shouldBe` "Antigravity (Google AI subscription)"
     case parseInferenceInterface "unknown" of
-      Left err -> err `shouldContain` "Supported providers: openrouter, openai-compatible, chatgpt, antigravity."
+      Left err -> err `shouldContain` "Supported providers: openrouter, openai-compatible, chatgpt, antigravity, xai."
       Right ok -> expectationFailure ("Expected Left, got " <> show ok)
 
   it "accepts only the fixed agy endpoint without an API key" $ do
@@ -690,7 +690,7 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
 
       badAuth <- runHach (hachRun ws ["auth", "bogus"]) { hrEnv = baseEnv }
       hrExit badAuth `shouldBe` ExitFailure 1
-      hrStderr badAuth `shouldContain` "Usage: hach auth login {openrouter|chatgpt|antigravity}; hach auth models {chatgpt|antigravity}"
+      hrStderr badAuth `shouldContain` "Usage: hach auth login {openrouter|chatgpt|antigravity|xai}; hach auth models {chatgpt|antigravity|xai}"
 
       logged <- readFile logFile
       logged `shouldContain` "argv=['acp', '--login']"

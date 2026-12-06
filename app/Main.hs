@@ -6,10 +6,10 @@ module Main (main) where
 import Hach.Antigravity.Runner
   ( AntigravityLaunch(..)
   , AntigravityTurnResult(..)
-  , antigravityLogin
-  , antigravityModels
+  , externalAgentLogin
+  , externalAgentModels
   , runAntigravityTurn
-  , startAntigravityRuntime
+  , startExternalRuntime
   , stopAntigravityRuntime
   )
 import Hach.Core
@@ -48,7 +48,7 @@ import Hach.Sessions
 import Hach.Skills (expandSlashInvokedPrompt)
 import Hach.Settings (Settings (..), goalUnavailable)
 import Hach.Tools
-import Hach.TUI.App (runTui, runTuiWithAntigravity)
+import Hach.TUI.App (runTui, runTuiWithExternalAgent)
 import Hach.Types
 import Control.Exception (finally, tryJust)
 import Control.Monad (when)
@@ -74,10 +74,12 @@ runHach = do
   case rawArgs of
     ["auth", "login", "openrouter"] -> runAuth loginOpenRouter (const (putStrLn "Saved OpenRouter key for this user."))
     ["auth", "login", "chatgpt"] -> runAuth chatGPTLogin (const (putStrLn "Connected. Run hach auth models chatgpt to choose a model."))
-    ["auth", "login", "antigravity"] -> runAuth antigravityLogin (const (putStrLn "Connected. Run hach auth models antigravity to choose a model."))
+    ["auth", "login", provider] | Just agent <- authAgent provider ->
+      runAuth (externalAgentLogin agent) (const (putStrLn ("Connected. Run hach auth models " <> provider <> " to choose a model.")))
     ["auth", "models", "chatgpt"] -> runAuth chatGPTModels (mapM_ TIO.putStrLn)
-    ["auth", "models", "antigravity"] -> runAuth (getCurrentDirectory >>= antigravityModels) (mapM_ TIO.putStrLn)
-    "auth" : _ -> dieCommand "Usage: hach auth login {openrouter|chatgpt|antigravity}; hach auth models {chatgpt|antigravity}"
+    ["auth", "models", provider] | Just agent <- authAgent provider ->
+      runAuth (getCurrentDirectory >>= externalAgentModels agent) (mapM_ TIO.putStrLn)
+    "auth" : _ -> dieCommand "Usage: hach auth login {openrouter|chatgpt|antigravity|xai}; hach auth models {chatgpt|antigravity|xai}"
     ["goal", "trust"] -> runGoalTrust TrustWorkspace "Saved /goal approval for "
     ["goal", "untrust"] -> runGoalTrust UntrustWorkspace "Removed saved /goal approval for "
     "goal" : action : _ | action `elem` ["trust", "untrust"] ->
@@ -145,18 +147,20 @@ runHach = do
   let mPrevInfo = fmap fst mLoadedSession
       mLoadedHistory = fmap snd mLoadedSession
 
+  when ((mPrevInfo >>= siProvider) == Just "xai") $
+    failConfiguration grokResumeError
+
   restored <- if isJust mLoadedSession then
     loadSessionGoal destination activeSid `catchIOError` \_ -> failConfiguration "Cannot restore the saved session goal."
     else pure Nothing
 
-  let cliOrLockedAgy =
-        fmap siProvider mPrevInfo == Just (Just "antigravity")
-          || fmap parseInferenceInterface optProvider == Just (Right InterfaceAntigravity)
+  let externalProvider = maybe False (isJust . authAgent . T.unpack)
+      cliOrLockedExternal = externalProvider (mPrevInfo >>= siProvider) || externalProvider optProvider
 
   headlessTurn <- case intent of
     IntentHeadless -> do
       mapM_ (TIO.hPutStrLn stderr . ("Goal restored: " <>)) restored
-      Just <$> prepareHeadlessTurn (not cliOrLockedAgy) opts cwd activeWorkspace destination activeSid restored
+      Just <$> prepareHeadlessTurn (not cliOrLockedExternal) opts cwd activeWorkspace destination activeSid restored
     _ -> pure Nothing
 
   flags <- case mPrevInfo of
@@ -172,21 +176,24 @@ runHach = do
   envRes <- resolveEnvConfig flags (Just ".env")
   EnvConfig{..} <- either (failConfiguration . renderEnvError) pure envRes
 
-  case mPrevInfo of
-    Just info
-      | Just prev <- siProvider info
-      , prev /= "antigravity"
-      , icInterface envConnection == InterfaceAntigravity ->
-          failConfiguration ("This session uses " <> T.unpack prev <> ". Start a new session to use Antigravity.")
+  let caps = providerCapabilities (icInterface envConnection)
+      runnerLabel = case pcToolOwner caps of
+        ExternalAgentTools agent -> T.unpack (externalAgentRunnerLabel agent)
+        HachOwnedTools -> "Hach"
+      goalError = "/goal is not supported when " <> runnerLabel <> " runs tools."
+  case (mPrevInfo, pcToolOwner caps) of
+    (Just _, ExternalAgentTools GrokAgent) -> failConfiguration grokResumeError
+    (Just info, ExternalAgentTools agent)
+      | Just prev <- siProvider info, prev /= interfaceName (icInterface envConnection) ->
+          failConfiguration ("This session uses " <> T.unpack prev <> ". Start a new session to use " <> T.unpack (externalAgentName (externalAgentConfig agent)) <> ".")
     _ -> pure ()
 
-  let caps = providerCapabilities (icInterface envConnection)
   either failConfiguration pure (validateProviderOptions caps opts envSettings)
   case headlessTurn of
     Just (NewGoal _) | not (pcSupportsGoals caps) ->
-      failConfiguration "/goal is not supported when Antigravity (agy) runs tools."
+      failConfiguration goalError
     Just (UserTurn _ (Just _)) | not (pcSupportsGoals caps) ->
-      failConfiguration "/goal is not supported when Antigravity (agy) runs tools."
+      failConfiguration goalError
     _ -> pure ()
 
   planModels <- if icInterface envConnection /= InterfaceChatGPT then pure Nothing else do
@@ -218,8 +225,8 @@ runHach = do
   let maxBudgetUsd = resolveMaxBudgetUsd optMaxBudgetUsd envSettings
       autoCompactLimit = resolveAutoCompactLimit optAutoCompactLimit envSettings
 
-  if icInterface envConnection == InterfaceAntigravity
-    then do
+  case pcToolOwner caps of
+    ExternalAgentTools agent -> do
       case headlessTurn of
         Just (UserTurn input _) | T.null input ->
           failConfiguration "Empty task prompt provided. Exiting."
@@ -232,25 +239,25 @@ runHach = do
             Nothing -> failConfiguration "Cannot resume this session with Antigravity: no saved ACP session ID was found."
             Just acpSid -> pure (Just acpSid)
       let mRequestedModel = if T.null (T.strip envModel) then Nothing else Just envModel
-      launch <- startAntigravityRuntime activeWorkspace mAcpSid mRequestedModel
+      launch <- startExternalRuntime agent activeWorkspace mAcpSid mRequestedModel
         >>= either (failConfiguration . T.unpack) pure
       let ioEnv' = ioEnv { ioModel = alModel launch }
       (`finally` stopAntigravityRuntime (alRuntime launch)) $ case headlessTurn of
         Nothing ->
-          runTuiWithAntigravity (Just launch) optMouse ioEnv' planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) destination activeSid mLoadedSession restored
+          runTuiWithExternalAgent (Just launch) optMouse ioEnv' planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) destination activeSid mLoadedSession restored
         Just turn -> do
           currentWorkspace <- currentIOWorkspace ioEnv'
           when (headlessEmitsBanners opts) $
             printHeadlessBanner currentWorkspace
               [ "Provider:    " <> T.unpack (interfaceLabel (icInterface envConnection))
-              , "Tool runner: Antigravity (agy)"
+              , "Tool runner: " <> runnerLabel
               ]
               (ioModel ioEnv') (iopInitialMode perms)
           rawPrompt <- case turn of
-            NewGoal _ -> failConfiguration "/goal is not supported when Antigravity (agy) runs tools."
+            NewGoal _ -> failConfiguration goalError
             UserTurn input _ -> expandSlashInvokedPrompt currentWorkspace input
           when (not optPrint) $
-            putStrLn ("\nStarting Antigravity (agy) turn for task: " <> T.unpack rawPrompt)
+            putStrLn ("\nStarting " <> runnerLabel <> " turn for task: " <> T.unpack rawPrompt)
           let emitEvent ev = do
                 renderEventIO (headlessVerbose opts) ev
                 case ev of
@@ -261,14 +268,14 @@ runHach = do
               fullHistory = priorHistory ++ atrMessages turnRes
               hasSessionHistory = not (null (cleanHistoryForSession fullHistory))
           saveRunSession destination activeSid envConnection (ioModel ioEnv') mPrevInfo 0 fullHistory
-          when hasSessionHistory $
+          when (agent == AntigravityAgent && hasSessionHistory) $
             saveSessionAcpId destination activeSid (atrSessionId turnRes)
               `catchIOError` \err -> hPutStrLn stderr ("ACP session sidecar save error: " <> show err)
           if optPrint
             then TIO.putStrLn (formatPrintResult optOutputFormat (atrResult turnRes))
             else reportHeadlessOutcome "Task successfully completed!" fullHistory (runOutcome (atrResult turnRes) Nothing)
           exitOnHeadlessFailure (atrResult turnRes)
-    else case headlessTurn of
+    HachOwnedTools -> case headlessTurn of
       Nothing -> runTui optMouse ioEnv planModels optPrompt optMaxTurns maxBudgetUsd autoCompactLimit optAppendSystemPrompt (setTheme envSettings) destination activeSid mLoadedSession restored
       Just turn -> do
         currentWorkspace <- currentIOWorkspace ioEnv
@@ -334,6 +341,14 @@ runHach = do
               else reportHeadlessOutcome "Task successfully completed!" finalHistory (runOutcome result Nothing)
 
             exitOnHeadlessFailure result
+
+authAgent :: String -> Maybe ExternalAgent
+authAgent provider = case parseInferenceInterface (T.pack provider) of
+  Right iface | ExternalAgentTools agent <- pcToolOwner (providerCapabilities iface) -> Just agent
+  _ -> Nothing
+
+grokResumeError :: String
+grokResumeError = "Resuming saved sessions is not supported with Grok Build. Start a new session."
 
 printHeadlessBanner :: FilePath -> [String] -> T.Text -> PermissionMode -> IO ()
 printHeadlessBanner workspace providerLines model permMode = do

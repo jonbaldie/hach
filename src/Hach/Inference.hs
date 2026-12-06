@@ -15,6 +15,7 @@ module Hach.Inference
   , openRouterBaseUrl
   , openAIBaseUrl
   , antigravityEndpoint
+  , xaiEndpoint
   , mkInferenceConnection
   , openRouterConnection
   , chatCompletionsEndpoint
@@ -107,6 +108,7 @@ data InferenceInterface
   | InterfaceOpenAICompatible
   | InterfaceChatGPT
   | InterfaceAntigravity
+  | InterfaceXAI
   deriving (Show, Eq, Enum, Bounded)
 
 -- | Canonical configuration name, as accepted by @--provider@.
@@ -114,7 +116,8 @@ interfaceName :: InferenceInterface -> Text
 interfaceName InterfaceChatGPT          = "chatgpt"
 interfaceName InterfaceOpenRouter       = "openrouter"
 interfaceName InterfaceOpenAICompatible = "openai-compatible"
-interfaceName InterfaceAntigravity      = "antigravity"
+interfaceName InterfaceAntigravity      = externalAgentProvider (externalAgentConfig AntigravityAgent)
+interfaceName InterfaceXAI              = externalAgentProvider (externalAgentConfig GrokAgent)
 
 -- | Human-readable name used in diagnostics.
 interfaceLabel :: InferenceInterface -> Text
@@ -122,6 +125,7 @@ interfaceLabel InterfaceChatGPT          = "ChatGPT plan"
 interfaceLabel InterfaceOpenRouter       = "OpenRouter"
 interfaceLabel InterfaceOpenAICompatible = "OpenAI-compatible API"
 interfaceLabel InterfaceAntigravity      = "Antigravity (Google AI subscription)"
+interfaceLabel InterfaceXAI              = externalAgentName (externalAgentConfig GrokAgent)
 
 -- | Parse a configured interface name. Surrounding whitespace is ignored;
 -- anything but a canonical name, including a blank value, is rejected.
@@ -133,7 +137,7 @@ parseInferenceInterface raw =
       | T.null (T.strip raw) -> Left ("provider is blank. " <> supported)
       | otherwise -> Left ("unknown provider " <> show (T.strip raw) <> ". " <> supported)
   where
-    supported = "Supported providers: openrouter, openai-compatible, chatgpt, antigravity."
+    supported = "Supported providers: " <> T.unpack (T.intercalate ", " [interfaceName i | i <- [minBound ..]]) <> "."
 
 -- | Everything the transport needs to reach one endpoint. The key is never
 -- shown.
@@ -158,7 +162,14 @@ openAIBaseUrl = "https://api.openai.com/v1"
 
 -- | Fixed ACP stdio command for Antigravity.
 antigravityEndpoint :: Text
-antigravityEndpoint = "agy acp --stdio"
+antigravityEndpoint = agentEndpoint AntigravityAgent
+
+xaiEndpoint :: Text
+xaiEndpoint = agentEndpoint GrokAgent
+
+agentEndpoint :: ExternalAgent -> Text
+agentEndpoint agent = T.unwords (externalAgentRunner config : map T.pack (externalAgentStdioArgs config))
+  where config = externalAgentConfig agent
 
 -- | Build a connection from an API root and optional key, validating both
 -- before any request can be made.
@@ -170,6 +181,9 @@ mkInferenceConnection InterfaceChatGPT baseUrl key
 mkInferenceConnection InterfaceAntigravity baseUrl key
   | baseUrl == antigravityEndpoint && key == Nothing = Right (InferenceConnection InterfaceAntigravity antigravityEndpoint Nothing)
   | otherwise = Left "Antigravity uses its own Google sign-in via agy and does not accept a custom base URL or API key."
+mkInferenceConnection InterfaceXAI baseUrl key
+  | baseUrl == xaiEndpoint && key == Nothing = Right (InferenceConnection InterfaceXAI xaiEndpoint Nothing)
+  | otherwise = Left "Grok Build requires the official Grok CLI and its own OAuth sign-in."
 mkInferenceConnection iface baseUrl mKey =
   InferenceConnection iface
     <$> chatCompletionsEndpoint baseUrl
@@ -295,24 +309,28 @@ providerCapabilities = \case
     , pcProviderLockedSessions = True
     , pcStartupNotice = Just "Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage"
     }
-  InterfaceAntigravity -> ProviderCapabilities
-    { pcToolOwner = ExternalAgentTools AntigravityAgent
-    , pcSupportsCustomBaseUrl = False
-    , pcSupportsApiKey = False
-    , pcSupportsGoals = False
-    , pcSupportsCompaction = False
-    , pcSupportsHachPermissions = False
-    , pcSupportsToolProfiles = False
-    , pcSupportsAppendSystemPrompt = False
-    , pcSupportsAddDir = False
-    , pcSupportsMaxTurns = False
-    , pcSupportsMaxBudgetUsd = False
-    , pcSupportsEffortLevel = False
-    , pcProviderLockedSessions = True
-    , pcStartupNotice = Just "Using Antigravity (Google AI subscription). Tools are executed by Antigravity (agy), not Hach."
-    , pcRunnerBadge = Just " ✻ agy   "
-    }
+  InterfaceAntigravity -> externalCaps AntigravityAgent
+  InterfaceXAI -> externalCaps GrokAgent
   where
+    externalCaps agent = ProviderCapabilities
+      { pcToolOwner = ExternalAgentTools agent
+      , pcSupportsCustomBaseUrl = False
+      , pcSupportsApiKey = False
+      , pcSupportsGoals = False
+      , pcSupportsCompaction = False
+      , pcSupportsHachPermissions = False
+      , pcSupportsToolProfiles = False
+      , pcSupportsAppendSystemPrompt = False
+      , pcSupportsAddDir = False
+      , pcSupportsMaxTurns = False
+      , pcSupportsMaxBudgetUsd = False
+      , pcSupportsEffortLevel = False
+      , pcProviderLockedSessions = True
+      , pcStartupNotice = Just $ case agent of
+          AntigravityAgent -> "Using Antigravity (Google AI subscription). Tools are executed by Antigravity (agy), not Hach."
+          GrokAgent -> "Using Grok Build. Grok runs tools. Hach cannot enforce its permission rules or hooks."
+      , pcRunnerBadge = Just (" ✻ " <> externalAgentRunner (externalAgentConfig agent) <> "   ")
+      }
     standardCaps = ProviderCapabilities
       { pcToolOwner = HachOwnedTools
       , pcSupportsCustomBaseUrl = True
@@ -562,6 +580,7 @@ apiErrorPrefix InterfaceChatGPT          = "ChatGPT plan error"
 apiErrorPrefix InterfaceOpenRouter       = "OpenRouter API error"
 apiErrorPrefix InterfaceOpenAICompatible = "OpenAI-compatible API error"
 apiErrorPrefix InterfaceAntigravity      = "Antigravity error"
+apiErrorPrefix InterfaceXAI              = "Grok Build error"
 
 -- | The useful message in an error envelope, if the body is one.
 errorPayloadMessage :: Aeson.Object -> Maybe Text
@@ -635,6 +654,8 @@ sendInferenceRequest
   -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
 sendInferenceRequest _ _ _ InferenceConnection{icInterface = InterfaceAntigravity} _ =
   pure (Left ("Antigravity runs through ACP, not Hach HTTP inference.", Nothing))
+sendInferenceRequest _ _ _ InferenceConnection{icInterface = InterfaceXAI} _ =
+  pure (Left ("Grok Build requires ACP through the Grok CLI.", Nothing))
 sendInferenceRequest onRetry _ mgr InferenceConnection{icInterface = InterfaceChatGPT} ChatRequest{..} =
   fmap fst <$> sendChatGPTResponsesWithRetry onRetry Nothing mgr reqModel reqMessages reqTools reqToolChoice reqEffort
 sendInferenceRequest onRetry maxTokens mgr InferenceConnection{..} chatReq = do

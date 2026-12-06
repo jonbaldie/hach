@@ -167,7 +167,7 @@ For example, after `hach auth login chatgpt`, set `{"llm_provider":"chatgpt","mo
 Hach uses one inference provider per run:
 
 - `chatgpt` uses your eligible ChatGPT subscription through OpenAI's Responses API. Hach runs the tools.
-
+- `xai` uses Grok Build through the official `grok` CLI. Grok runs the tools.
 - `openrouter` is the default. It uses the OpenRouter API at `https://openrouter.ai/api/v1` and needs an OpenRouter API key.
 - `openai-compatible` sends requests to any API that implements the OpenAI Chat Completions interface. Examples include a hosted gateway, a self-hosted server with a bearer token, or an unauthenticated local server.
 
@@ -200,6 +200,35 @@ The same options work with `--print` and `--no-tui`. In the TUI, `/model` lists 
 Sign-in requires a local browser. Hach refreshes the saved OAuth session without opening an OS keychain. If you signed in with the old keychain-backed version, run `hach auth login chatgpt` once more. Hach does not read or delete the old entry. Hach does not import Codex credentials or read an API key for this provider. It uses a fixed OpenAI endpoint and does not fall back to billed inference. If access expires, sign in again. If quota runs out, [manage ChatGPT usage](https://chatgpt.com/settings/usage).
 
 This integration is for local use. See OpenAI's [ChatGPT plan usage guide](https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt) for eligibility and restrictions.
+
+### Grok Build (xAI OAuth)
+
+Install the official [Grok Build CLI](https://docs.grok.com/build/overview#install)
+and put `grok` on your `PATH`. Then sign in through Hach:
+
+```bash
+hach auth login xai
+hach auth models xai
+hach --provider xai
+```
+
+Use `--model ID` to choose a model listed for your account. Use `--print` or
+`--no-tui` to run without the TUI.
+
+Grok opens the browser, stores the login, and refreshes it. Hach uses Grok's
+[public ACP interface](https://docs.grok.com/build/cli/headless-scripting#acp)
+and requires Grok to offer cached sign-in. Hach does not read OAuth credentials
+or pass `XAI_API_KEY` to Grok. It uses a separate Grok home at `~/.hach/xai`,
+so signing in to Grok outside Hach does not sign you in to Hach. If the login
+expires, run `hach auth login xai` again. Usage follows your Grok Build plan
+and [xAI’s terms](https://x.ai/legal/terms-of-service).
+
+Grok runs tools under its own policies. Hach responds to approval requests Grok
+sends, but cannot enforce Hach hooks, permission rules, plan mode, `/goal`,
+context compaction, or Hach turn and budget limits on Grok. Saved-session resume
+is not supported for this provider. Hach also refuses Grok configuration that
+could change authentication or tool permissions, including a project `.grok`
+or `.mcp.json`.
 
 ### OpenRouter
 
