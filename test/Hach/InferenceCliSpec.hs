@@ -139,6 +139,32 @@ slimlineSpec = describe "--slimline" $ do
         doesFileExist (ws </> "alias-denied") `shouldReturn` False
         BS.readFile (ws </> "allowed") `shouldReturn` "bash"
 
+  forM_ ["default", "acceptEdits"] $ \mode ->
+    it ("explains headless permission recovery for bash in " <> mode) $
+      withSandbox $ \ws -> do
+        let replies =
+              [ toolCallCompletion [toolCall "read" "bash" (object ["command" .= ("cat AGENTS.md" :: Text)])] Nothing
+              , completion "done"
+              ]
+            run fx = runWith ws [] (compatible fx <> ["--slimline", "--permission-mode", mode, "read AGENTS.md"])
+        writeWorkspaceFile ws "AGENTS.md" "ORCHARD42"
+        withInferenceFixture replies $ \fx -> do
+          result <- run fx
+          hrExit result `shouldBe` ExitFailure 1
+          [_, second] <- fixtureRequests fx
+          Just reason <- pure (lookup "read" (toolResults second))
+          forM_ [T.pack (hrStdout result), T.pack (hrStderr result), reason] $ \message -> do
+            message `shouldSatisfy` T.isInfixOf "permission_rules"
+            message `shouldSatisfy` T.isInfixOf "run_command"
+            message `shouldNotSatisfy` T.isInfixOf "permissions.allow"
+            message `shouldNotSatisfy` T.isInfixOf "--permission-mode acceptEdits"
+        writeSettings ws $ object ["permission_rules" .= [object ["action" .= ("allow" :: Text), "tool" .= ("run_command" :: Text)]]]
+        withInferenceFixture replies $ \fx -> do
+          result <- run fx
+          hrExit result `shouldBe` ExitSuccess
+          [_, second] <- fixtureRequests fx
+          lookup "read" (toolResults second) `shouldSatisfy` maybe False (T.isInfixOf "ORCHARD42")
+
   it "still denies bash in plan mode" $
     withSandbox $ \ws -> withInferenceFixture
       [ toolCallCompletion [toolCall "no" "bash" (object ["command" .= ("touch denied" :: Text)])] Nothing
@@ -733,7 +759,7 @@ toolCycleSpec = describe "tool cycle" $ do
         [_, second] <- fixtureRequests fx
         map fst (toolResults second) `shouldBe` ["call_a", "call_b"]
 
-  it "enforces a denied write through the same connection" $
+  it "enforces a denied write and explains headless permission recovery" $
     withSandbox $ \ws -> withInferenceFixture
       [ toolCallCompletion [toolCall "call_deny" "write_file" (object ["path" .= ("blocked.txt" :: Text), "content" .= ("x" :: Text)])] Nothing
       , completion "could not write"
@@ -744,7 +770,11 @@ toolCycleSpec = describe "tool cycle" $ do
         output result `shouldSatisfy` ("Task blocked" `isInfixOf`)
         doesFileExist (ws </> "blocked.txt") >>= (`shouldBe` False)
         [_, second] <- fixtureRequests fx
-        map fst (toolResults second) `shouldBe` ["call_deny"]
+        Just reason <- pure (lookup "call_deny" (toolResults second))
+        forM_ [T.pack (hrStdout result), T.pack (hrStderr result), reason] $ \message -> do
+          message `shouldSatisfy` T.isInfixOf "--permission-mode acceptEdits"
+          message `shouldSatisfy` T.isInfixOf "file edits"
+          message `shouldNotSatisfy` T.isInfixOf "allow writes and commands"
 
 --------------------------------------------------------------------------------
 -- Response variations

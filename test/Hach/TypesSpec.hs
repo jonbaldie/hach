@@ -94,55 +94,51 @@ errorSpec = describe "classifyError" $ do
     goalUnrecoverableReason "The model foo is not available" `shouldBe` Just "model unavailable"
 
   describe "headlessAskDeniedReason" $ do
-    it "recommends acceptEdits for file writes in default mode" $ do
+    it "describes acceptEdits for file edits in default mode" $ do
       let reason = headlessAskDeniedReason ModeDefault AuthorityWorkspaceWrite
-      reason `shouldBe`
-        "No interactive approval available in --no-tui. Re-run with --permission-mode acceptEdits to allow writes and commands."
+      reason `shouldSatisfy` T.isInfixOf "--permission-mode acceptEdits allows file edits"
+      reason `shouldNotSatisfy` T.isInfixOf "run_command"
       isHeadlessAskDeniedReason reason `shouldBe` True
 
-    it "recommends dontAsk and not acceptEdits for commands in default mode" $ do
-      let reason = headlessAskDeniedReason ModeDefault AuthorityCommand
-      reason `shouldBe`
-        "No interactive approval available in --no-tui. Re-run with --permission-mode dontAsk or add a matching permissions.allow rule."
-      isHeadlessAskDeniedReason reason `shouldBe` True
+    forM_ [ModeDefault, ModeAcceptEdits] $ \mode ->
+      it ("names the canonical Bash rule in " <> show mode) $ do
+        let reason = headlessAskDeniedReason mode AuthorityCommand
+        reason `shouldSatisfy` T.isInfixOf "permission_rules"
+        reason `shouldSatisfy` T.isInfixOf "run_command"
+        reason `shouldNotSatisfy` T.isInfixOf "--permission-mode acceptEdits"
+        isHeadlessAskDeniedReason reason `shouldBe` True
 
-    it "recommends dontAsk and not acceptEdits for commands in acceptEdits mode" $ do
-      let reason = headlessAskDeniedReason ModeAcceptEdits AuthorityCommand
-      reason `shouldBe`
-        "No interactive approval available in --no-tui. Re-run with --permission-mode dontAsk or add a matching permissions.allow rule."
-      isHeadlessAskDeniedReason reason `shouldBe` True
-
-    it "never recommends acceptEdits when already in acceptEdits mode" $ do
+    it "does not repeat the active acceptEdits mode for a denied file edit" $ do
       let reason = headlessAskDeniedReason ModeAcceptEdits AuthorityWorkspaceWrite
-      reason `shouldBe`
-        "No interactive approval available in --no-tui. Re-run with --permission-mode dontAsk or add a matching permissions.allow rule."
+      reason `shouldSatisfy` T.isInfixOf "permission_rules"
+      reason `shouldNotSatisfy` T.isInfixOf "--permission-mode acceptEdits"
       isHeadlessAskDeniedReason reason `shouldBe` True
 
-    it "recommends dontAsk for interaction authority" $ do
-      let reason = headlessAskDeniedReason ModeDefault AuthorityInteraction
-      reason `shouldBe`
-        "No interactive approval available in --no-tui. Re-run with --permission-mode dontAsk or add a matching permissions.allow rule."
+    forM_ [AuthorityRead, AuthorityInteraction] $ \authority ->
+      it ("gives tool-specific rule guidance without a Bash example for " <> show authority) $ do
+        let reason = headlessAskDeniedReason ModeDefault authority
+        reason `shouldSatisfy` T.isInfixOf "permission_rules"
+        reason `shouldNotSatisfy` T.isInfixOf "run_command"
+        reason `shouldNotSatisfy` T.isInfixOf "--permission-mode acceptEdits"
 
   describe "headlessAskBlockedMessage" $ do
-    it "recommends acceptEdits when all denials were file writes in default mode" $ do
-      headlessAskBlockedMessage ModeDefault [AuthorityWorkspaceWrite] `shouldBe`
-        "Task blocked: every write and command was denied because --no-tui cannot prompt for approval. Re-run with --permission-mode acceptEdits."
+    it "describes acceptEdits when all approval denials were file edits in default mode" $ do
+      let message = headlessAskBlockedMessage ModeDefault [AuthorityWorkspaceWrite]
+      message `shouldSatisfy` T.isInfixOf "--permission-mode acceptEdits allows file edits"
+      message `shouldNotSatisfy` T.isInfixOf "run_command"
 
-    it "recommends dontAsk when a command was denied in default mode" $ do
-      headlessAskBlockedMessage ModeDefault [AuthorityCommand] `shouldBe`
-        "Task blocked: every write and command was denied because --no-tui cannot prompt for approval. Re-run with --permission-mode dontAsk or add a matching permissions.allow rule."
+    forM_ [ModeDefault, ModeAcceptEdits] $ \mode ->
+      forM_ [[AuthorityCommand], [AuthorityWorkspaceWrite, AuthorityCommand]] $ \authorities ->
+        it ("names the canonical Bash rule for " <> show authorities <> " in " <> show mode) $ do
+          let message = headlessAskBlockedMessage mode authorities
+          message `shouldSatisfy` T.isInfixOf "permission_rules"
+          message `shouldSatisfy` T.isInfixOf "run_command"
+          message `shouldNotSatisfy` T.isInfixOf "--permission-mode acceptEdits"
 
-    it "recommends dontAsk for mixed write and command denials in default mode" $ do
-      headlessAskBlockedMessage ModeDefault [AuthorityWorkspaceWrite, AuthorityCommand] `shouldBe`
-        "Task blocked: every write and command was denied because --no-tui cannot prompt for approval. Re-run with --permission-mode dontAsk or add a matching permissions.allow rule."
-
-    it "never recommends acceptEdits when already running in acceptEdits mode" $ do
-      headlessAskBlockedMessage ModeAcceptEdits [AuthorityWorkspaceWrite] `shouldBe`
-        "Task blocked: every write and command was denied because --no-tui cannot prompt for approval. Re-run with --permission-mode dontAsk or add a matching permissions.allow rule."
-      headlessAskBlockedMessage ModeAcceptEdits [AuthorityCommand] `shouldBe`
-        "Task blocked: every write and command was denied because --no-tui cannot prompt for approval. Re-run with --permission-mode dontAsk or add a matching permissions.allow rule."
-      headlessAskBlockedMessage ModeAcceptEdits [AuthorityWorkspaceWrite, AuthorityCommand] `shouldBe`
-        "Task blocked: every write and command was denied because --no-tui cannot prompt for approval. Re-run with --permission-mode dontAsk or add a matching permissions.allow rule."
+    it "does not repeat the active acceptEdits mode when all file edits require approval" $ do
+      let message = headlessAskBlockedMessage ModeAcceptEdits [AuthorityWorkspaceWrite]
+      message `shouldSatisfy` T.isInfixOf "permission_rules"
+      message `shouldNotSatisfy` T.isInfixOf "--permission-mode acceptEdits"
 
 goalSpec :: Spec
 goalSpec = describe "/goal text" $ do
