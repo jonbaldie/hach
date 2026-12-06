@@ -32,6 +32,7 @@ SCRIPTS = {
     'test-ci-reuse.py': ('scripts/verified-pr-run.sh',),
     'test-ci-hspec.py': (),
     'test-ci-plan.py': (),
+    'check-wide-glyphs.py': ('src/Hach/TUI/UI.hs',),
 }
 
 
@@ -51,6 +52,7 @@ def plan(paths=None):
                 hs.append(path)
             if not path.startswith('test/'):
                 build = True
+            scripts.update(name for name, inputs in SCRIPTS.items() if consumes(path, name, inputs))
         elif path in {'README.md', 'GLOSSARY.md', 'CODING_STANDARDS.md', 'LICENSE'} or path.startswith('docs/'):
             continue
         else:

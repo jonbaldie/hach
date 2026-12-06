@@ -32,6 +32,10 @@ class Impact(unittest.TestCase):
         self.assertTrue(p['build'])
         self.assertFalse(p['runners'] or p['scripts'])
 
+    def test_ui_change_triggers_wide_glyph_check(self):
+        p = plan(['src/Hach/TUI/UI.hs'])
+        self.assertIn('check-wide-glyphs.py', p['scripts'])
+
     def test_full_fallback(self):
         for paths in (None, ['odd path\nwith whitespace'], ['cabal.project.freeze'],
                       ['.github/workflows/ci.yml'], ['scripts/ci_hspec.py']):
