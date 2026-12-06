@@ -32,6 +32,7 @@ SCRIPTS = {
     'test-ci-reuse.py': ('scripts/verified-pr-run.sh',),
     'test-ci-hspec.py': (),
     'test-ci-plan.py': (),
+    'test-shell-groups.py': ('scripts/check_shell_groups.py',),
 }
 
 
@@ -63,6 +64,8 @@ def plan(paths=None):
     specs, executable = (['*'], True) if full else haskell_impact(hs)
     if executable:
         cli.update(CLI)
+    if hs:
+        scripts.add('test-shell-groups.py')
     if full:
         scripts.update(SCRIPTS)
     runners = [os_name for os_name in ('ubuntu-latest', 'macos-15')
