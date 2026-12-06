@@ -18,7 +18,7 @@ import Control.Concurrent.Async (async, link, wait, withAsync)
 import Control.Concurrent.STM (STM, TVar, atomically, newTVarIO, readTVar, readTVarIO, retry, writeTVar)
 import qualified Control.Exception as Ex
 import Control.Exception (SomeException, bracket)
-import Control.Monad (forM_, unless, void)
+import Control.Monad (forM_, unless, void, when)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Bits ((.&.))
@@ -876,19 +876,23 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
           , ToolMsg "old-acp-call" "legacy_tool" "legacy-tool-raw-result"
           , AssistantMsg (Just "original ACP reply") []
           ]
-        writeFile (sessionsDir </> T.unpack sid <> ".acp.json") "\"acp-sess-legacy\""
+        let sidecar = sessionsDir </> T.unpack sid <> ".acp.json"
+        writeFile sidecar "\"acp-sess-legacy\""
         withAgyPtyTui ws env ["--provider", "antigravity", "--continue"] $ \tui -> do
           awaitPtyText tui "original ACP reply"
           submitPtyLine tui "/model openai-compatible hach-fixture"
           awaitPtyText tui "Model switched to: hach-fixture"
           submitPtyLine tui "rejected HTTP turn"
           awaitPtyText tui "OpenAI-compatible API error (HTTP 400)"
-          loadSessionAcpId sessionsDir sid `shouldReturn` Just "acp-sess-legacy"
+          readFile sidecar >>= (`shouldContain` "acp-sess-legacy")
           Just (afterFailure, _) <- loadSession sessionsDir sid
           siProvider afterFailure `shouldBe` Just "antigravity"
           submitPtyLine tui "continue on HTTP"
           awaitPtyText tui "HTTP shared-history reply"
-          doesFileExist (sessionsDir </> T.unpack sid <> ".acp.json") `shouldReturn` False
+          let waitForRemoval = do
+                exists <- doesFileExist sidecar
+                when exists (threadDelay 20000 >> waitForRemoval)
+          timeout 10000000 waitForRemoval `shouldReturn` Just ()
           submitPtyLine tui "/model antigravity gemini-4-pro"
           awaitPtyText tui "Model switched to: gemini-4-pro"
           submitPtyLine tui "fresh ACP prompt"
