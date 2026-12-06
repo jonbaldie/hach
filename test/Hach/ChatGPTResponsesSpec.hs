@@ -55,7 +55,7 @@ spec = describe "ChatGPT plan Responses transport" $ do
       , "\"tool_choice\":\"required\",\"reasoning\":{\"effort\":\"high\"}}"
       ])
 
-  it "omits tool settings and unsupported request fields for text-only goal checks" $
+  it "omits tool settings and the output cap from an uncapped text request" $
     Just (encodeResponsesRequest "gpt-example" [UserMsg "Check the goal"] [] (Just "auto") Nothing)
       `shouldBe` Aeson.decode (mconcat
         [ "{\"model\":\"gpt-example\",\"input\":[{\"role\":\"user\","
