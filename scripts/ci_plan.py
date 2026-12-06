@@ -11,6 +11,7 @@ from ci_hspec import haskell_impact
 CLI = {
     'test-session-reads.py': (),
     'test-autocompact.py': (),
+    'test-tui-paste.py': ('scripts/test-autocompact.py',),
     'test-autocompact-tui.py': ('scripts/test-autocompact.py',),
     'repro-tui-scroll.py': (),
     'test-inference-retry-tui.py': (),
