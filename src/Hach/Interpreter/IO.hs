@@ -39,7 +39,7 @@ import qualified Hach.Sessions as Sessions
 import Hach.Settings (defaultSettings)
 import Hach.Tools
 import Hach.Types
-import Hach.UsageTelemetry (UsageTelemetrySink, recordTelemetryEvent)
+import Hach.UsageTelemetry (UsageTelemetrySink, recordTelemetryEvent, recordTelemetryEventForEpoch)
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (race, wait, withAsync)
@@ -107,6 +107,7 @@ data IOEnv = IOEnv
   , ioPerms            :: !PermissionRuntime
   , ioEffortLevel       :: !(Maybe EffortLevel)
   , ioUsageTelemetry    :: !(Maybe UsageTelemetrySink)
+  , ioTelemetryEpoch    :: !(Maybe Int)
   , ioLastGoalEvalTarget :: !(IORef (Maybe (Text, Text)))
   , ioResolveAsk        :: Text -> Text -> Text -> IO (Maybe PermissionDenial)
   }
@@ -142,6 +143,7 @@ newIOEnvWithPermissions perms conn model workspace verbose = do
     , ioPerms             = PermissionRuntime modeRef modeBeforePlanRef (iopRules perms) (iopHooks perms)
     , ioEffortLevel       = Nothing
     , ioUsageTelemetry    = Nothing
+    , ioTelemetryEpoch    = Nothing
     , ioLastGoalEvalTarget = goalEvalTargetRef
     , ioResolveAsk        = \tool args _ -> do
         mode <- readIORef modeRef
@@ -592,7 +594,7 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
               mTarget <- atomicModifyIORef' ioLastGoalEvalTarget (\t -> (Nothing, t))
               pure (fromMaybe (interfaceName (icInterface ioConnection), ioModel) mTarget)
             _ -> pure (interfaceName (icInterface ioConnection), ioModel)
-          recordTelemetryEvent sink provider model ev
+          maybe (recordTelemetryEvent sink) (recordTelemetryEventForEpoch sink) ioTelemetryEpoch provider model ev
       logger ev
 
   , interpEvaluate = evaluateGoalIO env

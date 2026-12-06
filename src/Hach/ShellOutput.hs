@@ -267,7 +267,7 @@ spillShellOutput codeInt outTxt errTxt =
           body = formatFullShellText codeInt outTxt errTxt
       bracket (openFd dir ReadOnly dirFlags) closeFd $ \dirFd -> do
         st <- getFdStatus dirFd
-        unless (isDirectory st && fileOwner st == uid && fileMode st `intersectFileModes` 0o077 == 0) $
+        unless (isDirectory st && fileOwner st == uid && fileMode st `intersectFileModes` 0o7777 == 0o700) $
           ioError (userError "Unsafe shell spill directory")
         bracket (bracketOnError (openFdAt (Just dirFd) fileName WriteOnly fileFlags) closeFd fdToHandle) hClose $ \h -> do
           hSetEncoding h utf8

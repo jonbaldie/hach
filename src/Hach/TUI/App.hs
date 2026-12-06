@@ -84,7 +84,7 @@ import Hach.TUI.Terminal (buildTuiVty)
 import Hach.TUI.Types
 import Hach.TUI.UI
 import Hach.Types
-import Hach.UsageTelemetry (recordManualCompaction, resetPendingCompaction)
+import Hach.UsageTelemetry (currentTelemetryEpoch, recordManualCompaction, resetPendingCompaction)
 import Brick
 import Brick.BChan (BChan, newBChan, writeBChan)
 import Control.Applicative ((<|>))
@@ -593,6 +593,7 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
     gate <- newPermissionGate
     detached <- newTVarIO False
     checkpoint <- Checkpoint <$> newEmptyTMVarIO <*> newEmptyTMVarIO <*> newEmptyTMVarIO
+    mTelemetryEpoch <- traverse currentTelemetryEpoch (ioUsageTelemetry rtEnv)
     let post event = do
           writeBChan rtEvents (EvWorker runId event)
           case event of
@@ -606,7 +607,9 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
             _ -> pure ()
         emit = post . WorkerAgent
         runEnv = (runEnvForModel (tsModelName state) rtEnv)
-          { ioResolveAsk = resolveAskWithGate gate emit }
+          { ioResolveAsk = resolveAskWithGate gate emit
+          , ioTelemetryEpoch = mTelemetryEpoch
+          }
         algebra = liveAlgebra (not <$> atomically (readTVar detached)) emit runEnv
         config = (goalAgentConfig runEnv rtSystemPrompt (tsMaxTurns state) rtBudget)
           { cfgAutoCompactLimit = rtAutoCompactLimit }

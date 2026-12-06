@@ -11,13 +11,15 @@ module Hach.UsageTelemetry
   , stepManualCompaction
   , UsageTelemetrySink
   , newUsageTelemetrySink
+  , currentTelemetryEpoch
   , recordTelemetryEvent
+  , recordTelemetryEventForEpoch
   , recordManualCompaction
   , resetPendingCompaction
   ) where
 
 import Hach.Types (AgentEvent(..), TokenUsage(..))
-import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar, readMVar)
 import Control.Exception (IOException, bracket, bracketOnError, catch)
 import Control.Monad (unless)
 import Data.Aeson
@@ -244,14 +246,24 @@ stepManualCompaction timestampUtc provider model st =
 
 data UsageTelemetrySink = UsageTelemetrySink
   { utsPath  :: !FilePath
-  , utsState :: !(MVar TelemetryState)
+  , utsState :: !(MVar (Int, TelemetryState))
   }
 
 newUsageTelemetrySink :: FilePath -> IO UsageTelemetrySink
-newUsageTelemetrySink path = UsageTelemetrySink path <$> newMVar initialTelemetryState
+newUsageTelemetrySink path = UsageTelemetrySink path <$> newMVar (0, initialTelemetryState)
+
+currentTelemetryEpoch :: UsageTelemetrySink -> IO Int
+currentTelemetryEpoch sink = fst <$> readMVar (utsState sink)
 
 recordTelemetryEvent :: UsageTelemetrySink -> Text -> Text -> AgentEvent -> IO ()
-recordTelemetryEvent sink provider model ev =
+recordTelemetryEvent sink = recordTelemetryEventIf sink (const True)
+
+recordTelemetryEventForEpoch :: UsageTelemetrySink -> Int -> Text -> Text -> AgentEvent -> IO ()
+recordTelemetryEventForEpoch sink expectedEpoch =
+  recordTelemetryEventIf sink (== expectedEpoch)
+
+recordTelemetryEventIf :: UsageTelemetrySink -> (Int -> Bool) -> Text -> Text -> AgentEvent -> IO ()
+recordTelemetryEventIf sink acceptEpoch provider model ev =
   case ev of
     EvLLMResponse{}         -> writeStep
     EvGoalEvaluationUsage _ -> writeStep
@@ -259,23 +271,27 @@ recordTelemetryEvent sink provider model ev =
     _                       -> pure ()
   where
     writeStep =
-      modifyMVar_ (utsState sink) $ \st -> do
-        ts <- currentUtcTimestamp
-        let (next, mRec) = stepTelemetryEvent ts provider model st ev
-        mapM_ (appendTelemetryRecord (utsPath sink)) mRec
-        pure next
+      modifyMVar_ (utsState sink) $ \(ep, st) ->
+        if not (acceptEpoch ep)
+          then pure (ep, st)
+          else do
+            ts <- currentUtcTimestamp
+            let (next, mRec) = stepTelemetryEvent ts provider model st ev
+            mapM_ (appendTelemetryRecord (utsPath sink)) mRec
+            pure (ep, next)
 
 recordManualCompaction :: UsageTelemetrySink -> Text -> Text -> IO ()
 recordManualCompaction sink provider model =
-  modifyMVar_ (utsState sink) $ \st -> do
+  modifyMVar_ (utsState sink) $ \(ep, st) -> do
     ts <- currentUtcTimestamp
     let (next, rec) = stepManualCompaction ts provider model st
     appendTelemetryRecord (utsPath sink) rec
-    pure next
+    pure (ep, next)
 
 resetPendingCompaction :: UsageTelemetrySink -> IO ()
 resetPendingCompaction sink =
-  modifyMVar_ (utsState sink) $ \st -> pure st { tsPendingCompaction = False }
+  modifyMVar_ (utsState sink) $ \(ep, st) ->
+    pure (ep + 1, st { tsPendingCompaction = False })
 
 currentUtcTimestamp :: IO Text
 currentUtcTimestamp =
@@ -298,8 +314,8 @@ appendTelemetryRecord path rec =
       bracketOnError (openFd path WriteOnly flags) closeFd $ \fd -> do
         uid <- getEffectiveUserID
         st <- getFdStatus fd
-        unless (isRegularFile st && fileOwner st == uid && fileMode st `intersectFileModes` 0o077 == 0) $
-          ioError (userError "usage_log target must be a private regular file owned by the current user")
+        unless (isRegularFile st && fileOwner st == uid && fileMode st `intersectFileModes` 0o7777 == 0o600) $
+          ioError (userError "usage_log target must be a 0600 regular file owned by the current user")
         fdToHandle fd
 
     writeLine = do

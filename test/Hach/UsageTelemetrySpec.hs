@@ -237,16 +237,19 @@ spec = do
       content `shouldBe` ""
       removePathForcibly dir
 
-    it "clears pending compaction on resetPendingCompaction (matching /clear)" $ do
+    it "clears pending compaction on resetPendingCompaction and drops stale-epoch events" $ do
       tmp <- getTemporaryDirectory
       pid <- getProcessID
       let dir = tmp </> ("hach-telemetry-reset-" <> show pid)
           logPath = dir </> "usage.jsonl"
       removePathForcibly dir
       sink <- newUsageTelemetrySink logPath
+      staleEpoch <- currentTelemetryEpoch sink
       recordManualCompaction sink "openrouter" "model-a"
       resetPendingCompaction sink
-      recordTelemetryEvent sink "openrouter" "model-a"
+      freshEpoch <- currentTelemetryEpoch sink
+      recordTelemetryEventForEpoch sink staleEpoch "openrouter" "model-a" EvContextCompacted
+      recordTelemetryEventForEpoch sink freshEpoch "openrouter" "model-a"
         (EvLLMResponse Nothing [] (Just (TokenUsage 100 10 110 20 Nothing)))
       rawBytes <- BS8.readFile logPath
       let ls = filter (not . BS8.null) (BS8.lines rawBytes)
