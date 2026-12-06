@@ -7,7 +7,7 @@ module Hach.Notifications
   , escapeAppleScript
   ) where
 
-import Control.Exception (SomeException, try)
+import Hach.Exception (trySync)
 import Data.Text (Text)
 import qualified Data.Text as T
 import System.Exit (ExitCode(..))
@@ -45,7 +45,7 @@ sendOsNotification msg = do
 sendDesktopNotification :: Text -> Text -> IO (Maybe Text)
 sendDesktopNotification title msg = do
   let procSpec = notificationCreateProcess title msg
-  res <- try (readCreateProcessWithExitCode procSpec "") :: IO (Either SomeException (ExitCode, String, String))
+  res <- trySync (readCreateProcessWithExitCode procSpec "")
   case res of
     Left ex -> pure (Just (T.pack (show ex)))
     Right (ExitSuccess, _, _) -> pure Nothing

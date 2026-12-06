@@ -42,7 +42,7 @@ import Control.Concurrent.STM
   , tryPutTMVar
   , writeTVar
   )
-import Control.Exception (IOException, SomeException, displayException, finally, onException, try)
+import Control.Exception (IOException, displayException, finally, onException, try)
 import Control.Monad (filterM, forM_, unless, void, when)
 import Data.Aeson (Value)
 import qualified Data.Aeson as Aeson
@@ -355,7 +355,7 @@ readerLoop client@AcpClient{..} mStderrAsync = go
       mCode <- case acProcess of
         Nothing -> pure Nothing
         Just ph -> do
-          code <- fmap (either (const Nothing) id) (try (timeout 500000 (waitForProcess ph)) :: IO (Either SomeException (Maybe ExitCode)))
+          code <- fmap (either (const Nothing) id) (trySync (timeout 500000 (waitForProcess ph)))
           when (isJust code) $ atomically (writeTVar acGroupVar Nothing)
           pure code
       stderrBytes <- readTVarIO acStderrBuf
@@ -564,11 +564,11 @@ stopAcpClient client@AcpClient{..} = do
   forM_ acStderr (\h -> void (try (hClose h) :: IO (Either IOException ())))
 
 signalGroup :: Signal -> ProcessGroupID -> IO ()
-signalGroup sig pgid = void (try (signalProcessGroup sig pgid) :: IO (Either SomeException ()))
+signalGroup sig pgid = void (trySync (signalProcessGroup sig pgid))
 
 groupAlive :: ProcessGroupID -> IO Bool
 groupAlive pgid = either (const False) (const True)
-  <$> (try (signalProcessGroup nullSignal pgid) :: IO (Either SomeException ()))
+  <$> trySync (signalProcessGroup nullSignal pgid)
 
 waitUntil :: Int -> IO Bool -> IO Bool
 waitUntil budgetMicros checkDone = go budgetMicros
