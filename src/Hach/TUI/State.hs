@@ -15,20 +15,19 @@ module Hach.TUI.State
   , isTranscriptAppendingEvent
   ) where
 
-import Hach.Inference (CostPolicy(..), ProviderCapabilities(..))
+import Hach.Inference (CostPolicy(..), ModelInfo(..), ProviderCapabilities(..), interfaceName)
 import Hach.GoalCommand (GoalCommand(..), parseGoalCommand)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (parseSkillInvocations, skillName)
 import Hach.TUI.Conversation (commitInterruptedTurn, compactVisibleConversation)
 import Hach.TUI.Grapheme (graphemes)
+import Hach.TUI.Models
 import Hach.TUI.Prompt (caretFromEnd, editAtCaret, leftCharsReversed, moveCaretTo, promptLength, promptWidth, resizePrompt, rightChars, wrapPrompt)
 import Hach.TUI.Types
 import Hach.TUI.UI (formatTokens)
 import Hach.Types
   ( AgentEvent(..)
   , ExternalAgent(..)
-  , externalAgentName
-  , externalAgentConfig
   , externalAgentRunnerLabel
   , GoalState(..)
   , Message(..)
@@ -39,6 +38,7 @@ import Hach.Types
   , ToolExecutionOwner(..)
   , addUsageToSession
   , contextSaturationPercent
+  , effortLevelName
   , goalKickoff
   , goalStateAt
   , goalStatusText
@@ -51,7 +51,8 @@ import Hach.Types
 import Control.Applicative ((<|>))
 import Data.Char (isAlphaNum)
 import qualified Data.Foldable as Foldable
-import Data.Maybe (fromMaybe, isJust, maybeToList)
+import Data.List (findIndex)
+import Data.Maybe (fromMaybe, isJust, listToMaybe, maybeToList)
 import qualified Data.Map.Strict as Map
 import Data.Sequence ((|>))
 import qualified Data.Sequence as Seq
@@ -157,6 +158,25 @@ updateTui event state = case event of
       _ -> (state, [])
 
   EvGoalTick -> (state, [])
+
+  EvProviderModels iface catalog ->
+    let limits = Map.fromList [(miId m, n) | m <- providerModels catalog, Just n <- [miContext m]]
+        updated = state
+          { tsModelCatalogs = Map.insert iface catalog (tsModelCatalogs state)
+          , tsModelLimits = if iface == tsProvider state then Map.union limits (tsModelLimits state) else tsModelLimits state
+          }
+        picker = case tsModelPicker state of
+          Just (PickModel query index) ->
+            let selected = listToMaybe (drop index (tuiModelChoices state query))
+                rows = tuiModelChoices updated query
+                match (ListedModel a _) (ListedModel b _) = a == b
+                match a b = a == b
+                nextIndex = selected >>= \old -> findIndex (match old) rows
+            in Just (PickModel query (fromMaybe 0 nextIndex))
+          other -> other
+    in (updated { tsModelPicker = picker }, [])
+
+  EvModelDiscoveryDone -> (state { tsDiscoveringModels = False }, [])
 
 applyWorkerEvent :: AgentEvent -> TuiState -> TuiState
 applyWorkerEvent event state = case event of
@@ -356,36 +376,31 @@ handleSubmitPrompt rawPrompt state
         else (appendNotice ("Context compaction is managed by " <> runnerLabel <> " for this provider.") submitted, [])
   | trimmed `elem` ["/exit", "/quit"] =
       (submitted { tsShouldQuit = True }, [ActionQuit])
-  | trimmed == "/model" =
-      let catalogLabel = maybe "ChatGPT plan" (externalAgentName . externalAgentConfig) agent <> " models: "
-          catalog = case tsPlanModels state of
-            Just models
-              | isJust agent && null models -> ""
-              | otherwise -> "\n" <> catalogLabel <> T.intercalate ", " models
-            Nothing -> ""
-          current | agent == Just GrokAgent && T.null (tsModelName state) = "Grok default"
-                  | otherwise = tsModelName state
-          newTranscript = appendTranscript [DiNotice ("Current model: " <> current <> catalog)] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
-  | T.isPrefixOf "/model " trimmed =
-      let model = T.strip (T.drop 7 trimmed)
-          tell notice = (appendNotice notice submitted, [])
-          models = fromMaybe [] (tsPlanModels state)
-          switch actions = ((appendNotice ("Model switched to: " <> model) submitted) { tsModelName = model }, actions)
-      in case agent of
-        _ | T.null model -> tell "Usage: /model <model_name>"
-        Just owner
-          | (owner == GrokAgent || not (null models)) && model `notElem` models ->
-              tell ("Model not available for " <> externalAgentName (externalAgentConfig owner) <> ". Use /model to list models.")
-          | owner == GrokAgent -> (submitted, [ActionSetExternalModel model])
-          | otherwise -> switch [ActionSetExternalModel model]
-        Nothing
-          | Just catalog <- tsPlanModels state, model `notElem` catalog ->
-              tell "Model not available for this ChatGPT plan. Use /model to list models."
-          | otherwise -> switch []
+  | trimmed == "/model" || trimmed == "/models" =
+      openModelPicker "" submitted
+  | trimmed == "/model next" =
+      cycleModel submitted
+  | trimmed == "/model favorite" =
+      if validModelId (tsModelName state)
+        then (submitted, [ActionToggleFavorite (tuiModelTarget state)])
+        else (appendNotice "Choose a named model before saving a favorite." submitted, [])
+  | trimmed == "/model list" =
+      openModelPicker "" submitted
+  | Just query <- T.stripPrefix "/model list " trimmed =
+      openModelPicker (T.strip query) submitted
+  | Just model <- T.stripPrefix "/model " trimmed =
+      case modelTarget (tsProvider state) model of
+        Just target -> whenModelIdle submitted [ActionSelectModel target]
+        Nothing -> (appendNotice "Usage: /model [PROVIDER] MODEL_ID" submitted, [])
+  | trimmed == "/effort" =
+      whenModelIdle submitted [ActionEffort Nothing]
+  | Just effort <- T.stripPrefix "/effort " trimmed =
+      whenModelIdle submitted [ActionEffort (Just (T.strip effort))]
   | trimmed == "/config" =
       let runnerPart = maybe "" ((", Tool runner: " <>) . externalAgentRunnerLabel) agent
-          notice = "Configuration: model=" <> tsModelName state <> ", maxTurns=" <> renderMaxTurns (tsMaxTurns state) <> runnerPart
+          effort = maybe "default" effortLevelName (tsEffort state)
+          notice = "Configuration: provider=" <> interfaceName (tsProvider state)
+            <> ", model=" <> tsModelName state <> ", effort=" <> effort <> ", maxTurns=" <> renderMaxTurns (tsMaxTurns state) <> runnerPart
           newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
       in (submitted { tsTranscript = newTranscript }, [])
   | trimmed == "/context" =
@@ -535,6 +550,7 @@ handleUserKey key state@TuiState{..} =
           (state { tsShouldQuit = True }, [ActionQuit])
 
     KeyEsc
+      | isJust tsModelPicker -> (state { tsModelPicker = Nothing }, [])
       | tsShowHelp && not (isJust tsPendingAsk) ->
           (state { tsShowHelp = False }, [])
       | isBusy tsStatus ->
@@ -546,11 +562,58 @@ handleUserKey key state@TuiState{..} =
       case tsPendingAsk of
         Just prompt -> handlePermissionKey other prompt state
         Nothing
+          | Just picker <- tsModelPicker -> handleModelPicker other picker state
           | tsShowHelp -> case other of
               KeyF1 -> (state { tsShowHelp = False }, [])
               KeyChar '?' -> (state { tsShowHelp = False }, [])
               _ -> (state, map ActionScrollHelp (maybeToList (overlayScrollDelta other)))
           | otherwise -> handleUnaskedKey other state
+
+whenModelIdle :: TuiState -> [TuiAction] -> (TuiState, [TuiAction])
+whenModelIdle state actions = case tsRunState state of
+  RunIdle _ -> (state, actions)
+  RunActive _ -> (appendNotice "Wait for the current turn to finish before switching models." state, [])
+
+openModelPicker :: T.Text -> TuiState -> (TuiState, [TuiAction])
+openModelPicker query state = case tsRunState state of
+  RunIdle _ -> (state { tsModelPicker = Just (PickModel query 0) }, [ActionDiscoverModels])
+  RunActive _ -> whenModelIdle state []
+
+cycleModel :: TuiState -> (TuiState, [TuiAction])
+cycleModel state = case tsModelFavorites state of
+  [] -> (appendNotice "No favorite models. Use /model and Tab to add one." state, [])
+  first : _ ->
+    let next = case dropWhile (/= tuiModelTarget state) (tsModelFavorites state) of
+          _ : following : _ -> following
+          _ -> first
+    in whenModelIdle state [ActionSelectModel next]
+
+handleModelPicker :: UserKey -> ModelPicker -> TuiState -> (TuiState, [TuiAction])
+handleModelPicker key picker state = case picker of
+  PickModel query index ->
+    let rows = tuiModelChoices state query
+        set q i = (state { tsModelPicker = Just (PickModel q i) }, [])
+        selected = listToMaybe (drop index rows)
+    in case key of
+      KeyEnter -> case selected of
+        Just (ListedModel target _) -> whenModelIdle state { tsModelPicker = Nothing } [ActionSelectModel target]
+        Just (ManualModel iface) -> set (interfaceName iface <> ":") 0
+        Nothing -> (state, [])
+      KeyTab | Just (ListedModel target _) <- selected -> (state, [ActionToggleFavorite target])
+      KeyBackspace -> set (T.dropEnd 1 query) 0
+      KeyCtrl 'u' -> set "" 0
+      KeyChar c | T.length query < 220 && c /= '\n' -> set (T.snoc query c) 0
+      _ | Just delta <- overlayScrollDelta key -> set query (clamp (length rows) (index + delta))
+        | otherwise -> (state, [])
+  PickEffort index -> case key of
+    KeyEnter | effort : _ <- drop index (tuiEffortChoices state) ->
+      whenModelIdle state { tsModelPicker = Nothing }
+        [ActionEffort (Just (maybe "default" effortLevelName effort))]
+    _ | Just delta <- overlayScrollDelta key ->
+        (state { tsModelPicker = Just (PickEffort (clamp (length (tuiEffortChoices state)) (index + delta))) }, [])
+      | otherwise -> (state, [])
+  where
+    clamp count = max 0 . min (count - 1)
 
 overlayScrollDelta :: UserKey -> Maybe Int
 overlayScrollDelta = \case
@@ -585,6 +648,8 @@ handleUnaskedKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
 handleUnaskedKey key state@TuiState{..} = case key of
   KeyF1 ->
     (state { tsShowHelp = not tsShowHelp }, [])
+
+  KeyCtrl 'p' -> cycleModel state
 
   KeyChar 'q'
     | tsFocus /= FocusInput && not (isBusy tsStatus) ->

@@ -26,6 +26,8 @@ module Hach.Inference
   , providerCapabilities
     -- * Model metadata & context limits
   , ModelLimits
+  , ModelInfo(..)
+  , fetchHttpModels
   , openRouterModelsEndpoint
   , parseOpenRouterModels
   , openRouterCacheFilePath
@@ -110,7 +112,7 @@ data InferenceInterface
   | InterfaceChatGPT
   | InterfaceAntigravity
   | InterfaceXAI
-  deriving (Show, Eq, Enum, Bounded)
+  deriving (Show, Eq, Ord, Enum, Bounded)
 
 -- | Canonical configuration name, as accepted by @--provider@.
 interfaceName :: InferenceInterface -> Text
@@ -384,6 +386,58 @@ parseOpenRouterModels bs = do
         pure [ (k, clen) | Just clen <- [mClen], k <- mid : maybe [] pure mSlug ]
       pure (Map.fromList (concat entries))
 
+-- Discovery can report a usable ID without supplying context or reasoning metadata.
+data ModelInfo = ModelInfo
+  { miId :: !Text
+  , miLabel :: !(Maybe Text)
+  , miContext :: !(Maybe Int)
+  , miEfforts :: ![EffortLevel]
+  } deriving (Show, Eq)
+
+fetchHttpModels :: Manager -> InferenceConnection -> IO (Either Text (Maybe [ModelInfo]))
+fetchHttpModels manager conn = case T.stripSuffix "/chat/completions" (icEndpoint conn) of
+  Just base | icInterface conn `elem` [InterfaceOpenRouter, InterfaceOpenAICompatible] -> do
+    result <- trySync (requestModels manager conn (base <> "/models"))
+    pure $ case result of
+      Right (status, _) | status == 401 || status == 403 ->
+        Left "The provider rejected the model catalog credentials."
+      Right (_, body) -> Right (body >>= parseCatalog)
+      Left _ -> Right Nothing
+  _ -> pure (Right Nothing)
+  where
+    parseCatalog bytes = do
+      value <- Aeson.decode bytes
+      AesonTypes.parseMaybe (withObject "model catalog" (\o -> o .: "data" >>= traverse parseModel)) value
+    parseModel = withObject "model" $ \o -> do
+      model <- o .: "id"
+      label <- o .:? "name"
+      ctx <- o .:? "context_length"
+      params <- fromMaybe [] <$> (o .:? "supported_parameters" :: AesonTypes.Parser (Maybe [Text]))
+      explicit <- o .:? "supported_reasoning_efforts"
+      let efforts = case explicit of
+            Just values -> [level | Right level <- map parseEffortLevel values]
+            Nothing | any (`elem` params) ["reasoning", "reasoning_effort"] ->
+              [EffortLow, EffortMedium, EffortHigh]
+            Nothing -> []
+      pure (ModelInfo (redact model) (redact <$> label) ctx efforts)
+    redact value = T.filter (not . isControl) $ case icApiKey conn of
+      Just key | not (T.null key) -> T.replace key "[REDACTED]" value
+      _ -> value
+
+requestModels :: Manager -> InferenceConnection -> Text -> IO (Int, Maybe LBS.ByteString)
+requestModels mgr conn endpoint = do
+  req0 <- parseRequest (T.unpack endpoint)
+  let req = req0
+        { requestHeaders = [("User-Agent", userAgent), ("Accept", "application/json")]
+            ++ maybe [] (\k -> [(hAuthorization, "Bearer " <> TE.encodeUtf8 k)]) (icApiKey conn)
+        , responseTimeout = responseTimeoutMicro 3000000
+        , redirectCount = 0
+        , checkResponse = \_ _ -> pure ()
+        }
+  resp <- httpLbs req mgr
+  let status = statusCode (responseStatus resp)
+  pure (status, if status >= 200 && status < 300 then Just (responseBody resp) else Nothing)
+
 -- | Determine cache file path for OpenRouter model metadata.
 openRouterCacheFilePath :: IO (Maybe FilePath)
 openRouterCacheFilePath = do
@@ -445,21 +499,8 @@ fetchOpenRouterModels mgr conn = do
               pure (either (const Nothing) id cacheRes)
   where
     fetchWithTimeout endpoint = do
-      req0 <- parseRequest (T.unpack endpoint)
-      let req = req0
-            { requestHeaders =
-                [ ("User-Agent", userAgent)
-                , ("Accept", "application/json")
-                ] ++ maybe [] (\k -> [("Authorization", "Bearer " <> TE.encodeUtf8 k)]) (icApiKey conn)
-            , responseTimeout = responseTimeoutMicro 3000000
-            }
-      resp <- httpLbs req mgr
-      let status = statusCode (responseStatus resp)
-      if status >= 200 && status < 300
-        then case parseOpenRouterModels (responseBody resp) of
-          Right limits -> pure (Just limits)
-          Left _       -> pure Nothing
-        else pure Nothing
+      (_, bytes) <- requestModels mgr conn endpoint
+      pure (bytes >>= either (const Nothing) Just . parseOpenRouterModels)
 
 --------------------------------------------------------------------------------
 -- Requests

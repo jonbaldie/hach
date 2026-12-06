@@ -228,6 +228,22 @@ spec = describe "TUI on a pseudo-terminal" $ do
             reqs3 <- fixtureRequests fx
             length reqs3 `shouldBe` 5
             screenText tui >>= (`shouldNotSatisfy` ("sk-tui" `isInfixOf`))
+  it "cycles through favorites after restarting the TUI" $
+    withSandbox $ \ws -> do
+      let args = ["--provider", "openai-compatible", "--base-url", "http://127.0.0.1:1/v1", "--model", "tui-model"]
+      withTui ws [] args $ \tui -> do
+        submit tui "/model favorite"
+        awaitText tui "Favorite added: openai-compatible:tui-model"
+        submit tui "/model favorite-id"
+        awaitText tui "Model switched to: favorite-id"
+        submit tui "/model favorite"
+        awaitText tui "Favorite added: openai-compatible:favorite-id"
+      withTui ws [] args $ \tui -> do
+        sendKeys tui "\DLE"
+        awaitText tui "Model switched to: favorite-id"
+        sendKeys tui "\DLE"
+        awaitText tui "Model switched to: tui-model"
+
   it "follows the evaluator's not-met guidance automatically and reports the achieved goal through /goal" $
     withSandbox $ \ws -> withInferenceFixture
       [ completion "Draft receipt"

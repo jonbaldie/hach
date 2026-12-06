@@ -228,7 +228,7 @@ data AcpClient = AcpClient
   { acAgent        :: !ExternalAgent
   , acWriteLock    :: !(MVar ())
   , acPending      :: !(TVar (Map JsonRpcId (TMVar (Either (Int, Text, Maybe Value) Value))))
-  , acOnUpdate     :: !(TVar (AcpSessionUpdate -> IO ()))
+  , acOnUpdate     :: !(TVar (Text -> AcpSessionUpdate -> IO ()))
   , acOnPermission :: !(TVar (AcpPermissionRequest -> IO AcpPermissionOutcome))
   , acStdin        :: !Handle
   , acStdout       :: !Handle
@@ -281,7 +281,7 @@ initAcpClient agent inH outH mErrH mPh mPgid = do
   forM_ mErrH (\h -> hSetBinaryMode h True)
   writeLock <- newMVar ()
   pendingVar <- newTVarIO Map.empty
-  onUpdateVar <- newTVarIO (const (pure ()))
+  onUpdateVar <- newTVarIO (\_ _ -> pure ())
   onPermVar <- newTVarIO (const (pure AcpOutcomeCancelled))
   groupVar <- newTVarIO mPgid
   closedVar <- newTVarIO Nothing
@@ -379,9 +379,9 @@ dispatchIncoming client@AcpClient{..} = \case
           pure (Just var)
     forM_ mVar (\v -> atomically (void (tryPutTMVar v res)))
 
-  AcpIncomingUpdate _ upd -> do
+  AcpIncomingUpdate sid upd -> do
     handler <- readTVarIO acOnUpdate
-    void (trySync (handler upd))
+    void (trySync (handler sid upd))
 
   AcpIncomingPermission reqId req -> do
     -- Fork permission resolution so readerLoop keeps draining session/update

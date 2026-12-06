@@ -23,6 +23,8 @@ CLI = {
     'repro-301.py': (),
     'test-chatgpt-plan.sh': ('scripts/chatgpt-plan/',),
     'test-xai-oauth.py': ('scripts/xai/',),
+    'test-model-switch-tui.py': (),
+    'test-xai-quota-tui.py': ('scripts/xai/',),
 }
 LINUX_ONLY = {'repro-tui-scroll.py', 'test-approval-tui.py', 'test-chatgpt-plan.sh'}
 SCRIPTS = {

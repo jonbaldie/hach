@@ -5,6 +5,7 @@ module Hach.ChatGPT.Protocol
   , authorizationCallback
   , issuer
   , modelCatalog
+  , modelOptions
   , pkceChallenge
   , planScopes
   , resource
@@ -36,6 +37,7 @@ import Data.Time (UTCTime)
 import Data.Time.Clock.POSIX (POSIXTime, posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.Time.Format.ISO8601 (iso8601ParseM)
 import GHC.Generics (Generic)
+import Hach.Types (EffortLevel, parseEffortLevel)
 import Network.HTTP.Types.URI (Query, parseQuery)
 
 issuer, resource :: Text
@@ -145,7 +147,10 @@ validBearer token = not (T.null content) && T.length token <= 16384
   where (content, padding) = T.breakOn "=" token
 
 modelCatalog :: Value -> Either Text [Text]
-modelCatalog raw = maybe (Left "ChatGPT returned an invalid model catalog.") Right
+modelCatalog = fmap (map fst) . modelOptions
+
+modelOptions :: Value -> Either Text [(Text, [EffortLevel])]
+modelOptions raw = maybe (Left "ChatGPT returned an invalid model catalog.") Right
   (parseMaybe (withObject "model catalog" (\obj -> catMaybes <$> (obj .: "models" >>= traverse parseModel))) raw)
   where
     parseModel = withObject "model" $ \obj -> do
@@ -156,7 +161,12 @@ modelCatalog raw = maybe (Left "ChatGPT returned an invalid model catalog.") Rig
           label <- obj .: "display_name"
           if all (\value -> not (T.null (T.strip value)) && T.length value <= 200) [slug, label]
              && T.all (\ch -> isAscii ch && not (isControl ch || isSpace ch)) slug
-            then pure (Just slug)
+            then do
+              levels <- obj .:? "supported_reasoning_levels"
+              let efforts = [level | Just entries <- [levels], entry <- entries
+                    , Just rawLevel <- [parseMaybe (withObject "effort" (.: "effort")) entry]
+                    , Right level <- [parseEffortLevel rawLevel]]
+              pure (Just (slug, efforts))
             else fail "invalid listed model"
         _ -> pure Nothing
 

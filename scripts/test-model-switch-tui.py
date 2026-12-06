@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Exercise model discovery, switching, effort, and favorites with two local providers."""
+import json
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import time
+
+class Endpoint(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def respond(self, payload, status=200):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.server.calls.append(('GET', self.path, self.headers.get('Authorization'), None))
+        if self.server.catalog_status == 200:
+            self.respond({'data': [{'id': self.server.catalog_model, 'supported_reasoning_efforts': ['high']}]})
+        else:
+            self.respond({}, self.server.catalog_status)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.calls.append(('POST', self.path, self.headers.get('Authorization'), body))
+        self.respond({'choices': [{'finish_reason': 'stop', 'message': {'content': self.server.receipt}}]})
+
+
+def verify(binary, root, stack):
+    def listen(receipt, catalog_model):
+        server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Endpoint))
+        server.calls, server.receipt, server.catalog_model = [], receipt, catalog_model
+        server.catalog_status = 200
+        Thread(target=server.serve_forever, daemon=True).start()
+        stack.callback(server.shutdown)
+        return server, f'http://127.0.0.1:{server.server_port}/v1'
+
+    first, first_url = listen('ORIGINAL RECEIPT 8192', 'first-catalog-model')
+    second, second_url = listen('SWITCHED RECEIPT 9917', 'second-catalog-model')
+    home, workspace = root / 'home', root / 'workspace'
+    home.mkdir()
+    workspace.mkdir()
+    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL', 'TMPDIR') if k in os.environ}
+    env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / '.config'), TERM='xterm-256color',
+               GHCRTS='-N2', OPENROUTER_API_KEY='token-OR', OPENAI_API_KEY='token-OAI',
+               OPENAI_BASE_URL=second_url)
+
+    def tmux(*args, check=True):
+        return subprocess.run(['tmux', '-S', str(root / 'sock'), '-f', '/dev/null', '-u', *args],
+                              cwd=workspace, env=env, check=check, capture_output=True,
+                              text=True, timeout=8).stdout
+
+    def wait(text):
+        deadline = time.monotonic() + 15
+        while True:
+            pane = tmux('capture-pane', '-p')
+            if text in pane:
+                return pane
+            assert time.monotonic() < deadline, f'missing {text!r}:\n{pane}'
+            time.sleep(0.04)
+
+    def submit(text):
+        tmux('send-keys', '-l', text)
+        tmux('send-keys', 'Enter')
+
+    argv = [binary, '--provider', 'openrouter', '--base-url', first_url, '--model', 'first-fixture-model']
+    try:
+        tmux('new-session', '-d', '-x', '120', '-y', '32', shlex.join(argv))
+        wait('Prompt (Active)')
+        submit('Preserve this first user turn')
+        wait(first.receipt)
+        submit('/model')
+        wait('second-catalog-model')
+        tmux('send-keys', '-l', 'second-catalog-model')
+        tmux('send-keys', 'Tab')
+        picker = wait('* openai-compatible:second-catalog-model')
+        if dest := os.environ.get('HACH_PICKER_CAPTURE'):
+            Path(dest).write_text(picker, encoding='utf-8')
+        tmux('send-keys', 'Enter')
+        wait('Model switched to: second-catalog-model')
+        submit('/effort low')
+        wait('Supported effort levels: default, high')
+        submit('/effort')
+        wait('Provider default')
+        tmux('send-keys', 'Down', 'Enter')
+        wait('Reasoning effort: high')
+        submit('Read the earlier receipt')
+        pane = wait(second.receipt)
+        assert 'token-OAI' not in pane and 'token-OR' not in pane
+        first_request, = [call for call in first.calls if call[0] == 'POST']
+        second_request, = [call for call in second.calls if call[0] == 'POST']
+        assert first_request[1:3] == ('/v1/chat/completions', 'Bearer token-OR')
+        assert second_request[1:3] == ('/v1/chat/completions', 'Bearer token-OAI')
+        body = second_request[3]
+        assert body['model'] == 'second-catalog-model', body
+        assert body['reasoning_effort'] == 'high', body
+        assert [(m['role'], m['content']) for m in body['messages'] if m['role'] != 'system'] == [
+            ('user', 'Preserve this first user turn'), ('assistant', first.receipt),
+            ('user', 'Read the earlier receipt')]
+        assert ('GET', '/v1/models', 'Bearer token-OAI', None) in second.calls
+        assert all(call[2] == 'Bearer token-OR' for call in first.calls)
+        assert all(call[2] == 'Bearer token-OAI' for call in second.calls)
+        meta, = (home / '.hach' / 'sessions').glob('*/*.meta.json')
+        assert json.loads(meta.read_text())['provider'] == 'openai-compatible'
+        if dest := os.environ.get('HACH_TUI_CAPTURE'):
+            Path(dest).write_text(pane, encoding='utf-8')
+        submit('/model openrouter manual-fixture-id')
+        wait('Model switched to: manual-fixture-id')
+        second.catalog_status = 401
+        tmux('send-keys', 'C-p')
+        wait('Model switch failed: The provider rejected the model catalog credentials.')
+        submit('/config')
+        wait('provider=openrouter, model=manual-fixture-id')
+        second.catalog_status = 200
+        tmux('send-keys', 'C-p')
+        submit('/config')
+        wait('provider=openai-compatible, model=second-catalog-model')
+        assert json.loads((home / '.hach' / 'model-favorites.json').read_text()) == [
+            {'provider': 'openai-compatible', 'model': 'second-catalog-model'}]
+        submit('/model openrouter first-fixture-model')
+        wait('Model switched to: first-fixture-model')
+        second.catalog_status = 404
+        second.receipt = 'MANUAL RECEIPT 4431'
+        submit('/model openai-compatible unlisted-manual-id')
+        wait('Model switched to: unlisted-manual-id')
+        submit('Use the manual model without a catalog')
+        wait(second.receipt)
+        manual = [call for call in second.calls if call[0] == 'POST'][-1]
+        assert manual[2] == 'Bearer token-OAI'
+        assert manual[3]['model'] == 'unlisted-manual-id'
+        assert 'reasoning_effort' not in manual[3]
+    finally:
+        tmux('kill-server', check=False)
+
+    env.pop('OPENAI_BASE_URL')
+    env.pop('OPENAI_API_KEY')
+    (workspace / '.env').write_text(f'OPENAI_BASE_URL={second_url}\nOPENAI_API_KEY=workspace-only\n')
+    before = len(second.calls)
+    try:
+        tmux('new-session', '-d', '-x', '120', '-y', '32', shlex.join(argv))
+        wait('Prompt (Active)')
+        submit('/model openai-compatible workspace-only')
+        wait('Configure openai-compatible before selecting its models.')
+        assert len(second.calls) == before
+    finally:
+        tmux('kill-server', check=False)
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='hach-route-') as tmp, ExitStack() as stack:
+        verify(str(Path(sys.argv[1]).resolve()), Path(tmp).resolve(), stack)
+    print('PASS: next turn changed provider and effort; picker, favorites, manual selection, history, session, and credentials verified')

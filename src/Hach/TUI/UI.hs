@@ -20,11 +20,12 @@ module Hach.TUI.UI
   , installWideGlyphWidths
   ) where
 
-import Hach.Inference (ProviderCapabilities(..))
+import Hach.Inference (ProviderCapabilities(..), interfaceName)
+import Hach.TUI.Models
 import Hach.TUI.Prompt (PromptBuffer, displayColWidth, displayWidth, promptLength, promptWindow)
 import Hach.TUI.Types
 import Hach.Tools (TaskCreateArgs(..), parseTaskCreateArgs, resolveToolIdentity, toolTarget)
-import Hach.Types (externalAgentConfig, externalAgentName, GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolExecutionOwner(..), ToolResult(..), contextSaturationPercent, goalDurationText)
+import Hach.Types (externalAgentConfig, externalAgentName, GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolExecutionOwner(..), ToolResult(..), contextSaturationPercent, effortLevelName, goalDurationText)
 import Brick
 import Brick.Widgets.Border
 import Brick.Widgets.Border.Style
@@ -48,6 +49,7 @@ data Name
   | VpInput
   | VpHelp
   | VpApproval !Int
+  | ModelSearch
   deriving (Show, Eq, Ord)
 
 --------------------------------------------------------------------------------
@@ -168,8 +170,41 @@ drawUI :: TuiState -> [Widget Name]
 drawUI state@TuiState{..} =
   case tsPendingAsk of
     Just prompt -> [permissionOverlay (pcToolOwner tsProviderCaps) prompt, baseLayout state]
+    Nothing | Just picker <- tsModelPicker -> [modelOverlay state picker, baseLayout state]
     Nothing | tsShowHelp -> [helpOverlay, baseLayout state]
     Nothing -> [baseLayout state]
+
+modelOverlay :: TuiState -> ModelPicker -> Widget Name
+modelOverlay state picker = Widget Greedy Greedy $ do
+  ctx <- getContext
+  let width = max 1 (min 86 (ctx ^. availWidthL - 4))
+      rowLimit = max 1 (min 12 (ctx ^. availHeightL - 10))
+      active = tuiModelTarget state
+      current = "Current " <> targetLabel active <> "  •  " <> maybe "default effort" effortLevelName (tsEffort state)
+      favorite target = if target `elem` tsModelFavorites state then "* " else "  "
+      modelRow (ManualModel iface) = "  " <> interfaceName iface <> "  Enter model ID"
+      modelRow (ListedModel target label) =
+        favorite target <> targetLabel target <> maybe "" ("  " <>) label
+          <> if target == active then "  (current)" else ""
+      effortRow = maybe "Provider default" effortLevelName
+      (title, input, rows, index, help) = case picker of
+        PickModel query selected ->
+          let value = "Search " <> T.takeEnd (max 0 (width - 8)) query
+              search = showCursor ModelSearch (Location (min (width - 1) (displayWidth value), 0)) (txt value)
+              hints = if tsDiscoveringModels state then "Discovering models…  " else ""
+          in ("Models", search, map modelRow (tuiModelChoices state query), selected,
+                hints <> "Enter select  •  Tab favorite  •  Esc close")
+        PickEffort selected ->
+          ("Reasoning effort", emptyWidget, map effortRow (tuiEffortChoices state), selected, "Enter apply  •  Esc close")
+      start = max 0 (index - rowLimit + 1)
+      renderRow (i, label) = withAttr (if i == index then activeBorderAttr else dimAttr) $
+        txt (elideDisplay width ((if i == index then "> " else "  ") <> label))
+      visibleModels = take rowLimit (drop start (zip [0..] rows))
+      results = if null rows then [withAttr dimAttr (txt "No matching models")] else map renderRow visibleModels
+  render $ centerLayer $ withBorderStyle unicodeBold $ withAttr activeBorderAttr $
+    borderWithLabel (withAttr brandAttr (txt title)) $ padLeftRight 1 $ hLimit width $
+      vBox ([withAttr dimAttr (txt (elideDisplay width current)), input] ++ results
+        ++ [withAttr dimAttr (txt (elideDisplay width help))])
 
 -- | The core dashboard layout with Claude Code / AGY CLI proportions.
 --
@@ -778,6 +813,7 @@ helpSections =
       , ("Mouse wheel", "Scroll transcript (unless started with --no-mouse)")
       , ("Tab (in input)", "Accept a /skill autocomplete suggestion, else switch focus")
       , ("Ctrl+Q", "Quit the application immediately")
+      , ("Ctrl+P", "Cycle favorite models while idle")
       , ("Esc / Ctrl+C", "Cancel running turn (Esc closes help first)")
       , ("? / F1", "Toggle this help overlay")
       ]
@@ -791,6 +827,8 @@ helpSections =
       , ("Up / Down", "Recall previous / next prompt history")
       , ("PgUp / PgDn", "Scroll transcript 5 lines")
       , ("Ctrl+U", "Clear the current prompt")
+      , ("/model", "Search models, enter an ID, or press Tab to favorite a model")
+      , ("/effort", "Choose reasoning effort when the model supports it")
       ]
     )
   , ( "Transcript:"

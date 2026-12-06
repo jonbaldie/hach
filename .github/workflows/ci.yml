@@ -115,14 +115,14 @@ jobs:
         with:
           component: ${{ fromJSON(needs.plan.outputs.plan).specs[0] && 'hspec' || 'cli' }}
       - uses: actions/setup-python@v5
-        if: runner.os == 'macOS' && contains(fromJSON(needs.plan.outputs.plan).cli, 'test-inference-retry-tui.py')
+        if: runner.os == 'macOS' && (contains(fromJSON(needs.plan.outputs.plan).cli, 'test-inference-retry-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-xai-quota-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-model-switch-tui.py'))
         with:
           python-version: '3.12'
-      - name: Install tmux for the macOS retry fixture
-        if: runner.os == 'macOS' && contains(fromJSON(needs.plan.outputs.plan).cli, 'test-inference-retry-tui.py')
+      - name: Install tmux for the macOS TUI regressions
+        if: runner.os == 'macOS' && (contains(fromJSON(needs.plan.outputs.plan).cli, 'test-inference-retry-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-xai-quota-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-model-switch-tui.py'))
         run: command -v tmux || brew install tmux
       - name: Install tmux for the public TUI regressions
-        if: runner.os == 'Linux' && (contains(fromJSON(needs.plan.outputs.plan).cli, 'test-approval-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-inference-retry-tui.py'))
+        if: runner.os == 'Linux' && (contains(fromJSON(needs.plan.outputs.plan).cli, 'test-approval-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-inference-retry-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-xai-quota-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-model-switch-tui.py'))
         run: |
           if ! command -v tmux >/dev/null; then
             sudo apt-get update

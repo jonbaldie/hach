@@ -7,9 +7,9 @@ import Hach.Antigravity.Protocol
 import Hach.Antigravity.Runner
 import Hach.ExecutableFixture (HachResult(..), HachRun(..), hachExecutable, hachRun, runHach)
 import Hach.Inference
-import Hach.InferenceFixture (fixtureBaseUrl, fixtureRequests, sandboxEnvironment, sandboxSessionsDir, withInferenceFixture, withSandbox, writeWorkspaceFile)
+import Hach.InferenceFixture (CapturedRequest(..), completion, fixtureBaseUrl, fixtureRequests, sandboxEnvironment, sandboxSessionsDir, withInferenceFixture, withSandbox, writeWorkspaceFile)
 import Hach.Interpreter.IO (IOEnv(..), IOEnvPermissions(..), newIOEnvWithPermissions, defaultIOEnvPermissions, setIOPermissionMode)
-import Hach.Sessions (listSessions, loadSessionAcpId, resolveSessionLoad, saveSessionAcpId, SessionTarget(..))
+import Hach.Sessions (defaultSessionsDir, listSessions, loadSession, saveSession, loadSessionAcpId, resolveSessionLoad, saveSessionAcpId, SessionTarget(..))
 import Hach.TUI.State (handleAgentEvent)
 import Hach.TUI.Types (ToolCard(..), ToolLifecycle(..), Transcript(..), TranscriptItem(..), TuiState(tsTranscript), initialTuiState, transcriptItems)
 import Hach.Types
@@ -18,7 +18,7 @@ import Control.Concurrent.Async (async, link, wait, withAsync)
 import Control.Concurrent.STM (STM, TVar, atomically, newTVarIO, readTVar, readTVarIO, retry, writeTVar)
 import qualified Control.Exception as Ex
 import Control.Exception (SomeException, bracket)
-import Control.Monad (unless, void)
+import Control.Monad (forM_, unless, void)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Bits ((.&.))
@@ -260,7 +260,7 @@ acpTransportSpec = describe "ACP pipe transport" $ do
       updatesVar <- newTVarIO ([] :: [AcpSessionUpdate])
 
       atomically $ do
-        writeTVar (acOnUpdate client) (\u -> atomically (modifyTVarList updatesVar u))
+        writeTVar (acOnUpdate client) (\_ u -> atomically (modifyTVarList updatesVar u))
         writeTVar (acOnPermission client) $ \req -> do
           putMVar permRequested req
           takeMVar permGate
@@ -594,10 +594,6 @@ runnerSpec = describe "Runner lifecycle, FIFO buffering, permissions, and cancel
       askedVar <- newTVarIO (0 :: Int)
       server <- async $ do
         handshakeServer serverIn serverOut "sess-rot-1"
-        Just cReq <- readJsonObj serverIn
-        ridC <- requireField "id" cReq
-        KM.lookup "method" cReq `shouldBe` Just (Aeson.String "session/close")
-        sendJson serverOut $ Aeson.object ["jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= ridC, "result" Aeson..= Aeson.object []]
         Just nReq <- readJsonObj serverIn
         ridN <- requireField "id" nReq
         KM.lookup "method" nReq `shouldBe` Just (Aeson.String "session/new")
@@ -611,6 +607,10 @@ runnerSpec = describe "Runner lifecycle, FIFO buffering, permissions, and cancel
                   ]
               ]
           ]
+        Just cReq <- readJsonObj serverIn
+        ridC <- requireField "id" cReq
+        KM.lookup "method" cReq `shouldBe` Just (Aeson.String "session/close")
+        sendJson serverOut $ Aeson.object ["jsonrpc" Aeson..= ("2.0" :: Text), "id" Aeson..= ridC, "result" Aeson..= Aeson.object []]
         Just pReq <- readJsonObj serverIn
         ridP <- requireField "id" pReq
         sendPermReq serverOut "pb-1" "sess-rot-2" "tc-b-1" "run_command" "execute"
@@ -857,6 +857,49 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
       logged `shouldContain` "method=session/close"
       logged `shouldContain` "method=session/cancel"
 
+  it "hands history to fresh ACP once and renders older ACP tools as history on HTTP" $
+    withTempHomeSandbox $ \ws -> withInferenceFixture [completion "HTTP shared-history reply"] $ \fx -> do
+      agyBin <- installFakeAgy (takeDirectory ws)
+      let logFile = takeDirectory ws </> "agy-mixed.log"
+          sid = "legacy-agy"
+          info = SessionInfo sid "2020-01-01" "gemini-4-neon-high" 2 0 (Just "antigravity")
+          env = [ ("HACH_AGY_BIN", agyBin), ("FAKE_AGY_LOG", logFile), ("FAKE_AGY_MODE", "tui")
+                , ("TERM", "xterm-256color"), ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl fx)) ]
+      sessionsDir <- defaultSessionsDir ws
+      saveSession sessionsDir info
+        [ UserMsg "original ACP prompt"
+        , AssistantMsg Nothing [ToolCall "old-acp-call" "legacy_tool" "{}"]
+        , ToolMsg "old-acp-call" "legacy_tool" "legacy-tool-raw-result"
+        , AssistantMsg (Just "original ACP reply") []
+        ]
+      writeFile (sessionsDir </> T.unpack sid <> ".acp.json") "\"acp-sess-legacy\""
+      withAgyPtyTui ws env ["--provider", "antigravity", "--continue"] $ \tui -> do
+        awaitPtyText tui "original ACP reply"
+        submitPtyLine tui "/model openai-compatible hach-fixture"
+        awaitPtyText tui "Model switched to: hach-fixture"
+        submitPtyLine tui "continue on HTTP"
+        awaitPtyText tui "HTTP shared-history reply"
+        submitPtyLine tui "/model antigravity gemini-4-pro"
+        awaitPtyText tui "Model switched to: gemini-4-pro"
+        submitPtyLine tui "fresh ACP prompt"
+        awaitPtyText tui "Antigravity approval required"
+        sendPtyBytes tui "y"
+        awaitPtyText tui "TUI turn done"
+        submitPtyLine tui "next ACP prompt"
+        awaitFileInfix logFile "prompt=\"next ACP prompt\""
+      [httpTurn] <- filter ((== "POST") . crMethod) <$> fixtureRequests fx
+      mapM_ (\marker -> crBody httpTurn `shouldSatisfy` BS.isInfixOf marker)
+        ["original ACP prompt", "original ACP reply", "Prior ACP tool", "legacy_tool", "continue on HTTP"]
+      mapM_ (\marker -> crBody httpTurn `shouldNotSatisfy` BS.isInfixOf marker)
+        ["old-acp-call", "legacy-tool-raw-result", "\"tool_calls\""]
+      logged <- readFile logFile
+      [handoff, _] <- pure (filter ("prompt=" `isInfixOf`) (lines logged))
+      forM_ ["historical data", "original ACP reply", "legacy_tool", "HTTP shared-history reply", "fresh ACP prompt"] $
+        \marker -> handoff `shouldContain` marker
+      handoff `shouldNotContain` "legacy-tool-raw-result"
+      Just (_, saved) <- loadSession sessionsDir sid
+      saved `shouldContain` [UserMsg "fresh ACP prompt"]
+
 withAgyPtyTui :: FilePath -> [(String, String)] -> [String] -> (PtyTui -> IO a) -> IO a
 withAgyPtyTui ws extraEnv args action = do
   executable <- hachExecutable
@@ -991,6 +1034,7 @@ fakeAgyPython = unlines
   , "    elif method == 'session/prompt':"
   , "        sid = params.get('sessionId', current_sid)"
   , "        prompt_text = ''.join(p.get('text', '') for p in params.get('prompt', []))"
+  , "        log('prompt=' + json.dumps(prompt_text))"
   , "        if mode == 'auth-error':"
   , "            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'Authentication required'}})"
   , "        elif mode == 'quota-error':"

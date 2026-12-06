@@ -10,6 +10,7 @@ module Hach.Settings
   , mergeSettings
   , loadSettingsFromFile
   , loadLayeredSettings
+  , loadUserSettings
   , goalUnavailable
   , goalUnavailableWithManagedFile
   ) where
@@ -192,6 +193,11 @@ userSettingsFile home = home </> ".config" </> "hach" </> "settings.json"
 
 projectSettingsFiles :: FilePath -> [FilePath]
 projectSettingsFiles workspace = [workspace </> ".hach" </> name | name <- ["settings.json", "settings.local.json"]]
+
+loadUserSettings :: IO (Either SettingsError Settings)
+loadUserSettings = do
+  home <- getHomeDirectory
+  fmap (maybe defaultSettings id) <$> loadSettingsFromFile (userSettingsFile home)
 
 loadLayeredSettings :: FilePath -> IO (Either SettingsError Settings)
 loadLayeredSettings workspace = do

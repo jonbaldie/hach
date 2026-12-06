@@ -19,10 +19,14 @@ module Hach.Antigravity.Runner
   , cancelAntigravityTurn
   , currentAntigravitySessionId
   , runAntigravityTurn
+  , runAntigravityTurnWithContext
+  , externalRuntimeHealthy
+  , markAcpMessage
   ) where
 
 import Hach.Antigravity.ACP
 import Hach.Antigravity.Protocol
+import Hach.WireTurn (markAcpMessage)
 import Hach.Interpreter.IO (IOEnv(..), currentIOPermissionMode)
 import Hach.Types
   ( AgentEvent(..)
@@ -55,7 +59,7 @@ import Control.Exception (bracket, finally, onException)
 import Control.Monad (void, when)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Sequence (Seq, ViewL(..), (|>))
 import qualified Data.Sequence as Seq
 import Data.Text (Text)
@@ -101,9 +105,8 @@ externalAgentModels agent workspace = do
   launchRes <- startExternalRuntime agent workspace Nothing Nothing
   case launchRes of
     Left err -> pure (Left err)
-    Right launch -> (pure $ case alAvailableModels launch of
-      [] | agent == GrokAgent -> Left "Grok Build did not advertise a model catalog."
-      models -> Right models) `finally` stopAntigravityRuntime (alRuntime launch)
+    Right launch -> pure (Right (alAvailableModels launch))
+      `finally` stopAntigravityRuntime (alRuntime launch)
 
 startAntigravityRuntime :: FilePath -> Maybe Text -> Maybe Text -> IO (Either Text AntigravityLaunch)
 startAntigravityRuntime = startExternalRuntime AntigravityAgent
@@ -129,7 +132,7 @@ startAntigravityRuntimeWithClient
 startAntigravityRuntimeWithClient client workspace mExistingSid mRequestedModel = do
   -- Keep update notifications suppressed across handshake and session/load replay.
   atomically $ do
-    writeTVar (acOnUpdate client) (const (pure ()))
+    writeTVar (acOnUpdate client) (\_ _ -> pure ())
     writeTVar (acOnPermission client) (const (pure AcpOutcomeCancelled))
   initRes <- acpInitialize client
   case initRes of
@@ -179,7 +182,7 @@ resolveAndSetModel client sid avail mCurrent mRequested =
     Nothing | acAgent client == GrokAgent -> pure (Right (fromMaybe "" mCurrent))
             | otherwise -> pure (Right (fromMaybe (fromMaybe "" (listToMaybe avail)) mCurrent))
     Just wanted
-      | (acAgent client == GrokAgent || not (null avail)) && wanted `notElem` avail ->
+      | not (null avail) && wanted `notElem` avail ->
           pure (Left (renderAcpErrorFor (acAgent client) (AcpModelUnavailable ("Unknown model ID: " <> wanted))))
       | Just wanted == mCurrent && not (null avail) ->
           pure (Right wanted)
@@ -221,7 +224,6 @@ rotateAntigravitySession rt = withMVar (arTurnLock rt) $ \_ -> do
   let client = arClient rt
   oldSid <- readTVarIO (arSessionId rt)
   curModel <- readTVarIO (arModel rt)
-  when (acAgent client == AntigravityAgent) $ void (timeout 300000 (acpCloseSession client oldSid))
   sessRes <- acpNewSession client (arWorkspace rt)
   case sessRes of
     Left err -> pure (Left (renderAcpErrorFor (acAgent client) err))
@@ -243,7 +245,7 @@ rotateAntigravitySession rt = withMVar (arTurnLock rt) $ \_ -> do
               writeTVar (arAvailableModels rt) avail
             writeTVar (arSessionId rt) newSid
             writeTVar (arModel rt) resolved
-          when (acAgent client == GrokAgent && oldSid /= newSid) $ void (timeout 300000 (acpCloseSession client oldSid))
+          when (oldSid /= newSid) $ void (timeout 300000 (acpCloseSession client oldSid))
           pure (Right newSid)
 
 cancelAntigravityTurn :: AntigravityRuntime -> IO ()
@@ -259,12 +261,21 @@ runAntigravityTurn
   -> (AgentEvent -> IO ())
   -> Text
   -> IO AntigravityTurnResult
-runAntigravityTurn rt ioEnv emit prompt = withMVar (arTurnLock rt) $ \_ -> do
+runAntigravityTurn rt ioEnv emit = runAntigravityTurnWithContext rt ioEnv emit Nothing
+
+externalRuntimeHealthy :: AntigravityRuntime -> IO Bool
+externalRuntimeHealthy = fmap isNothing . readTVarIO . acClosed . arClient
+
+runAntigravityTurnWithContext
+  :: AntigravityRuntime -> IOEnv -> (AgentEvent -> IO ()) -> Maybe Text -> Text
+  -> IO AntigravityTurnResult
+runAntigravityTurnWithContext rt ioEnv emit context prompt = withMVar (arTurnLock rt) $ \_ -> do
   sid <- readTVarIO (arSessionId rt)
   cancelVar <- newTVarIO False
   stateVar <- newMVar emptyTurnState
   let client = arClient rt
-      onUpdate upd = modifyMVar stateVar $ \st -> do
+      wirePrompt = maybe prompt (\history -> history <> "\n\nCurrent user request:\n" <> prompt) context
+      onUpdate updateSid upd = when (updateSid == sid) $ modifyMVar stateVar $ \st -> do
         let (st', evs) = applySessionUpdate upd st
         mapM_ emit evs
         pure (st', ())
@@ -277,7 +288,7 @@ runAntigravityTurn rt ioEnv emit prompt = withMVar (arTurnLock rt) $ \_ -> do
         writeTVar (acOnPermission client) onPermission
       uninstall = atomically $ do
         writeTVar (arActiveCancel rt) Nothing
-        writeTVar (acOnUpdate client) (const (pure ()))
+        writeTVar (acOnUpdate client) (\_ _ -> pure ())
         writeTVar (acOnPermission client) (const (pure AcpOutcomeCancelled))
 
   bracket install (const uninstall) $ \_ -> do
@@ -290,7 +301,7 @@ runAntigravityTurn rt ioEnv emit prompt = withMVar (arTurnLock rt) $ \_ -> do
               then pure False
               else writeTVar cancelSentVar True >> pure True
           when shouldSend $ void (acpCancel client sid)
-    promptRes <- withAsync (acpPrompt client sid prompt) $ \promptAsync ->
+    promptRes <- withAsync (acpPrompt client sid wirePrompt) $ \promptAsync ->
       let awaitCancel = atomically (readTVar cancelVar >>= check)
           gracefulStop = do
             sendCancelOnce

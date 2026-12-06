@@ -1,6 +1,7 @@
 module Hach.ChatGPT.Auth
   ( chatGPTLogin
   , chatGPTModels
+  , chatGPTModelOptions
   , chatGPTToken
   ) where
 
@@ -26,6 +27,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (UTCTime, addUTCTime, getCurrentTime)
 import GHC.Generics (Generic)
+import Hach.Types (EffortLevel)
 import Hach.ChatGPT.Protocol
 import Hach.ChatGPT.Store (readCredentialRecord, withCredentialLock, writeCredentialRecord)
 import qualified Network.HTTP.Client as HTTP
@@ -130,12 +132,15 @@ chatGPTToken = withCredentialLock $ runExceptT $ do
     else throwE "The ChatGPT access token expired before it could be used. Try again shortly."
 
 chatGPTModels :: IO (Either Text [Text])
-chatGPTModels = runExceptT $ do
+chatGPTModels = fmap (fmap (map fst)) chatGPTModelOptions
+
+chatGPTModelOptions :: IO (Either Text [(Text, [EffortLevel])])
+chatGPTModelOptions = runExceptT $ do
   token <- ExceptT chatGPTToken
   request <- officialRequest (resource <> "/models")
   raw <- requestJSON "ChatGPT model discovery" request
     { HTTP.requestHeaders = [(hAuthorization, "Bearer " <> TE.encodeUtf8 token)] }
-  except (modelCatalog raw)
+  except (modelOptions raw)
 
 refresh :: (SessionState -> Auth ()) -> Text -> Credentials -> Auth (Either Credentials Rotation)
 refresh persist cid previous = ExceptT $ mask $ \restore -> runExceptT $ do

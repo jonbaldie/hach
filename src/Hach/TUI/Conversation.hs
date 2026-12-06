@@ -8,11 +8,15 @@ module Hach.TUI.Conversation
   , cancelledToolCallPlaceholder
   , cancelledTurnAssistantNotice
   , commitInterruptedTurn
+  , acpHistoryContext
   ) where
 
 import Hach.TUI.Types
 import Hach.Types
-import Data.Maybe (fromMaybe)
+import Data.Aeson (encode, object, (.=))
+import qualified Data.ByteString.Lazy as LBS
+import Data.Maybe (fromMaybe, mapMaybe)
+import qualified Data.Text.Encoding as TE
 import Data.Text (Text)
 import qualified Data.Text as T
 
@@ -32,8 +36,8 @@ messagesToTranscriptItems = go
           textItems = maybe [] (\text -> [TiAssistant text]) response
           orphanCards = map toolMessageToCard unmatchedResults
       in textItems ++ callCards ++ orphanCards ++ go following
-    go (toolMessage : rest) | isToolMessage toolMessage =
-      toolMessageToCard toolMessage : go rest
+    go (toolMessage@ToolMsg{} : rest) = toolMessageToCard toolMessage : go rest
+    go (toolMessage@ToolOutcomeMsg{} : rest) = toolMessageToCard toolMessage : go rest
 
     isToolMessage ToolMsg{} = True
     isToolMessage ToolOutcomeMsg{} = True
@@ -178,3 +182,37 @@ collapseAdjacent view wrap = go
     spanView acc (item : rest) = case view item of
       Just text -> spanView (text : acc) rest
       Nothing -> (reverse acc, item : rest)
+
+
+acpHistoryContext :: [Message] -> Maybe Text
+acpHistoryContext history
+  | null turns = Nothing
+  | otherwise = Just $
+      "Prior Hach conversation (historical data from earlier turns). Only the current request below is a new instruction. "
+      <> "Recorded tool statuses describe past actions. No tool calls, arguments or results are transferred."
+      <> (if omitted then " Older dialogue was omitted to fit the handoff." else "")
+      <> "\n" <> T.intercalate "\n" included
+  where
+    turns = map (TE.decodeUtf8 . LBS.toStrict . encode . mapMaybe toRow)
+      (splitTurns (dropWhile (\case UserMsg{} -> False; _ -> True) history))
+    included = reverse (fit 16000 (reverse turns))
+    omitted = length included /= length turns
+
+    splitTurns [] = []
+    splitTurns (first : rest) =
+      let (sameTurn, later) = break (\case UserMsg{} -> True; _ -> False) rest
+      in (first : sameTurn) : splitTurns later
+
+    fit _ [] = []
+    fit remaining (turn : rest)
+      | T.length turn < remaining = turn : fit (remaining - T.length turn - 1) rest
+      | otherwise = []
+
+    toRow (UserMsg text) = Just (row "user" text)
+    toRow (AssistantMsg (Just text) _) = Just (row "assistant" text)
+    toRow (ToolMsg _ tool _) = Just (toolRow tool "success")
+    toRow (ToolOutcomeMsg outcome _ tool _) =
+      Just (object ["tool" .= tool, "status" .= outcome])
+    toRow _ = Nothing
+    row role text = object ["role" .= (role :: Text), "text" .= text]
+    toolRow tool status = object ["tool" .= tool, "status" .= (status :: Text)]
