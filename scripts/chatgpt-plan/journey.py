@@ -725,7 +725,13 @@ def exercise(plan, workspace, bin_dir):
         check(not (workspace / "denied.txt").exists(), "denied tool changed the workspace")
         return answer(deny_ack)
 
+    def goal_agent(request):
+        check("max_output_tokens" not in request, "goal agent received the evaluator's cap")
+        return answer(goal_ack)
+
     def evaluate(request):
+        check(request.get("max_output_tokens") == 512,
+              "goal evaluator did not send max_output_tokens=512")
         check(not request.get("tools") and "tool_choice" not in request,
               "goal evaluator exposed tools")
         check(request.get("reasoning", {}).get("effort") == "high",
@@ -826,7 +832,7 @@ def exercise(plan, workspace, bin_dir):
     output("goal evaluator uses plan with billed overrides", [
         "--continue", *print_json, "/goal Return the final receipt.",
     ], expected={"answer": goal_ack, "goal_status": "achieved"},
-           replies=(lambda _: answer(goal_ack), evaluate))
+           replies=(goal_agent, evaluate))
 
     for label, status, code, message in [
         ("Responses quota", 429, "subscription_sharing_usage_limit_exceeded", "sharing quota"),

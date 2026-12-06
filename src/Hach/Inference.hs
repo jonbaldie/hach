@@ -49,7 +49,7 @@ module Hach.Inference
 import Hach.Types
 import Hach.Exception (trySync)
 import Hach.Version (userAgent)
-import Hach.ChatGPT.Responses (encodeResponsesRequest, sendChatGPTResponsesWithRetry)
+import Hach.ChatGPT.Responses (encodeResponsesRequestWithMaxTokens, sendChatGPTResponsesWithMaxTokens)
 import Hach.Inference.Retry (withInferenceResponse)
 import Hach.WireTurn (providerMessage, wireTurns)
 import Control.Applicative ((<|>))
@@ -484,8 +484,8 @@ encodeChatRequest :: InferenceInterface -> ChatRequest -> Value
 encodeChatRequest iface = encodeChatRequestWithMaxTokens iface Nothing
 
 encodeChatRequestWithMaxTokens :: InferenceInterface -> Maybe Int -> ChatRequest -> Value
-encodeChatRequestWithMaxTokens InterfaceChatGPT _ ChatRequest{..} =
-  encodeResponsesRequest reqModel reqMessages reqTools reqToolChoice reqEffort
+encodeChatRequestWithMaxTokens InterfaceChatGPT maxTokens ChatRequest{..} =
+  encodeResponsesRequestWithMaxTokens maxTokens reqModel reqMessages reqTools reqToolChoice reqEffort
 encodeChatRequestWithMaxTokens iface maxTokens ChatRequest{..} =
   object (base ++ toolsPart ++ effortPart ++ [maxTokensField .= n | Just n <- [maxTokens]])
   where
@@ -657,8 +657,8 @@ sendInferenceRequest _ _ _ InferenceConnection{icInterface = InterfaceAntigravit
   pure (Left ("Antigravity runs through ACP, not Hach HTTP inference.", Nothing))
 sendInferenceRequest _ _ _ InferenceConnection{icInterface = InterfaceXAI} _ =
   pure (Left ("Grok Build requires ACP through the Grok CLI.", Nothing))
-sendInferenceRequest onRetry _ mgr InferenceConnection{icInterface = InterfaceChatGPT} ChatRequest{..} =
-  fmap fst <$> sendChatGPTResponsesWithRetry onRetry Nothing mgr reqModel reqMessages reqTools reqToolChoice reqEffort
+sendInferenceRequest onRetry maxTokens mgr InferenceConnection{icInterface = InterfaceChatGPT} ChatRequest{..} =
+  sendChatGPTResponsesWithMaxTokens onRetry maxTokens mgr reqModel reqMessages reqTools reqToolChoice reqEffort
 sendInferenceRequest onRetry maxTokens mgr InferenceConnection{..} chatReq = do
   initReq <- parseRequest (T.unpack icEndpoint)
   let req = initReq
