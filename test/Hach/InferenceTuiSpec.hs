@@ -200,7 +200,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
             reqs1 <- fixtureRequests fx
             length reqs1 `shouldBe` 2
 
-            -- Switching model keeps the connection and effort.
+            -- Switching model keeps the connection but resets reasoning effort.
             submit tui "/model other-model"
             awaitText tui "Model switched to: other-model"
             submit tui "and again"
@@ -210,7 +210,8 @@ spec = describe "TUI on a pseudo-terminal" $ do
             field ["model"] third `shouldBe` Just (String "other-model")
             requestHeader "authorization" third `shouldBe` Just "Bearer sk-tui"
             crPath third `shouldBe` crPath first'
-            field ["reasoning_effort"] third `shouldBe` Just (String "low")
+            field ["reasoning_effort"] first' `shouldBe` Just (String "low")
+            field ["reasoning_effort"] third `shouldBe` Nothing
 
             -- Missing cost is reported as unknown, never estimated.
             submit tui "/cost"
