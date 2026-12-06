@@ -858,48 +858,57 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
       logged `shouldContain` "method=session/cancel"
 
   it "hands history to fresh ACP once and renders older ACP tools as history on HTTP" $
-    withTempHomeSandbox $ \ws -> withInferenceFixture [replyJson 200 (Aeson.object ["data" Aeson..= ([] :: [Aeson.Value])]), completion "HTTP shared-history reply"] $ \fx -> do
-      agyBin <- installFakeAgy (takeDirectory ws)
-      let logFile = takeDirectory ws </> "agy-mixed.log"
-          sid = "legacy-agy"
-          info = SessionInfo sid "2020-01-01" "gemini-4-neon-high" 2 0 (Just "antigravity")
-          env = [ ("HACH_AGY_BIN", agyBin), ("FAKE_AGY_LOG", logFile), ("FAKE_AGY_MODE", "tui")
-                , ("TERM", "xterm-256color"), ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl fx)) ]
-      sessionsDir <- defaultSessionsDir ws
-      saveSession sessionsDir info
-        [ UserMsg "original ACP prompt"
-        , AssistantMsg Nothing [ToolCall "old-acp-call" "legacy_tool" "{}"]
-        , ToolMsg "old-acp-call" "legacy_tool" "legacy-tool-raw-result"
-        , AssistantMsg (Just "original ACP reply") []
-        ]
-      writeFile (sessionsDir </> T.unpack sid <> ".acp.json") "\"acp-sess-legacy\""
-      withAgyPtyTui ws env ["--provider", "antigravity", "--continue"] $ \tui -> do
-        awaitPtyText tui "original ACP reply"
-        submitPtyLine tui "/model openai-compatible hach-fixture"
-        awaitPtyText tui "Model switched to: hach-fixture"
-        submitPtyLine tui "continue on HTTP"
-        awaitPtyText tui "HTTP shared-history reply"
-        doesFileExist (sessionsDir </> T.unpack sid <> ".acp.json") `shouldReturn` False
-        submitPtyLine tui "/model antigravity gemini-4-pro"
-        awaitPtyText tui "Model switched to: gemini-4-pro"
-        submitPtyLine tui "fresh ACP prompt"
-        awaitPtyText tui "Antigravity approval required"
-        sendPtyBytes tui "y"
-        awaitPtyText tui "TUI turn done"
-        submitPtyLine tui "next ACP prompt"
-        awaitFileInfix logFile "prompt=\"next ACP prompt\""
-      [httpTurn] <- filter ((== "POST") . crMethod) <$> fixtureRequests fx
-      mapM_ (\marker -> crBody httpTurn `shouldSatisfy` BS.isInfixOf marker)
-        ["original ACP prompt", "original ACP reply", "Prior ACP tool", "legacy_tool", "continue on HTTP"]
-      mapM_ (\marker -> crBody httpTurn `shouldNotSatisfy` BS.isInfixOf marker)
-        ["old-acp-call", "legacy-tool-raw-result", "\"tool_calls\""]
-      logged <- readFile logFile
-      [handoff, _] <- pure (filter ("prompt=" `isInfixOf`) (lines logged))
-      forM_ ["historical data", "original ACP reply", "legacy_tool", "HTTP shared-history reply", "fresh ACP prompt"] $
-        \marker -> handoff `shouldContain` marker
-      handoff `shouldNotContain` "legacy-tool-raw-result"
-      Just (_, saved) <- loadSession sessionsDir sid
-      saved `shouldContain` [UserMsg "fresh ACP prompt"]
+    withTempHomeSandbox $ \ws -> withInferenceFixture
+      [ replyJson 200 (Aeson.object ["data" Aeson..= ([] :: [Aeson.Value])])
+      , replyJson 400 (Aeson.object ["error" Aeson..= ("fixture rejects first HTTP turn" :: T.Text)])
+      , completion "HTTP shared-history reply"
+      ] $ \fx -> do
+        agyBin <- installFakeAgy (takeDirectory ws)
+        let logFile = takeDirectory ws </> "agy-mixed.log"
+            sid = "legacy-agy"
+            info = SessionInfo sid "2020-01-01" "gemini-4-neon-high" 2 0 (Just "antigravity")
+            env = [ ("HACH_AGY_BIN", agyBin), ("FAKE_AGY_LOG", logFile), ("FAKE_AGY_MODE", "tui")
+                  , ("TERM", "xterm-256color"), ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl fx)) ]
+        sessionsDir <- defaultSessionsDir ws
+        saveSession sessionsDir info
+          [ UserMsg "original ACP prompt"
+          , AssistantMsg Nothing [ToolCall "old-acp-call" "legacy_tool" "{}"]
+          , ToolMsg "old-acp-call" "legacy_tool" "legacy-tool-raw-result"
+          , AssistantMsg (Just "original ACP reply") []
+          ]
+        writeFile (sessionsDir </> T.unpack sid <> ".acp.json") "\"acp-sess-legacy\""
+        withAgyPtyTui ws env ["--provider", "antigravity", "--continue"] $ \tui -> do
+          awaitPtyText tui "original ACP reply"
+          submitPtyLine tui "/model openai-compatible hach-fixture"
+          awaitPtyText tui "Model switched to: hach-fixture"
+          submitPtyLine tui "rejected HTTP turn"
+          awaitPtyText tui "OpenAI-compatible API error (HTTP 400)"
+          loadSessionAcpId sessionsDir sid `shouldReturn` Just "acp-sess-legacy"
+          Just (afterFailure, _) <- loadSession sessionsDir sid
+          siProvider afterFailure `shouldBe` Just "antigravity"
+          submitPtyLine tui "continue on HTTP"
+          awaitPtyText tui "HTTP shared-history reply"
+          doesFileExist (sessionsDir </> T.unpack sid <> ".acp.json") `shouldReturn` False
+          submitPtyLine tui "/model antigravity gemini-4-pro"
+          awaitPtyText tui "Model switched to: gemini-4-pro"
+          submitPtyLine tui "fresh ACP prompt"
+          awaitPtyText tui "Antigravity approval required"
+          sendPtyBytes tui "y"
+          awaitPtyText tui "TUI turn done"
+          submitPtyLine tui "next ACP prompt"
+          awaitFileInfix logFile "prompt=\"next ACP prompt\""
+        [_, httpTurn] <- filter ((== "POST") . crMethod) <$> fixtureRequests fx
+        mapM_ (\marker -> crBody httpTurn `shouldSatisfy` BS.isInfixOf marker)
+          ["original ACP prompt", "original ACP reply", "Prior ACP tool", "legacy_tool", "continue on HTTP"]
+        mapM_ (\marker -> crBody httpTurn `shouldNotSatisfy` BS.isInfixOf marker)
+          ["old-acp-call", "legacy-tool-raw-result", "rejected HTTP turn", "\"tool_calls\""]
+        logged <- readFile logFile
+        [handoff, _] <- pure (filter ("prompt=" `isInfixOf`) (lines logged))
+        forM_ ["historical data", "original ACP reply", "legacy_tool", "HTTP shared-history reply", "fresh ACP prompt"] $
+          \marker -> handoff `shouldContain` marker
+        handoff `shouldNotContain` "legacy-tool-raw-result"
+        Just (_, saved) <- loadSession sessionsDir sid
+        saved `shouldContain` [UserMsg "fresh ACP prompt"]
 
 withAgyPtyTui :: FilePath -> [(String, String)] -> [String] -> (PtyTui -> IO a) -> IO a
 withAgyPtyTui ws extraEnv args action = do

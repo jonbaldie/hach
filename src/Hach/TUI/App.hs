@@ -511,6 +511,12 @@ discoverModels runtime@TuiRuntime{..} generation = do
   probe <- async (mapConcurrently_ discover [minBound ..] >> writeBChan rtEvents (EvModelDiscoveryDone generation))
   writeIORef rtCatalogProbe (Just probe)
 
+cancelCatalogProbe :: TuiRuntime -> IO ()
+cancelCatalogProbe runtime = do
+  probe <- atomicModifyIORef' (rtCatalogProbe runtime) (\running -> (Nothing, running))
+  -- A probe may be blocked publishing into the TUI event queue.
+  interruptWorker probe
+
 switchModel :: TuiRuntime -> TuiState -> ModelTarget -> IO TuiState
 switchModel runtime@TuiRuntime{..} state target@(ModelTarget iface model)
   | RunActive _ <- tsRunState state = pure (appendNotice "Wait for the current turn to finish before switching models." state)
@@ -528,9 +534,7 @@ switchModel runtime@TuiRuntime{..} state target@(ModelTarget iface model)
             Left _ -> pure (failed "Could not prepare the selected provider.")
             Right (Left err) -> pure (failed err)
             Right (Right (route, catalog, instructions, replaced)) -> do
-              probe <- atomicModifyIORef' rtCatalogProbe (\running -> (Nothing, running))
-              -- A probe may be blocked publishing into the TUI event queue.
-              interruptWorker probe
+              cancelCatalogProbe runtime
               writeIORef rtRoute route
               when replaced (mapM_ (void . trySync . stopAntigravityRuntime) (routeExternal old))
               let env = routeEnv route
@@ -1058,7 +1062,7 @@ applyTransition runtime alreadySaved prev next actions = do
   when (cleared && ActionCancelAgent `elem` actions) $
     liftIO (cancelActiveAgent runtime)
   mRotateErr <- if cleared
-    then liftIO (rtRotateSession runtime prev)
+    then liftIO (cancelCatalogProbe runtime >> rtRotateSession runtime prev)
     else do
       when goalSaved $
         liftIO (rtSaveSession runtime next)
@@ -1069,6 +1073,7 @@ applyTransition runtime alreadySaved prev next actions = do
       pure Nothing
   put next { tsHistoryWindowOrigin = Nothing }
   when cleared $ do
+    modify (\st -> st { tsCatalogGeneration = tsCatalogGeneration st + 1, tsDiscoveringModels = False })
     route <- liftIO (readIORef (rtRoute runtime))
     case (route, mRotateErr) of
       (ExternalRoute env agent pending, Nothing) -> do
@@ -1184,9 +1189,15 @@ handleBrickEvent runtime = \case
                 Left err -> applyTransition runtime True prev (appendNotice ("Goal checkpoint failed: " <> T.pack (show err)) prev) []
           | otherwise -> do
               when (commitsNewHistory event actions && tsSessionEpoch prev == tsSessionEpoch next
-                    && tsConversation prev /= tsConversation next) $
+                    && tsConversation prev /= tsConversation next
+                    && storedDialogue prev /= storedDialogue next) $
                 liftIO (rtCommitSessionRoute runtime)
               applyTransition runtime False prev next actions
+
+    storedDialogue = cleanHistoryForSession . filter isDialogue . tsConversation
+      where
+        isDialogue SystemMsg{} = False
+        isDialogue _ = True
 
     commitsNewHistory (EvWorker _ _) _ = True
     commitsNewHistory _ actions = ActionCancelAgent `elem` actions
