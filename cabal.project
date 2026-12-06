@@ -21,4 +21,4 @@ if os(osx) && arch(x86_64)
 source-repository-package
   type: git
   location: https://github.com/jonbaldie/vty-unix.git
-  tag: bca0be7299ba277e1409b91b198368c632e6ccbe
+  tag: 8ce26ff9823a69e01129e94dc817da50bc8fd48e

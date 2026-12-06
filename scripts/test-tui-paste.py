@@ -67,6 +67,8 @@ def check(binary, home, server, term, split):
                     os.write(master, payload[:5])
                     time.sleep(.2)
                     os.write(master, payload[5:])
+                elif split == 'escape' and bracketed:
+                    os.write(master, b'\x1b' + payload)
                 elif split == 'end' and bracketed:
                     os.write(master, payload[:-3])
                     time.sleep(.2)
@@ -121,3 +123,4 @@ if __name__ == '__main__':
         verify(binary, 'vt100')
         verify(binary, 'xterm-256color', 'start')
         verify(binary, 'xterm-256color', 'end')
+        verify(binary, 'xterm-256color', 'escape')
