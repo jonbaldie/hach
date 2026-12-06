@@ -781,6 +781,7 @@ handleInputKey key state@TuiState{..} = case key of
   KeyEnd -> moveCaret 0
 
   KeyChar c -> edit 0 0 [c]
+  KeyPaste text | not (T.null text) -> edit 0 0 (T.unpack text)
   KeyBackspace | offset < inputLength -> backspace
   KeyWordBackspace | offset < inputLength -> edit (wordStep leftClusters) 0 []
   KeyDelete

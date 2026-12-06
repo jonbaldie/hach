@@ -123,11 +123,14 @@ import System.Posix.Temp (mkdtemp)
 import System.IO.Error (catchIOError, tryIOError)
 import System.Timeout (timeout)
 import Control.Monad.IO.Class (liftIO)
+import Data.Char (isControl)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (findIndex)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Text.Encoding (decodeUtf8With)
+import Data.Text.Encoding.Error (lenientDecode)
 import GHC.Clock (getMonotonicTime)
 import qualified Graphics.Vty as Vty
 import Lens.Micro ((^.))
@@ -135,6 +138,7 @@ import Lens.Micro ((^.))
 -- | Convert Vty events to abstracted 'UserKey's.
 vtyToUserKey :: Vty.Event -> Maybe UserKey
 vtyToUserKey = \case
+  Vty.EvPaste bytes -> Just . KeyPaste . cleanPaste $ decodeUtf8With lenientDecode bytes
   Vty.EvKey (Vty.KChar 'j') [Vty.MCtrl] -> Just (KeyChar '\n')
   Vty.EvKey (Vty.KChar 'q') [Vty.MCtrl] -> Just (KeyCtrl 'q')
   Vty.EvKey (Vty.KChar 'c') [Vty.MCtrl] -> Just (KeyCtrl 'c')
@@ -165,6 +169,12 @@ vtyToUserKey = \case
   Vty.EvKey (Vty.KFun 1) []            -> Just KeyF1
   Vty.EvKey (Vty.KChar c) []           -> Just (KeyChar c)
   _                                    -> Nothing
+
+-- The tty swaps CR and LF (see buildTuiVty), so pasted CRLF arrives as LFCR.
+cleanPaste :: Text -> Text
+cleanPaste = T.filter (\c -> c == '\n' || c == '\t' || not (isControl c))
+           . T.replace "\r" "\n"
+           . T.replace "\n\r" "\n"
 
 -- | Brick wraps wheel input over viewports in 'MouseDown', while input
 -- outside those regions remains a raw 'VtyEvent'. Handle both forms.
