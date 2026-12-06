@@ -2,10 +2,12 @@ module Hach.ChatGPT.Responses
   ( sendChatGPTResponses
   , sendChatGPTResponsesWithReplay
   , sendChatGPTResponsesWithRetry
+  , sendChatGPTResponsesWithMaxTokens
   , ResponsesReplay
   , chatGPTResponsesEndpoint
   , ResponsesResult
   , encodeResponsesRequest
+  , encodeResponsesRequestWithMaxTokens
   , readResponsesStream
   , responsesHttpError
   , responsesTransportError
@@ -75,7 +77,20 @@ sendChatGPTResponsesWithRetry
   :: [IO Bool] -> Maybe ResponsesReplay
   -> Manager -> Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel
   -> IO (Either (Text, Maybe TokenUsage) (AssistantResponse, ResponsesReplay))
-sendChatGPTResponsesWithRetry onRetry replay manager model messages tools choice effort = do
+sendChatGPTResponsesWithRetry onRetry = sendResponsesRequest onRetry Nothing
+
+sendChatGPTResponsesWithMaxTokens
+  :: [IO Bool] -> Maybe Int
+  -> Manager -> Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel
+  -> IO ResponsesResult
+sendChatGPTResponsesWithMaxTokens onRetry maxTokens manager model messages tools choice effort =
+  fmap fst <$> sendResponsesRequest onRetry maxTokens Nothing manager model messages tools choice effort
+
+sendResponsesRequest
+  :: [IO Bool] -> Maybe Int -> Maybe ResponsesReplay
+  -> Manager -> Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel
+  -> IO (Either (Text, Maybe TokenUsage) (AssistantResponse, ResponsesReplay))
+sendResponsesRequest onRetry maxTokens replay manager model messages tools choice effort = do
   credential <- chatGPTToken
   case credential of
     Left err -> pure (streamError (T.take 512 (T.map withoutControls err)))
@@ -110,7 +125,7 @@ sendChatGPTResponsesWithRetry onRetry replay manager model messages tools choice
                 , (hAccept, "text/event-stream")
                 ]
             , requestBody = RequestBodyLBS
-                (Aeson.encode (requestValue model input tools choice effort))
+                (Aeson.encode (requestValue maxTokens model input tools choice effort))
             , redirectCount = 0
             , checkResponse = \_ _ -> pure ()
             , responseTimeout = responseTimeoutMicro requestDeadline
@@ -129,16 +144,22 @@ toolNamespace = "hach"
 
 encodeResponsesRequest
   :: Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel -> Value
-encodeResponsesRequest model messages = requestValue model (historyItems messages)
+encodeResponsesRequest = encodeResponsesRequestWithMaxTokens Nothing
 
-requestValue :: Text -> [Value] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel -> Value
-requestValue model input tools choice effort = object $
+encodeResponsesRequestWithMaxTokens
+  :: Maybe Int -> Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel -> Value
+encodeResponsesRequestWithMaxTokens maxTokens model messages =
+  requestValue maxTokens model (historyItems messages)
+
+requestValue :: Maybe Int -> Text -> [Value] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel -> Value
+requestValue maxTokens model input tools choice effort = object $
   [ "model" .= model
   , "input" .= input
   , "store" .= False
   , "stream" .= True
   ] ++ toolFields
     ++ ["reasoning" .= object ["effort" .= effortLevelName level] | Just level <- [effort]]
+    ++ ["max_output_tokens" .= n | Just n <- [maxTokens]]
   where
     toolFields
       | null tools = []
