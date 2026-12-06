@@ -108,12 +108,6 @@ errorSpec = describe "classifyError" $ do
         reason `shouldNotSatisfy` T.isInfixOf "--permission-mode acceptEdits"
         isHeadlessAskDeniedReason reason `shouldBe` True
 
-    it "does not suggest dontAsk again when an explicit rule still requires approval" $ do
-      forM_ [headlessAskDeniedReason ModeDontAsk AuthorityCommand,
-             headlessAskBlockedMessage ModeDontAsk [AuthorityCommand]] $ \message -> do
-        message `shouldSatisfy` T.isInfixOf "permission_rules"
-        message `shouldNotSatisfy` T.isInfixOf "--permission-mode dontAsk"
-
     it "does not repeat the active acceptEdits mode for a denied file edit" $ do
       let reason = headlessAskDeniedReason ModeAcceptEdits AuthorityWorkspaceWrite
       reason `shouldSatisfy` T.isInfixOf "permission_rules"

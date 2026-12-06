@@ -9,7 +9,7 @@ module Hach.InferenceCliSpec (spec) where
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar)
 import Control.Exception (bracket_)
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
@@ -139,7 +139,7 @@ slimlineSpec = describe "--slimline" $ do
         doesFileExist (ws </> "alias-denied") `shouldReturn` False
         BS.readFile (ws </> "allowed") `shouldReturn` "bash"
 
-  forM_ ["default", "acceptEdits"] $ \mode ->
+  forM_ ["default", "acceptEdits", "dontAsk"] $ \mode ->
     it ("explains headless permission recovery for bash in " <> mode) $
       withSandbox $ \ws -> do
         let replies =
@@ -147,7 +147,10 @@ slimlineSpec = describe "--slimline" $ do
               , completion "done"
               ]
             run fx = runWith ws [] (compatible fx <> ["--slimline", "--permission-mode", mode, "read AGENTS.md"])
+            setRule action = writeSettings ws $ object
+              ["permission_rules" .= [object ["action" .= (action :: Text), "tool" .= ("run_command" :: Text)]]]
         writeWorkspaceFile ws "AGENTS.md" "ORCHARD42"
+        when (mode == "dontAsk") (setRule "ask")
         withInferenceFixture replies $ \fx -> do
           result <- run fx
           hrExit result `shouldBe` ExitFailure 1
@@ -158,7 +161,8 @@ slimlineSpec = describe "--slimline" $ do
             message `shouldSatisfy` T.isInfixOf "run_command"
             message `shouldNotSatisfy` T.isInfixOf "permissions.allow"
             message `shouldNotSatisfy` T.isInfixOf "--permission-mode acceptEdits"
-        writeSettings ws $ object ["permission_rules" .= [object ["action" .= ("allow" :: Text), "tool" .= ("run_command" :: Text)]]]
+            message `shouldNotSatisfy` T.isInfixOf ("--permission-mode " <> T.pack mode)
+        setRule "allow"
         withInferenceFixture replies $ \fx -> do
           result <- run fx
           hrExit result `shouldBe` ExitSuccess

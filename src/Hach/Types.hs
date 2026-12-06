@@ -916,7 +916,7 @@ headlessAskRecovery mode authorities =
             <> if mode `elem` [ModeDefault, ModeAcceptEdits, ModeAuto]
                  then " --permission-mode dontAsk approves all commands without a matching rule."
                  else ""
-      | mode /= ModeAcceptEdits && not (null authorities) && all (== AuthorityWorkspaceWrite) authorities =
+      | mode == ModeDefault && not (null authorities) && all (== AuthorityWorkspaceWrite) authorities =
           " Without a matching rule, --permission-mode acceptEdits allows file edits."
       | otherwise = ""
 

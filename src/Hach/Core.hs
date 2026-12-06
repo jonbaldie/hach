@@ -815,8 +815,13 @@ headlessAskBlockedMessageForOutcomes outcomes =
                 | ToolPermissionDenied (HeadlessAskDenied mode authority) <- outcomes
                 , isMutationAuthority authority
                 ]
-      mode = if any ((== ModeAcceptEdits) . fst) denials then ModeAcceptEdits else ModeDefault
-  in headlessAskBlockedMessage mode (map snd denials)
+      modes = map fst denials
+      recoveryMode
+        | ModeDontAsk `elem` modes = ModeDontAsk
+        | ModeAcceptEdits `elem` modes = ModeAcceptEdits
+        | ModeAuto `elem` modes = ModeAuto
+        | otherwise = ModeDefault
+  in headlessAskBlockedMessage recoveryMode (map snd denials)
 
 isMutationTool :: Text -> Bool
 isMutationTool name =
