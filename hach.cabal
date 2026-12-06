@@ -72,6 +72,8 @@ library
         Hach.Tasks
         Hach.Notifications
         Hach.Clipboard
+        Hach.ShellOutput
+        Hach.UsageTelemetry
     other-modules:
         Hach.Compaction
         Hach.WireTurn
@@ -203,6 +205,8 @@ test-suite hach-test
         Hach.WorkingDirsSpec
         Hach.CLISpec
         Hach.TypesSpec
+        Hach.ShellOutputSpec
+        Hach.UsageTelemetrySpec
     build-tool-depends:
         hach:hach
     build-depends:

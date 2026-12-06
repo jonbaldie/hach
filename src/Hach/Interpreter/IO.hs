@@ -39,6 +39,7 @@ import qualified Hach.Sessions as Sessions
 import Hach.Settings (defaultSettings)
 import Hach.Tools
 import Hach.Types
+import Hach.UsageTelemetry (UsageTelemetrySink, recordTelemetryEvent, recordTelemetryEventForEpoch)
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (race, wait, withAsync)
@@ -49,7 +50,7 @@ import Data.Aeson ((.:), (.:?))
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isAlphaNum, isAscii)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find, nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -104,8 +105,11 @@ data IOEnv = IOEnv
   , ioCurrentWorktree  :: !(IORef (Maybe FilePath))
   , ioVerbose          :: !Bool
   , ioPerms            :: !PermissionRuntime
-  , ioEffortLevel      :: !(Maybe EffortLevel)
-  , ioResolveAsk       :: Text -> Text -> Text -> IO (Maybe PermissionDenial)
+  , ioEffortLevel       :: !(Maybe EffortLevel)
+  , ioUsageTelemetry    :: !(Maybe UsageTelemetrySink)
+  , ioTelemetryEpoch    :: !(Maybe Int)
+  , ioLastGoalEvalTarget :: !(IORef (Maybe (Text, Text)))
+  , ioResolveAsk        :: Text -> Text -> Text -> IO (Maybe PermissionDenial)
   }
 
 -- | Initialize a new 'IOEnv' for the default OpenRouter connection with the
@@ -124,20 +128,24 @@ newIOEnvWithPermissions perms conn model workspace verbose = do
   modeBeforePlanRef <- newIORef Nothing
   wsRef <- newIORef workspace
   wtRef <- newIORef Nothing
+  goalEvalTargetRef <- newIORef Nothing
   pure IOEnv
-    { ioManager          = mgr
-    , ioPlanReplay       = replay
-    , ioConnection       = conn
-    , ioModel            = model
-    , ioWorkspace        = workspace
-    , ioToolProfile      = StandardTools
-    , ioWorkingDirs      = []
-    , ioCurrentWorkspace = wsRef
-    , ioCurrentWorktree  = wtRef
-    , ioVerbose          = verbose
-    , ioPerms            = PermissionRuntime modeRef modeBeforePlanRef (iopRules perms) (iopHooks perms)
-    , ioEffortLevel      = Nothing
-    , ioResolveAsk       = \tool args _ -> do
+    { ioManager           = mgr
+    , ioPlanReplay        = replay
+    , ioConnection        = conn
+    , ioModel             = model
+    , ioWorkspace         = workspace
+    , ioToolProfile       = StandardTools
+    , ioWorkingDirs       = []
+    , ioCurrentWorkspace  = wsRef
+    , ioCurrentWorktree   = wtRef
+    , ioVerbose           = verbose
+    , ioPerms             = PermissionRuntime modeRef modeBeforePlanRef (iopRules perms) (iopHooks perms)
+    , ioEffortLevel       = Nothing
+    , ioUsageTelemetry    = Nothing
+    , ioTelemetryEpoch    = Nothing
+    , ioLastGoalEvalTarget = goalEvalTargetRef
+    , ioResolveAsk        = \tool args _ -> do
         mode <- readIORef modeRef
         let auth = case resolveTool (ToolCall "" tool args) of
               Just (Right resolved) -> resolvedToolAuthority resolved
@@ -395,6 +403,7 @@ evaluateGoalIO env condition transcript = do
   where
     timeoutSeconds = 30
     evaluate = do
+      writeIORef (ioLastGoalEvalTarget env) Nothing
       modelOverride <- nonBlankEnv "ANTHROPIC_DEFAULT_HAIKU_MODEL"
       provider <- fmap T.toLower <$> nonBlankEnv "CLAUDE_CODE_GOAL_PROVIDER"
       effort <- nonBlankEnv "CLAUDE_CODE_GOAL_REASONING_EFFORT"
@@ -411,6 +420,7 @@ evaluateGoalIO env condition transcript = do
       if T.null (T.strip model)
         then pure (GoalEvaluatorError "no model to run on" Nothing)
         else do
+          writeIORef (ioLastGoalEvalTarget env) (Just (interfaceName (icInterface conn), model))
           let history = renderGoalTranscript (2 * contextWindow) transcript
               prompt = "<transcript>\n" <> history <> "\n</transcript>\n\n"
                 <> "Based on the conversation transcript above, has the following stopping condition been satisfied? Answer based on transcript evidence only.\nCondition: "
@@ -575,7 +585,17 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
             scope <- currentIOWorkspaceScope env
             executeCodingTool scope call
 
-  , interpLog = logger
+  , interpLog = \ev -> do
+      case ioUsageTelemetry of
+        Nothing -> pure ()
+        Just sink -> do
+          (provider, model) <- case ev of
+            EvGoalEvaluationUsage _ -> do
+              mTarget <- atomicModifyIORef' ioLastGoalEvalTarget (\t -> (Nothing, t))
+              pure (fromMaybe (interfaceName (icInterface ioConnection), ioModel) mTarget)
+            _ -> pure (interfaceName (icInterface ioConnection), ioModel)
+          maybe (recordTelemetryEvent sink) (recordTelemetryEventForEpoch sink) ioTelemetryEpoch provider model ev
+      logger ev
 
   , interpEvaluate = evaluateGoalIO env
   , interpGoalAttached = pure True

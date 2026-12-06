@@ -543,8 +543,9 @@ agentStepWhen permit cfg tools turn spent outcomes currentHistory freshGoalTools
 compactHistory :: AgentConfig -> Maybe TokenUsage -> [Message] -> AgentProgram [Message]
 compactHistory cfg usage history
   | compactionTriggered cfg usage = do
-      logEvent EvContextCompacted
-      pure (compactMessages unproductiveRepeatLimit history)
+      let compacted = compactMessages unproductiveRepeatLimit history
+      when (compacted /= history) (logEvent EvContextCompacted)
+      pure compacted
   | otherwise = pure history
 
 compactionLimit :: AgentConfig -> Maybe Int

@@ -60,6 +60,7 @@ import Hach.Inference
   , ProviderCapabilities(..)
   , connectionCostPolicy
   , fetchOpenRouterModels
+  , interfaceName
   , providerCapabilities
   )
 import Hach.Interpreter.IO
@@ -92,6 +93,7 @@ import Hach.TUI.Terminal (buildTuiVty)
 import Hach.TUI.Types
 import Hach.TUI.UI
 import Hach.Types
+import Hach.UsageTelemetry (currentTelemetryEpoch, recordManualCompaction, resetPendingCompaction)
 import Hach.WireTurn (markAcpCall, markAcpMessage)
 import Brick
 import Brick.BChan (BChan, newBChan, writeBChan)
@@ -852,6 +854,7 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
     gate <- newPermissionGate
     detached <- newTVarIO False
     checkpoint <- Checkpoint <$> newEmptyTMVarIO <*> newEmptyTMVarIO <*> newEmptyTMVarIO
+    mTelemetryEpoch <- traverse currentTelemetryEpoch (ioUsageTelemetry env)
     let post event = do
           writeBChan rtEvents (EvWorker runId event)
           case event of
@@ -864,7 +867,11 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
               either (ioError . userError . ("Goal checkpoint failed: " <>) . show) pure result
             _ -> pure ()
         emit = post . WorkerAgent
-        runEnv = env { ioResolveAsk = resolveAskWithGate gate emit, ioPlanReplay = replay }
+        runEnv = env
+          { ioResolveAsk = resolveAskWithGate gate emit
+          , ioPlanReplay = replay
+          , ioTelemetryEpoch = mTelemetryEpoch
+          }
         algebra = liveAlgebra (not <$> atomically (readTVar detached)) emit runEnv
         priorHistory = tsConversation state
         finish history event = post (WorkerFinished history event)
@@ -1058,9 +1065,15 @@ applyTransition runtime alreadySaved prev next actions = do
           _                        -> False
       shouldPersist =
         not alreadySaved && not goalSaved && (tsConversation next /= tsConversation prev || runEndedWithSpend)
+  when (tsManualCompactions next /= tsManualCompactions prev) $
+    forM_ (ioUsageTelemetry (rtEnv runtime)) $ \sink -> do
+      curEnv <- liftIO (routeEnv <$> readIORef (rtRoute runtime))
+      liftIO (recordManualCompaction sink (interfaceName (icInterface (ioConnection curEnv))) (tsModelName next))
   when detached (liftIO (detachWorkerGoal runtime))
   when (cleared && ActionCancelAgent `elem` actions) $
     liftIO (cancelActiveAgent runtime)
+  when cleared $
+    forM_ (ioUsageTelemetry (rtEnv runtime)) (liftIO . resetPendingCompaction)
   mRotateErr <- if cleared
     then liftIO (cancelCatalogProbe runtime >> rtRotateSession runtime prev)
     else do

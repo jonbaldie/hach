@@ -11,6 +11,7 @@ module Hach.Env
   , resolvePermissionMode
   , resolveMaxBudgetUsd
   , resolveAutoCompactLimit
+  , resolveUsageLog
   , resolveWorkingDirs
   , resolveEffortLevel
   , InferenceFlags(..)
@@ -108,6 +109,14 @@ resolveAutoCompactLimit :: Maybe Int -> Settings -> Maybe Int
 resolveAutoCompactLimit mFlag settings = do
   limit <- mFlag <|> setAutoCompactLimit settings
   if limit > 0 then Just limit else Nothing
+
+resolveUsageLog :: Maybe FilePath -> Settings -> Maybe FilePath
+resolveUsageLog mFlag settings =
+  (mFlag >>= trimNonEmptyPath) <|> (setUsageLog settings >>= trimNonEmptyPath)
+  where
+    trimNonEmptyPath raw =
+      let trimmed = T.strip (T.pack raw)
+      in if T.null trimmed then Nothing else Just (T.unpack trimmed)
 
 finiteNonNegativeUsd :: Double -> Maybe Double
 finiteNonNegativeUsd d

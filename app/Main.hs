@@ -51,6 +51,7 @@ import Hach.Settings (Settings (..), goalUnavailable)
 import Hach.Tools
 import Hach.TUI.App (runTui)
 import Hach.Types
+import Hach.UsageTelemetry (newUsageTelemetrySink)
 import Control.Exception (finally, tryJust)
 import Control.Monad (when)
 import Data.Maybe (fromMaybe, isJust)
@@ -216,7 +217,13 @@ runHach = do
   -- enters a worktree.
   workingDirs <- mapM makeAbsolute (resolveWorkingDirs optAddDir envSettings)
   ioEnv0 <- newIOEnvWithPermissions perms envConnection envModel cwd (headlessVerbose opts)
-  let ioEnv = ioEnv0 { ioEffortLevel = effort, ioWorkingDirs = workingDirs, ioToolProfile = optToolProfile }
+  mTelemetrySink <- mapM newUsageTelemetrySink (resolveUsageLog optUsageLog envSettings)
+  let ioEnv = ioEnv0
+        { ioEffortLevel = effort
+        , ioWorkingDirs = workingDirs
+        , ioToolProfile = optToolProfile
+        , ioUsageTelemetry = mTelemetrySink
+        }
   case optWorktree of
     Nothing -> pure ()
     Just _  -> interpEnterWorktree (ioAlgebra ioEnv) activeWorkspace
