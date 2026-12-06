@@ -27,12 +27,13 @@ import System.IO (IOMode(WriteMode), hSetEncoding, utf8, withFile)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.Files (ownerModes, ownerReadMode, ownerWriteMode, setFileMode, unionFileModes)
 import System.Posix.Process (getProcessID)
+import System.Posix.User (getEffectiveUserID)
 
 shellInlineMaxLines :: Int
 shellInlineMaxLines = 80
 
 shellInlineMaxChars :: Int
-shellInlineMaxChars = 4000
+shellInlineMaxChars = 8000
 
 shellHeadLines :: Int
 shellHeadLines = 15
@@ -198,7 +199,8 @@ spillShellOutput codeInt outTxt errTxt =
   where
     writeSpill = do
       tmp <- getTemporaryDirectory
-      let dir = tmp </> "hach-shell-logs"
+      uid <- getEffectiveUserID
+      let dir = tmp </> ("hach-shell-logs-" <> show uid)
       createDirectoryIfMissing True dir
       setFileMode dir ownerModes
       now <- getCurrentTime
