@@ -891,15 +891,9 @@ headlessAskDeniedReasonPrefix :: Text
 headlessAskDeniedReasonPrefix = "No interactive approval available in --no-tui."
 
 -- | Denial reason when headless mode cannot prompt for a PermAsk.
--- Recommends acceptEdits only when that mode would actually grant the denied
--- capability and the session is not already running with it; otherwise
--- recommends dontAsk or allow rules.
 headlessAskDeniedReason :: PermissionMode -> ToolAuthority -> Text
-headlessAskDeniedReason mode authority
-  | mode /= ModeAcceptEdits && authority == AuthorityWorkspaceWrite =
-      headlessAskDeniedReasonPrefix <> " Re-run with --permission-mode acceptEdits to allow writes and commands."
-  | otherwise =
-      headlessAskDeniedReasonPrefix <> " Re-run with --permission-mode dontAsk or add a matching permissions.allow rule."
+headlessAskDeniedReason mode authority =
+  headlessAskDeniedReasonPrefix <> headlessAskRecovery mode [authority]
 
 -- | Shared prefix for all headless blocked task messages.
 headlessAskBlockedPrefix :: Text
@@ -907,14 +901,24 @@ headlessAskBlockedPrefix =
   "Task blocked: every write and command was denied because --no-tui cannot prompt for approval."
 
 -- | Final result text when every write/command in a run was a headless PermAsk deny.
--- When all denied tools were file writes and the session is not in acceptEdits,
--- recommends acceptEdits; otherwise recommends dontAsk or allow rules.
 headlessAskBlockedMessage :: PermissionMode -> [ToolAuthority] -> Text
-headlessAskBlockedMessage mode authorities
-  | mode == ModeAcceptEdits || any (/= AuthorityWorkspaceWrite) authorities =
-      headlessAskBlockedPrefix <> " Re-run with --permission-mode dontAsk or add a matching permissions.allow rule."
-  | otherwise =
-      headlessAskBlockedPrefix <> " Re-run with --permission-mode acceptEdits."
+headlessAskBlockedMessage mode authorities =
+  headlessAskBlockedPrefix <> headlessAskRecovery mode authorities
+
+headlessAskRecovery :: PermissionMode -> [ToolAuthority] -> Text
+headlessAskRecovery mode authorities =
+  " Run interactively. For built-in Hach tools, add a matching allow rule under permission_rules in .hach/settings.json."
+    <> guidance
+  where
+    guidance
+      | AuthorityCommand `elem` authorities =
+          " For Bash, use run_command as the tool name."
+            <> if mode `elem` [ModeDefault, ModeAcceptEdits, ModeAuto]
+                 then " --permission-mode dontAsk approves all commands without a matching rule."
+                 else ""
+      | mode == ModeDefault && not (null authorities) && all (== AuthorityWorkspaceWrite) authorities =
+          " Without a matching rule, --permission-mode acceptEdits allows file edits."
+      | otherwise = ""
 
 -- | Test whether a string is a headless PermAsk denial reason.
 isHeadlessAskDeniedReason :: Text -> Bool

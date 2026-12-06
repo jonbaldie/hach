@@ -9,7 +9,7 @@ module Hach.InferenceCliSpec (spec) where
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar)
 import Control.Exception (bracket_)
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
@@ -43,6 +43,7 @@ spec = describe "hach against an inference fixture" $ do
   baseUrlSpec
   requestShapeSpec
   toolCycleSpec
+  planPermissionSpec
   slimlineSpec
   checklistSpec
   responseSpec
@@ -78,6 +79,32 @@ chatGPTSelectionSpec = describe "ChatGPT subscription routing" $ do
       output result `shouldSatisfy` isInfixOf "hach auth models chatgpt"
       shouldHaveNoRequests fx
 
+planPermissionSpec :: Spec
+planPermissionSpec = describe "plan mode with allow rules" $ do
+  let profiles =
+        [ ("Standard", [], "write_file", "write_file",
+            object ["path" .= ("marker.txt" :: Text), "content" .= ("CHECK" :: Text)])
+        , ("Slimline", ["--slimline"], "bash", "run_command",
+            object ["command" .= ("printf CHECK > marker.txt" :: Text)])
+        ]
+  forM_ profiles $ \(profile, flags, toolName, ruleName, args) ->
+    forM_ ["plan", "default"] $ \mode ->
+      it (profile <> " applies " <> mode <> " mode to an explicitly allowed mutation") $
+        withSandbox $ \ws -> withInferenceFixture
+          [toolCallCompletion [toolCall "mutation" toolName args] Nothing, completion "done"] $ \fx -> do
+            writeWorkspaceFile ws ".hach/settings.json" $
+              "{\"permission_rules\":[{\"action\":\"allow\",\"tool\":\"" <> ruleName <> "\"}]}"
+            result <- runWith ws [] (compatible fx <> flags <> ["--permission-mode", mode, "create marker.txt"])
+            hrExit result `shouldBe` ExitSuccess
+            let marker = ws </> "marker.txt"
+            if mode == "plan"
+              then do
+                doesFileExist marker `shouldReturn` False
+                [_, second] <- fixtureRequests fx
+                lookup "mutation" (toolResults second) `shouldBe`
+                  Just "Plan mode is read-only. Tool execution denied."
+              else BS.readFile marker `shouldReturn` "CHECK"
+
 slimlineSpec :: Spec
 slimlineSpec = describe "--slimline" $ do
   it "keeps a fresh prefix under 350 UTF-8 bytes even with a large instructions file" $
@@ -111,6 +138,36 @@ slimlineSpec = describe "--slimline" $ do
         doesFileExist (ws </> "denied") `shouldReturn` False
         doesFileExist (ws </> "alias-denied") `shouldReturn` False
         BS.readFile (ws </> "allowed") `shouldReturn` "bash"
+
+  forM_ ["default", "acceptEdits", "dontAsk"] $ \mode ->
+    it ("explains headless permission recovery for bash in " <> mode) $
+      withSandbox $ \ws -> do
+        let replies =
+              [ toolCallCompletion [toolCall "read" "bash" (object ["command" .= ("cat AGENTS.md" :: Text)])] Nothing
+              , completion "done"
+              ]
+            run fx = runWith ws [] (compatible fx <> ["--slimline", "--permission-mode", mode, "read AGENTS.md"])
+            setRule action = writeSettings ws $ object
+              ["permission_rules" .= [object ["action" .= (action :: Text), "tool" .= ("run_command" :: Text)]]]
+        writeWorkspaceFile ws "AGENTS.md" "ORCHARD42"
+        when (mode == "dontAsk") (setRule "ask")
+        withInferenceFixture replies $ \fx -> do
+          result <- run fx
+          hrExit result `shouldBe` ExitFailure 1
+          [_, second] <- fixtureRequests fx
+          Just reason <- pure (lookup "read" (toolResults second))
+          forM_ [T.pack (hrStdout result), T.pack (hrStderr result), reason] $ \message -> do
+            message `shouldSatisfy` T.isInfixOf "permission_rules"
+            message `shouldSatisfy` T.isInfixOf "run_command"
+            message `shouldNotSatisfy` T.isInfixOf "permissions.allow"
+            message `shouldNotSatisfy` T.isInfixOf "--permission-mode acceptEdits"
+            message `shouldNotSatisfy` T.isInfixOf ("--permission-mode " <> T.pack mode)
+        setRule "allow"
+        withInferenceFixture replies $ \fx -> do
+          result <- run fx
+          hrExit result `shouldBe` ExitSuccess
+          [_, second] <- fixtureRequests fx
+          lookup "read" (toolResults second) `shouldSatisfy` maybe False (T.isInfixOf "ORCHARD42")
 
   it "still denies bash in plan mode" $
     withSandbox $ \ws -> withInferenceFixture
@@ -706,7 +763,7 @@ toolCycleSpec = describe "tool cycle" $ do
         [_, second] <- fixtureRequests fx
         map fst (toolResults second) `shouldBe` ["call_a", "call_b"]
 
-  it "enforces a denied write through the same connection" $
+  it "enforces a denied write and explains headless permission recovery" $
     withSandbox $ \ws -> withInferenceFixture
       [ toolCallCompletion [toolCall "call_deny" "write_file" (object ["path" .= ("blocked.txt" :: Text), "content" .= ("x" :: Text)])] Nothing
       , completion "could not write"
@@ -717,7 +774,11 @@ toolCycleSpec = describe "tool cycle" $ do
         output result `shouldSatisfy` ("Task blocked" `isInfixOf`)
         doesFileExist (ws </> "blocked.txt") >>= (`shouldBe` False)
         [_, second] <- fixtureRequests fx
-        map fst (toolResults second) `shouldBe` ["call_deny"]
+        Just reason <- pure (lookup "call_deny" (toolResults second))
+        forM_ [T.pack (hrStdout result), T.pack (hrStderr result), reason] $ \message -> do
+          message `shouldSatisfy` T.isInfixOf "--permission-mode acceptEdits"
+          message `shouldSatisfy` T.isInfixOf "file edits"
+          message `shouldNotSatisfy` T.isInfixOf "allow writes and commands"
 
 --------------------------------------------------------------------------------
 -- Response variations
