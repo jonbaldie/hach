@@ -67,13 +67,13 @@ def verify(binary, root, stack):
             raise RuntimeError(f'tmux {args[0]} failed on {socket.name}: {result.stderr.strip()}')
         return result.stdout
 
-    def wait(text):
+    def wait(*texts):
         deadline = time.monotonic() + 15
         while True:
             pane = tmux('capture-pane', '-p')
-            if text in pane:
+            if all(text in pane for text in texts):
                 return pane
-            assert time.monotonic() < deadline, f'missing {text!r}:\n{pane}'
+            assert time.monotonic() < deadline, f'missing one or more of {texts!r}:\n{pane}'
             time.sleep(0.04)
 
     def submit(text):
@@ -85,7 +85,7 @@ def verify(binary, root, stack):
         tmux('new-session', '-d', '-x', '120', '-y', '32', shlex.join(argv))
         wait('Prompt (Active)')
         submit('Preserve this first user turn')
-        wait(first.receipt)
+        wait(first.receipt, '✔ ready')
         submit('/model')
         wait('second-catalog-model')
         tmux('send-keys', '-l', 'second-catalog-model')
@@ -102,7 +102,7 @@ def verify(binary, root, stack):
         tmux('send-keys', 'Down', 'Enter')
         wait('Reasoning effort: high')
         submit('Read the earlier receipt')
-        pane = wait(second.receipt)
+        pane = wait(second.receipt, '✔ ready')
         assert 'token-OAI' not in pane and 'token-OR' not in pane
         first_request, = [call for call in first.calls if call[0] == 'POST']
         second_request, = [call for call in second.calls if call[0] == 'POST']
@@ -125,7 +125,7 @@ def verify(binary, root, stack):
         wait('Model switched to: same-provider-manual')
         second.receipt = 'EFFORT RESET RECEIPT 5510'
         submit('Use defaults on the new model')
-        wait(second.receipt)
+        wait(second.receipt, '✔ ready')
         reset = [call[3] for call in second.calls if call[0] == 'POST'][-1]
         assert reset['model'] == 'same-provider-manual' and 'reasoning_effort' not in reset, reset
         submit('/model openrouter manual-fixture-id')
@@ -148,7 +148,7 @@ def verify(binary, root, stack):
         submit('/model openai-compatible unlisted-manual-id')
         wait('Model switched to: unlisted-manual-id')
         submit('Use the manual model without a catalog')
-        wait(second.receipt)
+        wait(second.receipt, '✔ ready')
         manual = [call for call in second.calls if call[0] == 'POST'][-1]
         assert manual[2] == 'Bearer token-OAI'
         assert manual[3]['model'] == 'unlisted-manual-id'
