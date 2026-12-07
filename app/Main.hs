@@ -300,9 +300,8 @@ runHach = do
           turnRes <- runAntigravityTurn (alRuntime launch) ioEnv' emitEvent rawPrompt
           let priorHistory = maybe [] (cleanHistoryForSession . snd) loadedExternal
               fullHistory = priorHistory ++ map markAcpMessage (atrMessages turnRes)
-              hasSessionHistory = not (null (cleanHistoryForSession fullHistory))
-          _ <- saveRunSession destination activeSid envConnection (ioModel ioEnv') mPrevInfo 0 fullHistory
-          when (agent == AntigravityAgent && hasSessionHistory) $
+          saved <- saveRunSession destination activeSid envConnection (ioModel ioEnv') mPrevInfo 0 fullHistory
+          when (agent == AntigravityAgent && saved) $
             saveSessionAcpId destination activeSid (atrSessionId turnRes)
               `catchIOError` \err -> hPutStrLn stderr ("ACP session sidecar save error: " <> show err)
           if optPrint

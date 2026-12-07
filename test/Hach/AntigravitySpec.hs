@@ -801,6 +801,28 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
       hrExit switchIn `shouldBe` ExitFailure 1
       hrStdout switchIn `shouldContain` "This session uses openrouter. Start a new session to use Antigravity."
 
+  it "keeps the saved ACP sidecar when a headless transcript save fails" $
+    withTempHomeSandbox $ \ws -> do
+      agyBin <- installFakeAgy (takeDirectory ws)
+      let run args extraEnv = runHach (hachRun ws (["--print", "--provider", "antigravity"] ++ args))
+            { hrEnv = ("HACH_AGY_BIN", agyBin) : extraEnv }
+      first <- run ["run task"] []
+      hrExit first `shouldBe` ExitSuccess
+      hrStdout first `shouldContain` "Hello from agy"
+      sessionsDir <- sandboxSessionsDir ws
+      [info] <- listSessions sessionsDir
+      let sid = siId info
+          transcript = sessionsDir </> T.unpack sid <> ".jsonl"
+      Right (dest, _) <- resolveSessionLoad ws (SessionSpecific sid)
+      loadSessionAcpId dest sid `shouldReturn` Just "acp-sess-1"
+
+      resumed <- run ["--continue", "follow up"] [("FAKE_AGY_BLOCK_TRANSCRIPT", transcript)]
+      hrExit resumed `shouldBe` ExitSuccess
+      hrStdout resumed `shouldContain` "Resumed acp-sess-2"
+      hrStderr resumed `shouldContain` "Session save error:"
+      hrStderr resumed `shouldContain` transcript
+      loadSessionAcpId dest sid `shouldReturn` Just "acp-sess-1"
+
   it "surfaces auth and quota errors without API-key fallback or empty session creation (Issue #436)" $
     withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
       agyBin <- installFakeAgy (takeDirectory ws)
@@ -1099,6 +1121,11 @@ fakeAgyPython = unlines
   , "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': current_sid, 'models': {'availableModels': [{'modelId': 'gemini-4-neon-high'}, {'modelId': 'gemini-4-pro'}], 'currentModelId': 'gemini-4-neon-high'}}})"
   , "    elif method == 'session/load':"
   , "        current_sid = params.get('sessionId', 'loaded')"
+  , "        blocked_transcript = os.environ.get('FAKE_AGY_BLOCK_TRANSCRIPT')"
+  , "        if blocked_transcript:"
+  , "            os.rename(blocked_transcript, blocked_transcript + '.before')"
+  , "            os.mkdir(blocked_transcript)"
+  , "            current_sid = 'acp-sess-2'"
   , "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': current_sid, 'models': {'availableModels': [{'modelId': 'gemini-4-neon-high'}, {'modelId': 'gemini-4-pro'}], 'currentModelId': 'gemini-4-neon-high'}}})"
   , "    elif method == 'session/set_model':"
   , "        log(f\"method=session/set_model modelId={params.get('modelId')}\")"
