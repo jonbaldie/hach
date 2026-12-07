@@ -265,10 +265,11 @@ awaitPermissionAsk gate usec = do
 -- | Pipe live events to Brick. The worker sends terminal events after the
 -- final canonical conversation has reached the reducer.
 tuiAlgebra :: BChan TuiEvent -> IOEnv -> AgentAlgebra IO
-tuiAlgebra chan = liveAlgebra (pure True) (writeBChan chan . EvHarness)
+tuiAlgebra chan = liveAlgebra (pure True) emit (emit (EvWarning preToolHookFailureMessage))
+  where emit = writeBChan chan . EvHarness
 
-liveAlgebra :: IO Bool -> (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
-liveAlgebra goalAttached emit env = (ioAlgebraWithLog forward env)
+liveAlgebra :: IO Bool -> (AgentEvent -> IO ()) -> IO () -> IOEnv -> AgentAlgebra IO
+liveAlgebra goalAttached emit asyncHookFailure env = (ioAlgebraWithAsyncHookFailure forward asyncHookFailure env)
   { interpPrompt = \msgs tools -> sessionInference (retryActions msgs) env
       (chatRequestFor env msgs tools (Just "auto")) }
   where
@@ -578,6 +579,7 @@ switchModel runtime@TuiRuntime{..} state target@(ModelTarget iface model)
                   switched = state
                     { tsProvider = iface
                     , tsModelName = ioModel env
+                    , tsModelEpoch = tsModelEpoch state + 1
                     , tsEffort = ioEffortLevel env
                     , tsEffortChoices = maybe [] pure (ioEffortLevel env)
                     , tsProviderCaps = caps
@@ -909,7 +911,8 @@ triggerAgentRun runtime@TuiRuntime{..} state expand prompt = case tsRunState sta
           , ioPlanReplay = replay
           , ioTelemetryEpoch = mTelemetryEpoch
           }
-        algebra = liveAlgebra (not <$> atomically (readTVar detached)) emit runEnv
+        asyncHookFailure = writeBChan rtEvents (EvAsyncPreToolHookFailure (tsSessionEpoch state) (tsModelEpoch state))
+        algebra = liveAlgebra (not <$> atomically (readTVar detached)) emit asyncHookFailure runEnv
         priorHistory = tsConversation state
         finish history event = post (WorkerFinished history event)
     worker <- async $ case route of

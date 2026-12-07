@@ -15,8 +15,9 @@ module Hach.TUI.State
   , isTranscriptAppendingEvent
   ) where
 
-import Hach.Inference (CostPolicy(..), ModelInfo(..), ProviderCapabilities(..), interfaceName)
+import Hach.Core (preToolHookFailureMessage)
 import Hach.GoalCommand (GoalCommand(..), parseGoalCommand)
+import Hach.Inference (CostPolicy(..), ModelInfo(..), ProviderCapabilities(..), interfaceName)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (parseSkillInvocations, skillName)
 import Hach.TUI.Conversation (commitInterruptedTurn, compactVisibleConversation)
@@ -125,6 +126,11 @@ updateTui event state = case event of
 
   EvHarness agentEv ->
     (handleAgentEvent agentEv (recordBilledUsage agentEv state), [])
+
+  EvAsyncPreToolHookFailure sessionEpoch modelEpoch
+    | sessionEpoch == tsSessionEpoch state && modelEpoch == tsModelEpoch state ->
+        (appendWarning preToolHookFailureMessage state, [])
+    | otherwise -> (state, [])
 
   EvConversation messages
     | tsCancelRequested state -> (state, [])
@@ -266,6 +272,9 @@ formatCostReport state@TuiState{..} =
 
 appendNotice :: T.Text -> TuiState -> TuiState
 appendNotice notice state = state { tsTranscript = appendTranscript [TiNotice notice] (tsTranscript state) }
+
+appendWarning :: T.Text -> TuiState -> TuiState
+appendWarning message = appendNotice ("Warning: " <> message)
 
 rememberPrompt :: T.Text -> TuiState -> TuiState
 rememberPrompt prompt state = state
@@ -979,7 +988,7 @@ handleAgentEvent event state@TuiState{..}
       , tsStreamingReply = Nothing
       }
 
-  EvWarning message -> appendNotice ("Warning: " <> message) state
+  EvWarning message -> appendWarning message state
   EvError err ->
     state
       { tsTranscript = appendTranscript [TiNotice ("Error: " <> err)] tsTranscript

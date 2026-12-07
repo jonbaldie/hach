@@ -16,6 +16,7 @@ module Hach.Interpreter.IO
   , currentIOWorktree
   , ioAlgebra
   , ioAlgebraWithLog
+  , ioAlgebraWithAsyncHookFailure
   , renderEventIO
   , runIO
   , evaluatorSystemPrompt
@@ -523,7 +524,8 @@ sessionInference retry IOEnv{..} req@ChatRequest{..}
 
 -- | Concrete IO algebra interpreting agent instructions against the configured inference endpoint and OS.
 ioAlgebra :: IOEnv -> AgentAlgebra IO
-ioAlgebra env = ioAlgebraWithAsyncLog (renderEventIO (ioVerbose env)) (renderEventIO False) env
+ioAlgebra env = ioAlgebraWithAsyncHookFailure (renderEventIO (ioVerbose env))
+  (renderEventIO False (EvWarning preToolHookFailureMessage)) env
 
 -- | Build the inference payload for this environment. Effort is taken from
 -- the session env so a later model switch does not drop it.
@@ -538,10 +540,10 @@ chatRequestFor IOEnv{..} msgs tools choice = ChatRequest
 
 -- | Concrete IO algebra parameterized by an event logger (useful for TUI piping).
 ioAlgebraWithLog :: (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
-ioAlgebraWithLog logger = ioAlgebraWithAsyncLog logger logger
+ioAlgebraWithLog logger = ioAlgebraWithAsyncHookFailure logger (logger (EvWarning preToolHookFailureMessage))
 
-ioAlgebraWithAsyncLog :: (AgentEvent -> IO ()) -> (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
-ioAlgebraWithAsyncLog logger asyncLogger env@IOEnv{..} = AgentAlgebra
+ioAlgebraWithAsyncHookFailure :: (AgentEvent -> IO ()) -> IO () -> IOEnv -> AgentAlgebra IO
+ioAlgebraWithAsyncHookFailure logger asyncHookFailure env@IOEnv{..} = AgentAlgebra
   { interpPrompt = \msgs tools -> do
       let req = chatRequestFor env msgs tools (Just "auto")
       sessionInference [] env req
@@ -630,7 +632,7 @@ ioAlgebraWithAsyncLog logger asyncLogger env@IOEnv{..} = AgentAlgebra
       let (mTool, payloadVal)
             | ev `elem` [HookPreToolUse, HookPostToolUse] = splitHookPayload payload
             | otherwise = (Nothing, fromMaybe (Aeson.String payload) (Aeson.decodeStrict (TE.encodeUtf8 payload)))
-          onAsyncFailure = when (ev == HookPreToolUse) (asyncLogger preToolHookFailureWarning)
+          onAsyncFailure = when (ev == HookPreToolUse) asyncHookFailure
       executeHooks onAsyncFailure currentWs prtHooks ev mTool payloadVal
   , interpSaveSession = \sinfo -> do
       currentWs <- readIORef ioCurrentWorkspace
