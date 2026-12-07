@@ -402,11 +402,11 @@ globToolDef = ToolDef
 grepToolDef :: ToolDef
 grepToolDef = ToolDef
   { toolName = "Grep"
-  , toolDescription = "Search file contents for an exact text pattern or regex."
+  , toolDescription = "Search file contents for a literal substring."
   , toolParameters = object
       [ "type" .= ("object" :: Text)
       , "properties" .= object
-          [ "query" .= object [ "type" .= ("string" :: Text), "description" .= ("Search query" :: Text) ]
+          [ "query" .= object [ "type" .= ("string" :: Text), "description" .= ("Literal substring to search for" :: Text) ]
           , "path" .= object [ "type" .= ("string" :: Text), "description" .= ("Search directory or file" :: Text) ]
           , "case_sensitive" .= object [ "type" .= ("boolean" :: Text), "description" .= ("Case sensitivity" :: Text) ]
           ]
