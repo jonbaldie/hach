@@ -22,7 +22,7 @@ export OPENROUTER_MODEL='MODEL_ID'
 hach --provider openrouter "Where do the tests for this project live, and how do I run them?"
 ```
 
-Hach opens an interactive session. Read its answer, then type a follow-up. With the default permissions, Hach can read files and asks before editing them or running shell commands. Use `/diff` to inspect changes in a Git workspace. Enter `/quit` to exit.
+Hach opens an interactive session. Read its answer, then type a follow-up. Hach offers the model only Bash by default. With the default permissions, it asks before running commands, including reads. Use `hach --extended` for the former default: all Hach tools and project instructions loaded at startup. See [tool profiles](docs/running-hach.md#tool-profiles). Use `/diff` to inspect changes in a Git workspace. Enter `/quit` to exit.
 
 ## Use another provider
 

@@ -70,7 +70,7 @@ try:
         env = os.environ.copy()
         env.update(GHCRTS="-N2", HOME=tmp, CLAUDE_CONFIG_DIR=tmp)
         process = subprocess.run(
-            [binary, "--provider", "openai-compatible", "--base-url",
+            [binary, "--extended", "--provider", "openai-compatible", "--base-url",
              f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",
              "--print", "find needle"],
             cwd=workspace, env=env, capture_output=True, text=True, timeout=30,
@@ -110,7 +110,7 @@ try:
                 server.count = 0
                 server.tool = "find_files"
                 process = subprocess.run(
-                    [binary, "--provider", "openai-compatible", "--base-url",
+                    [binary, "--extended", "--provider", "openai-compatible", "--base-url",
                      f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",
                      "--print", "find files"],
                     cwd=workspace, env=env, capture_output=True, text=True, timeout=30,

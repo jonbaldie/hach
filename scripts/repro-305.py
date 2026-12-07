@@ -56,7 +56,7 @@ def main():
             workspace.mkdir()
             env.update(HOME=tmp, XDG_CACHE_HOME=tmp, CLAUDE_CONFIG_DIR=tmp, TERM="xterm-256color")
             master, slave = pty.openpty()
-            proc = subprocess.Popen([binary, "--provider", "openrouter", "--base-url",
+            proc = subprocess.Popen([binary, "--extended", "--provider", "openrouter", "--base-url",
                 f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture"],
                 cwd=workspace, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
             os.close(slave)
@@ -70,7 +70,7 @@ def main():
                     os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=10)
                 os.close(master)
-            result = subprocess.run([binary, "-p", "--provider", "openrouter", "--base-url",
+            result = subprocess.run([binary, "-p", "--extended", "--provider", "openrouter", "--base-url",
                 f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",
                 "--permission-mode", "dontAsk", "--max-turns", "4", "Fetch the URL."],
                 cwd=workspace, env=env, capture_output=True, text=True, timeout=30)

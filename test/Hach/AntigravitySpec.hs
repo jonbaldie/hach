@@ -717,6 +717,7 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
       runJson [] ["--max-budget-usd", "1.0", "hi"] >>= expectJsonErrorNeedle "--max-budget-usd"
       runJson [] ["--autocompact", "50k", "hi"] >>= expectJsonErrorNeedle "--autocompact"
       runJson [] ["--slimline", "hi"] >>= expectJsonErrorNeedle "--slimline"
+      runJson [] ["--extended", "hi"] >>= expectJsonErrorNeedle "--extended"
       runJson [] ["--append-system-prompt", "sys", "hi"] >>= expectJsonErrorNeedle "--append-system-prompt"
       runJson [] ["--add-dir", "/tmp", "hi"] >>= expectJsonErrorNeedle "--add-dir"
       runJson [] ["--permission-mode", "plan", "hi"] >>= expectJsonErrorNeedle "--permission-mode plan"
@@ -727,6 +728,10 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
       removeFile (ws </> ".hach/settings.json")
 
       doesFileExist logFile `shouldReturn` False
+      unflagged <- runJson [] ["hi"]
+      hrExit unflagged `shouldBe` ExitSuccess
+      hrStdout unflagged `shouldContain` "Hello from agy"
+      doesFileExist logFile `shouldReturn` True
 
   it "runs headless turns, saves ACP sidecars, resumes via session/load, and enforces provider locks" $
     withTempHomeSandbox $ \ws -> withInferenceFixture [] $ \fx -> do

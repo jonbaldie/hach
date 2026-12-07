@@ -78,7 +78,7 @@ def run_case(binary, label, *, word="ok", batched=True, allow=True,
         env.update(GHCRTS="-N2", HOME=tmp, CLAUDE_CONFIG_DIR=tmp)
         try:
             result = subprocess.run([
-                binary, "-p", "--output-format", "json", "--provider", "openai-compatible",
+                binary, "-p", "--extended", "--output-format", "json", "--provider", "openai-compatible",
                 "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",
                 "--permission-mode", mode, "--max-turns", "4",
                 "Perform the requested tools in order, then say DONE."

@@ -63,13 +63,20 @@ OpenRouter and ChatGPT logins are stored in owner-only files under `~/.hach/auth
 
 On builds with `hach auth logout`, run `hach auth logout PROVIDER` to sign out, or use `/logout` in the terminal UI. For OpenRouter and ChatGPT this removes saved credentials, including legacy files. It does not unset environment or `.env` keys. Grok signs out of its Hach-specific home. For Antigravity, complete `/logout` in the `agy` terminal Hach opens; that signs out the shared Antigravity account.
 
+## Tool profiles
+
+- `hach` offers the model only Bash and asks it to read project instructions through Bash. `--slimline` is an alias for this default. Bash uses the `run_command` permission rule and the usual hooks. This profile is not a shell sandbox.
+- `hach --extended` restores the former default: the full tool set and project instructions in the prompt. Use it if your workflow depends on named tools such as `write_file` or on automatic instruction loading.
+
+The last profile flag wins. The profile applies to the current invocation, including resumed sessions. Grok Build and Antigravity manage their own tools and reject both flags.
+
 ## Long sessions and scripts
 
 - `hach --no-tui "TASK"` runs without the terminal UI. `hach --print "TASK"` prints the final answer; add `--output-format json` for JSON.
 - `hach --exec "COMMAND"` runs a shell command directly without starting the agent. Its default timeout is 60 seconds. Set `--exec-timeout SECONDS` for a longer command (up to 604800 seconds). This option does not change agent tool timeouts.
-The following options apply when Hach runs tools. Grok Build and Antigravity reject them at startup.
 
-- `hach --slimline` offers the model only Bash and asks it to read project instructions through Bash. The usual command permissions and hooks still apply. This is not a shell sandbox.
+These options apply when Hach runs tools. Grok Build and Antigravity reject them.
+
 - `hach --autocompact 150k` shortens conversation history after a response reports at least 150,000 tokens. Later requests and resumed sessions use the shortened history. This is not an upper bound on request size. Automatic compaction is off unless configured.
 - `hach --max-budget-usd AMOUNT` checks reported cost before each request, including `/goal` checks. A single request can exceed the remaining budget. A positive limit cannot bound spending when the provider omits cost.
 - `hach --effort auto` uses the provider's default reasoning effort. Without an override, a new session uses `medium`. Use `/effort` to change the level on models that offer a choice.
