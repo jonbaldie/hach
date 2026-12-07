@@ -105,6 +105,10 @@ def verify(binary, root, server, env):
     shutil.copyfile(binary, target)
     target.chmod(0o751)
     launcher.symlink_to(Path('../installed/hach'))
+    decoy = root / 'hach'
+    decoy.write_text('Separate Hach installation\n')
+    decoy.chmod(0o755)
+    env = dict(env, PATH=f'{root}{os.pathsep}{env["PATH"]}')
     before = hashlib.sha256(target.read_bytes()).digest()
     original_inode = target.stat().st_ino
 
@@ -114,6 +118,7 @@ def verify(binary, root, server, env):
         assert result.returncode == status, result
         assert server.requests == list(expected), server.requests
         assert launcher.readlink() == Path('../installed/hach')
+        assert decoy.read_text() == 'Separate Hach installation\n'
         assert target.stat().st_mode & 0o777 == 0o751
         assert not list(install.glob('.hach-update-*'))
         return result

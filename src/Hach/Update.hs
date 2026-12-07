@@ -129,7 +129,7 @@ upgradeHomebrew prefix release = do
           unless (code == ExitSuccess) (fail ("Homebrew failed to " <> unwords args <> "."))
   run ["update"]
   run ["upgrade", "jonbaldie/tap/hach"]
-  (version, found) <- executableVersion (prefix </> "bin" </> "hach")
+  (version, found) <- executableVersion (prefix </> "opt" </> "hach" </> "bin" </> "hach")
   unless (found >= releaseVersion release) (fail "The Homebrew formula has not caught up with the latest GitHub release.")
   pure version
 
