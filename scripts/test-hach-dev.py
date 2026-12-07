@@ -126,6 +126,23 @@ class HachDev(unittest.TestCase):
         _, events = self.logs()
         self.assertEqual(events[1]["outcome"], {"launch_error": errno.ENOENT})
 
+    def test_closed_stderr_does_not_corrupt_launch_record(self):
+        env = dict(self.env, HACH_DEV_BIN=str(self.root / "missing-hach"))
+        for closed_fds in ((2,), (0, 2)):
+            with self.subTest(closed_fds=closed_fds):
+                def close_standard_fds():
+                    for fd in closed_fds:
+                        os.close(fd)
+
+                result = subprocess.run([LAUNCHER], env=env, capture_output=True,
+                                        preexec_fn=close_standard_fds, timeout=5)
+                self.assertEqual(result.returncode, 127)
+                self.assertEqual(result.stderr, b"")
+                path, events = self.logs()
+                self.assertEqual([event["event"] for event in events], ["start", "result"])
+                self.assertEqual(events[1]["outcome"], {"launch_error": errno.ENOENT})
+                path.unlink()
+
     def test_full_stderr_does_not_prevent_launch(self):
         env = dict(self.env, XDG_STATE_HOME="/dev/null/not-a-directory")
         with self.full_pipe() as stderr:
