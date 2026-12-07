@@ -22,6 +22,7 @@ module Hach.Tasks
   ) where
 
 import Hach.Exception (trySync)
+import Hach.ProcessGroup (signalGroup)
 import Hach.Types
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.STM
@@ -47,7 +48,7 @@ import System.Process
   , getProcessExitCode
   , shell
   )
-import System.Posix.Signals (Signal, nullSignal, sigKILL, sigTERM, signalProcessGroup)
+import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcessGroup)
 import System.Posix.Types (ProcessGroupID)
 
 -- | Tracked task item for TaskCreate / TaskList, independent of the workspace checklist.
@@ -256,12 +257,6 @@ stopAllBackgroundProcesses :: BackgroundRegistry -> IO ()
 stopAllBackgroundProcesses reg = do
   tids <- Map.keys <$> readTVarIO reg
   mapM_ (stopBackgroundProcess reg) tids
-
--- | Send a signal to a whole process group, ignoring a group that has gone.
-signalGroup :: Signal -> ProcessGroupID -> IO ()
-signalGroup sig pgid = do
-  _ <- trySync (signalProcessGroup sig pgid)
-  pure ()
 
 -- | SIGTERM a process group, then SIGKILL it if it outlives a grace period.
 -- True once the group has no members left.

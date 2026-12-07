@@ -81,6 +81,7 @@ library
         Hach.Checklist
         Hach.Compaction
         Hach.WireTurn
+        Hach.ProcessGroup
         Hach.TUI.Conversation
         Hach.TUI.Grapheme
         Hach.TUI.Prompt

@@ -23,10 +23,9 @@ module Hach.Skills
 import Hach.CredentialStore (readContextBytes, readStartupContextBytes)
 import Hach.Exception (trySync)
 import Hach.Paths (resolveWorkspacePath, workspaceAt)
-import Hach.Tasks (signalGroup)
+import Hach.ProcessGroup (withForegroundProcess)
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
-import Control.Exception (mask, onException)
 import Control.Monad (guard)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(ExceptT), runExceptT)
@@ -45,8 +44,7 @@ import System.Environment (lookupEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
 import System.IO (IOMode(ReadWriteMode), withBinaryFile)
-import System.Posix.Signals (sigKILL)
-import System.Process (CreateProcess(..), StdStream(..), getPid, getProcessExitCode, shell, withCreateProcess)
+import System.Process (CreateProcess(..), StdStream(..), getProcessExitCode, shell)
 import System.Timeout (timeout)
 
 -- | Source location of a discovered skill.
@@ -259,7 +257,6 @@ runSkillCommand root cmd = withBinaryFile "/dev/null" ReadWriteMode $ \devNull -
         , std_in = UseHandle devNull
         , std_out = CreatePipe
         , std_err = UseHandle devNull
-        , create_group = True
         }
       seconds = 10 :: Int
       outputKiB = 64 :: Int
@@ -267,10 +264,8 @@ runSkillCommand root cmd = withBinaryFile "/dev/null" ReadWriteMode $ \devNull -
       waitForExit ph = do
         status <- getProcessExitCode ph
         maybe (threadDelay 20000 >> waitForExit ph) pure status
-  mask $ \restore -> withCreateProcess spec $ \_ mOut _ ph -> do
-    group <- getPid ph
-    let killGroup = mapM_ (signalGroup sigKILL) group
-        collect = case mOut of
+  withForegroundProcess spec $ \killGroup (_, mOut, _, ph) -> do
+    let collect = case mOut of
           Nothing -> pure (Right Nothing)
           Just out -> do
             bytes <- BS.hGet out (outputLimit + 1)
@@ -281,7 +276,7 @@ runSkillCommand root cmd = withBinaryFile "/dev/null" ReadWriteMode $ \devNull -
                 pure $ Right $ if status == ExitSuccess
                   then Just (T.stripEnd (TE.decodeUtf8With TE.lenientDecode bytes))
                   else Nothing
-    result <- restore (timeout (seconds * 1000000) collect) `onException` killGroup
+    result <- timeout (seconds * 1000000) collect
     case result of
       Nothing -> killGroup >> pure (Left ("Skill command timed out after " <> T.pack (show seconds) <> " seconds."))
       Just (Left err) -> killGroup >> pure (Left err)
