@@ -803,6 +803,7 @@ data AgentEvent
   | EvContextCompacted
   | EvTurnComplete !Int
   | EvDone !Text
+  | EvWarning !Text
   | EvError !Text
   | EvGoalSet !Text
   | EvGoalEvaluated !GoalVerdict !Text

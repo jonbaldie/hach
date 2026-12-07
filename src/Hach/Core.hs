@@ -67,7 +67,7 @@ import Data.Aeson.Types (Pair)
 import qualified Data.ByteString.Lazy as BSL
 import Data.Foldable (traverse_)
 import Data.List (dropWhileEnd)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -465,6 +465,8 @@ agentStepWhen permit cfg tools turn spent outcomes currentHistory freshGoalTools
                   Just (Right _) -> do
                     -- 1. Hook PreToolUse
                     preHook <- runHook HookPreToolUse (functionName call <> " " <> callArgsRaw call)
+                    when (isJust (hrError preHook)) $
+                      logEvent (EvWarning "pre_tool_use hook failed.")
                     let isBlocked = case hrDecision preHook of
                           Just (PermDeny _) -> True
                           _                 -> False

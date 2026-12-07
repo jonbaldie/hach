@@ -734,6 +734,7 @@ isTranscriptAppendingEvent = \case
   EvLLMResponse{}          -> True
   EvPartialResponse{}      -> True
   EvDone{}                 -> True
+  EvWarning{}              -> True
   EvError{}                -> True
   EvToolCall{}             -> True
   EvToolResult{}           -> True
@@ -978,6 +979,7 @@ handleAgentEvent event state@TuiState{..}
       , tsStreamingReply = Nothing
       }
 
+  EvWarning message -> appendNotice ("Warning: " <> message) state
   EvError err ->
     state
       { tsTranscript = appendTranscript [TiNotice ("Error: " <> err)] tsTranscript

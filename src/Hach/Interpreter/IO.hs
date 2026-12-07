@@ -251,6 +251,7 @@ renderEventIO verbose = \case
       TIO.putStrLn ans
       putStrLn "======================================================"
 
+  EvWarning msg -> notice ("Warning: " <> T.unpack msg)
   EvError err ->
     notice ("\n[Agent Error]: " <> T.unpack err)
 
