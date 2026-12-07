@@ -18,7 +18,7 @@ Each run creates one private JSONL file under `$XDG_STATE_HOME/hach/dev-runs`. I
 
 The launcher returns Hach's exit code, or `128 + signal` when a signal stops Hach. An exit code alone does not tell you whether Hach reported an ordinary error or an uncaught exception. Read Hach's terminal output for that distinction.
 
-If the launcher cannot write the log, it warns and still runs Hach. A missing executable returns `127` and records `launch_error` when the log is writable.
+If the launcher cannot write the log, it still runs Hach. It tries to warn on stderr, but does not wait indefinitely if stderr is blocked. A missing executable returns `127` and records `launch_error` when the log is writable.
 
 Terminal Ctrl-C still reaches Hach. If something kills the launcher itself, Hach may keep running and the log may have only a `start` event. A missing `result` does not prove Hach crashed.
 

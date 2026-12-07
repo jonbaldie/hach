@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import uuid
 
 
@@ -18,10 +19,19 @@ def now():
 
 
 def diagnostic(message):
+    def write():
+        try:
+            os.write(2, f"hach-dev: {message}\n".encode("utf-8", "backslashreplace"))
+        except OSError:
+            pass
+
+    # Changing stderr's blocking mode would also affect processes that share it.
+    writer = threading.Thread(target=write, daemon=True)
     try:
-        os.write(2, f"hach-dev: {message}\n".encode("utf-8", "backslashreplace"))
-    except OSError:
-        pass
+        writer.start()
+    except RuntimeError:
+        return
+    writer.join(timeout=0.1)
 
 
 def record(log, event):
