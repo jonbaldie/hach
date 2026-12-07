@@ -935,6 +935,44 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
         Just (_, saved) <- loadSession sessionsDir sid
         saved `shouldContain` [UserMsg "fresh ACP prompt"]
 
+  it "hands bounded newest history to ACP without shortening the current request" $
+    withSandbox $ \ws -> do
+      agyBin <- installFakeAgy (takeDirectory ws)
+      let logFile = takeDirectory ws </> "agy-history.log"
+          latest = "Newest \"historical\" reply."
+          oversized = T.replicate 400 "Ada wrote \"Draft accepted\" in the revision log.\n" <> latest
+          request = "Summarize the previous answer, including the last sentence."
+          delimiter = "\n\nCurrent user request:\n"
+          env = [("HACH_AGY_BIN", agyBin), ("FAKE_AGY_LOG", logFile), ("TERM", "xterm-256color")]
+      withInferenceFixture [completion "Older reply", completion oversized] $ \fx -> do
+        let args = ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "hach-fixture"]
+        withAgyPtyTui ws env args $ \tui -> do
+          awaitPtyText tui "Prompt (Active)"
+          submitPtyLine tui "Older question"
+          awaitPtyText tui "Older reply"
+          submitPtyLine tui "Newest question"
+          awaitPtyText tui (T.unpack latest)
+          submitPtyLine tui "/model antigravity gemini-4-pro"
+          awaitPtyText tui "Model switched to: gemini-4-pro"
+          submitPtyLine tui request
+          awaitPtyText tui "Hello from agy"
+      [logged] <- filter ("prompt=" `isInfixOf`) . lines <$> readFile logFile
+      Just wire <- pure (Aeson.decodeStrict (TE.encodeUtf8 (T.pack (drop 7 logged))))
+      let (history, current) = T.breakOn delimiter wire
+          rows = drop 1 (T.lines history)
+          hasLatestReply (Aeson.Object row) = KM.lookup "role" row == Just (Aeson.String "assistant")
+            && case KM.lookup "text" row of
+              Just (Aeson.String text) -> latest `T.isSuffixOf` text
+              _ -> False
+          hasLatestReply _ = False
+      T.stripPrefix delimiter current `shouldBe` Just request
+      T.length (T.intercalate "\n" rows) `shouldSatisfy` (<= 16000)
+      history `shouldNotSatisfy` T.isInfixOf "Older question"
+      case traverse (Aeson.decodeStrict . TE.encodeUtf8) rows of
+        Just arrays -> unless (any hasLatestReply (concat arrays)) $
+          expectationFailure "Current request arrived intact, but ACP got no excerpt from the newest historical reply"
+        Nothing -> expectationFailure "ACP history did not contain valid JSON rows"
+
 withAgyPtyTui :: FilePath -> [(String, String)] -> [String] -> (PtyTui -> IO a) -> IO a
 withAgyPtyTui ws extraEnv args action = do
   executable <- hachExecutable
