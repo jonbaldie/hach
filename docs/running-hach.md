@@ -1,0 +1,75 @@
+# Running Hach
+
+## Install on Linux x86-64
+
+Download the `linux_amd64.tar.gz` archive and `checksums.txt` from the same [Hach release](https://github.com/jonbaldie/hach/releases/latest) into an empty directory. From that directory, check the archive before installing:
+
+```sh
+sha256sum --check --ignore-missing checksums.txt && tar -xzf hach_*_linux_amd64.tar.gz hach && install -Dm755 hach "$HOME/.local/bin/hach"
+export PATH="$HOME/.local/bin:$PATH"
+hach --version
+```
+
+If `~/.local/bin` is not normally on your `PATH`, add it in your shell startup file too.
+
+## Build from source
+
+The release dependency freeze requires GHC 9.12.1. Install that compiler and Cabal 3.10 or later, then run:
+
+```sh
+git clone https://github.com/jonbaldie/hach.git
+cd hach
+cabal update
+cabal build exe:hach
+mkdir -p "$HOME/.local/bin"
+install -m 755 "$(cabal list-bin exe:hach)" "$HOME/.local/bin/hach"
+export PATH="$HOME/.local/bin:$PATH"
+hach --version
+```
+
+You can now run `hach` from the project you want to work on. To try an unsupported compiler, copy `cabal.project` to `cabal.source.project` and pass `--project-file=cabal.source.project` to Cabal. This keeps the project constraints but resolves dependencies without the release freeze.
+
+## Run in Docker
+
+From the Hach checkout, build the image:
+
+```sh
+docker build -t hach .
+```
+
+Then switch to the project you want Hach to work on. With `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` set in your shell, run:
+
+```sh
+docker run --cpus=2 --memory=2g -it --rm \
+  -e OPENROUTER_API_KEY -e OPENROUTER_MODEL \
+  -v hach-home:/home/hach -v "$PWD":/workspace hach --provider openrouter
+```
+
+The project mount is writable. The named home volume keeps sessions and saved logins after the container exits. Protect that volume like `~/.hach`. Keep the default container user (uid 1000). A bind-mounted home with different ownership or permissions can prevent Hach from saving sessions.
+
+For an OpenAI-compatible server, pass `HACH_PROVIDER=openai-compatible`, `OPENAI_BASE_URL`, `OPENAI_MODEL`, and, if needed, `OPENAI_API_KEY` with `-e`. To reach a server on the host, use `host.docker.internal` instead of `localhost` in the URL. On Linux, add `--add-host=host.docker.internal:host-gateway`. Use HTTPS for remote servers on untrusted networks.
+
+## Storage and recovery
+
+Hach saves transcripts under `~/.hach/sessions/<workspace-key>/`. The key depends on the workspace's canonical path and filesystem identity. A symlink to the same directory shares its sessions; moving or replacing the directory can give it a different key. Use `hach --continue` for the latest session or `hach --session-id ID` for a particular one. Grok Build does not support saved-session resume.
+
+If Hach cannot find a matching home session, it also looks in the workspace's legacy `.agents/sessions/` or `.agent/sessions/` directories. A legacy transcript can be older than your latest session. New checkpoints go to the home store. To remove a workspace's history, close Hach, remove its workspace-key directory, and check for legacy copies.
+
+OpenRouter and ChatGPT logins are stored in owner-only files under `~/.hach/auth/`, not an OS keychain. Older logins can also exist directly under your home directory. When `HOME` differs from your OS account home, Hach skips saved credentials. An OpenRouter key from the process environment or project's `.env` takes precedence over a saved key. The saved key works only with the default OpenRouter endpoint.
+
+On builds with `hach auth logout`, run `hach auth logout PROVIDER` to sign out, or use `/logout` in the terminal UI. For OpenRouter and ChatGPT this removes saved credentials, including legacy files. It does not unset environment or `.env` keys. Grok signs out of its Hach-specific home. For Antigravity, complete `/logout` in the `agy` terminal Hach opens; that signs out the shared Antigravity account.
+
+## Long sessions and scripts
+
+- `hach --no-tui "TASK"` runs without the terminal UI. `hach --print "TASK"` prints the final answer; add `--output-format json` for JSON.
+- `hach --exec "COMMAND"` runs a shell command directly without starting the agent. Its default timeout is 60 seconds. Set `--exec-timeout SECONDS` for a longer command (up to 604800 seconds). This option does not change agent tool timeouts.
+The following options apply when Hach runs tools. Grok Build and Antigravity reject them at startup.
+
+- `hach --slimline` offers the model only Bash and asks it to read project instructions through Bash. The usual command permissions and hooks still apply. This is not a shell sandbox.
+- `hach --autocompact 150k` shortens conversation history after a response reports at least 150,000 tokens. Later requests and resumed sessions use the shortened history. This is not an upper bound on request size. Automatic compaction is off unless configured.
+- `hach --max-budget-usd AMOUNT` checks reported cost before each request, including `/goal` checks. A single request can exceed the remaining budget. A positive limit cannot bound spending when the provider omits cost.
+- `hach --effort auto` uses the provider's default reasoning effort. Without an override, a new session uses `medium`. Use `/effort` to change the level on models that offer a choice.
+
+## Update Hach
+
+For Homebrew, run `brew upgrade hach`. If `hach --help` lists `hach update`, that command updates either a Homebrew or a standalone install to the latest stable release. For standalone installs, Hach verifies the checksum before replacing the running executable. You must own that file and be able to write to its directory.
