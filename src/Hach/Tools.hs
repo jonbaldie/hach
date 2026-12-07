@@ -1588,7 +1588,9 @@ executeSkill root (SkillToolArgs name mArgs) = do
           pure $ ToolError ("Model invocation is disabled for skill '" <> name <> "'.")
       | otherwise -> do
           expanded <- expandSkillContent root mArgs (skillContent sk)
-          pure $ ToolSuccess ("Skill '" <> name <> "' content:\n" <> expanded)
+          pure $ case expanded of
+            Left err -> ToolError ("Skill '" <> name <> "': " <> err)
+            Right content -> ToolSuccess ("Skill '" <> name <> "' content:\n" <> content)
 
 globalBgRegistry :: BackgroundRegistry
 globalBgRegistry = unsafePerformIO newBackgroundRegistry
