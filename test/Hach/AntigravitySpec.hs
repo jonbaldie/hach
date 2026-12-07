@@ -14,7 +14,7 @@ import Hach.TUI.State (handleAgentEvent)
 import Hach.TUI.Types (ToolCard(..), ToolLifecycle(..), Transcript(..), TranscriptItem(..), TuiState(tsTranscript), initialTuiState, transcriptItems)
 import Hach.Types
 import Control.Concurrent (MVar, newEmptyMVar, putMVar, takeMVar, threadDelay)
-import Control.Concurrent.Async (async, link, wait, withAsync)
+import Control.Concurrent.Async (async, link, mapConcurrently_, wait, withAsync)
 import Control.Concurrent.STM (STM, TVar, atomically, newTVarIO, readTVar, readTVarIO, retry, writeTVar)
 import qualified Control.Exception as Ex
 import Control.Exception (SomeException, bracket)
@@ -38,12 +38,15 @@ import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>), takeDirectory)
 import System.IO (BufferMode(LineBuffering, NoBuffering), Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering)
-import System.IO.Error (isEOFError)
+import System.IO.Error (isDoesNotExistError, isEOFError)
 import System.Posix.Files (fileMode, getFileStatus)
 import System.Posix.IO (fdToHandle)
+import System.Posix.Signals (sigKILL, signalProcess)
 import System.Posix.Terminal (openPseudoTerminal)
-import System.Process (CreateProcess(..), StdStream(UseHandle), createPipe, createProcess, getProcessExitCode, proc, terminateProcess)
+import System.Posix.Types (ProcessID)
+import System.Process (CreateProcess(..), StdStream(UseHandle), createPipe, createProcess, getProcessExitCode, proc, readProcessWithExitCode, terminateProcess)
 import System.Timeout (timeout)
+import Text.Read (readMaybe)
 import Test.Hspec
 
 spec :: Spec
@@ -664,13 +667,6 @@ runnerSpec = describe "Runner lifecycle, FIFO buffering, permissions, and cancel
 
 cliAndTuiAcceptanceSpec :: Spec
 cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI integration" $ do
-  let installFakeAgy homePath = do
-        let scriptPath = homePath </> "fake-agy.py"
-        writeFile scriptPath fakeAgyPython
-        perms <- getPermissions scriptPath
-        setPermissions scriptPath (setOwnerExecutable True perms)
-        pure scriptPath
-
   it "dispatches auth login, auth models, and auth usage help" $
     withSandbox $ \ws -> do
       agyBin <- installFakeAgy (takeDirectory ws)
@@ -697,19 +693,36 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
       logged <- readFile logFile
       logged `shouldContain` "argv=['acp', '--login']"
 
-  it "returns a setup timeout when Antigravity does not answer initialize" $
-    withSandbox $ \ws -> do
-      agyBin <- installFakeAgy (takeDirectory ws)
-      let logFile = takeDirectory ws </> "agy-setup.log"
-          run = (hachRun ws ["--print", "--provider", "antigravity", "Say hi."])
-            { hrEnv = [("HACH_AGY_BIN", agyBin), ("FAKE_AGY_LOG", logFile), ("FAKE_AGY_MODE", "stalled-setup")] }
-      result <- timeout 14000000 (runHach run)
-      readFile logFile >>= (`shouldContain` "waiting for initialize")
-      case result of
-        Nothing -> expectationFailure "hach did not report an Antigravity setup timeout within 14 seconds"
-        Just res -> do
-          hrExit res `shouldBe` ExitFailure 1
-          hrStdout res `shouldContain` "Antigravity ACP session setup timed out."
+  it "reports a setup timeout and leaves no ACP parent or child running after the CLI exits" $
+    let checkPhase (method, options) = withStalledAgy method $ \ws env checkExited -> do
+          let run extra = runHach (hachRun ws (["--print", "--provider", "antigravity"] ++ extra ++ ["Say hi."]))
+                { hrEnv = env }
+          when (method == "session/load") $ do
+            seeded <- run []
+            hrExit seeded `shouldBe` ExitSuccess
+            hrStdout seeded `shouldContain` "Hello from agy"
+          result <- timeout 14000000 (run options)
+          case result of
+            Nothing -> expectationFailure (method <> ": hach did not exit within 14 seconds")
+            Just res -> do
+              unless (hrExit res == ExitFailure 1 && "Antigravity ACP session setup timed out." `isInfixOf` hrStdout res) $
+                expectationFailure (method <> ": expected a setup timeout, got " <> show res)
+              checkExited
+    in mapConcurrently_ checkPhase
+      [ ("initialize", [])
+      , ("session/new", [])
+      , ("session/load", ["--continue"])
+      , ("session/set_model", ["--model", "gemini-4-pro"])
+      ]
+
+  it "cleans up the ACP parent and child on a model switch timeout before the TUI exits" $
+    withStalledAgy "session/set_model" $ \ws env checkExited ->
+      withAgyPtyTui ws (("TERM", "xterm-256color") : env) ["--provider", "antigravity"] $ \tui -> do
+        awaitPtyText tui "✻ agy"
+        submitPtyLine tui "/model gemini-4-pro"
+        failure <- timeout 14000000 (awaitPtyText tui "Cannot select this model with Antigravity")
+        failure `shouldBe` Just ()
+        checkExited
 
   it "rejects unsupported CLI options, settings, and /goal before launching agy" $
     withSandbox $ \ws -> do
@@ -1078,10 +1091,72 @@ stripAnsi = go
     go [] = []
     isFinal c = c >= '@' && c <= '~'
 
+installFakeAgy :: FilePath -> IO FilePath
+installFakeAgy homePath = do
+  let scriptPath = homePath </> "fake-agy.py"
+  writeFile scriptPath fakeAgyPython
+  perms <- getPermissions scriptPath
+  setPermissions scriptPath (setOwnerExecutable True perms)
+  pure scriptPath
+
+withStalledAgy :: String -> (FilePath -> [(String, String)] -> IO () -> IO ()) -> IO ()
+withStalledAgy method action = withSandbox $ \ws -> do
+  agyBin <- installFakeAgy (takeDirectory ws)
+  let pidFile = takeDirectory ws </> "stalled-agy.pids"
+      armedFile = pidFile <> ".armed"
+      env = [("HACH_AGY_BIN", agyBin), ("FAKE_AGY_STALL", method), ("FAKE_AGY_PIDS", pidFile)]
+      readPids = do
+        exists <- doesFileExist pidFile
+        if exists then do
+          contents <- BS.readFile pidFile
+          case traverse readMaybe (words (BC.unpack contents)) of
+            Just [parent, child] | parent > 1 && child > 1 && parent /= child -> pure [parent, child]
+            _ -> fail (method <> ": invalid ACP fixture PID file: " <> show contents)
+        else pure []
+      awaitExit pids = do
+        alive <- liveFixturePids pids
+        unless (null alive) (threadDelay 20000 >> awaitExit pids)
+      checkExited = do
+        pids <- readPids
+        case pids of
+          [parent, child] -> do
+            stopped <- timeout 2000000 (awaitExit pids)
+            when (stopped == Nothing) $ do
+              alive <- liveFixturePids pids
+              expectationFailure (method <> ": ACP parent " <> show parent <> ", sleep child " <> show child
+                <> "; live PIDs after timeout: " <> show alive)
+          _ -> expectationFailure (method <> ": ACP fixture never reached the stalled method")
+      cleanup = do
+        removeFile armedFile
+        pids <- readPids
+        survivors <- liveFixturePids pids
+        forM_ (reverse survivors) $ \pid -> do
+          stopped <- tryIO (signalProcess sigKILL pid)
+          case stopped of
+            Left err | not (isDoesNotExistError err) -> ioError err
+            _ -> pure ()
+        timeout 2000000 (awaitExit pids) `shouldReturn` Just ()
+  bracket (writeFile armedFile "") (const cleanup) $ \_ -> action ws env checkExited
+
+liveFixturePids :: [ProcessID] -> IO [ProcessID]
+liveFixturePids [] = pure []
+liveFixturePids pids = do
+  (status, out, err) <- readProcessWithExitCode "/bin/ps"
+    (["-o", "pid=", "-o", "stat="] ++ concatMap (\pid -> ["-p", show pid]) pids) ""
+  case (status, err) of
+    (ExitFailure 1, "") | null (words out) -> pure []
+    (ExitSuccess, "") -> concat <$> traverse liveRow (lines out)
+    _ -> fail ("ps could not inspect ACP fixture processes: " <> show (status, out, err))
+  where
+    liveRow row = case words row of
+      [_, 'Z':_] -> pure []
+      [pid, _] | Just parsed <- readMaybe pid, parsed `elem` pids -> pure [parsed]
+      _ -> fail ("unexpected ps output for ACP fixture: " <> row)
+
 fakeAgyPython :: String
 fakeAgyPython = unlines
   [ "#!/usr/bin/env python3"
-  , "import json, os, select, sys"
+  , "import json, os, subprocess, sys, time"
   , ""
   , "log_path = os.environ.get('FAKE_AGY_LOG')"
   , "mode = os.environ.get('FAKE_AGY_MODE', 'normal')"
@@ -1094,6 +1169,19 @@ fakeAgyPython = unlines
   , "def send(obj):"
   , "    sys.stdout.write(json.dumps(obj) + '\\n')"
   , "    sys.stdout.flush()"
+  , ""
+  , "def stall():"
+  , "    path = os.environ['FAKE_AGY_PIDS']"
+  , "    child = subprocess.Popen(['/bin/sleep', '60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+  , "    try:"
+  , "        with open(path + '.tmp', 'w', encoding='ascii') as f:"
+  , "            f.write(f'{os.getpid()} {child.pid}\\n')"
+  , "        os.replace(path + '.tmp', path)"
+  , "        if os.path.exists(path + '.armed'):"
+  , "            time.sleep(60)"
+  , "    finally:"
+  , "        child.kill()"
+  , "        child.wait()"
   , ""
   , "log(f'argv={sys.argv[1:]}')"
   , "if sys.argv[1:] == ['acp', '--login']:"
@@ -1109,11 +1197,10 @@ fakeAgyPython = unlines
   , "    method = msg.get('method')"
   , "    rid = msg.get('id')"
   , "    params = msg.get('params') or {}"
+  , "    if method == os.environ.get('FAKE_AGY_STALL', ''):"
+  , "        stall()"
+  , "        break"
   , "    if method == 'initialize':"
-  , "        if mode == 'stalled-setup':"
-  , "            log('waiting for initialize')"
-  , "            select.select([sys.stdin], [], [], 18)"
-  , "            break"
   , "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}}})"
   , "    elif method == 'session/new':"
   , "        session_counter += 1"
