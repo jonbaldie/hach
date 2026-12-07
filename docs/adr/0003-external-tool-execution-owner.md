@@ -1,7 +1,0 @@
-# External Tool Execution Owner for Antigravity
-
-Google AI Pro and Ultra subscriptions expose Gemini models through the Antigravity CLI (`agy acp --stdio`) rather than a standalone Chat Completions API key. Over ACP v1, `agy` owns the prompt loop, system prompt, context compaction, multi-turn memory, and workspace tool execution itself instead of returning OpenAI-style tool calls for Hach to run locally.
-
-Trying to force Antigravity into `Hach.Core`'s Free Monad tool loop would misrepresent who executes tools and would silently ignore Hach-owned features such as `--max-turns`, `--max-budget-usd`, `--autocompact`, `--slimline`, `--append-system-prompt`, `--add-dir`, `--permission-mode plan`, local `permission_rules`, hooks, and `/goal`. Instead, we introduced `ToolExecutionOwner` (`HachOwnedTools` versus `ExternalAgentTools AntigravityAgent`) and a `ProviderCapabilities` record per `InferenceInterface`.
-
-When `pcToolOwner` is `ExternalAgentTools AntigravityAgent`, Hach bypasses `Hach.Core`'s HTTP inference and tool-dispatch loop and drives `Hach.Antigravity.Runner` over ACP stdio, mapping ACP updates and `session/request_permission` callbacks into Hach's existing `AgentEvent`, transcript tool-card, and approval-overlay primitives while persisting `<sid>.acp.json` sidecar IDs for session resumption. Unsupported Hach-owned CLI flags, settings fields, and TUI slash commands fail closed against `ProviderCapabilities`, and auth or subscription quota failures surface directly without ever falling back to a billed API key.

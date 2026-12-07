@@ -1,0 +1,24 @@
+{
+  "known_broken": [
+    5,
+    {
+      "build_and_cli": true,
+      "exact_tool_pairs_without_notice": true,
+      "exact_tool_pairs_with_notice": false,
+      "unchanged_at_four_cards": true,
+      "unchanged_below_four_cards": true,
+      "stable_repeated_compaction": false
+    }
+  ],
+  "known_fixed": [
+    8,
+    {
+      "build_and_cli": true,
+      "exact_tool_pairs_without_notice": true,
+      "exact_tool_pairs_with_notice": true,
+      "unchanged_at_four_cards": true,
+      "unchanged_below_four_cards": true,
+      "stable_repeated_compaction": true
+    }
+  ]
+}

@@ -14,6 +14,13 @@ def git(cwd, *args):
 
 
 class ReleaseHomebrewTest(unittest.TestCase):
+    def test_publish_routes_to_the_personal_tap(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        tap = workflow.split('\n  tap:\n', 1)[1]
+        checkout = tap.split('      - uses: actions/checkout@', 1)[1]
+        checkout = checkout.split('\n      - ', 1)[0]
+        self.assertRegex(checkout, r'(?m)^ +repository: jonbaldie/homebrew-tap *$')
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

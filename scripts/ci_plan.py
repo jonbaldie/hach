@@ -10,6 +10,8 @@ from ci_hspec import haskell_impact
 # Each acceptance test consumes the executable in addition to the files listed here.
 CLI = {
     'test-session-reads.py': (),
+    'test-installed-hach.sh': (),
+    'test-path-deny.py': (),
     'test-autocompact.py': (),
     'test-tui-paste.py': ('scripts/test-autocompact.py',),
     'test-autocompact-tui.py': ('scripts/test-autocompact.py',),
@@ -29,6 +31,8 @@ CLI = {
 }
 LINUX_ONLY = {'repro-tui-scroll.py', 'test-approval-tui.py', 'test-chatgpt-plan.sh'}
 SCRIPTS = {
+    'test-dev-container.py': ('scripts/dev-container.sh',),
+    'test-installed-hach-gate.py': ('scripts/test-installed-hach.sh',),
     'test-release-homebrew.py': ('.github/workflows/release.yml',),
     'test-release-version.py': ('.github/workflows/release.yml', 'scripts/check-release-version.py'),
     'test-publish-release.py': ('scripts/publish-release.sh',),
@@ -57,7 +61,7 @@ def plan(paths=None):
             if not path.startswith('test/'):
                 build = True
             scripts.update(name for name, inputs in SCRIPTS.items() if consumes(path, name, inputs))
-        elif path in {'README.md', 'GLOSSARY.md', 'CODING_STANDARDS.md', 'LICENSE'} or path.startswith('docs/'):
+        elif path in {'README.md', 'LICENSE', 'AGENTS.md', 'CLAUDE.md'} or path.startswith('docs/'):
             continue
         else:
             c = {name for name, inputs in CLI.items() if consumes(path, name, inputs)}
@@ -83,17 +87,20 @@ def run_tests(p, platform):
             subprocess.run(['python3', 'scripts/' + test], check=True)
         return
     selected = [test for test in p['cli'] if platform == 'Linux' or test not in LINUX_ONLY]
+    env = os.environ.copy()
+    env.pop('GHCRTS', None)
     if p['specs']:
-        env = os.environ.copy()
+        hspec_env = env.copy()
         if p['specs'] != ['*']:
-            env['HACH_CI_SPECS'] = ' '.join(p['specs'])
-        subprocess.run(['cabal', 'test', 'hach:test:hach-test', '--test-show-details=always'], env=env, check=True)
+            hspec_env['HACH_CI_SPECS'] = ' '.join(p['specs'])
+        subprocess.run(['cabal', 'test', 'hach:test:hach-test', '--test-show-details=always'], env=hspec_env, check=True)
     if selected:
-        subprocess.run(['cabal', 'build', 'exe:hach'], check=True)
-        binary = subprocess.check_output(['cabal', 'list-bin', 'exe:hach'], text=True).strip()
+        subprocess.run(['cabal', 'build', 'exe:hach'], env=env, check=True)
+        binary = subprocess.check_output(['cabal', 'list-bin', 'exe:hach'], env=env, text=True).strip()
+        cli_env = {**env, 'GHCRTS': '-N2'}
         for test in selected:
             subprocess.run(['bash' if test.endswith('.sh') else 'python3', 'scripts/' + test, binary],
-                           check=True, timeout=480 if test == 'test-chatgpt-plan.sh' else None)
+                           env=cli_env, check=True, timeout=480 if test == 'test-chatgpt-plan.sh' else None)
 
 
 if __name__ == '__main__':

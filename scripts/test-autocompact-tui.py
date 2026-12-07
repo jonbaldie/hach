@@ -56,7 +56,8 @@ def batch_tui(root, binary, replies, args):
 
                 def submit(command, expected):
                     os.write(master, command + b'\r')
-                    wait(expected)
+                    if expected is not None:
+                        wait(expected)
 
                 try:
                     wait(b'BATCH-DONE')
@@ -71,8 +72,8 @@ def batch_tui(root, binary, replies, args):
             thread.join()
 
 
-def follow_up(submit, requests):
-    submit(b'/compact', b'compacted')
+def follow_up(submit, requests, notice=b'compacted'):
+    submit(b'/compact', notice)
     submit(b'follow up', b'FOLLOWUP-DONE')
     return requests[-1]['messages']
 
@@ -106,25 +107,47 @@ def verify(binary, hooks, edges):
     print(f'PASS reused tool IDs on the wire: hook={hooks}, identical excerpt edges={edges}')
 
 
-def verify_selection(binary, notice):
+def verify_selection(binary, notice, repeat=False):
     ids = [f'read-{i}' for i in range(10)]
     with tempfile.TemporaryDirectory() as d:
         root = Path(d) / "workspace"
         root.mkdir()
         (root / 'sample.txt').write_text('file contents')
         with batch_tui(root, binary, [wire.calls(*ids)], ['--slimline']) as (submit, requests):
+            if repeat:
+                submit(b'/compact', b'compacted')
             if notice:
                 submit(b'/cost', b'Session Cumulative:')
-            results = wire.matched_tools(follow_up(submit, requests))
+            # A notice between compactions changes the expected pairs only if the second command runs.
+            results = wire.matched_tools(follow_up(submit, requests, None if repeat else b'compacted'))
             expected = ids[-2:] if notice else ids[-3:]
             assert list(results) == expected, f'/compact: expected {expected}, sent {list(results)}'
             assert all('file contents' in output for output in results.values())
-    print(f'PASS four visible cards select {len(expected)} complete tool pairs, cost notice={notice}')
+    print(f'PASS four visible cards select {len(expected)} complete tool pairs, cost notice={notice}, repeat={repeat}')
+
+
+def verify_small_history(binary, tool_count):
+    # Prompt and assistant response add two more cards.
+    ids = [f'read-{i}' for i in range(tool_count)]
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / 'sample.txt').write_text('file contents')
+        with batch_tui(root, binary, [wire.calls(*ids)], ['--slimline']) as (submit, requests):
+            before = [message for message in requests[-1]['messages'] if message['role'] != 'system']
+            after = [message for message in follow_up(submit, requests) if message['role'] != 'system']
+            assert after[:len(before)] == before, f'/compact changed history at {tool_count + 2} cards'
+            assert [(m['role'], m.get('content')) for m in after[len(before):]] == [
+                ('assistant', 'BATCH-DONE'), ('user', 'follow up')
+            ]
+    print(f'PASS /compact preserves model history at {tool_count + 2} visible cards')
 
 
 if __name__ == '__main__':
     exe = Path(sys.argv[1]).resolve()
     for cost_notice in (False, True):
         verify_selection(exe, cost_notice)
+    for tool_count in (2, 1):
+        verify_small_history(exe, tool_count)
+    verify_selection(exe, notice=True, repeat=True)
     verify(exe, hooks=True, edges=False)
     verify(exe, hooks=False, edges=True)
