@@ -3,6 +3,7 @@
 
 import datetime
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -55,6 +56,12 @@ def main():
         directory = root / "hach/dev-runs"
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(directory / f"{uuid.uuid4()}.jsonl", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if fd < 3:
+            standard_fd = fd
+            try:
+                fd = fcntl.fcntl(standard_fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            finally:
+                os.close(standard_fd)
         log = os.fdopen(fd, "w", encoding="utf-8")
     except (OSError, RuntimeError) as error:
         diagnostic(f"could not record run: {error}")
