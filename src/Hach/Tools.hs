@@ -220,13 +220,23 @@ import System.Timeout (timeout)
 readFileToolDef :: ToolDef
 readFileToolDef = ToolDef
   { toolName = "read_file"
-  , toolDescription = "Read the UTF-8 text contents of a file in the workspace."
+  , toolDescription = "Read the UTF-8 text contents of a file in the workspace. If output is clipped, pass start_line and end_line together, using line numbers from grep search, to read just that window."
   , toolParameters = object
       [ "type" .= ("object" :: Text)
       , "properties" .= object
           [ "path" .= object
               [ "type" .= ("string" :: Text)
               , "description" .= ("Path of the file to read" :: Text)
+              ]
+          , "start_line" .= object
+              [ "type" .= ("integer" :: Text)
+              , "minimum" .= (1 :: Int)
+              , "description" .= ("First line to return (one-based, inclusive). Requires end_line." :: Text)
+              ]
+          , "end_line" .= object
+              [ "type" .= ("integer" :: Text)
+              , "minimum" .= (1 :: Int)
+              , "description" .= ("Last line to return (one-based, inclusive). Requires start_line." :: Text)
               ]
           ]
       , "required" .= (["path"] :: [Text])
@@ -671,6 +681,22 @@ instance FromJSON ReadFileArgs where
   parseJSON = Aeson.withObject "ReadFileArgs" $ \o ->
     ReadFileArgs <$> o .: "path"
 
+data ReadWindowArgs = ReadWindowArgs ReadFileArgs (Maybe (Int, Int))
+
+instance FromJSON ReadWindowArgs where
+  parseJSON value = do
+    file <- parseJSON value
+    flip (Aeson.withObject "ReadWindowArgs") value $ \o -> do
+      start <- o .:? "start_line"
+      end <- o .:? "end_line"
+      ReadWindowArgs file <$> case (start, end) of
+        (Nothing, Nothing) -> pure Nothing
+        (Just s, Just e)
+          | s < 1 || e < 1 -> fail "start_line and end_line must be at least 1"
+          | e < s -> fail "end_line must not be less than start_line"
+          | otherwise -> pure (Just (s, e))
+        _ -> fail "start_line and end_line must be provided together"
+
 data WriteFileArgs = WriteFileArgs
   { writeFilePath    :: !FilePath
   , writeFileContent :: !Text
@@ -1004,7 +1030,7 @@ data ResolvedTool = ResolvedTool
 -- authority, target text, validation, and executor selection.
 toolRegistry :: [ToolRegistration]
 toolRegistry =
-  [ registration "read_file" ["read_file"] AuthorityRead [readFileToolDef] (target parseReadFileArgs (T.pack . readFilePath)) noTarget (run parseReadFileArgs executeReadFile)
+  [ registration "read_file" ["read_file"] AuthorityRead [readFileToolDef] (target parseReadFileArgs (T.pack . readFilePath)) noTarget (run parseArgsWith executeReadWindow)
   , registration "write_file" ["write_file"] AuthorityWorkspaceWrite [writeFileToolDef] (target parseWriteFileArgs (T.pack . writeFilePath)) pathTarget (run parseWriteFileArgs executeWriteFile)
   , registration "replace_file_content" ["replace_file_content", "Edit", "edit"] AuthorityWorkspaceWrite [replaceFileContentToolDef, editToolDef] (target parseEditArgs (T.pack . editPath)) pathTarget (run parseEditArgs (\ws args -> executeReplaceFileContent ws (ReplaceFileContentArgs (editPath args) (editOldContent args) (editNewContent args))))
   , registration "run_command" ["run_command", "Bash", "bash"] AuthorityCommand [runCommandToolDef, bashToolDef] (target parseRunCommandArgs runCommandCmd) noTarget (run parseRunCommandArgs (executeRunCommand . wsRoot))
@@ -1192,6 +1218,21 @@ executeReadFile ws (ReadFileArgs path) = do
             Right bytes ->
               let txt = TE.decodeUtf8With TE.lenientDecode bytes
               in pure $ ToolSuccess txt
+
+executeReadWindow :: Workspace -> ReadWindowArgs -> IO ToolResult
+executeReadWindow ws (ReadWindowArgs file window) =
+  maybe id slice window <$> executeReadFile ws file
+  where
+    slice (start, end) = \case
+      ToolSuccess txt ->
+        ToolSuccess (T.concat (take (end - start + 1) (drop (start - 1) (linesKeepingEnds txt))))
+      other -> other
+    linesKeepingEnds txt
+      | T.null txt = []
+      | otherwise =
+          let (line, rest) = T.break (== '\n') txt
+              (newline, remaining) = T.splitAt 1 rest
+          in (line <> newline) : linesKeepingEnds remaining
 
 executeWriteFile :: Workspace -> WriteFileArgs -> IO ToolResult
 executeWriteFile ws (WriteFileArgs path content) = do

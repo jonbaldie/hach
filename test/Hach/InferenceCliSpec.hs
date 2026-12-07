@@ -782,6 +782,51 @@ toolCycleSpec = describe "tool cycle" $ do
         map fst (toolResults third) `shouldBe` ["call_write", "call_read"]
         (lookup "call_read" (toolResults third)) `shouldSatisfy` maybe False (T.isInfixOf "alpha\nbeta")
 
+  it "reads a line window beyond the output cap without changing ordinary reads" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws "large.txt" (T.replicate 400 (T.replicate 88 "a" <> "\n") <> "late evidence\n")
+      writeWorkspaceFile ws "small.txt" "one\r\ntwo"
+      let path file = "path" .= (file :: Text)
+          fromLine n = "start_line" .= (n :: Int)
+          untilLine n = "end_line" .= (n :: Int)
+          readFileCall receipt args = toolCall receipt "read_file" (object args)
+          calls =
+            [ readFileCall "full" [path "large.txt"]
+            , readFileCall "window" [path "large.txt", fromLine 401, untilLine 401]
+            , readFileCall "ordinary" [path "small.txt"]
+            , readFileCall "clip" [path "small.txt", fromLine 2, untilLine 20]
+            , readFileCall "partial" [path "small.txt", fromLine 2]
+            ]
+      withInferenceFixture [toolCallCompletion calls Nothing, completion "done"] $ \fx -> do
+        result <- runWith ws [] (compatible fx <> ["--permission-mode", "plan", "read the fixture"])
+        hrExit result `shouldBe` ExitSuccess
+        [first, second] <- fixtureRequests fx
+        bodyText first `shouldSatisfy` T.isInfixOf "\"start_line\""
+        bodyText first `shouldSatisfy` T.isInfixOf "\"end_line\""
+        let outputs = toolResults second
+        lookup "full" outputs `shouldSatisfy` maybe False (T.isInfixOf "[Output truncated:")
+        lookup "full" outputs `shouldSatisfy` maybe False (not . T.isInfixOf "late evidence")
+        lookup "window" outputs `shouldBe` Just "late evidence\n"
+        lookup "ordinary" outputs `shouldBe` Just "one\r\ntwo"
+        lookup "clip" outputs `shouldBe` Just "two"
+        lookup "partial" outputs `shouldSatisfy` maybe False (T.isInfixOf "must be provided together")
+
+  it "keeps private files out of windowed reads" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws ".hach-openrouter-key" "private fixture"
+      let args = ["path" .= (".hach-openrouter-key" :: Text)]
+          window = ["start_line" .= (1 :: Int), "end_line" .= (1 :: Int)]
+          calls = [ toolCall "ordinary" "read_file" (object args)
+                  , toolCall "window" "read_file" (object (args <> window))
+                  ]
+      withInferenceFixture [toolCallCompletion calls Nothing, completion "done"] $ \fx -> do
+        _ <- runWith ws [] (compatible fx <> ["--permission-mode", "plan", "check access"])
+        [_, second] <- fixtureRequests fx
+        toolResults second `shouldMatchList`
+          [ ("ordinary", "Error: Access denied: private Hach credential.")
+          , ("window", "Error: Access denied: private Hach credential.")
+          ]
+
   it "runs several tool calls from one completion" $
     withSandbox $ \ws -> withInferenceFixture
       [ toolCallCompletion
