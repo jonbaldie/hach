@@ -17,7 +17,7 @@ GUIDANCE = "Still need receipt date"
 TOOL = "read-receipt"
 READ = {"role": "assistant", "content": None, "tool_calls": [{
     "id": TOOL, "type": "function",
-    "function": {"name": "read_file", "arguments": '{"path":"note"}'},
+    "function": {"name": "bash", "arguments": '{"command":"cat note"}'},
 }]}
 
 
@@ -74,7 +74,7 @@ def replay(binary, phase, completed, compact=False):
         listener.start()
         try:
             env = dict(PATH=os.environ['PATH'], HOME=home, GHCRTS='-N2', LC_ALL='C.UTF-8')
-            cmd = [binary, '--print', '--extended', '--provider', 'openai-compatible', '--base-url',
+            cmd = [binary, '--print', '--permission-mode', 'dontAsk', '--provider', 'openai-compatible', '--base-url',
                    f'http://127.0.0.1:{server.server_port}/v1', '--model', 'fixture']
             if compact:
                 cmd += ['--autocompact', '6']

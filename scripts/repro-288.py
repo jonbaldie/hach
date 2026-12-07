@@ -69,7 +69,7 @@ def run_case(binary, label, *, word="ok", batched=True, allow=True,
         if write:
             server.calls.append(call("write_file", {"path": "notes.txt", "content": "hi"}))
         if command:
-            server.calls.append(call("run_command", {
+            server.calls.append(call("run_command" if write else "bash", {
                 "command": 'printf "%s\\n" "' + word + '" > marker.txt; cat marker.txt'
             }))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -78,7 +78,8 @@ def run_case(binary, label, *, word="ok", batched=True, allow=True,
         env.update(GHCRTS="-N2", HOME=tmp, CLAUDE_CONFIG_DIR=tmp)
         try:
             result = subprocess.run([
-                binary, "-p", "--extended", "--output-format", "json", "--provider", "openai-compatible",
+                binary, "-p", *(["--extended"] if write else []), "--output-format", "json",
+                "--provider", "openai-compatible",
                 "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",
                 "--permission-mode", mode, "--max-turns", "4",
                 "Perform the requested tools in order, then say DONE."
@@ -96,7 +97,9 @@ def run_case(binary, label, *, word="ok", batched=True, allow=True,
             output = json.loads(result.stdout)
             if advice is None:
                 assert result.returncode == 0 and output == {"answer": "DONE"}
-                assert marker == (None if deny else word), "command marker disagrees with policy"
+                assert marker == (None if deny or hooks else word), "command marker disagrees with policy"
+                if hooks:
+                    assert "[Permission Denied] bash: Blocked by PreToolUse hook" in result.stderr
             else:
                 assert result.returncode == 1
                 assert output["error"].startswith("Task blocked:")
@@ -121,7 +124,8 @@ def main():
     # Their arbitrary diagnostic text must not be used to discover the outcome.
     run_case(binary, "command denied by rule", deny=True, advice="acceptEdits")
     hook = {"pre_tool_use": [{"handler": {"type": "command", "command": "echo 'arbitrary hook refusal'; exit 2"}, "matcher": "run_command"}]}
-    run_case(binary, "command blocked by hook", hooks=hook, advice="acceptEdits")
+    run_case(binary, "extended command blocked by hook", hooks=hook, advice="acceptEdits")
+    run_case(binary, "default Bash blocked by run_command hook", write=False, hooks=hook)
     run_case(binary, "Claude user hook does not run", claude_user=True, write=False, mode="dontAsk")
     run_case(binary, "deny survives Claude user hook", claude_user=True, write=False, mode="dontAsk", deny=True)
     print("All public CLI permission-outcome regressions passed.")

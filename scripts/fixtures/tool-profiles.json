@@ -46,7 +46,7 @@
           "ExitPlanMode",
           "EndConversation"
         ],
-        "bash_schema": null
+        "tool_definitions_sha256": "f465f19b950d609da781735e933d0e2ffd4819ded9393939431eb337aea11209"
       }
     ],
     "stderr": "",
@@ -69,17 +69,7 @@
         "tools": [
           "bash"
         ],
-        "bash_schema": {
-          "properties": {
-            "command": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "command"
-          ],
-          "type": "object"
-        }
+        "tool_definitions_sha256": "27aecde13d1928d5595d4f99bfb5e89689069def2bbcd9478ec05c4eff0d5e61"
       }
     ],
     "stderr": "",

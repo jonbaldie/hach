@@ -70,6 +70,12 @@ On builds with `hach auth logout`, run `hach auth logout PROVIDER` to sign out, 
 
 The last profile flag wins. The profile applies to the current invocation, including resumed sessions. Grok Build and Antigravity manage their own tools and reject both flags.
 
+When upgrading:
+
+- Use `hach --extended --permission-mode plan` if the model needs to read workspace files. Plan mode blocks Bash, even for reads.
+- `acceptEdits` and `auto` do not grant Bash permission to edit files. Bash needs command approval or a matching `run_command` allow rule.
+- Rules and hooks for named file tools, such as `read_file` and `write_file`, do not apply to commands that read or write files. If you rely on those rules or hooks, keep using `--extended` and review your `run_command` policy.
+
 ## Long sessions and scripts
 
 - `hach --no-tui "TASK"` runs without the terminal UI. `hach --print "TASK"` prints the final answer; add `--output-format json` for JSON.

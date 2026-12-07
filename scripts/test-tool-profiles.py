@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check the CLI's profile switch against requests captured before the switch."""
+import hashlib
 import json
 import os
 from importlib import import_module
@@ -43,8 +44,8 @@ def capture(binary, flags):
             'requests': [{
                 'messages': request['messages'],
                 'tools': [tool['function']['name'] for tool in request.get('tools', [])],
-                'bash_schema': next((tool['function']['parameters'] for tool in request.get('tools', [])
-                                     if tool['function']['name'] == 'bash'), None),
+                'tool_definitions_sha256': hashlib.sha256(json.dumps(
+                    request.get('tools', []), sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest(),
             } for request in server.requests],
         }
 
