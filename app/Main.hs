@@ -56,7 +56,7 @@ import Hach.TUI.App (runTui)
 import Hach.Types
 import Hach.UsageTelemetry (newUsageTelemetrySink)
 import Control.Exception (finally, tryJust)
-import Control.Monad (unless, when)
+import Control.Monad (unless, void, when)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
@@ -299,7 +299,7 @@ runHach = do
           let priorHistory = maybe [] (cleanHistoryForSession . snd) loadedExternal
               fullHistory = priorHistory ++ map markAcpMessage (atrMessages turnRes)
               hasSessionHistory = not (null (cleanHistoryForSession fullHistory))
-          saveRunSession destination activeSid envConnection (ioModel ioEnv') mPrevInfo 0 fullHistory
+          _ <- saveRunSession destination activeSid envConnection (ioModel ioEnv') mPrevInfo 0 fullHistory
           when (agent == AntigravityAgent && hasSessionHistory) $
             saveSessionAcpId destination activeSid (atrSessionId turnRes)
               `catchIOError` \err -> hPutStrLn stderr ("ACP session sidecar save error: " <> show err)
@@ -330,7 +330,8 @@ runHach = do
             initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
             goalCheckpoint action = action `catchIOError` \err ->
               failConfiguration ("Goal checkpoint failed: " <> show err)
-            save spent history = goalCheckpoint (checkpointRunSession destination activeSid envConnection envModel mPrevInfo spent history)
+            save spent history = goalCheckpoint $ void
+              (checkpointRunSession destination activeSid envConnection envModel mPrevInfo spent history)
             saveGoal condition = goalCheckpoint (saveSessionGoal destination activeSid condition)
 
         let goalRun = case turn of
@@ -366,7 +367,7 @@ runHach = do
             when (not optPrint) $
               putStrLn ("\nStarting agent loop for task: " <> T.unpack prompt)
             (result, finalHistory, spentUsd) <- runIO ioEnv (agentLoop agentConfig tools initialHistory)
-            saveRunSession destination activeSid envConnection envModel mPrevInfo spentUsd finalHistory
+            _ <- saveRunSession destination activeSid envConnection envModel mPrevInfo spentUsd finalHistory
 
             if optPrint
               then TIO.putStrLn (formatPrintResult optOutputFormat result)

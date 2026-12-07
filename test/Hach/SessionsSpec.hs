@@ -318,13 +318,14 @@ spec = describe "Hach.Sessions" $ do
         Right plan <- pure (mkInferenceConnection InterfaceChatGPT openAIBaseUrl Nothing)
         let sid = "plan"
         saveWorkspaceSession wsDir (SessionInfo "older" "2020-01-01" "billed-model" 1 0.25 (Just "openrouter")) history
-        checkpointRunSession dest sid plan "plan-model" Nothing 0 []
+        checkpointRunSession dest sid plan "plan-model" Nothing 0 [] `shouldReturn` False
         loadWorkspaceSession wsDir sid `shouldReturn` Nothing
         saveRunSession dest sid plan "plan-model" Nothing 0 [SystemMsg "sys", UserMsg "unanswered"]
+          `shouldReturn` False
         loadWorkspaceSession wsDir sid `shouldReturn` Nothing
         Right (_, Just (latestInfo, _)) <- resolveSessionLoad wsDir SessionContinue
         siId latestInfo `shouldBe` "older"
-        saveRunSession dest sid plan "plan-model" Nothing 0 history
+        saveRunSession dest sid plan "plan-model" Nothing 0 history `shouldReturn` True
         Right (_, Just (planInfo, _)) <- resolveSessionLoad wsDir SessionContinue
         (siId planInfo, siProvider planInfo, siModel planInfo, siTurns planInfo)
           `shouldBe` (sid, Just "chatgpt", "plan-model", 1)

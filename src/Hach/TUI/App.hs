@@ -747,12 +747,10 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
       (startingState, initialActions) = initialTuiLaunch initialPrompt readyState
       saveWith writer state = do
         TuiSessionSlot{..} <- readIORef sessionSlotRef
-        let history = tsConversation state
-            clean = cleanHistoryForSession history
-            (connection, model, savedAcpId) = ssRoute
+        let (connection, model, savedAcpId) = ssRoute
             slotSpend = max 0 (tsIncurredSpendUsd state - ssSpendBaselineUsd)
-        writer destination ssId connection model ssLoadedInfo slotSpend history
-        unless (null clean) $
+        saved <- writer destination ssId connection model ssLoadedInfo slotSpend (tsConversation state)
+        when saved $
           (if icInterface connection == InterfaceAntigravity
             then forM_ savedAcpId (saveSessionAcpId destination ssId)
             else clearSessionAcpId destination ssId) `catchIOError` \_ ->
