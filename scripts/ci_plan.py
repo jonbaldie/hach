@@ -15,6 +15,7 @@ CLI = {
     'test-background-output.py': ('scripts/test-autocompact.py',),
     'test-skill-command.py': ('scripts/test-autocompact.py',),
     'test-tool-profiles.py': ('scripts/test-autocompact.py', 'scripts/fixtures/tool-profiles.json'),
+    'test-push-notification.py': ('scripts/test-autocompact.py',),
     'test-autocompact.py': (),
     'test-tui-paste.py': ('scripts/test-autocompact.py',),
     'test-autocompact-tui.py': ('scripts/test-autocompact.py',),

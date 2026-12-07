@@ -137,7 +137,7 @@ module Hach.Tools
   ) where
 
 import Hach.Git (createWorktree, isWorktreeDirectory)
-import Hach.Notifications (sendDesktopNotification)
+import Hach.Notifications (limitNotificationText, sendDesktopNotification)
 import Hach.CredentialStore (reservedCredentialName, readContextBytes)
 import Hach.Paths
   ( Workspace(..)
@@ -1562,7 +1562,12 @@ executePushNotification (PushNotificationArgs title msg) = do
   res <- sendDesktopNotification title msg
   case res of
     Just err -> pure $ ToolError ("Notification failed: " <> err)
-    Nothing  -> pure $ ToolSuccess ("Dispatched notification: " <> title <> " - " <> msg)
+    Nothing -> do
+      let (sentTitle, sentMsg) = limitNotificationText title msg
+          prefix = if sentTitle /= title || sentMsg /= msg
+                   then "Dispatched notification (truncated): "
+                   else "Dispatched notification: "
+      pure $ ToolSuccess (prefix <> sentTitle <> " - " <> sentMsg)
 
 executeEnterWorktree :: FilePath -> EnterWorktreeArgs -> IO ToolResult
 executeEnterWorktree root (EnterWorktreeArgs name) = do
