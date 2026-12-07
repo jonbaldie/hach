@@ -32,20 +32,19 @@ class BackgroundEndpoint(Endpoint):
         super().do_POST()
 
 
-def main(binary):
+def monitor(binary, command, report=''):
     with tempfile.TemporaryDirectory(prefix='hach-background-', dir=Path.cwd()) as tmp:
         root = Path(tmp)
         home = root / 'home'
         home.mkdir()
-        (root / 'report.txt').write_text('OLDEST-REPORT-ENTRY\n' + 'x' * (192 * 1024) + '\n'
-                                        + 'NEWEST-REPORT-ENTRY\n', encoding='utf-8')
+        (root / 'report.txt').write_text(report, encoding='utf-8')
         env = dict(PATH=os.environ['PATH'], HOME=str(home), CLAUDE_CONFIG_DIR=str(home),
                    XDG_CONFIG_HOME=str(home / 'config'), TMPDIR=tmp, GHCRTS='-N2', LC_ALL='C.UTF-8')
         with ThreadingHTTPServer(('127.0.0.1', 0), BackgroundEndpoint) as server:
             server.done_file = root / 'done'
             server.requests = []
             server.replies = [
-                call('TaskCreate', 'report', name='Read report', command='cat report.txt && sleep 0.2 && touch done'),
+                call('TaskCreate', 'report', name='Read report', command=f'{command} && sleep 0.2 && touch done'),
                 call('Monitor', 'monitor', task_id='bg-1'),
                 ({'role': 'assistant', 'content': 'Report checked.'}, None),
             ]
@@ -64,13 +63,33 @@ def main(binary):
         assert len(server.requests) == 3, 'Expected TaskCreate, Monitor, and final reply'
         output, = [m['content'] for m in server.requests[-1]['messages']
                    if m['role'] == 'tool' and m['tool_call_id'] == 'monitor']
-        size = len(output.encode('utf-8'))
-        newest = 'NEWEST-REPORT-ENTRY' in output
-        oldest = 'OLDEST-REPORT-ENTRY' in output
-        truncated = '[Earlier background output discarded]' in output
-        passed = newest and not oldest and truncated and size <= 24 * 1024 + 128
-        print(f'{"PASS" if passed else "FAIL"} #511 Monitor bytes={size} newest={newest} oldest={oldest} truncated={truncated}')
-        return 0 if passed else 1
+        header = 'Task bg-1 output:\n'
+        assert output.startswith(header), 'Missing Monitor header'
+        return output[len(header):]
+
+
+def main(binary):
+    notice = '[Earlier background output discarded]\n'
+    cap = 24 * 1024
+    newest = '\nNEWEST-REPORT-ENTRY!\n'
+    report = 'OLDEST-REPORT-ENTRY\n' + '€' * 65536 + newest
+    retained = monitor(binary, 'cat report.txt', report)
+    expected = notice + '€' * ((cap - len(newest)) // 3) + newest
+
+    split_streams = monitor(binary, r"printf '\342'; sleep 0.2; printf '\360' >&2; sleep 0.2; "
+                                    r"printf '\202\254 stdout\n'; sleep 0.2; printf '\237\230\200 stderr\n' >&2")
+    lines = [f'Report entry {n:03}\n' for n in range(1000)]
+    fits = monitor(binary, 'cat report.txt', ''.join(lines[:999]))
+    over = monitor(binary, 'cat report.txt', ''.join(lines))
+    cases = [
+        ('byte cap keeps a valid UTF-8 suffix and discard notice', retained == expected),
+        ('split UTF-8 on stdout and stderr', sorted(split_streams.splitlines()) == ['€ stdout', '😀 stderr']),
+        ('999 lines fit without a notice', fits == ''.join(lines[:999])),
+        ('1000 lines keep the newest 998 and a notice', over == notice + ''.join(lines[-998:])),
+    ]
+    for name, passed in cases:
+        print(f'{"PASS" if passed else "FAIL"} #511 {name}')
+    return 0 if all(passed for _, passed in cases) else 1
 
 
 if __name__ == '__main__':

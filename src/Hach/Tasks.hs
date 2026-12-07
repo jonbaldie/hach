@@ -26,6 +26,7 @@ import Hach.Types
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.STM
 import Control.Exception (finally)
+import Control.Monad (unless)
 import Data.Aeson (FromJSON, ToJSON)
 import qualified Data.ByteString as BS
 import Data.Map.Strict (Map)
@@ -110,7 +111,9 @@ appendOutput :: BS.ByteString -> OutputTail -> OutputTail
 appendOutput chunk (OutputTail discarded bytes) =
   let combined = bytes <> chunk
       excess = BS.length combined - 24 * 1024
-  in OutputTail (discarded || excess > 0) (BS.drop excess combined)
+      -- The byte cap can cut through a UTF-8 character.
+      tailBytes = BS.dropWhile (\b -> b >= 0x80 && b < 0xc0) (BS.drop excess combined)
+  in OutputTail (discarded || excess > 0) tailBytes
 
 data BgProcess = BgProcess
   { bpHandle  :: !ProcessHandle
@@ -165,15 +168,16 @@ spawnBackgroundProcess reg root cmd = do
   pure tId
   where
     readStream :: Handle -> TVar OutputTail -> IO ()
-    readStream h var = go `finally` hClose h
+    readStream h var = go BS.empty (TE.streamDecodeUtf8With TE.lenientDecode) `finally` hClose h
       where
-        go = do
+        append txt = unless (T.null txt) $
+          atomically $ modifyTVar' var (appendOutput (TE.encodeUtf8 txt))
+        go pending decode = do
           result <- trySync (BS.hGetSome h 4096)
           case result of
-            Right chunk | not (BS.null chunk) -> do
-              atomically $ modifyTVar' var (appendOutput chunk)
-              go
-            _ -> pure ()
+            Right chunk | not (BS.null chunk) -> case decode chunk of
+              TE.Some txt rest next -> append txt >> go rest next
+            _ -> append (TE.decodeUtf8With TE.lenientDecode pending)
 
 -- | Wait for a process to exit by polling. 'waitForProcess' is a blocking
 -- foreign call that stalls every thread under the non-threaded RTS.
@@ -207,12 +211,14 @@ getBackgroundOutput reg tid = do
     Nothing -> pure (ToolError ("No running background task with ID " <> unTaskId tid))
     Just bp -> do
       OutputTail discarded bytes <- readTVarIO (bpOutput bp)
-      let txt = TE.decodeUtf8With TE.lenientDecode bytes
+      let txt = TE.decodeUtf8 bytes
           outputLines = T.lines txt
-          -- Leave room for Monitor's header and the discard notice.
-          excessLines = length outputLines - 998
+          lineCount = length outputLines
+          -- Monitor's header always takes a line; the notice takes one only on discard.
+          showNotice = discarded || lineCount > 999
+          excessLines = lineCount - (if showNotice then 998 else 999)
           recent = if excessLines > 0 then T.unlines (drop excessLines outputLines) else txt
-          notice = if discarded || excessLines > 0 then "[Earlier background output discarded]\n" else ""
+          notice = if showNotice then "[Earlier background output discarded]\n" else ""
       pure (ToolSuccess (if T.null txt then "(no output yet)" else notice <> recent))
 
 -- | Stop a background task and everything it started. Succeeds only once its
