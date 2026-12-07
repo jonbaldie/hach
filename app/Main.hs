@@ -110,10 +110,6 @@ runHach = do
     IntentVersion -> do
       putStrLn ("hach " <> showVersion Paths.version)
       exitSuccess
-    IntentTui -> do
-      terminal <- hIsTerminalDevice stdin
-      unless terminal $
-        dieCommand "The Hach TUI requires a terminal on stdin. Run in a terminal or use --no-tui."
     _ -> pure ()
 
   activeWorkspace <- resolveStartupWorkspace cwd opts
@@ -217,6 +213,11 @@ runHach = do
     Just override -> pure override
     Nothing -> either (failConfiguration . ("Configuration error: " <>)) pure
       (resolveEffortLevel envSettings)
+
+  when (intent == IntentTui) $ do
+    terminal <- hIsTerminalDevice stdin
+    unless terminal $
+      dieCommand "The Hach TUI requires a terminal on stdin. Run in a terminal or use --no-tui."
 
   let perms = defaultIOEnvPermissions
         { iopInitialMode = resolvePermissionMode optPermissionMode optDangerouslySkipPerms envSettings
