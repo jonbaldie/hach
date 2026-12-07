@@ -1813,6 +1813,38 @@ spec = do
         msgs `shouldBe` [SystemMsg "system prompt", UserMsg "expanded <skill> auth"]
 
     describe "Transcript Context Round-Tripping (Issue #24)" $ do
+      it "pairs saved results by call ID and keeps duplicate and orphan order (Issue #493)" $ do
+        let saved =
+              [ AssistantMsg (Just "running tools")
+                  [ ToolCall "same" "read_file" "{\"path\":\"first\"}"
+                  , ToolCall "other" "list_dir" "{}"
+                  , ToolCall "same" "read_file" "{\"path\":\"second\"}"
+                  , ToolCall "missing" "read_file" "{}"
+                  ]
+              , ToolMsg "other" "list_dir" "entries"
+              , ToolMsg "z-orphan" "write_file" "orphan output"
+              , ToolOutcomeMsg ToolOutcomeError "same" "read_file" "Error: not found"
+              , ToolMsg "same" "read_file" "second output"
+              , ToolOutcomeMsg ToolOutcomeDenied "same" "read_file" "extra result"
+              , ToolOutcomeMsg ToolOutcomeCancelled "a-orphan" "list_dir" "cancelled"
+              , AssistantMsg (Just "another turn") [ToolCall "same" "read_file" "{}"]
+              , ToolMsg "missing" "read_file" "too late"
+              , ToolMsg "same" "read_file" "new turn output"
+              ]
+        messagesToTranscriptItems saved `shouldBe`
+          [ TiAssistant "running tools"
+          , TiToolCard (ToolCard "same" "read_file" "{\"path\":\"first\"}" (Finished (ToolError "not found")) False)
+          , TiToolCard (ToolCard "other" "list_dir" "{}" (Finished (ToolSuccess "entries")) False)
+          , TiToolCard (ToolCard "same" "read_file" "{\"path\":\"second\"}" (Finished (ToolSuccess "second output")) False)
+          , TiToolCard (ToolCard "missing" "read_file" "{}" (Finished (ToolSuccess "")) False)
+          , TiToolCard (ToolCard "z-orphan" "write_file" "" (Finished (ToolSuccess "orphan output")) False)
+          , TiToolCard (ToolCard "same" "read_file" "" (Denied "extra result") False)
+          , TiToolCard (ToolCard "a-orphan" "list_dir" "" Cancelled False)
+          , TiAssistant "another turn"
+          , TiToolCard (ToolCard "same" "read_file" "{}" (Finished (ToolSuccess "new turn output")) False)
+          , TiToolCard (ToolCard "missing" "read_file" "" (Finished (ToolSuccess "too late")) False)
+          ]
+
       it "resumes a saved tool call as one card and one provider call with the current system prompt (Issue #231)" $ do
         let saved =
               [ SystemMsg "Old system prompt"
