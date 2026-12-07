@@ -122,7 +122,7 @@ instance FromJSON Settings where
   parseJSON = withObject "Settings" $ \o ->
     Settings
       <$> o .:? "model"
-      <*> o .:? "fallback_model"
+      <*> explicitParseFieldMaybe (checkedText rejectFallbackModel) o "fallback_model"
       <*> explicitParseFieldMaybe (checkedText parseSessionEffortLevel) o "effort_level"
       <*> o .:? "max_budget_usd"
       <*> o .:? "permission_mode"
@@ -140,6 +140,9 @@ instance FromJSON Settings where
       <*> explicitParseFieldMaybe (checkedText chatCompletionsEndpoint) o "llm_base_url"
     where
       checkedText check = parseJSON >=> \raw -> either fail (const (pure raw)) (check raw)
+      rejectFallbackModel raw
+        | T.null raw = Right ()
+        | otherwise = Left "fallback_model is not supported. Remove it or use an empty string."
 
 -- | Parse an explicit session effort. Auto leaves the choice to the provider.
 parseSessionEffortLevel :: Text -> Either String (Maybe EffortLevel)

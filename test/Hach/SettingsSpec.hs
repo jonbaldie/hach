@@ -35,7 +35,7 @@ spec = describe "Hach.Settings" $ do
     it "parses complete settings object" $ do
       let raw = "{\n\
         \  \"model\": \"~anthropic/claude-opus-latest\",\n\
-        \  \"fallback_model\": \"~anthropic/claude-sonnet-latest\",\n\
+        \  \"fallback_model\": \"\",\n\
         \  \"effort_level\": \"high\",\n\
         \  \"max_budget_usd\": 10.5,\n\
         \  \"permission_mode\": \"acceptEdits\",\n\
@@ -48,7 +48,7 @@ spec = describe "Hach.Settings" $ do
         Nothing -> expectationFailure "Failed to parse Settings JSON"
         Just s -> do
           setModel s `shouldBe` Just "~anthropic/claude-opus-latest"
-          setFallbackModel s `shouldBe` Just "~anthropic/claude-sonnet-latest"
+          setFallbackModel s `shouldBe` Just ""
           setEffortLevel s `shouldBe` Just "high"
           setMaxBudgetUsd s `shouldBe` Just 10.5
           setPermissionMode s `shouldBe` Just ModeAcceptEdits

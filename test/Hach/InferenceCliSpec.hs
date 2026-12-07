@@ -415,6 +415,30 @@ precedenceSpec = describe "configuration precedence" $ do
       requests <- fixtureRequests fx
       map (field ["model"]) requests `shouldBe` map (Just . String) ["user", "project", "local", "flag"]
 
+  describe "fallback_model (Issue #505)" $ do
+    it "names the unsupported setting without echoing its value or sending a request" $
+      withSandbox $ \ws -> withInferenceFixture [completion "unexpected"] $ \fx -> do
+        writeWorkspaceFile ws ".hach/settings.json" "{\"fallback_model\":\"fixture-backup\"}"
+        writeWorkspaceFile ws ".hach/settings.local.json" "{\"fallback_model\":\"\"}"
+        result <- runWith ws [] (compatible fx <> ["--output-format", "json", "hi"])
+        let json = Aeson.decodeStrict (BC.pack (hrStdout result))
+        hrExit result `shouldBe` ExitFailure 1
+        (json >>= jsonAt ["error"]) `shouldSatisfy` \case
+          Just (String err) -> all (`T.isInfixOf` err)
+            ["Configuration error", ".hach/settings.json", "fallback_model", "not supported"]
+          _ -> False
+        shouldNotLeak "fixture-backup" result
+        shouldHaveNoRequests fx
+
+    forM_ ["{}", "{\"fallback_model\":null}", "{\"fallback_model\":\"\"}"] $ \settings ->
+      it ("starts normally with " <> T.unpack settings) $
+        withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+          writeWorkspaceFile ws ".hach/settings.json" settings
+          result <- runWith ws [] (compatible fx <> ["hi"])
+          hrExit result `shouldBe` ExitSuccess
+          _ <- singleRequest fx
+          pure ()
+
   it "names an invalid provider setting even when a flag would override it" $
     withSandbox $ \ws -> do
       writeWorkspaceFile ws ".hach/settings.json" "{\"llm_provider\":\"typo\"}"
