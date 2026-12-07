@@ -604,6 +604,10 @@ def exercise(plan, workspace, bin_dir):
         run("stage redirected fixture key", "cp", "-p", router_record, directory)
     reject("redirected HOME lookup", ["env", f"HOME={redirected}", *no_key, "hello"],
            "OPENROUTER_API_KEY is missing")
+    reject("redirected HOME sign-out", ["env", f"HOME={redirected}", *hach, "auth", "logout", "openrouter"],
+           "private Hach credential")
+    check(router_record.read_bytes() == saved_record and (redirected_auth / router_record.name).is_file(),
+          "sign-out with redirected HOME touched credentials")
     shutil.rmtree(redirected)
     reject("noninteractive login", ["hach", "auth", "login", "openrouter"], "interactive terminal")
     reject("custom endpoint", no_key + ["--base-url", RESOURCE, "hello"], "OPENROUTER_API_KEY is missing")
@@ -639,7 +643,12 @@ def exercise(plan, workspace, bin_dir):
     check(legacy_router.read_bytes() == saved_record and not AUTH_DIR.exists(),
           "reading the legacy key modified credential storage")
     directory_backup.rename(AUTH_DIR)
-    legacy_router.unlink()
+    run("stage current OpenRouter key alongside legacy", "cp", "-p", legacy_router, router_record)
+    run("sign out OpenRouter", *hach, "auth", "logout", "openrouter")
+    check(not router_record.exists() and not legacy_router.exists(), "OpenRouter sign-out left credentials")
+    reject("inference after OpenRouter sign-out", no_key + ["hello"], "OPENROUTER_API_KEY is missing")
+    run("repeat OpenRouter sign-out", *hach, "auth", "logout", "openrouter")
+    print("PASS OpenRouter sign-out removes saved and legacy keys", flush=True)
     print("PASS blank, whitespace, redirected HOME, hidden input, echo restoration, FIFO")
     print("PASS noninteractive, custom endpoint, public file and symlink rejected", flush=True)
 
@@ -893,6 +902,17 @@ def exercise(plan, workspace, bin_dir):
     check(RECORD.is_file() and RECORD.stat().st_mode & 0o077 == 0,
           "fixture credential store was not private")
     print("PASS no billed requests or fixture credential leaks", flush=True)
+
+    plan.scope = SCOPES
+    plan.reject_refresh = False
+    run("sign in before ChatGPT sign-out", *hach, *LOGIN)
+    run("stage a legacy ChatGPT sign-in", "cp", "-p", RECORD, legacy_chatgpt)
+    run("sign out ChatGPT", *hach, "auth", "logout", "chatgpt")
+    check(not RECORD.exists() and not legacy_chatgpt.exists(), "ChatGPT sign-out left credentials")
+    _, diagnostic = run("models after ChatGPT sign-out", *hach, *MODELS, exit_code=1)
+    check("sign in" in diagnostic.casefold(), "ChatGPT sign-out omitted sign-in guidance")
+    run("repeat ChatGPT sign-out", *hach, "auth", "logout", "chatgpt")
+    print("PASS ChatGPT sign-out removes saved and legacy sessions", flush=True)
 
 
 def numeric_uid_turn(root, binary):

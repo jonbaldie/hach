@@ -66,6 +66,7 @@ import Hach.Inference
 import Hach.Interpreter.IO
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
+import Hach.Logout
 import Hach.Skills (discoverSkills, expandSlashInvokedPrompt)
 import Hach.Sessions
   ( SessionDestination
@@ -117,6 +118,7 @@ import Control.Exception (SomeException, bracket, finally)
 import Hach.Exception (trySync)
 import Control.Monad (forM_, forever, unless, void, when)
 import System.Directory (getTemporaryDirectory, removePathForcibly)
+import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 import System.Posix.Temp (mkdtemp)
@@ -129,6 +131,7 @@ import Data.List (findIndex)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.IO as TIO
 import Data.Text.Encoding (decodeUtf8With)
 import Data.Text.Encoding.Error (lenientDecode)
 import GHC.Clock (getMonotonicTime)
@@ -349,6 +352,7 @@ data TuiRuntime = TuiRuntime
   , rtPersistSession :: !(TuiState -> IO ())
   , rtRotateSession :: !(TuiState -> IO (Maybe Text))
   , rtCommitSessionRoute :: !(IO ())
+  , rtLogoutOnExit :: !(IORef (Maybe LogoutProvider))
   }
 
 takeWorker :: TuiRuntime -> IO (Maybe TuiWorker)
@@ -413,13 +417,34 @@ runTuiAction runtime@TuiRuntime{rtEnv = ioEnv} prevMode = \case
             updated = state { tsModelFavorites = favorites }
             isTarget (ListedModel candidate _) = candidate == target
             isTarget ManualModel{} = False
-        in case tsModelPicker state of
-          Just (PickModel query index) -> updated { tsModelPicker = Just (PickModel query
+        in case tsPicker state of
+          Just (PickModel query index) -> updated { tsPicker = Just (PickModel query
             (fromMaybe index (findIndex isTarget (tuiModelChoices updated query)))) }
           _ -> appendNotice (notice <> targetLabel target) updated
   ActionEffort requested -> do
     state <- get
     liftIO (changeEffort runtime state requested) >>= put
+  ActionListLogouts -> do
+    (choices, errors) <- liftIO availableLogouts
+    modify $ \state ->
+      let reported = foldr appendNotice state errors
+      in case choices of
+        Nothing -> appendNotice "No saved provider sign-ins." reported
+        Just providers -> reported { tsPicker = Just (PickLogout providers 0) }
+  ActionLogout provider -> do
+    state <- get
+    let iface = logoutInterface provider
+        launch = icInterface (ioConnection ioEnv)
+    if iface == tsProvider state || iface == launch || provider == LogoutAntigravity
+      then liftIO (writeIORef (rtLogoutOnExit runtime) (Just provider)) >> halt
+      else do
+        outcome <- liftIO (cancelCatalogProbe runtime >> logoutProvider provider)
+        modify $ \st ->
+          let updated = st { tsCatalogGeneration = tsCatalogGeneration st + 1, tsDiscoveringModels = False }
+          in case outcome of
+            Left err -> appendNotice err updated
+            Right message -> maybe id appendNotice message updated
+              { tsModelCatalogs = Map.delete iface (tsModelCatalogs updated) }
   ActionDetachGoal -> liftIO (detachWorkerGoal runtime)
   ActionCancelAgent -> liftIO (cancelActiveAgent runtime)
   ActionRunAgent prompt -> startWorker True prompt
@@ -646,7 +671,7 @@ changeEffort runtime state requested
           levels = tuiEffortChoices available
           unavailable = appendNotice "This model did not advertise reasoning effort controls." available
       if length levels <= 1 then pure unavailable else case requested of
-        Nothing -> pure available { tsModelPicker = Just (PickEffort 0) }
+        Nothing -> pure available { tsPicker = Just (PickEffort 0) }
         Just level -> case if level == "default" then Right Nothing else Just <$> parseEffortLevel level of
           Right effort | effort `elem` levels, HachRoute _ systemPrompt <- route -> do
             replay <- newIORef Nothing
@@ -694,6 +719,7 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
         Nothing -> maybe (simpleCatalog iface []) planCatalog planModels
   favorites <- either (const []) id <$> trySync loadFavorites
   mModelLimits <- fetchOpenRouterModels (ioManager ioEnv) (ioConnection ioEnv)
+  logoutOnExit <- newIORef Nothing
   now <- getMonotonicTime
   let modelLimits = fromMaybe Map.empty mModelLimits
       baseState = (initialTuiState (ioModel ioEnv) mMaxTurns)
@@ -765,14 +791,14 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
         pure (either Just (const Nothing) result)
       runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv routeRef catalogProbe modelPolicy mAppendPrompt
         mMaxBudgetUsd mAutoCompactLimit saveGoalForSlot (saveWith checkpointRunSession)
-        (saveWith saveRunSession) rotateSession commitSessionRoute
+        (saveWith saveRunSession) rotateSession commitSessionRoute logoutOnExit
 
       app :: App TuiState TuiEvent Name
       app = App
         { appDraw         = drawUI
-        , appChooseCursor = \state -> case tsModelPicker state of
+        , appChooseCursor = \state -> case tsPicker state of
             Just PickModel{} -> showCursorNamed ModelSearch
-            Just PickEffort{} -> const Nothing
+            Just _ -> const Nothing
             Nothing -> showFirstCursor state
         , appHandleEvent  = handleBrickEvent runtime
         , appStartEvent   = do
@@ -799,6 +825,9 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
     finalState <- withAsync (forever (threadDelay 1000000 >> writeBChan eventChan EvGoalTick)) $ \_ ->
       bracket buildVty Vty.shutdown (\initialVty -> customMain initialVty buildVty (Just eventChan) app startingState)
     saveWith saveRunSession finalState
+  readIORef logoutOnExit >>= mapM_ (\provider -> logoutProvider provider >>= \case
+    Left err -> TIO.hPutStrLn stderr err >> exitFailure
+    Right message -> mapM_ TIO.putStrLn message)
 
 -- | Collapse a run of same-role text items with one intercalate so the
 -- copy is linear in the total text rather than quadratic in the run length.

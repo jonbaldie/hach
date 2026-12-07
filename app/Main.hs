@@ -20,6 +20,8 @@ import Hach.OpenRouterAuth (loginOpenRouter)
 import Hach.Env
 import Hach.GoalCommand
 import Hach.GoalTrust (GoalTrustChange(..), changeGoalTrust)
+import Hach.Logout (logoutProvider, parseLogoutProvider)
+import Hach.Update (updateHach)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile)
 import Hach.Inference
   ( InferenceConnection(..)
@@ -74,14 +76,17 @@ runHach :: IO ()
 runHach = do
   rawArgs <- getArgs
   case rawArgs of
+    ["update"] -> runAuth updateHach TIO.putStrLn
     ["auth", "login", "openrouter"] -> runAuth loginOpenRouter (const (putStrLn "Saved OpenRouter key for this user."))
     ["auth", "login", "chatgpt"] -> runAuth chatGPTLogin (const (putStrLn "Connected. Run hach auth models chatgpt to choose a model."))
     ["auth", "login", provider] | Just agent <- authAgent provider ->
       runAuth (externalAgentLogin agent) (const (putStrLn ("Connected. Run hach auth models " <> provider <> " to choose a model.")))
+    ["auth", "logout", provider] | Just selected <- parseLogoutProvider (T.pack provider) ->
+      runAuth (logoutProvider selected) (mapM_ TIO.putStrLn)
     ["auth", "models", "chatgpt"] -> runAuth chatGPTModels (mapM_ TIO.putStrLn)
     ["auth", "models", provider] | Just agent <- authAgent provider ->
       runAuth (getCurrentDirectory >>= externalAgentModels agent) (mapM_ TIO.putStrLn)
-    "auth" : _ -> dieCommand "Usage: hach auth login {openrouter|chatgpt|antigravity|xai}; hach auth models {chatgpt|antigravity|xai}"
+    "auth" : _ -> dieCommand "Usage: hach auth login {openrouter|chatgpt|antigravity|xai}; hach auth logout {openrouter|chatgpt|antigravity|xai}; hach auth models {chatgpt|antigravity|xai}"
     ["goal", "trust"] -> runGoalTrust TrustWorkspace "Saved /goal approval for "
     ["goal", "untrust"] -> runGoalTrust UntrustWorkspace "Removed saved /goal approval for "
     "goal" : action : _ | action `elem` ["trust", "untrust"] ->

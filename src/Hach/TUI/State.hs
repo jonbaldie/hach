@@ -52,6 +52,7 @@ import Control.Applicative ((<|>))
 import Data.Char (isAlphaNum)
 import qualified Data.Foldable as Foldable
 import Data.List (findIndex)
+import qualified Data.List.NonEmpty as NonEmpty
 import Data.Maybe (fromMaybe, isJust, listToMaybe, maybeToList)
 import qualified Data.Map.Strict as Map
 import Data.Sequence ((|>))
@@ -165,7 +166,7 @@ updateTui event state = case event of
           { tsModelCatalogs = Map.insert iface catalog (tsModelCatalogs state)
           , tsModelLimits = if iface == tsProvider state then Map.union limits (tsModelLimits state) else tsModelLimits state
           }
-        picker = case tsModelPicker state of
+        picker = case tsPicker state of
           Just (PickModel query index) ->
             let selected = listToMaybe (drop index (tuiModelChoices state query))
                 rows = tuiModelChoices updated query
@@ -174,7 +175,7 @@ updateTui event state = case event of
                 nextIndex = selected >>= \old -> findIndex (match old) rows
             in Just (PickModel query (fromMaybe 0 nextIndex))
           other -> other
-    in (updated { tsModelPicker = picker }, [])
+    in (updated { tsPicker = picker }, [])
 
   EvModelDiscoveryDone generation | generation == tsCatalogGeneration state ->
     (state { tsDiscoveringModels = False }, [])
@@ -332,7 +333,7 @@ startGoalRun condition state =
 handleSubmitPrompt :: T.Text -> TuiState -> (TuiState, [TuiAction])
 handleSubmitPrompt rawPrompt state
   | T.null trimmed = (state, [])
-  | trimmed == "/clear" =
+  | trimmed `elem` ["/clear", "/new"] =
       let busy = isBusy (tsStatus state)
           actions = if busy then [ActionCancelAgent] else []
           newStatus = if busy then StatusIdle else tsStatus state
@@ -359,6 +360,11 @@ handleSubmitPrompt rawPrompt state
               }
          , actions
          )
+  | trimmed == "/logout" = case tsRunState state of
+      RunIdle _ -> (submitted, [ActionListLogouts])
+      RunActive _ -> (appendNotice "Wait for the current turn to finish before signing out." submitted, [])
+  | "/logout " `T.isPrefixOf` trimmed =
+      (appendNotice "Run /logout and choose a provider." submitted, [])
   | trimmed == "/help" =
       (submitted { tsShowHelp = True }, [])
   | trimmed == "/cost reset" || trimmed == "/cost clear" =
@@ -559,7 +565,7 @@ handleUserKey key state@TuiState{..} =
           (state { tsShouldQuit = True }, [ActionQuit])
 
     KeyEsc
-      | isJust tsModelPicker -> (state { tsModelPicker = Nothing }, [])
+      | isJust tsPicker -> (state { tsPicker = Nothing }, [])
       | tsShowHelp && not (isJust tsPendingAsk) ->
           (state { tsShowHelp = False }, [])
       | isBusy tsStatus ->
@@ -571,7 +577,7 @@ handleUserKey key state@TuiState{..} =
       case tsPendingAsk of
         Just prompt -> handlePermissionKey other prompt state
         Nothing
-          | Just picker <- tsModelPicker -> handleModelPicker other picker state
+          | Just picker <- tsPicker -> handlePicker other picker state
           | tsShowHelp -> case other of
               KeyF1 -> (state { tsShowHelp = False }, [])
               KeyChar '?' -> (state { tsShowHelp = False }, [])
@@ -585,7 +591,7 @@ whenModelIdle state actions = case tsRunState state of
 
 openModelPicker :: T.Text -> TuiState -> (TuiState, [TuiAction])
 openModelPicker query state = case tsRunState state of
-  RunIdle _ -> (state { tsModelPicker = Just (PickModel query 0) }, [ActionDiscoverModels])
+  RunIdle _ -> (state { tsPicker = Just (PickModel query 0) }, [ActionDiscoverModels])
   RunActive _ -> whenModelIdle state []
 
 cycleModel :: TuiState -> (TuiState, [TuiAction])
@@ -597,15 +603,15 @@ cycleModel state = case tsModelFavorites state of
           _ -> first
     in whenModelIdle state [ActionSelectModel next]
 
-handleModelPicker :: UserKey -> ModelPicker -> TuiState -> (TuiState, [TuiAction])
-handleModelPicker key picker state = case picker of
+handlePicker :: UserKey -> SessionPicker -> TuiState -> (TuiState, [TuiAction])
+handlePicker key picker state = case picker of
   PickModel query index ->
     let rows = tuiModelChoices state query
-        set q i = (state { tsModelPicker = Just (PickModel q i) }, [])
+        set q i = (state { tsPicker = Just (PickModel q i) }, [])
         selected = listToMaybe (drop index rows)
     in case key of
       KeyEnter -> case selected of
-        Just (ListedModel target _) -> whenModelIdle state { tsModelPicker = Nothing } [ActionSelectModel target]
+        Just (ListedModel target _) -> whenModelIdle state { tsPicker = Nothing } [ActionSelectModel target]
         Just (ManualModel iface) -> set (interfaceName iface <> ":") 0
         Nothing -> (state, [])
       KeyTab | Just (ListedModel target _) <- selected -> (state, [ActionToggleFavorite target])
@@ -615,12 +621,18 @@ handleModelPicker key picker state = case picker of
       KeyPaste text -> set (T.take 220 (query <> T.takeWhile (\c -> c /= '\n' && c /= '\t') text)) 0
       _ | Just delta <- overlayScrollDelta key -> set query (clamp (length rows) (index + delta))
         | otherwise -> (state, [])
+  PickLogout providers index -> case key of
+    KeyEnter | provider : _ <- drop index (NonEmpty.toList providers) ->
+      (state { tsPicker = Nothing }, [ActionLogout provider])
+    _ | Just delta <- overlayScrollDelta key ->
+        (state { tsPicker = Just (PickLogout providers (clamp (length providers) (index + delta))) }, [])
+      | otherwise -> (state, [])
   PickEffort index -> case key of
     KeyEnter | effort : _ <- drop index (tuiEffortChoices state) ->
-      whenModelIdle state { tsModelPicker = Nothing }
+      whenModelIdle state { tsPicker = Nothing }
         [ActionEffort (Just (maybe "default" effortLevelName effort))]
     _ | Just delta <- overlayScrollDelta key ->
-        (state { tsModelPicker = Just (PickEffort (clamp (length (tuiEffortChoices state)) (index + delta))) }, [])
+        (state { tsPicker = Just (PickEffort (clamp (length (tuiEffortChoices state)) (index + delta))) }, [])
       | otherwise -> (state, [])
   where
     clamp count = max 0 . min (count - 1)

@@ -1,6 +1,8 @@
 module Hach.ChatGPT.Auth
   ( chatGPTLogin
   , chatGPTModels
+  , chatGPTSignedIn
+  , chatGPTLogout
   , chatGPTModelOptions
   , chatGPTToken
   ) where
@@ -30,6 +32,7 @@ import GHC.Generics (Generic)
 import Hach.Types (EffortLevel)
 import Hach.ChatGPT.Protocol
 import Hach.ChatGPT.Store (readCredentialRecord, withCredentialLock, writeCredentialRecord)
+import Hach.CredentialStore (Credential(ChatGPTRecord), removeRecord)
 import qualified Network.HTTP.Client as HTTP
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types (hAccept, hAuthorization, renderQuery, statusCode)
@@ -107,6 +110,17 @@ chatGPTLogin = withCredentialLock $ runExceptT $ do
   account <- checkIdentity keys now cid (Just nonce) idToken
   forPreviousSubject (previous >>= session) account
   saveRecord current { registration = Just (Registration cid (Just (Session account (Authorized (credentials grant))))) }
+
+chatGPTSignedIn :: IO (Either Text Bool)
+chatGPTSignedIn = runExceptT $ do
+  record <- loadRecord
+  pure $ case sessionState <$> (record >>= registration >>= session) of
+    Just Authorized{} -> True
+    Just AwaitingIdentity{} -> True
+    _ -> False
+
+chatGPTLogout :: IO (Either Text Bool)
+chatGPTLogout = withCredentialLock (removeRecord ChatGPTRecord)
 
 chatGPTToken :: IO (Either Text Text)
 chatGPTToken = withCredentialLock $ runExceptT $ do

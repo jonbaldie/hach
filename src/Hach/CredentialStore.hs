@@ -1,7 +1,7 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 
-module Hach.CredentialStore (Credential(..), readRecord, writeRecord, authDirectory, reservedCredentialName, readContextBytes) where
+module Hach.CredentialStore (Credential(..), readRecord, writeRecord, removeRecord, authDirectory, reservedCredentialName, readContextBytes) where
 
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, bracket, bracketOnError, onException, try)
@@ -11,6 +11,7 @@ import Control.Monad.Trans.Maybe (MaybeT(..))
 import qualified Data.ByteString as BS
 import Data.Char (toLower)
 import Data.List (isPrefixOf)
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Hach.UserData (accountHomeDirectory, outsideCheckout, privateChild, sessionStoreExclusion)
 import System.Directory (canonicalizePath, getHomeDirectory, removeFile, renameFile)
@@ -109,6 +110,16 @@ readRecord credential = privateIO $ runMaybeT $ do
   let recordIn directory = MaybeT $ readPrivateFile (directory </> filename credential)
       current = foldM existingPrivateChild home authComponents >>= recordIn
   current <|> recordIn home
+
+removeRecord :: Credential -> IO (Either Text Bool)
+removeRecord credential = privateIO $ do
+  home <- accountHome
+  outsideCheckout home
+  current <- runMaybeT (foldM existingPrivateChild home authComponents)
+  let removeFrom directory = isJust <$> ifPresent (removeFile (directory </> filename credential))
+  legacyRemoved <- removeFrom home
+  currentRemoved <- maybe (pure False) removeFrom current
+  pure (legacyRemoved || currentRemoved)
 
 readPrivateFile :: FilePath -> IO (Maybe BS.ByteString)
 readPrivateFile path = do

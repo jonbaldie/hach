@@ -42,7 +42,7 @@ import Hach.TUI.App
   )
 import Test.QuickCheck
 import Hach.Tools (TaskCreateArgs(..), allToolDefs, executeTaskCreate, executeTaskList)
-import Hach.TUI.Models (ModelPicker(..), ModelTarget(..))
+import Hach.TUI.Models (SessionPicker(..), ModelTarget(..))
 import Hach.TUI.State
 import Hach.TUI.Types
 import Hach.TUI.UI (drawUI, formatCompactLimit, formatToolTarget, formatTokens, renderMaxTurns, tuiAttrMap)
@@ -1563,25 +1563,26 @@ spec = do
         headerTurnText `shouldBe` "0/∞"
 
     describe "Local Slash Commands and Skill Invocations" $ do
-      it "handles /clear locally by emptying dialogue history without running agent" $ do
-        let s0 = baseState
-              { tsTranscript = transcriptFromList [DiUser "Hello"]
-              , tsConversation = [SystemMsg "system", UserMsg "Hello"]
-              , tsInputBuffer = "/clear"
-              }
-            (s1, actions) = updateTui (EvUserKey KeyEnter) s0
-        transcriptItems (tsTranscript s1) `shouldBe` []
-        tsConversation s1 `shouldBe` []
-        inputText s1 `shouldBe` ""
-        actions `shouldBe` []
+      forM_ ["/clear", "/new"] $ \command -> do
+        it ("empties dialogue history without running the agent for " <> T.unpack command) $ do
+          let s0 = baseState
+                { tsTranscript = transcriptFromList [DiUser "Hello"]
+                , tsConversation = [SystemMsg "system", UserMsg "Hello"]
+                , tsInputBuffer = promptBuffer command
+                }
+              (s1, actions) = updateTui (EvUserKey KeyEnter) s0
+          transcriptItems (tsTranscript s1) `shouldBe` []
+          tsConversation s1 `shouldBe` []
+          inputText s1 `shouldBe` ""
+          actions `shouldBe` []
 
-      it "cancels running agent turn when /clear is submitted while busy" $ do
-        let s0 = baseState { tsStatus = StatusThinking, tsTranscript = transcriptFromList [DiUser "Hello"], tsInputBuffer = "/clear" }
-            (s1, actions) = updateTui (EvUserKey KeyEnter) s0
-        transcriptItems (tsTranscript s1) `shouldBe` []
-        inputText s1 `shouldBe` ""
-        tsStatus s1 `shouldBe` StatusIdle
-        actions `shouldBe` [ActionCancelAgent]
+        it ("cancels a running turn for " <> T.unpack command) $ do
+          let s0 = baseState { tsStatus = StatusThinking, tsTranscript = transcriptFromList [DiUser "Hello"], tsInputBuffer = promptBuffer command }
+              (s1, actions) = updateTui (EvUserKey KeyEnter) s0
+          transcriptItems (tsTranscript s1) `shouldBe` []
+          inputText s1 `shouldBe` ""
+          tsStatus s1 `shouldBe` StatusIdle
+          actions `shouldBe` [ActionCancelAgent]
 
       it "drops stale EvDone after /clear while busy" $ do
         let s0 = baseState { tsStatus = StatusThinking, tsTranscript = transcriptFromList [DiUser "Hello"], tsInputBuffer = "/clear" }
@@ -2605,7 +2606,7 @@ spec = do
 
       it "opens the model picker and leaves the selection unchanged until activation" $ do
         let (queried, queryActions) = updateTui (EvSubmit "/model") baseState
-        tsModelPicker queried `shouldBe` Just (PickModel "" 0)
+        tsPicker queried `shouldBe` Just (PickModel "" 0)
         queryActions `shouldBe` [ActionDiscoverModels]
         let (switching, switchActions) = updateTui (EvSubmit "/model xai grok-model") baseState
         tsModelName switching `shouldBe` tsModelName baseState
@@ -2914,7 +2915,7 @@ spec = do
 
         let (sModels, aModels) = updateTui (EvSubmit "/model") agyBase
         aModels `shouldBe` [ActionDiscoverModels]
-        tsModelPicker sModels `shouldBe` Just (PickModel "" 0)
+        tsPicker sModels `shouldBe` Just (PickModel "" 0)
 
         let (sGoodModel, aGoodModel) = updateTui (EvSubmit "/model gemini-4-pro") agyBase
         aGoodModel `shouldBe` [ActionSelectModel (ModelTarget InterfaceAntigravity "gemini-4-pro")]

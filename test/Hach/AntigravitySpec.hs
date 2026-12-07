@@ -690,7 +690,9 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
 
       badAuth <- runHach (hachRun ws ["auth", "bogus"]) { hrEnv = baseEnv }
       hrExit badAuth `shouldBe` ExitFailure 1
-      hrStderr badAuth `shouldContain` "Usage: hach auth login {openrouter|chatgpt|antigravity|xai}; hach auth models {chatgpt|antigravity|xai}"
+      hrStderr badAuth `shouldContain` "hach auth login {openrouter|chatgpt|antigravity|xai}"
+      hrStderr badAuth `shouldContain` "hach auth logout {openrouter|chatgpt|antigravity|xai}"
+      hrStderr badAuth `shouldContain` "hach auth models {chatgpt|antigravity|xai}"
 
       logged <- readFile logFile
       logged `shouldContain` "argv=['acp', '--login']"

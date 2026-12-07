@@ -26,6 +26,7 @@ CLI = {
     'test-xai-oauth.py': ('scripts/xai/',),
     'test-model-switch-tui.py': (),
     'test-xai-quota-tui.py': ('scripts/xai/',),
+    'test-update.py': (),
 }
 LINUX_ONLY = {'repro-tui-scroll.py', 'test-approval-tui.py', 'test-chatgpt-plan.sh'}
 SCRIPTS = {
