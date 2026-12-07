@@ -73,6 +73,7 @@ class HachDev(unittest.TestCase):
         self.assertIn("Uncaught exception", result.stderr)
         self.assertIn("getWorkingDirectory", result.stderr)
         _, events = self.logs()
+        self.assertEqual([event["event"] for event in events], ["start", "result"])
         self.assertEqual(events[1]["outcome"], {"exit": 1})
 
     def test_missing_executable(self):
@@ -89,6 +90,28 @@ class HachDev(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("could not record run", result.stderr)
         self.assertIn("hach", result.stdout.lower())
+
+    def test_broken_stderr_does_not_prevent_launch(self):
+        env = dict(self.env, XDG_STATE_HOME="/dev/null/not-a-directory")
+        with self.broken_pipe() as stderr:
+            result = subprocess.run([LAUNCHER, "--version"], env=env, stdout=subprocess.PIPE,
+                                    stderr=stderr, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(result.stdout.startswith("hach "), result.stdout)
+
+    def test_broken_stderr_does_not_hide_launch_failure(self):
+        env = dict(self.env, HACH_DEV_BIN=str(self.root / "missing-hach"))
+        with self.broken_pipe() as stderr:
+            result = subprocess.run([LAUNCHER], env=env, stderr=stderr, timeout=20)
+        self.assertEqual(result.returncode, 127)
+        _, events = self.logs()
+        self.assertEqual(events[1]["outcome"], {"launch_error": errno.ENOENT})
+
+    @staticmethod
+    def broken_pipe():
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        return os.fdopen(write_end, "wb")
 
     def test_sigkill_child_records_raw_signal(self):
         process, child = self.blocked_hach()

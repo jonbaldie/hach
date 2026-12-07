@@ -17,8 +17,11 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def warn(error):
-    print(f"hach-dev: could not record run: {error}", file=sys.stderr)
+def diagnostic(message):
+    try:
+        os.write(2, f"hach-dev: {message}\n".encode("utf-8", "backslashreplace"))
+    except OSError:
+        pass
 
 
 def record(log, event):
@@ -29,7 +32,7 @@ def record(log, event):
         log.flush()
         os.fsync(log.fileno())
     except OSError as error:
-        warn(error)
+        diagnostic(f"could not record run: {error}")
 
 
 def main():
@@ -44,7 +47,7 @@ def main():
         fd = os.open(directory / f"{uuid.uuid4()}.jsonl", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         log = os.fdopen(fd, "w", encoding="utf-8")
     except (OSError, RuntimeError) as error:
-        warn(error)
+        diagnostic(f"could not record run: {error}")
     record(log, {"event": "start", "time": now(), "executable": executable})
 
     old_int = signal.signal(signal.SIGINT, lambda _signum, _frame: None)
@@ -52,7 +55,7 @@ def main():
         try:
             child = subprocess.Popen([executable, *sys.argv[1:]])
         except OSError as error:
-            print(f"hach-dev: cannot launch {requested}: {error.strerror}", file=sys.stderr)
+            diagnostic(f"cannot launch {requested}: {error.strerror}")
             record(log, {"event": "result", "time": now(), "outcome": {"launch_error": error.errno or errno.EIO}})
             return 127 if error.errno == errno.ENOENT else 126
         status = child.wait()
@@ -65,7 +68,7 @@ def main():
             try:
                 log.close()
             except OSError as error:
-                warn(error)
+                diagnostic(f"could not record run: {error}")
 
 
 if __name__ == "__main__":
