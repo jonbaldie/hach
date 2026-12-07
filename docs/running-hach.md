@@ -55,6 +55,8 @@ For an OpenAI-compatible server, pass `HACH_PROVIDER=openai-compatible`, `OPENAI
 
 ## Storage and recovery
 
+`TodoWrite` saves the checklist in `.claude/todos.json` in the active workspace. `TaskList` and `/tasks` read it from there. Use a real `.claude` directory and a regular `todos.json` file. Hach does not follow symlinks at either location.
+
 Hach saves transcripts under `~/.hach/sessions/<workspace-key>/`. The key depends on the workspace's canonical path and filesystem identity. A symlink to the same directory shares its sessions; moving or replacing the directory can give it a different key. Use `hach --continue` for the latest session or `hach --session-id ID` for a particular one. Grok Build does not support saved-session resume.
 
 If Hach cannot find a matching home session, it also looks in the workspace's legacy `.agents/sessions/` or `.agent/sessions/` directories. A legacy transcript can be older than your latest session. New checkpoints go to the home store. To remove a workspace's history, close Hach, remove its workspace-key directory, and check for legacy copies.

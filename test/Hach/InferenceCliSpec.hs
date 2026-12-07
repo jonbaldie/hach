@@ -223,6 +223,7 @@ checklistSpec = describe "workspace checklist visibility (#222)" $ do
         [ toolCall "save" "TodoWrite" (object ["tasks" .= (["ship-the-report"] :: [Text])])
         , toolCall "list" "TaskList" (object [])
         ]
+      BS.readFile (ws </> ".claude" </> "todos.json") `shouldReturn` "[\"ship-the-report\"]"
       output result `shouldSatisfy` ("Checklist:\n- [ ] ship-the-report" `isInfixOf`)
 
   it "reads a saved checklist in a new process and keeps it workspace-local" $

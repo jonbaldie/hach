@@ -136,6 +136,7 @@ module Hach.Tools
   , executeAskUserQuestion
   ) where
 
+import Hach.Checklist (readChecklist, writeChecklist)
 import Hach.Git (createWorktree, isWorktreeDirectory)
 import Hach.Notifications (limitNotificationText, sendDesktopNotification)
 import Hach.CredentialStore (reservedCredentialName, readContextBytes)
@@ -172,7 +173,7 @@ import Hach.Version (userAgent)
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Concurrent.Async (wait, withAsync)
-import Control.Exception (IOException, finally, onException, try)
+import Control.Exception (finally, onException)
 import Control.Monad (when)
 import Hach.Exception (trySync)
 import Data.Aeson
@@ -208,7 +209,6 @@ import System.FilePath
   , takeFileName
   )
 import System.IO (IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hIsEOF, hSeek, withBinaryFile)
-import System.IO.Error (isDoesNotExistError)
 import System.Posix.Signals (Handler(..), installHandler, raiseSignal, sigKILL, sigTERM)
 import System.Posix.Types (ProcessGroupID)
 import System.Process (CreateProcess(..), StdStream(CreatePipe), cleanupProcess, createProcess, getPid, proc, shell, waitForProcess)
@@ -1546,11 +1546,7 @@ executeWebSearch (WebSearchArgs query) =
 
 executeTodoWrite :: FilePath -> TodoWriteArgs -> IO ToolResult
 executeTodoWrite root (TodoWriteArgs tasks) = do
-  let todoDir = root </> ".claude"
-      todoFile = todoDir </> "todos.json"
-  result <- trySync $ do
-    createDirectoryIfMissing True todoDir
-    BS.writeFile todoFile (BSL.toStrict (Aeson.encode tasks))
+  result <- trySync (writeChecklist root tasks)
   case result of
     Left ex ->
       pure $ ToolError ("TodoWrite error: " <> T.pack (show ex))
@@ -1645,17 +1641,6 @@ executeTaskList root = do
       taskSections = ["Background tasks:\n" <> formatTaskList ts | not (null ts)]
       sections = checklistSections <> taskSections
   pure $ ToolSuccess $ if null sections then "No active tasks." else T.intercalate "\n" sections
-
-readChecklist :: FilePath -> IO (Either Text [Text])
-readChecklist root = do
-  result <- try (readContextBytes (root </> ".claude" </> "todos.json"))
-  pure $ case result of
-    Left (ex :: IOException)
-      | isDoesNotExistError ex -> Right []
-      | otherwise -> Left (T.pack (show ex))
-    Right bytes -> case Aeson.eitherDecodeStrict' bytes of
-      Left err -> Left (T.pack err)
-      Right items -> Right items
 
 executeTaskUpdate :: TaskUpdateArgs -> IO ToolResult
 executeTaskUpdate (TaskUpdateArgs (TaskId tid) st) = do

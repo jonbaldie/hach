@@ -78,6 +78,7 @@ library
         Hach.UsageTelemetry
         Hach.Exception
     other-modules:
+        Hach.Checklist
         Hach.Compaction
         Hach.WireTurn
         Hach.TUI.Conversation
