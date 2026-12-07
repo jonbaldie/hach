@@ -523,7 +523,7 @@ sessionInference retry IOEnv{..} req@ChatRequest{..}
 
 -- | Concrete IO algebra interpreting agent instructions against the configured inference endpoint and OS.
 ioAlgebra :: IOEnv -> AgentAlgebra IO
-ioAlgebra env = ioAlgebraWithLog (renderEventIO (ioVerbose env)) env
+ioAlgebra env = ioAlgebraWithAsyncLog (renderEventIO (ioVerbose env)) (renderEventIO False) env
 
 -- | Build the inference payload for this environment. Effort is taken from
 -- the session env so a later model switch does not drop it.
@@ -538,7 +538,10 @@ chatRequestFor IOEnv{..} msgs tools choice = ChatRequest
 
 -- | Concrete IO algebra parameterized by an event logger (useful for TUI piping).
 ioAlgebraWithLog :: (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
-ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
+ioAlgebraWithLog logger = ioAlgebraWithAsyncLog logger logger
+
+ioAlgebraWithAsyncLog :: (AgentEvent -> IO ()) -> (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
+ioAlgebraWithAsyncLog logger asyncLogger env@IOEnv{..} = AgentAlgebra
   { interpPrompt = \msgs tools -> do
       let req = chatRequestFor env msgs tools (Just "auto")
       sessionInference [] env req
@@ -627,7 +630,8 @@ ioAlgebraWithLog logger env@IOEnv{..} = AgentAlgebra
       let (mTool, payloadVal)
             | ev `elem` [HookPreToolUse, HookPostToolUse] = splitHookPayload payload
             | otherwise = (Nothing, fromMaybe (Aeson.String payload) (Aeson.decodeStrict (TE.encodeUtf8 payload)))
-      executeHooks currentWs prtHooks ev mTool payloadVal
+          onAsyncFailure = when (ev == HookPreToolUse) (asyncLogger preToolHookFailureWarning)
+      executeHooks onAsyncFailure currentWs prtHooks ev mTool payloadVal
   , interpSaveSession = \sinfo -> do
       currentWs <- readIORef ioCurrentWorkspace
       Sessions.saveWorkspaceSession currentWs sinfo []
