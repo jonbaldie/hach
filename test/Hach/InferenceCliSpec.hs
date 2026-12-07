@@ -1619,21 +1619,21 @@ budgetSpec = describe "budgets" $ do
 
 workingDirsStartupSpec :: Spec
 workingDirsStartupSpec = describe "additional directories at startup" $ do
-  forM_ [("missing flag path", ["--add-dir", "missing"], [], "missing")
-        , ("file flag path", ["--add-dir=ordinary.txt"], [], "ordinary.txt")
-        , ("missing settings path", [], ["missing-settings"], "missing-settings")
+  forM_ [("a missing flag path", ["--add-dir", "missing"], [], "missing")
+        , ("a file flag path", ["--add-dir=ordinary.txt"], [], "ordinary.txt")
+        , ("an empty flag value after =", ["--add-dir="], [], "")
+        , ("an empty flag argument", ["--add-dir", ""], [], "")
+        , ("a missing settings path", [], ["missing-settings"], "missing-settings")
+        , ("an empty settings path", [], [""], "")
+        , ("a whitespace-only settings path", [], [" \t"], " \t")
         ] $ \(label, flags, paths, invalid) ->
-    it ("rejects a " <> label <> " before inference") $
+    it ("rejects " <> label <> " before inference") $
       withSandbox $ \ws -> withInferenceFixture [completion "unexpected"] $ \fx -> do
         writeWorkspaceFile ws "ordinary.txt" "fixture"
+        createDirectory (ws </> " \t")
         writeSettings ws $ object ["working_directories" .= (paths :: [FilePath])]
         result <- runWith ws [] (compatible fx <> flags <> ["--output-format", "json", "hello"])
-        hrExit result `shouldBe` ExitFailure 1
-        let message = jsonAt ["error"] =<< Aeson.decode (LBC.pack (hrStdout result))
-        case message of
-          Just (String err) -> forM_ ["Configuration error", invalid, "directory"] $ \needle ->
-            err `shouldSatisfy` T.isInfixOf needle
-          _ -> expectationFailure "Expected a JSON configuration error"
+        expectWorkingDirError invalid result
         shouldHaveNoRequests fx
 
   it "accepts a relative directory and reaches the provider" $
@@ -1643,6 +1643,15 @@ workingDirsStartupSpec = describe "additional directories at startup" $ do
       hrExit result `shouldBe` ExitSuccess
       hrStdout result `shouldContain` "fixture reply"
       length <$> fixtureRequests fx `shouldReturn` 1
+
+expectWorkingDirError :: FilePath -> HachResult -> Expectation
+expectWorkingDirError path result = do
+  hrExit result `shouldBe` ExitFailure 1
+  let message = jsonAt ["error"] =<< Aeson.decode (LBC.pack (hrStdout result))
+      diagnostic = "Configuration error: Additional working directory " <> T.pack (show path)
+  case message of
+    Just (String err) -> err `shouldSatisfy` T.isPrefixOf diagnostic
+    _ -> expectationFailure "Expected a JSON configuration error"
 
 localOnlySpec :: Spec
 localOnlySpec = describe "local-only intents" $ do
@@ -1657,13 +1666,13 @@ localOnlySpec = describe "local-only intents" $ do
         hrExit result `shouldBe` ExitSuccess
         output result `shouldNotSatisfy` ("Configuration error" `isInfixOf`)
 
-  it "rejects an invalid --add-dir before running --exec" $
-    withSandbox $ \ws -> do
-      result <- runWith ws [] ["--add-dir=missing", "--exec", "printf started"]
-      hrExit result `shouldBe` ExitFailure 1
-      hrStdout result `shouldBe` ""
-      hrStderr result `shouldContain` "missing"
-      hrStderr result `shouldContain` "directory"
+  forM_ [(["--add-dir=missing"], "missing" :: FilePath), (["--add-dir="], ""), (["--add-dir", ""], "")] $ \(flags, path) ->
+    it ("rejects " <> show flags <> " before running --exec") $
+      withSandbox $ \ws -> do
+        result <- runWith ws [] (flags <> ["--exec", "printf started"])
+        hrExit result `shouldBe` ExitFailure 1
+        hrStdout result `shouldBe` ""
+        hrStderr result `shouldContain` ("Additional working directory " <> show path)
 
   it "runs --exec without loading agent settings such as env_allowlist" $
     withSandbox $ \ws -> do

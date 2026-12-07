@@ -127,7 +127,7 @@ resolveWorkingDirs
   -> Settings               -- ^ Layered settings
   -> [FilePath]
 resolveWorkingDirs flagDirs settings =
-  ordNubPaths (filter (not . null) (flagDirs ++ setWorkingDirs settings))
+  ordNubPaths (flagDirs ++ setWorkingDirs settings)
 
 -- | Order-preserving unique: first occurrence wins.
 ordNubPaths :: [FilePath] -> [FilePath]

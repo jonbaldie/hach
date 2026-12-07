@@ -58,6 +58,7 @@ import Hach.Types
 import Hach.UsageTelemetry (newUsageTelemetrySink)
 import Control.Exception (finally, tryJust)
 import Control.Monad (unless, void, when)
+import Data.Char (isSpace)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
@@ -472,12 +473,17 @@ exitOnHeadlessFailureWith mGs result =
     ExitFailure code -> exitWith (ExitFailure code)
 
 validateWorkingDirs :: (String -> IO FilePath) -> [FilePath] -> IO [FilePath]
-validateWorkingDirs failStartup = traverse $ \path -> do
-  absolute <- makeAbsolute path
-  exists <- doesDirectoryExist absolute
-  if exists then pure absolute else
-    failStartup ("Configuration error: Additional working directory " <> show path <>
-      " does not exist or is not a directory. Check --add-dir and working_directories.")
+validateWorkingDirs failStartup = traverse validate
+  where
+    validate path
+      | all isSpace path = invalid
+      | otherwise = do
+          absolute <- makeAbsolute path
+          exists <- doesDirectoryExist absolute
+          if exists then pure absolute else invalid
+      where
+        invalid = failStartup ("Configuration error: Additional working directory " <> show path <>
+          " does not exist or is not a directory. Check --add-dir and working_directories.")
 
 -- | Resolve the workspace selected by the CLI before any task, command, or TUI
 -- work begins. The process remains rooted at the repository checkout so the
