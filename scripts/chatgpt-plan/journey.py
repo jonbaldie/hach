@@ -643,6 +643,7 @@ def exercise(plan, workspace, bin_dir):
     check(legacy_router.read_bytes() == saved_record and not AUTH_DIR.exists(),
           "reading the legacy key modified credential storage")
     directory_backup.rename(AUTH_DIR)
+    run("stage current OpenRouter key alongside legacy", "cp", "-p", legacy_router, router_record)
     run("sign out OpenRouter", *hach, "auth", "logout", "openrouter")
     check(not router_record.exists() and not legacy_router.exists(), "OpenRouter sign-out left credentials")
     reject("inference after OpenRouter sign-out", no_key + ["hello"], "OPENROUTER_API_KEY is missing")
