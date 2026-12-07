@@ -82,9 +82,9 @@ chatGPTSelectionSpec = describe "ChatGPT subscription routing" $ do
 planPermissionSpec :: Spec
 planPermissionSpec = describe "plan mode with allow rules" $ do
   let profiles =
-        [ ("Standard", [], "write_file", "write_file",
+        [ ("Extended", ["--extended"], "write_file", "write_file",
             object ["path" .= ("marker.txt" :: Text), "content" .= ("CHECK" :: Text)])
-        , ("Slimline", ["--slimline"], "bash", "run_command",
+        , ("Slimline", [], "bash", "run_command",
             object ["command" .= ("printf CHECK > marker.txt" :: Text)])
         ]
   forM_ profiles $ \(profile, flags, toolName, ruleName, args) ->
@@ -106,11 +106,11 @@ planPermissionSpec = describe "plan mode with allow rules" $ do
               else BS.readFile marker `shouldReturn` "CHECK"
 
 slimlineSpec :: Spec
-slimlineSpec = describe "--slimline" $ do
+slimlineSpec = describe "default Slimline profile" $ do
   it "keeps a fresh prefix under 350 UTF-8 bytes even with a large instructions file" $
     withSandbox $ \ws -> withInferenceFixture [completion "done"] $ \fx -> do
       writeWorkspaceFile ws "AGENTS.md" (T.replicate 5000 "guideline ")
-      result <- runWith ws [] (compatible fx <> ["--slimline", "task"])
+      result <- runWith ws [] (compatible fx <> ["task"])
       hrExit result `shouldBe` ExitSuccess
       req <- singleRequest fx
       Just (Array msgs) <- pure (field ["messages"] req)
@@ -122,21 +122,28 @@ slimlineSpec = describe "--slimline" $ do
       BS.length (TE.encodeUtf8 prompt) + fromIntegral (LBC.length (Aeson.encode tools)) `shouldSatisfy` (< 350)
 
   it "runs Bash syntax but rejects unoffered tools and shell aliases before they can write" $
-    withSandbox $ \ws -> withInferenceFixture
-      [ toolCallCompletion
-        [ toolCall "write" "write_file" (object ["path" .= ("denied" :: Text), "content" .= ("no" :: Text)])
-        , toolCall "alias" "run_command" (object ["command" .= ("touch alias-denied" :: Text)])
-        , toolCall "allowed" "bash" (object ["command" .= ("a=(real bash); printf '%s' \"${a[1]}\" > allowed" :: Text)])
-        ] Nothing
-      , completion "done" ] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["--slimline", "--permission-mode", "dontAsk", "--append-system-prompt", "custom instruction", "task"])
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws ".hach/settings.json" $
+        "{\"permission_rules\":[{\"action\":\"allow\",\"tool\":\"write_file\"},{\"action\":\"allow\",\"tool\":\"run_command\"}]}"
+      withInferenceFixture
+        [ toolCallCompletion
+            [ toolCall "write" "write_file" (object ["path" .= ("denied" :: Text), "content" .= ("no" :: Text)])
+            , toolCall "alias" "run_command" (object ["command" .= ("touch alias-denied" :: Text)])
+            , toolCall "old-alias" "Bash" (object ["command" .= ("touch old-alias-denied" :: Text)])
+            , toolCall "allowed" "bash" (object ["command" .= ("a=(real bash); printf '%s' \"${a[1]}\" > allowed" :: Text)])
+            ] Nothing
+        , completion "done"
+        ] $ \fx -> do
+        result <- runWith ws [] (compatible fx <> ["--permission-mode", "dontAsk", "--append-system-prompt", "custom instruction", "task"])
         hrExit result `shouldBe` ExitSuccess
         [first, second] <- fixtureRequests fx
         bodyText first `shouldSatisfy` T.isInfixOf "custom instruction"
         lookup "write" (toolResults second) `shouldBe` Just "Error: Unknown tool function: write_file"
         lookup "alias" (toolResults second) `shouldBe` Just "Error: Unknown tool function: run_command"
+        lookup "old-alias" (toolResults second) `shouldBe` Just "Error: Unknown tool function: Bash"
         doesFileExist (ws </> "denied") `shouldReturn` False
         doesFileExist (ws </> "alias-denied") `shouldReturn` False
+        doesFileExist (ws </> "old-alias-denied") `shouldReturn` False
         BS.readFile (ws </> "allowed") `shouldReturn` "bash"
 
   forM_ ["default", "acceptEdits", "dontAsk"] $ \mode ->
@@ -146,7 +153,7 @@ slimlineSpec = describe "--slimline" $ do
               [ toolCallCompletion [toolCall "read" "bash" (object ["command" .= ("cat AGENTS.md" :: Text)])] Nothing
               , completion "done"
               ]
-            run fx = runWith ws [] (compatible fx <> ["--slimline", "--permission-mode", mode, "read AGENTS.md"])
+            run fx = runWith ws [] (compatible fx <> ["--permission-mode", mode, "read AGENTS.md"])
             setRule action = writeSettings ws $ object
               ["permission_rules" .= [object ["action" .= (action :: Text), "tool" .= ("run_command" :: Text)]]]
         writeWorkspaceFile ws "AGENTS.md" "ORCHARD42"
@@ -173,10 +180,26 @@ slimlineSpec = describe "--slimline" $ do
     withSandbox $ \ws -> withInferenceFixture
       [ toolCallCompletion [toolCall "no" "bash" (object ["command" .= ("touch denied" :: Text)])] Nothing
       , completion "done" ] $ \fx -> do
-        _ <- runWith ws [] (compatible fx <> ["--slimline", "--permission-mode", "plan", "task"])
+        _ <- runWith ws [] (compatible fx <> ["--permission-mode", "plan", "task"])
         [_, second] <- fixtureRequests fx
         lookup "no" (toolResults second) `shouldSatisfy` maybe False (T.isInfixOf "read-only")
         doesFileExist (ws </> "denied") `shouldReturn` False
+
+  it "offers the extended tools and loads project instructions when explicitly selected" $
+    withSandbox $ \ws -> withInferenceFixture
+      [ toolCallCompletion [toolCall "write" "write_file" (object ["path" .= ("created.txt" :: Text), "content" .= ("extended" :: Text)])] Nothing
+      , completion "done"
+      ] $ \fx -> do
+        writeWorkspaceFile ws "AGENTS.md" "EXTENDED-INSTRUCTIONS-CANARY"
+        result <- runWith ws [] (compatible fx <> ["--extended", "--permission-mode", "dontAsk", "--append-system-prompt", "custom instruction", "task"])
+        hrExit result `shouldBe` ExitSuccess
+        [first, second] <- fixtureRequests fx
+        bodyText first `shouldSatisfy` T.isInfixOf "EXTENDED-INSTRUCTIONS-CANARY"
+        bodyText first `shouldSatisfy` T.isInfixOf "custom instruction"
+        map (jsonAt ["function", "name"]) (maybe [] arrayItems (field ["tools"] first))
+          `shouldSatisfy` elem (Just (String "write_file"))
+        lookup "write" (toolResults second) `shouldSatisfy` maybe False (T.isInfixOf "created.txt")
+        BS.readFile (ws </> "created.txt") `shouldReturn` "extended"
 
 -- Exercise the public tool-dispatch path in a fresh process on every run.
 checklistSpec :: Spec
@@ -240,7 +263,7 @@ checklistRun :: FilePath -> [Value] -> IO HachResult
 checklistRun ws calls =
   withInferenceFixture (map (\c -> toolCallCompletion [c] Nothing) calls <> [completion "done"]) $ \fx -> do
     result <- runWith ws []
-      (["--no-tui", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx)
+      (["--no-tui", "--extended", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx)
        , "--model", "fixture", "--permission-mode", "dontAsk", "run checklist tools"])
     (hrExit result, output result) `shouldSatisfy` ((== ExitSuccess) . fst)
     length <$> fixtureRequests fx `shouldReturn` length calls + 1
@@ -635,7 +658,7 @@ requestShapeSpec :: Spec
 requestShapeSpec = describe "request shape" $ do
   it "sends messages, function tools, and automatic tool choice with medium reasoning by default" $
     withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
-      result <- runWith ws [] (compatible fx <> ["please list files"])
+      result <- runWith ws [] (compatible fx <> ["--extended", "please list files"])
       hrExit result `shouldBe` ExitSuccess
       req <- singleRequest fx
       let messages = maybe [] arrayItems (field ["messages"] req)
@@ -715,7 +738,7 @@ toolCycleSpec = describe "tool cycle" $ do
       writeWorkspaceFile ws "search.txt" "alpha beta omega\nwrapped literal alpha.*omega text\n"
       let call = toolCall "call_grep" "Grep" (object ["query" .= ("alpha.*omega" :: Text), "path" .= ("search.txt" :: Text)])
       withInferenceFixture [toolCallCompletion [call] Nothing, completion "found it"] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["--permission-mode", "plan", "find alpha.*omega"])
+        result <- runWith ws [] (compatible fx <> ["--extended", "--permission-mode", "plan", "find alpha.*omega"])
         hrExit result `shouldBe` ExitSuccess
         [first, second] <- fixtureRequests fx
         let descriptions = [ jsonAt ["function", "description"] tool
@@ -761,7 +784,7 @@ toolCycleSpec = describe "tool cycle" $ do
                     , toolCall "grep" "grep_search" (object ["path" .= home, "query" .= ("receipt" :: Text)])
                     ]
         withInferenceFixture [toolCallCompletion calls Nothing, completion "done"] $ \fx -> do
-          result <- runWith root [("HOME", home)] (compatible fx <> flags <> ["/import-check"])
+          result <- runWith root [("HOME", home)] (compatible fx <> ["--extended"] <> flags <> ["/import-check"])
           hrExit result `shouldBe` ExitSuccess
           [first, second] <- fixtureRequests fx
           bodyText first `shouldSatisfy` T.isInfixOf "visible project setting"
@@ -782,7 +805,7 @@ toolCycleSpec = describe "tool cycle" $ do
       let target = account </> ".hach/sessions" </> takeFileName (takeDirectory ws)
           search = toolCall "grep" "grep_search" (object ["path" .= target, "query" .= ("receipt" :: Text)])
       withInferenceFixture [toolCallCompletion [search] Nothing, completion "done"] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["--add-dir", account, "check the receipt"])
+        result <- runWith ws [] (compatible fx <> ["--extended", "--add-dir", account, "check the receipt"])
         hrExit result `shouldBe` ExitSuccess
         [_, second] <- fixtureRequests fx
         lookup "grep" (toolResults second) `shouldSatisfy` maybe False (T.isInfixOf "private Hach session store")
@@ -793,7 +816,7 @@ toolCycleSpec = describe "tool cycle" $ do
       , toolCallCompletion [toolCall "call_read" "read_file" (object ["path" .= ("notes.txt" :: Text)])] Nothing
       , completion "all done"
       ] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["--permission-mode", "acceptEdits", "write notes"])
+        result <- runWith ws [] (compatible fx <> ["--extended", "--permission-mode", "acceptEdits", "write notes"])
         hrExit result `shouldBe` ExitSuccess
         hrStdout result `shouldSatisfy` ("all done" `isInfixOf`)
         BS.readFile (ws </> "notes.txt") >>= (`shouldBe` "alpha\nbeta\n")
@@ -855,7 +878,7 @@ toolCycleSpec = describe "tool cycle" $ do
           ] Nothing
       , completion "wrote both"
       ] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["--permission-mode", "acceptEdits", "write"])
+        result <- runWith ws [] (compatible fx <> ["--extended", "--permission-mode", "acceptEdits", "write"])
         hrExit result `shouldBe` ExitSuccess
         BS.readFile (ws </> "a.txt") >>= (`shouldBe` "A")
         BS.readFile (ws </> "b.txt") >>= (`shouldBe` "B")
@@ -867,7 +890,7 @@ toolCycleSpec = describe "tool cycle" $ do
       [ toolCallCompletion [toolCall "call_deny" "write_file" (object ["path" .= ("blocked.txt" :: Text), "content" .= ("x" :: Text)])] Nothing
       , completion "could not write"
       ] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["write"])
+        result <- runWith ws [] (compatible fx <> ["--extended", "write"])
         -- The existing headless contract: an all-denied task is blocked.
         hrExit result `shouldNotBe` ExitSuccess
         output result `shouldSatisfy` ("Task blocked" `isInfixOf`)
@@ -906,7 +929,7 @@ responseSpec = describe "response handling" $ do
               [ "role" .= ("assistant" :: Text)
               , "content" .= [object ["type" .= ("text" :: Text), "text" .= ("parts answer" :: Text)]] ] ] ] ]
       ] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["--permission-mode", "acceptEdits", "go"])
+        result <- runWith ws [] (compatible fx <> ["--extended", "--permission-mode", "acceptEdits", "go"])
         hrExit result `shouldBe` ExitSuccess
         BS.readFile (ws </> "o.txt") >>= (`shouldBe` "obj")
         hrStdout result `shouldSatisfy` ("parts answer" `isInfixOf`)
@@ -1013,11 +1036,11 @@ failureSpec = describe "failures" $ do
 
   it "does not resend a request when a reused connection closes without answering" $
     withSandbox $ \ws -> withInferenceFixture
-      [ keepAlive (toolCallCompletion [toolCall "call_ls" "list_dir" (object ["path" .= ("." :: Text)])] Nothing)
+      [ keepAlive (toolCallCompletion [toolCall "call_ls" "bash" (object ["command" .= ("ls" :: Text)])] Nothing)
       , Hangup
       , completion "should not be reached"
       ] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["look around"])
+        result <- runWith ws [] (compatible fx <> ["--permission-mode", "dontAsk", "look around"])
         hrExit result `shouldNotBe` ExitSuccess
         output result `shouldSatisfy` ("OpenAI-compatible API request failed" `isInfixOf`)
         length <$> fixtureRequests fx `shouldReturn` 2
@@ -1480,12 +1503,13 @@ sessionSpec = describe "sessions" $ do
 createSession :: FilePath -> IO (String, FilePath)
 createSession ws = do
   withInferenceFixture
-    [ toolCallCompletion [toolCall "call_saved" "list_dir" (object ["path" .= ("." :: Text)])] Nothing
+    [ toolCallCompletion [toolCall "call_saved" "bash" (object ["command" .= ("printf 'saved tool result'" :: Text)])] Nothing
     , completion "noted"
     ] $ \fx -> do
       result <- runWith ws [] (compatible fx <> ["--permission-mode", "dontAsk", "remember private requirement"])
       hrExit result `shouldBe` ExitSuccess
-      length <$> fixtureRequests fx `shouldReturn` 2
+      [_, second] <- fixtureRequests fx
+      lookup "call_saved" (toolResults second) `shouldSatisfy` maybe False (T.isInfixOf "saved tool result")
   dir <- sandboxSessionsDir ws
   names <- filter (isInfixOf ".jsonl") <$> listDirectory dir
   case names of
@@ -1506,8 +1530,8 @@ budgetSpec = describe "budgets" $ do
 
   it "stops before the next request once a tool turn's reported cost crosses the budget" $
     withSandbox $ \ws -> withInferenceFixture
-      [toolCallCompletion [toolCall "call_ls" "list_dir" (object ["path" .= ("." :: Text)])] (Just (usage 10 10 (Just 1.5)))] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["--max-budget-usd", "1", "look"])
+      [toolCallCompletion [toolCall "call_ls" "bash" (object ["command" .= ("ls" :: Text)])] (Just (usage 10 10 (Just 1.5)))] $ \fx -> do
+        result <- runWith ws [] (compatible fx <> ["--permission-mode", "dontAsk", "--max-budget-usd", "1", "look"])
         hrExit result `shouldNotBe` ExitSuccess
         output result `shouldSatisfy` ("budget" `isInfixOf`)
         _ <- singleRequest fx

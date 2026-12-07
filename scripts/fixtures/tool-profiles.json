@@ -1,0 +1,78 @@
+{
+  "extended": {
+    "exit": 0,
+    "requests": [
+      {
+        "messages": [
+          {
+            "content": "You are an expert autonomous coding assistant. You have access to tools to inspect files, write code, run shell commands, and explore the workspace. Always inspect existing code before making changes, verify your work by running commands, and provide a concise final summary when complete.\n\n# Project Guidelines:\nPROJECT-CANARY: use the orchard ledger.\n\n\nAPPENDED-CANARY",
+            "role": "system"
+          },
+          {
+            "content": "profile probe",
+            "role": "user"
+          }
+        ],
+        "tools": [
+          "read_file",
+          "write_file",
+          "replace_file_content",
+          "run_command",
+          "list_dir",
+          "find_files",
+          "grep_search",
+          "Edit",
+          "Bash",
+          "Glob",
+          "Grep",
+          "WebFetch",
+          "WebSearch",
+          "Agent",
+          "TodoWrite",
+          "Skill",
+          "ListAgents",
+          "SendMessage",
+          "AskUserQuestion",
+          "PushNotification",
+          "Monitor",
+          "TaskCreate",
+          "TaskGet",
+          "TaskList",
+          "TaskUpdate",
+          "TaskStop",
+          "EnterWorktree",
+          "ExitWorktree",
+          "EnterPlanMode",
+          "ExitPlanMode",
+          "EndConversation"
+        ],
+        "tool_definitions_sha256": "d5ea0be9ef547fdbd837d3da84b0853a1a82e4112f45f17e2a2d8e407646de3d"
+      }
+    ],
+    "stderr": "",
+    "stdout": "Profile observed.\n"
+  },
+  "slimline": {
+    "exit": 0,
+    "requests": [
+      {
+        "messages": [
+          {
+            "content": "Use bash to work in the workspace. Before working, read and follow the first existing file: AGENTS.md, AGENT.md, or CLAUDE.md. Verify changes.\n\nAPPENDED-CANARY",
+            "role": "system"
+          },
+          {
+            "content": "profile probe",
+            "role": "user"
+          }
+        ],
+        "tools": [
+          "bash"
+        ],
+        "tool_definitions_sha256": "27aecde13d1928d5595d4f99bfb5e89689069def2bbcd9478ec05c4eff0d5e61"
+      }
+    ],
+    "stderr": "",
+    "stdout": "Profile observed.\n"
+  }
+}

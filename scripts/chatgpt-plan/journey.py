@@ -754,7 +754,7 @@ def exercise(plan, workspace, bin_dir):
         tui = dict(cwd=workspace, env=env, user=UID, group=GID, extra_groups=(),
                    capture_output=True, check=True, timeout=15)
         subprocess.run([*tmux, "new-session", "-d", "-x", "140", "-y", "40",
-                        *hach, *chatgpt_args, read_prompt], **tui)
+                        *hach, *chatgpt_args, "--extended", read_prompt], **tui)
         try:
             deadline = time.monotonic() + 20
             while True:
@@ -831,12 +831,12 @@ def exercise(plan, workspace, bin_dir):
     output("headless disconnect is not retried", [*chatgpt_args, *print_json, read_prompt],
            error="Could not complete the connection", replies=(lambda _: None,))
 
-    output("read tool and correlated result", [*chatgpt_args, *print_json, read_prompt],
+    output("read tool and correlated result", [*chatgpt_args, *print_json, "--extended", read_prompt],
            expected={"answer": read_ack}, replies=(read_request, read_result))
     output("rejected model override preserves the saved selection", [
         "--continue", "--model", "fixture-hidden", *print_json, "Say hello.",
     ], error="model not available")
-    output("follow-up and denied write", ["--continue", *print_json, follow_prompt],
+    output("follow-up and denied write", ["--continue", *print_json, "--extended", follow_prompt],
            expected={"answer": deny_ack}, replies=(follow_up, denied))
     output("goal evaluator uses plan with billed overrides", [
         "--continue", *print_json, "/goal Return the final receipt.",

@@ -56,7 +56,7 @@ def run(binary, mode, interaction, write=False, ask=False):
         env.update(HOME=tmp, GHCRTS="-N2")
         try:
             result = subprocess.run([
-                binary, "-p", "--provider", "openai-compatible", "--base-url",
+                binary, "-p", "--extended", "--provider", "openai-compatible", "--base-url",
                 f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",
                 "--permission-mode", mode, "--max-turns", "4", "Use the requested tools."
             ], cwd=workspace, env=env, capture_output=True, text=True, timeout=30)

@@ -1358,9 +1358,15 @@ cliModuleSpec = do
       ["--", "--provider", "openrouter"]
         `parsesTo` defaultCliOptions { optPrompt = Just "--provider openrouter" }
 
+    it "uses the last profile flag and stops interpreting profile flags after --" $ do
+      ["--slimline", "--extended"] `parsesTo` defaultCliOptions { optToolProfile = Just StandardTools }
+      ["--extended", "--slimline"] `parsesTo` defaultCliOptions { optToolProfile = Just Slimline }
+      ["--extended", "--", "--slimline"] `parsesTo`
+        defaultCliOptions { optToolProfile = Just StandardTools, optPrompt = Just "--slimline" }
+
   describe "--help / -h (Issue #153)" $ do
     let everyAcceptedFlag =
-          [ "-h", "--help", "-v", "--version", "-m", "--model", "--no-tui", "--slimline"
+          [ "-h", "--help", "-v", "--version", "-m", "--model", "--no-tui", "--slimline", "--extended"
           , "-p", "--print", "--output-format", "-c", "--continue"
           , "-r", "--resume", "--session-id", "--effort", "--max-turns", "--max-budget-usd", "--autocompact"
           , "--append-system-prompt", "--add-dir", "-w", "--worktree"
@@ -1640,7 +1646,8 @@ cliModuleSpec = do
       rejects defaultCliOptions defaultSettings { setMaxBudgetUsd = Just 1.0 } "max_budget_usd"
       rejects defaultCliOptions { optAutoCompactLimit = Just 10000 } defaultSettings "--autocompact"
       rejects defaultCliOptions defaultSettings { setAutoCompactLimit = Just 10000 } "auto_compact_limit"
-      rejects defaultCliOptions { optToolProfile = Slimline } defaultSettings "--slimline"
+      rejects defaultCliOptions { optToolProfile = Just Slimline } defaultSettings "--slimline"
+      rejects defaultCliOptions { optToolProfile = Just StandardTools } defaultSettings "--extended"
       rejects defaultCliOptions { optAppendSystemPrompt = Just "extra" } defaultSettings "--append-system-prompt"
       rejects defaultCliOptions { optAddDir = ["/tmp"] } defaultSettings "--add-dir"
       rejects defaultCliOptions defaultSettings { setWorkingDirs = ["/tmp"] } "working_directories"
@@ -1666,7 +1673,7 @@ cliModuleSpec = do
             { optBaseUrl = Just "http://localhost:8080/v1"
             , optMaxBudgetUsd = Just 2.0
             , optAutoCompactLimit = Just 50000
-            , optToolProfile = Slimline
+            , optToolProfile = Just Slimline
             , optAppendSystemPrompt = Just "be concise"
             , optAddDir = ["/tmp"]
             , optMaxTurns = Just 5
