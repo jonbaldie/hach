@@ -39,6 +39,7 @@ import Hach.Settings
   ( Settings(..)
   , SettingsError
   , defaultSettings
+  , finiteNonNegativeUsd
   , loadLayeredSettings
   , loadUserSettings
   , parseSessionEffortLevel
