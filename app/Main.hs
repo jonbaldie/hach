@@ -55,7 +55,7 @@ import Hach.TUI.App (runTui)
 import Hach.Types
 import Hach.UsageTelemetry (newUsageTelemetrySink)
 import Control.Exception (finally, tryJust)
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
@@ -64,7 +64,7 @@ import System.Environment (getArgs)
 import Data.Version (showVersion)
 import qualified Paths_hach as Paths
 import System.Exit (ExitCode(..), exitFailure, exitSuccess, exitWith)
-import System.IO (hFlush, hPutStrLn, hSetEncoding, stderr, stdout, utf8)
+import System.IO (hFlush, hIsTerminalDevice, hPutStrLn, hSetEncoding, stderr, stdin, stdout, utf8)
 import System.IO.Error (catchIOError, isEOFError, tryIOError)
 
 -- | Background tasks run in their own process groups, so nothing else would
@@ -110,6 +110,10 @@ runHach = do
     IntentVersion -> do
       putStrLn ("hach " <> showVersion Paths.version)
       exitSuccess
+    IntentTui -> do
+      terminal <- hIsTerminalDevice stdin
+      unless terminal $
+        dieCommand "The Hach TUI requires a terminal on stdin. Run in a terminal or use --no-tui."
     _ -> pure ()
 
   activeWorkspace <- resolveStartupWorkspace cwd opts
