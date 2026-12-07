@@ -84,6 +84,8 @@ def verify(binary, root):
                  ['--append-system-prompt', 'override'], ['--add-dir', '/tmp'],
                  ['--permission-mode', 'plan']]:
         expect_error([*flag, 'Hello'], 'not supported' if flag[0] == '--permission-mode' else flag[0], [])
+    for effort_flag in (['--effort', 'auto'], ['--effort=high']):
+        expect_error([*effort_flag, 'Hello'], '--effort is not supported', [])
     expect_error(['/goal complete the fixture'], '/goal', [])
     settings = workspace / '.hach' / 'settings.json'
     settings.parent.mkdir()

@@ -204,8 +204,10 @@ runHach = do
       failConfiguration "Model not available for this ChatGPT plan. Run hach auth models chatgpt."
     pure (Just available)
 
-  effort <- either (failConfiguration . ("Configuration error: " <>)) pure
-    (resolveEffortLevel envSettings)
+  effort <- case optEffort of
+    Just override -> pure override
+    Nothing -> either (failConfiguration . ("Configuration error: " <>)) pure
+      (resolveEffortLevel envSettings)
 
   let perms = defaultIOEnvPermissions
         { iopInitialMode = resolvePermissionMode optPermissionMode optDangerouslySkipPerms envSettings
