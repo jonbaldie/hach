@@ -1,0 +1,9 @@
+{"label": "user+project", "exit": 0, "stdout": "{\"answer\":\"ok23\"}\n", "stderr": "", "model": "project-model"}
+{"label": "user+project+local", "exit": 0, "stdout": "{\"answer\":\"ok23\"}\n", "stderr": "", "model": "local-model"}
+{"label": "project-usage-log", "exit": 0, "stdout": "{\"answer\":\"ok23\"}\n", "stderr": "", "model": "project-model"}
+{"label": "project-usage-written", "exists": false}
+{"label": "user-usage-log", "exit": 0, "stdout": "{\"answer\":\"ok23\"}\n", "stderr": "", "model": "project-model"}
+{"label": "user-usage-written", "exists": true, "content": "{\"after_compaction\":false,\"cached_tokens\":0,\"category\":\"main\",\"cost_usd\":null,\"input_tokens\":1,\"model\":\"project-model\",\"output_tokens\":1,\"provider\":\"openai-compatible\",\"seq\":1,\"timestamp_utc\":\"2026-12"}
+{"label": "flag-usage", "exit": 0, "stdout": "{\"answer\":\"ok23\"}\n", "stderr": "", "model": "project-model"}
+{"label": "flag-usage-written", "exists": true}
+{"label": "bad-user-settings", "exit": 1, "stdout": "{\"error\":\"Configuration error: Settings file /var/folders/9v/25q4rqd16xl41cf2y18wtnsc0000gn/T/hach-et-home-8dt7focb/.config/hach/settings.json could not be loaded: Unexpected \\\"not json\\\", expecting record key literal or }\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n", "stderr": "", "model": null}
