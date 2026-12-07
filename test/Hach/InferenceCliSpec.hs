@@ -658,6 +658,31 @@ requestShapeSpec = describe "request shape" $ do
       field ["reasoning"] req `shouldBe` Nothing
       field ["reasoning_effort"] req `shouldBe` Nothing
 
+  it "uses --effort over a different configured effort" $
+    withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+      writeSettings ws $ object ["effort_level" .= ("low" :: Text)]
+      result <- runWith ws [] (compatible fx <> ["--effort=high", "hi"])
+      hrExit result `shouldBe` ExitSuccess
+      req <- singleRequest fx
+      field ["reasoning_effort"] req `shouldBe` Just (String "high")
+      field ["reasoning"] req `shouldBe` Nothing
+
+  it "lets --effort auto omit reasoning despite a configured effort" $
+    withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+      writeSettings ws $ object ["effort_level" .= ("high" :: Text)]
+      result <- runWith ws [] (compatible fx <> ["--effort", "auto", "hi"])
+      hrExit result `shouldBe` ExitSuccess
+      req <- singleRequest fx
+      field ["reasoning_effort"] req `shouldBe` Nothing
+      field ["reasoning"] req `shouldBe` Nothing
+
+  it "rejects invalid --effort before inference" $
+    withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
+      result <- runWith ws [] (compatible fx <> ["--effort=turbo", "hi"])
+      hrExit result `shouldNotBe` ExitSuccess
+      output result `shouldSatisfy` ("Argument error: --effort" `isInfixOf`)
+      shouldHaveNoRequests fx
+
   it "sends a configured effort as top-level reasoning_effort only" $
     withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
       writeSettings ws $ object ["effort_level" .= ("low" :: Text)]
@@ -982,13 +1007,13 @@ goalSpec = describe "goal evaluation" $ do
       root <- canonicalizePath ws
       let trust = LBC.unpack (Aeson.encode (object [Key.fromString root .= True]))
       result <- runWith ws [("OPENAI_API_KEY", "sk-goal"), ("HACH_GOAL_TRUST", trust)]
-        (compatible fx <> ["/goal the work is done"])
+        (compatible fx <> ["--effort", "low", "/goal the work is done"])
       hrExit result `shouldBe` ExitSuccess
       [turn, evaluation] <- fixtureRequests fx
       crPath evaluation `shouldBe` crPath turn
       requestHeader "authorization" evaluation `shouldBe` Just "Bearer sk-goal"
       field ["model"] evaluation `shouldBe` Just (String "local-model")
-      field ["reasoning_effort"] turn `shouldBe` Just (String "high")
+      field ["reasoning_effort"] turn `shouldBe` Just (String "low")
       field ["reasoning_effort"] evaluation `shouldBe` Just (String "medium")
       bodyText turn `shouldSatisfy` T.isInfixOf "Briefly acknowledge the goal"
       bodyText evaluation `shouldSatisfy` T.isInfixOf "worked on it"

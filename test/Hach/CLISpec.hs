@@ -1054,6 +1054,27 @@ withTemporaryGitWorkspace action =
 cliModuleSpec :: Spec
 cliModuleSpec = do
   describe "parseCliArgs" $ do
+    it "parses session effort in both forms, including explicit auto" $ do
+      forM_ [ ("max", EffortMax), ("xhigh", EffortXHigh), ("high", EffortHigh)
+            , ("medium", EffortMedium), ("low", EffortLow)
+            , ("minimal", EffortMinimal), ("none", EffortNone) ] $ \(raw, level) -> do
+        parseCliArgs ["--effort", raw] `shouldBe`
+          Right defaultCliOptions { optEffort = Just (Just level) }
+        parseCliArgs ["--effort=" <> raw] `shouldBe`
+          Right defaultCliOptions { optEffort = Just (Just level) }
+      parseCliArgs ["--effort=auto"] `shouldBe`
+        Right defaultCliOptions { optEffort = Just Nothing }
+      parseCliArgs [] `shouldBe` Right defaultCliOptions
+
+    it "reports missing and invalid --effort values with the flag name" $ do
+      let rejects args needle = case parseCliArgs args of
+            Left err -> err `shouldContain` needle
+            Right opts -> expectationFailure ("expected a parse error, got " <> show opts)
+      rejects ["--effort"] "--effort requires an argument"
+      rejects ["--effort", "--print"] "--effort requires a non-flag argument"
+      rejects ["--effort="] "--effort requires a non-empty argument"
+      rejects ["--effort", "turbo"] "--effort: Unsupported effort_level: turbo"
+
     it "parses --model with separate argument" $ do
       let args = ["--model", "~google/gemini-flash-latest", "do", "something"]
       parseCliArgs args `shouldBe` Right defaultCliOptions
@@ -1341,7 +1362,7 @@ cliModuleSpec = do
     let everyAcceptedFlag =
           [ "-h", "--help", "-v", "--version", "-m", "--model", "--no-tui", "--slimline"
           , "-p", "--print", "--output-format", "-c", "--continue"
-          , "-r", "--resume", "--session-id", "--max-turns", "--max-budget-usd", "--autocompact"
+          , "-r", "--resume", "--session-id", "--effort", "--max-turns", "--max-budget-usd", "--autocompact"
           , "--append-system-prompt", "--add-dir", "-w", "--worktree"
           , "--init", "--exec", "--exec-timeout", "--permission-mode"
           , "--dangerously-skip-permissions", "--provider", "--base-url", "--usage-log", "--"
@@ -1624,6 +1645,8 @@ cliModuleSpec = do
       rejects defaultCliOptions { optAddDir = ["/tmp"] } defaultSettings "--add-dir"
       rejects defaultCliOptions defaultSettings { setWorkingDirs = ["/tmp"] } "working_directories"
       rejects defaultCliOptions { optMaxTurns = Just 3 } defaultSettings "--max-turns"
+      rejects defaultCliOptions { optEffort = Just (Just EffortHigh) } defaultSettings "--effort"
+      rejects defaultCliOptions { optEffort = Just Nothing } defaultSettings "--effort"
       rejects defaultCliOptions defaultSettings { setEffortLevel = Just "high" } "effort_level"
       rejects defaultCliOptions { optPermissionMode = Just ModePlan } defaultSettings "--permission-mode plan"
       rejects defaultCliOptions defaultSettings { setPermissionMode = Just ModePlan } "permission_mode=\"plan\""

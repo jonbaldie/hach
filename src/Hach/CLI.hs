@@ -32,7 +32,7 @@ module Hach.CLI
 
 import Hach.Core (RunFailure(..), RunOutcome(..), StopReason(..), runOutcome)
 import Hach.Inference (ProviderCapabilities(..))
-import Hach.Settings (Settings(..))
+import Hach.Settings (Settings(..), parseSessionEffortLevel)
 import Hach.Types
   ( AgentResult(..)
   , externalAgentRunnerLabel
@@ -42,6 +42,7 @@ import Hach.Types
   , PermissionMode(..)
   , ToolExecutionOwner(..)
   , ToolProfile(..)
+  , EffortLevel
   )
 import Control.Monad (when)
 import qualified Data.Map.Strict as Map
@@ -76,6 +77,7 @@ data CliOptions = CliOptions
   , optContinue             :: !Bool
   , optResume               :: !Bool
   , optSessionId            :: !(Maybe Text)
+  , optEffort               :: !(Maybe (Maybe EffortLevel))
   , optMaxTurns             :: !(Maybe Int)
   , optMaxBudgetUsd         :: !(Maybe Double)
   , optAutoCompactLimit     :: !(Maybe Int)
@@ -107,6 +109,7 @@ defaultCliOptions = CliOptions
   , optContinue             = False
   , optResume               = False
   , optSessionId            = Nothing
+  , optEffort               = Nothing
   , optMaxTurns             = Nothing
   , optMaxBudgetUsd         = Nothing
   , optAutoCompactLimit     = Nothing
@@ -371,6 +374,7 @@ cliFlags =
   , CliFlag ["-c", "--continue"] Nothing "Continue the most recent session in this workspace"
   , CliFlag ["-r", "--resume"] Nothing "Resume the most recent session in this workspace"
   , CliFlag ["--session-id"] (Just "ID") "Resume the session with this ID"
+  , CliFlag ["--effort"] (Just "LEVEL") "Session reasoning effort (overrides effort_level; auto omits the field)"
   , CliFlag ["--max-turns"] (Just "N") "Stop the agent after N turns"
   , CliFlag ["--max-budget-usd"] (Just "USD") "Stop the agent after spending this many US dollars"
   , CliFlag ["--autocompact"] (Just "TOKENS") "Compact conversation history at this token threshold (e.g. 150k)"
@@ -413,6 +417,7 @@ cliHelpText = unlines $
   , "  Saved approval applies only to this directory. Restart with your usual launch command."
   , ""
   , "Inference (each setting: flag > process environment > .env > settings.json):"
+  , "  Effort    --effort LEVEL overrides effort_level for this session; default medium."
   , "  Provider  --provider, HACH_PROVIDER, or llm_provider; openrouter by default."
   , "  openrouter         saved login or OPENROUTER_API_KEY, model OPENROUTER_MODEL;"
   , "                     API root --base-url, else https://openrouter.ai/api/v1."
@@ -466,6 +471,8 @@ validateProviderOptions ProviderCapabilities{..} CliOptions{..} Settings{..} = d
     "settings working_directories is not supported when " <> runnerLabel <> " runs tools."
   rejectIf (not pcSupportsMaxTurns && isJust optMaxTurns) $
     "--max-turns is not supported when " <> runnerLabel <> " runs tools."
+  rejectIf (not pcSupportsEffortLevel && isJust optEffort) $
+    "--effort is not supported when " <> runnerLabel <> " runs."
   rejectIf (not pcSupportsEffortLevel && isJust setEffortLevel) $
     "settings effort_level is not supported when " <> runnerLabel <> " runs."
   when (not pcSupportsHachPermissions) $ do
@@ -503,6 +510,13 @@ parseCliArgs args = go args defaultCliOptions []
       case parseAutoCompactLimit val of
         Just limit -> go rest opts { optAutoCompactLimit = Just limit } promptWords
         Nothing -> Left ("--autocompact requires 1 to " ++ show (maxBound :: Int) ++ " tokens (optional k or m suffix)")
+
+    setEffort val rest opts promptWords =
+      if null (dropWhile isSpace val)
+        then Left "--effort requires a non-empty argument"
+        else case parseSessionEffortLevel (T.pack val) of
+          Right effort -> go rest opts { optEffort = Just effort } promptWords
+          Left err -> Left ("--effort: " ++ err)
 
     -- '--version' is local-only, so a stray '--exec-timeout' does not block it.
     go [] opts _
@@ -605,6 +619,16 @@ parseCliArgs args = go args defaultCliOptions []
           case parseOutputFormat val of
             Just fmt -> go rest opts { optOutputFormat = fmt } promptWords
             Nothing  -> Left ("Invalid output format: " ++ val)
+
+      | arg == "--effort" =
+          case rest of
+            [] -> Left "--effort requires an argument"
+            (val : rest')
+              | isFlagLike val -> Left "--effort requires a non-flag argument"
+              | otherwise -> setEffort val rest' opts promptWords
+
+      | Just val <- stripPrefix "--effort=" arg =
+          setEffort val rest opts promptWords
 
       | arg == "--session-id" =
           case rest of
