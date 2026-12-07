@@ -22,6 +22,7 @@ CLI = {
     'repro-tui-scroll.py': (),
     'test-inference-retry-tui.py': (),
     'test-approval-tui.py': ('scripts/repro-tui-scroll.py', 'scripts/test-autocompact.py'),
+    'test-diff-tui.py': ('scripts/repro-tui-scroll.py',),
     'repro-305.py': (),
     'repro-288.py': (),
     'repro-191.py': (),
