@@ -7,6 +7,7 @@ module Hach.Settings
   , SettingsError(..)
   , renderSettingsError
   , defaultSettings
+  , parseSessionEffortLevel
   , mergeSettings
   , loadSettingsFromFile
   , loadLayeredSettings
@@ -116,7 +117,7 @@ instance FromJSON Settings where
     Settings
       <$> o .:? "model"
       <*> o .:? "fallback_model"
-      <*> explicitParseFieldMaybe (checkedText parseEffortLevel) o "effort_level"
+      <*> explicitParseFieldMaybe (checkedText parseSessionEffortLevel) o "effort_level"
       <*> o .:? "max_budget_usd"
       <*> o .:? "permission_mode"
       <*> o .:? "permission_rules" .!= []
@@ -133,6 +134,12 @@ instance FromJSON Settings where
       <*> explicitParseFieldMaybe (checkedText chatCompletionsEndpoint) o "llm_base_url"
     where
       checkedText check = parseJSON >=> \raw -> either fail (const (pure raw)) (check raw)
+
+-- | Parse an explicit session effort. Auto leaves the choice to the provider.
+parseSessionEffortLevel :: Text -> Either String (Maybe EffortLevel)
+parseSessionEffortLevel raw
+  | T.toLower (T.strip raw) == "auto" = Right Nothing
+  | otherwise = Just <$> parseEffortLevel raw
 
 -- | Parse the @hooks@ block. The object form keyed by event name is canonical;
 -- the array-of-pairs form is still accepted because it was once the only form

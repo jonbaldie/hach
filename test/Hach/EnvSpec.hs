@@ -19,8 +19,12 @@ import Test.Hspec
 spec :: Spec
 spec = do
   describe "resolveEffortLevel" $ do
-    it "leaves unset effort as Nothing" $ do
-      resolveEffortLevel defaultSettings `shouldBe` Right Nothing
+    it "defaults to medium when unset" $ do
+      resolveEffortLevel defaultSettings `shouldBe` Right (Just EffortMedium)
+
+    it "leaves effort to the provider when configured as auto" $ do
+      resolveEffortLevel defaultSettings { setEffortLevel = Just "  AUTO  " }
+        `shouldBe` Right Nothing
 
     it "accepts a supported configured effort" $ do
       resolveEffortLevel defaultSettings { setEffortLevel = Just "high" }
