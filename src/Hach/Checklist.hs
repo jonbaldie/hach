@@ -12,7 +12,9 @@ import qualified Data.Text as T
 import Foreign.C.Error (throwErrnoIfMinus1_)
 import Foreign.C.String (CString)
 import Foreign.C.Types (CInt(..))
+import Hach.CredentialStore (screenContextBytes)
 import Hach.Paths (canonicalizeCandidate)
+import Hach.SessionFiles (openSearchDirectory)
 import Hach.UserData (sessionStoreExclusion)
 import System.FilePath ((</>), dropTrailingPathSeparator)
 import System.IO (Handle, hClose, hSetFileSize)
@@ -21,7 +23,7 @@ import System.Posix.Files (getFdStatus, isRegularFile, linkCount)
 import System.Posix.Internals (withFilePath)
 import System.Posix.IO
   ( OpenFileFlags(..), OpenMode(..), closeFd, defaultFileFlags
-  , fdToHandle, openFd, openFdAt
+  , fdToHandle, openFdAt
   )
 import System.Posix.Types (CMode(..), Fd(..))
 
@@ -40,12 +42,18 @@ withChecklistDirectory create root use = do
   inSessionStore <- sessionStoreExclusion
   when (inSessionStore (canonical </> checklistDir </> checklistFile)) $
     ioError (userError "Access denied: private Hach session store.")
-  let flags = noFollow { directory = True }
-  bracket (openFd canonical ReadOnly flags) closeFd $ \workspace -> do
-    when create $ withFilePath checklistDir $ \name ->
-      throwErrnoIfMinus1_ "create checklist directory" (mkdirAt workspace name 0o777)
-        `catchIOError` \err -> unless (isAlreadyExistsError err) (ioError err)
-    bracket (openFdAt (Just workspace) checklistDir ReadOnly flags) closeFd use
+  bracket (openSearchDirectory Nothing canonical) closeFd $ \workspace ->
+    bracket (openChecklistDirectory workspace) closeFd use
+  where
+    openChecklistDirectory workspace =
+      let open = openSearchDirectory (Just workspace) checklistDir
+      in open `catchIOError` \err ->
+        if create && isDoesNotExistError err then do
+          withFilePath checklistDir $ \name ->
+            throwErrnoIfMinus1_ "create checklist directory" (mkdirAt workspace name 0o777)
+              `catchIOError` \mkdirErr -> unless (isAlreadyExistsError mkdirErr) (ioError mkdirErr)
+          open
+        else ioError err
 
 withChecklistFile :: Fd -> OpenMode -> OpenFileFlags -> (Handle -> IO a) -> IO a
 withChecklistFile dir mode flags = bracket (bracketOnError open closeFd checkedHandle) hClose
@@ -66,7 +74,7 @@ writeChecklist root items = withChecklistDirectory True root $ \dir ->
 readChecklist :: FilePath -> IO (Either Text [Text])
 readChecklist root = do
   result <- tryIOError $ withChecklistDirectory False root $ \dir ->
-    withChecklistFile dir ReadOnly noFollow BS.hGetContents
+    withChecklistFile dir ReadOnly noFollow BS.hGetContents >>= screenContextBytes
   pure $ case result of
     Left err | isDoesNotExistError err -> Right []
              | otherwise -> Left (T.pack (show err))

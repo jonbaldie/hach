@@ -3,7 +3,7 @@
 
 module Hach.CredentialStore
   ( Credential(..), readRecord, writeRecord, removeRecord, authDirectory
-  , reservedCredentialName, readContextBytes, readStartupContextBytes
+  , reservedCredentialName, readContextBytes, readStartupContextBytes, screenContextBytes
   ) where
 
 import Control.Applicative ((<|>))
@@ -62,7 +62,10 @@ readContextWith readBytes path = do
   resolved <- canonicalizePath path
   inSessionStore <- sessionStoreExclusion
   when (inSessionStore resolved) (fail "Access denied: private Hach session store.")
-  bytes <- readBytes resolved
+  readBytes resolved >>= screenContextBytes
+
+screenContextBytes :: BS.ByteString -> IO BS.ByteString
+screenContextBytes bytes = do
   when (recordPrefix `BS.isPrefixOf` bytes) (fail "Private Hach credential record.")
   pure bytes
 

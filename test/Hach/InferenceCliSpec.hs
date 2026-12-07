@@ -235,6 +235,18 @@ checklistSpec = describe "workspace checklist visibility (#222)" $ do
       output elsewhere `shouldSatisfy` ("No active tasks." `isInfixOf`)
       output elsewhere `shouldNotSatisfy` ("persisted-item" `isInfixOf`)
 
+  it "lists and updates a known checklist in search-only directories" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws ".claude/todos.json" "[\"original-item\"]"
+      let dir = ws </> ".claude"
+      bracket_ (setFileMode ws 0o100) (setFileMode ws 0o700) $
+        bracket_ (setFileMode dir 0o100) (setFileMode dir 0o700) $ do
+          original <- checklistRun ws [toolCall "list" "TaskList" (object [])]
+          output original `shouldContain` "Checklist:\n- [ ] original-item"
+          _ <- checklistRun ws [toolCall "save" "TodoWrite" (object ["tasks" .= (["updated-item"] :: [Text])])]
+          updated <- checklistRun ws [toolCall "list" "TaskList" (object [])]
+          output updated `shouldContain` "Checklist:\n- [ ] updated-item"
+
   it "preserves TodoWrite replacement and clearing semantics" $
     withSandbox $ \ws -> do
       _ <- checklistRun ws [toolCall "old" "TodoWrite" (object ["tasks" .= (["old-item"] :: [Text])])]

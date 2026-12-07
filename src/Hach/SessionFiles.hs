@@ -1,5 +1,6 @@
 module Hach.SessionFiles
-  ( withSessionDirectory
+  ( openSearchDirectory
+  , withSessionDirectory
   , withSessionSubdirectory
   , readSessionFile
   , listSessionFiles
@@ -31,9 +32,12 @@ readFlags = defaultFileFlags { nofollow = True, cloexec = True, noctty = True, n
 
 foreign import ccall unsafe "hach_open_session_directory" openDirectoryAt :: Fd -> CString -> IO Fd
 
+openSearchDirectory :: Maybe Fd -> FilePath -> IO Fd
+openSearchDirectory parent path = withFilePath path $ \name ->
+  throwErrnoIfMinus1Retry "open directory" (openDirectoryAt (fromMaybe (-1) parent) name)
+
 openDirectory :: Maybe Fd -> FilePath -> IO (Maybe Fd)
-openDirectory parent path = openExisting $ withFilePath path $ \name ->
-  throwErrnoIfMinus1Retry "open session directory" (openDirectoryAt (fromMaybe (-1) parent) name)
+openDirectory parent path = openExisting (openSearchDirectory parent path)
 
 openExisting :: IO Fd -> IO (Maybe Fd)
 openExisting open = (Just <$> open) `catchIOError` \err ->
