@@ -27,19 +27,16 @@ import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.STM
 import Control.Exception (finally)
 import Data.Aeson (FromJSON, ToJSON)
-import qualified Data.ByteString.Char8 as BS8
+import qualified Data.ByteString as BS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Sequence (Seq, (|>))
-import qualified Data.Sequence as Seq
-import Data.Foldable (toList)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
 import GHC.Clock (getMonotonicTime)
 import GHC.Generics (Generic)
-import System.IO (Handle, IOMode(ReadMode), hClose, hIsEOF, openFile)
+import System.IO (Handle, IOMode(ReadMode), hClose, openFile)
 import System.Process
   ( CreateProcess(..)
   , ProcessHandle
@@ -107,13 +104,21 @@ formatTaskList ts = T.unlines
 -- Background Process Execution
 --------------------------------------------------------------------------------
 
+data OutputTail = OutputTail !Bool !BS.ByteString
+
+appendOutput :: BS.ByteString -> OutputTail -> OutputTail
+appendOutput chunk (OutputTail discarded bytes) =
+  let combined = bytes <> chunk
+      excess = BS.length combined - 24 * 1024
+  in OutputTail (discarded || excess > 0) (BS.drop excess combined)
+
 data BgProcess = BgProcess
   { bpHandle  :: !ProcessHandle
   , bpGroup   :: !(TVar (Maybe ProcessGroupID))
     -- ^ The group the task's shell leads, captured at spawn: once the shell
     -- is reaped its handle forgets the pid, but its children remain. Cleared
     -- once the group is gone, so a reused id is never signalled.
-  , bpOutput  :: !(TVar (Seq Text))
+  , bpOutput  :: !(TVar OutputTail)
   , bpRunning :: !(TVar Bool)
   }
 
@@ -136,7 +141,7 @@ spawnBackgroundProcess reg root cmd = do
         }
   (_, mOut, mErr, pHandle) <- createProcess procSpec
   groupVar <- newTVarIO =<< getPid pHandle
-  outVar <- newTVarIO Seq.empty
+  outVar <- newTVarIO (OutputTail False BS.empty)
   runVar <- newTVarIO True
 
   case (mOut, mErr) of
@@ -159,21 +164,16 @@ spawnBackgroundProcess reg root cmd = do
     pure tid
   pure tId
   where
-    readStream :: Handle -> TVar (Seq Text) -> IO ()
+    readStream :: Handle -> TVar OutputTail -> IO ()
     readStream h var = go `finally` hClose h
       where
         go = do
-          eof <- either (const True) id <$> trySync (hIsEOF h)
-          if eof
-            then pure ()
-            else do
-              -- Decode leniently so non-UTF-8 output cannot end the reader.
-              lineRes <- trySync (TE.decodeUtf8With TE.lenientDecode <$> BS8.hGetLine h)
-              case lineRes of
-                Left _ -> pure ()
-                Right line -> do
-                  atomically $ modifyTVar' var (|> (line <> "\n"))
-                  go
+          result <- trySync (BS.hGetSome h 4096)
+          case result of
+            Right chunk | not (BS.null chunk) -> do
+              atomically $ modifyTVar' var (appendOutput chunk)
+              go
+            _ -> pure ()
 
 -- | Wait for a process to exit by polling. 'waitForProcess' is a blocking
 -- foreign call that stalls every thread under the non-threaded RTS.
@@ -206,9 +206,14 @@ getBackgroundOutput reg tid = do
   case mBp of
     Nothing -> pure (ToolError ("No running background task with ID " <> unTaskId tid))
     Just bp -> do
-      chunks <- readTVarIO (bpOutput bp)
-      let txt = T.concat (toList chunks)
-      pure (ToolSuccess (if T.null txt then "(no output yet)" else txt))
+      OutputTail discarded bytes <- readTVarIO (bpOutput bp)
+      let txt = TE.decodeUtf8With TE.lenientDecode bytes
+          outputLines = T.lines txt
+          -- Leave room for Monitor's header and the discard notice.
+          excessLines = length outputLines - 998
+          recent = if excessLines > 0 then T.unlines (drop excessLines outputLines) else txt
+          notice = if discarded || excessLines > 0 then "[Earlier background output discarded]\n" else ""
+      pure (ToolSuccess (if T.null txt then "(no output yet)" else notice <> recent))
 
 -- | Stop a background task and everything it started. Succeeds only once its
 -- shell is reaped and no process in its group is left; otherwise says what

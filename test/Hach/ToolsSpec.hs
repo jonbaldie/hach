@@ -821,9 +821,9 @@ spec = do
             indexOf "stderr-1" out `shouldSatisfy` (< indexOf "stderr-final" out)
           Just (ToolError err) -> expectationFailure (T.unpack err)
           Nothing -> expectationFailure "Timed out waiting for final background output"
-      it "cancels a large-output public TaskCreate without truncating collected output" $ do
+      it "cancels a public TaskCreate and preserves output below the retention limit" $ do
         let marker = testSandbox </> "large-output-emitted"
-            command = "python3 -c 'import sys,time; [sys.stdout.write(\"x\"*100+\"\\n\") for _ in range(1000)]; sys.stdout.flush(); open(\"large-output-emitted\",\"w\").write(\"ok\"); time.sleep(30)'"
+            command = "python3 -c 'import sys,time; [sys.stdout.write(\"x\"*100+\"\\n\") for _ in range(200)]; sys.stdout.flush(); open(\"large-output-emitted\",\"w\").write(\"ok\"); time.sleep(30)'"
             args = "{\"name\":\"large-output\",\"command\":" <> T.pack (show command) <> "}"
             waitForMarker = do
               exists <- doesFileExist marker
@@ -852,8 +852,8 @@ spec = do
               case output of
                 ToolSuccess out -> do
                   let completeLines = filter (== T.replicate 100 "x") (T.lines out)
-                  length completeLines `shouldBe` 1000
-                  out `shouldNotSatisfy` T.isInfixOf "[Output truncated"
+                  length completeLines `shouldBe` 200
+                  out `shouldNotSatisfy` T.isInfixOf "[Earlier background output discarded]"
                 ToolError err -> expectationFailure (T.unpack err)
         run `finally` cleanupMarker
 
