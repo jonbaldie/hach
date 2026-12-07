@@ -33,6 +33,7 @@ import Hach.Types (EffortLevel)
 import Hach.ChatGPT.Protocol
 import Hach.ChatGPT.Store (readCredentialRecord, withCredentialLock, writeCredentialRecord)
 import Hach.CredentialStore (Credential(ChatGPTRecord), removeRecord)
+import Hach.HTTP (tryNewHTTPManager)
 import qualified Network.HTTP.Client as HTTP
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types (hAccept, hAuthorization, renderQuery, statusCode)
@@ -248,18 +249,18 @@ requestJSON operation request = do
     else throwE (httpFailure operation status)
 
 requestJSONResponse :: Text -> HTTP.Request -> Auth (Int, Maybe Value)
-requestJSONResponse operation request = ExceptT $ do
-  result <- try @HTTP.HttpException $ timeout 20000000 $ do
-    manager <- HTTP.newManager tlsManagerSettings
-      { HTTP.managerRetryableException = const False, HTTP.managerIdleConnectionCount = 0 }
+requestJSONResponse operation request = do
+  manager <- ExceptT $ tryNewHTTPManager tlsManagerSettings
+    { HTTP.managerRetryableException = const False, HTTP.managerIdleConnectionCount = 0 }
+  result <- lift $ try @HTTP.HttpException $ timeout 20000000 $
     HTTP.withResponse request
       { HTTP.requestHeaders = (hAccept, "application/json") : HTTP.requestHeaders request }
       manager $ \response -> do
         body <- readJSONBody (HTTP.responseBody response) 1048576 []
         pure (statusCode (HTTP.responseStatus response), body)
-  pure $ case result of
-    Right (Just response) -> Right response
-    _ -> Left (operation <> " could not reach OpenAI. Try again shortly.")
+  case result of
+    Right (Just response) -> pure response
+    _ -> throwE (operation <> " could not reach OpenAI. Try again shortly.")
 
 httpFailure :: Text -> Int -> Text
 httpFailure operation status = case status of

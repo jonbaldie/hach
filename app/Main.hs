@@ -21,6 +21,7 @@ import Hach.Env
 import Hach.Exception (trySync)
 import Hach.GoalCommand
 import Hach.GoalTrust (GoalTrustChange(..), changeGoalTrust)
+import Hach.HTTP (httpClientInitializationError)
 import Hach.Logout (logoutProvider, parseLogoutProvider)
 import Hach.Update (updateHach)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile)
@@ -233,7 +234,7 @@ runHach = do
   workingDirs <- validateWorkingDirs failConfiguration (resolveWorkingDirs optAddDir envSettings)
   ioEnvResult <- trySync (newIOEnvWithPermissions perms envConnection envModel cwd (headlessVerbose opts))
   ioEnv0 <- case ioEnvResult of
-    Left _ -> failConfiguration "Configuration error: Could not initialize the HTTP client. Check your proxy settings."
+    Left _ -> failConfiguration (T.unpack httpClientInitializationError)
     Right env -> pure env
   mTelemetrySink <- mapM newUsageTelemetrySink (resolveUsageLog optUsageLog envSettings)
   let ioEnv = ioEnv0

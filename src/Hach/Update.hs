@@ -13,6 +13,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Version (showVersion)
 import Foreign.C.Types (CInt(..))
+import Hach.HTTP (tryNewHTTPManager)
 import Hach.Version (userAgent)
 import qualified Network.HTTP.Client as HTTP
 import Network.HTTP.Client.TLS (tlsManagerSettings)
@@ -96,7 +97,7 @@ updateHach = (Right <$> update) `catch` \(err :: IOException) -> do
       original <- getSymbolicLinkStatus target
       let current = T.pack (showVersion Paths.version)
       installed <- maybe (fail "Invalid installed Hach version.") pure (parseVersion current)
-      manager <- HTTP.newManager tlsManagerSettings
+      manager <- tryNewHTTPManager tlsManagerSettings >>= either (fail . T.unpack) pure
       release <- latestRelease manager
       if releaseVersion release <= installed
         then pure ("Hach " <> current <> " is up to date.")
