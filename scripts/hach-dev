@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Run Hach with a durable, private record of its process outcome."""
+
+import datetime
+import errno
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import uuid
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def warn(error):
+    print(f"hach-dev: could not record run: {error}", file=sys.stderr)
+
+
+def record(log, event):
+    if log is None:
+        return
+    try:
+        log.write(json.dumps(event, separators=(",", ":")) + "\n")
+        log.flush()
+        os.fsync(log.fileno())
+    except OSError as error:
+        warn(error)
+
+
+def main():
+    requested = os.environ.get("HACH_DEV_BIN", "hach")
+    executable = shutil.which(requested) or requested
+    state = os.environ.get("XDG_STATE_HOME")
+    log = None
+    try:
+        root = Path(state) if state and os.path.isabs(state) else Path.home() / ".local/state"
+        directory = root / "hach/dev-runs"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(directory / f"{uuid.uuid4()}.jsonl", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        log = os.fdopen(fd, "w", encoding="utf-8")
+    except (OSError, RuntimeError) as error:
+        warn(error)
+    record(log, {"event": "start", "time": now(), "executable": executable})
+
+    old_int = signal.signal(signal.SIGINT, lambda _signum, _frame: None)
+    try:
+        try:
+            child = subprocess.Popen([executable, *sys.argv[1:]])
+        except OSError as error:
+            print(f"hach-dev: cannot launch {requested}: {error.strerror}", file=sys.stderr)
+            record(log, {"event": "result", "time": now(), "outcome": {"launch_error": error.errno or errno.EIO}})
+            return 127 if error.errno == errno.ENOENT else 126
+        status = child.wait()
+        outcome = {"signal": -status} if status < 0 else {"exit": status}
+        record(log, {"event": "result", "time": now(), "outcome": outcome})
+        return 128 - status if status < 0 else status
+    finally:
+        signal.signal(signal.SIGINT, old_int)
+        if log is not None:
+            try:
+                log.close()
+            except OSError as error:
+                warn(error)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
