@@ -2,6 +2,8 @@
 
 ## Install on Linux x86-64
 
+New Linux release builds target Ubuntu 24.04 with glibc 2.39 and an x86-64-v2 CPU. Archives from 0.1.39 and earlier were not built against this baseline.
+
 Download the `linux_amd64.tar.gz` archive and `checksums.txt` from the same [Hach release](https://github.com/jonbaldie/hach/releases/latest) into an empty directory. From that directory, check the archive before installing:
 
 ```sh

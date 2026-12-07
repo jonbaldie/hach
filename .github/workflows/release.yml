@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/check-linux-release.sh
   workflow_dispatch:
 
 permissions:
@@ -16,9 +20,13 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    outputs:
+      platforms: ${{ steps.plan.outputs.platforms }}
+      version: ${{ steps.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate release tag
+        if: github.event_name != 'pull_request'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_REF_TYPE: ${{ github.ref_type }}
@@ -27,9 +35,25 @@ jobs:
           python3 scripts/check-release-version.py "$RELEASE_TAG"
 
       - name: Check tap publication is configured
+        if: github.event_name != 'pull_request'
         env:
           HAS_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
         run: test "$HAS_KEY" = true
+
+      - name: Select release targets
+        id: plan
+        shell: bash
+        run: |
+          linux='{"os":"ubuntu-24.04","platform":"linux_amd64"}'
+          platforms="$linux"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            version=$(awk '$1 == "version:" { print $2 }' hach.cabal)
+          else
+            version=${GITHUB_REF_NAME#v}
+            platforms+=',{"os":"macos-15","platform":"darwin_arm64"},{"os":"macos-15-intel","platform":"darwin_amd64"}'
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          printf 'version=%s\nplatforms=[%s]\n' "$version" "$platforms" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -38,16 +62,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            platform: darwin_arm64
-            ghc: "9.12.1"
-          - os: macos-15-intel
-            platform: darwin_amd64
-            ghc: "9.12.1"
-          - os: ubuntu-latest
-            platform: linux_amd64
-            ghc: "9.12.1"
+        include: ${{ fromJSON(needs.prepare.outputs.platforms) }}
+    env:
+      CACHE_PLATFORM: ${{ matrix.platform == 'linux_amd64' && format('{0}-{1}', matrix.platform, matrix.os) || matrix.platform }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
 
     steps:
       - uses: actions/checkout@v4
@@ -55,7 +73,7 @@ jobs:
       - name: Set up Haskell
         uses: haskell-actions/setup@v2
         with:
-          ghc-version: ${{ matrix.ghc }}
+          ghc-version: "9.12.1"
           cabal-version: "latest"
 
       - name: Cache dependencies
@@ -64,9 +82,9 @@ jobs:
           path: |
             ~/.cabal/store
             dist-newstyle
-          key: ${{ matrix.platform }}-ghc-${{ matrix.ghc }}-cabal-${{ hashFiles('**/*.cabal') }}
+          key: ${{ env.CACHE_PLATFORM }}-ghc-9.12.1-cabal-${{ hashFiles('**/*.cabal') }}
           restore-keys: |
-            ${{ matrix.platform }}-ghc-${{ matrix.ghc }}-cabal-
+            ${{ env.CACHE_PLATFORM }}-ghc-9.12.1-cabal-
 
       - name: Build executable
         run: |
@@ -77,8 +95,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          raw_tag="${{ github.ref_name }}"
-          version="${raw_tag#v}"
+          version="$RELEASE_VERSION"
           bin_path="$(cabal list-bin exe:hach --enable-optimization=2)"
           actual=$("$bin_path" --version)
           [[ "$actual" == "hach $version" || "$actual" == "hach $version.0" ]]
@@ -104,6 +121,20 @@ jobs:
             shasum -a 256 "$archive" > "${archive}.sha256"
           fi
 
+      - name: Install Linux CPU emulator
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+
+      - name: Verify Linux archive on the supported baseline
+        if: runner.os == 'Linux'
+        env:
+          GHCRTS: -N2
+        run: |
+          bash scripts/check-linux-release.sh "hach_${RELEASE_VERSION}_linux_amd64.tar.gz" \
+            "$RELEASE_VERSION" qemu-x86_64 -cpu Nehalem
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -114,6 +145,7 @@ jobs:
 
   publish:
     name: Publish Release
+    if: github.ref_type == 'tag'
     permissions:
       contents: write
     needs: build
