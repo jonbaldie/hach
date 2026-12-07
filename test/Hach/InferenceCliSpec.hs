@@ -29,6 +29,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>), dropExtension, takeDirectory, takeFileName)
 import System.Posix.Files (setFileMode)
 import System.Posix.User (getEffectiveUserID, getUserEntryForID, homeDirectory)
+import System.Process (CreateProcess(..), proc, readCreateProcessWithExitCode)
 import Test.Hspec
 
 import Hach.ExecutableFixture
@@ -1700,6 +1701,59 @@ workingDirsStartupSpec = describe "additional directories at startup" $ do
       hrExit result `shouldBe` ExitSuccess
       hrStdout result `shouldContain` "fixture reply"
       length <$> fixtureRequests fx `shouldReturn` 1
+
+  let worktree = ".agents" </> "worktrees" </> "requested"
+      requestWorktree = ["--worktree", "requested"]
+      expectNoWorktree ws git = do
+        doesDirectoryExist (ws </> worktree) `shouldReturn` False
+        git ["branch", "--list", "requested"] `shouldReturn` ""
+  it "rejects invalid flags before creating a worktree for inference" $
+    withStartupRepo $ \ws git -> withInferenceFixture [] $ \fx -> do
+      result <- runWith ws [] (compatible fx <> requestWorktree <>
+        ["--add-dir=missing", "--output-format", "json", "hello"])
+      expectWorkingDirError "missing" result
+      expectNoWorktree ws git
+      shouldHaveNoRequests fx
+
+  it "rejects invalid flags before creating a worktree for --exec" $
+    withStartupRepo $ \ws git -> do
+      result <- runWith ws [] (requestWorktree <> ["--add-dir=missing", "--exec", "echo started"])
+      hrExit result `shouldBe` ExitFailure 1
+      hrStderr result `shouldContain` "Additional working directory \"missing\""
+      hrStdout result `shouldBe` ""
+      expectNoWorktree ws git
+
+  it "validates settings before ChatGPT model discovery" $
+    withSandbox $ \ws -> do
+      writeSettings ws $ object ["working_directories" .= (["missing-settings"] :: [FilePath])]
+      result <- runWith ws []
+        ["--print", "--output-format", "json", "--provider", "chatgpt", "--model", "fixture", "hello"]
+      expectWorkingDirError "missing-settings" result
+
+  it "accepts startup-relative flags and a settings path created by the worktree" $
+    withStartupRepo $ \ws _ -> withInferenceFixture [completion "fixture reply"] $ \fx -> do
+      createDirectory (ws </> "launch-only")
+      writeSettings ws $ object ["working_directories" .= [worktree </> "tracked"]]
+      result <- runWith ws [] (compatible fx <> requestWorktree <> ["--add-dir=launch-only", "hello"])
+      hrExit result `shouldBe` ExitSuccess
+      hrStdout result `shouldContain` "fixture reply"
+      doesFileExist (ws </> worktree </> "tracked" </> "marker") `shouldReturn` True
+      doesDirectoryExist (ws </> worktree </> "launch-only") `shouldReturn` False
+      length <$> fixtureRequests fx `shouldReturn` 1
+
+withStartupRepo :: (FilePath -> ([String] -> IO String) -> IO a) -> IO a
+withStartupRepo action = withSandbox $ \ws -> do
+  environment <- sandboxEnvironment ws
+    [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_TEMPLATE_DIR", "")]
+  let git args = do
+        (code, out, err) <- readCreateProcessWithExitCode (proc "git" args)
+          { cwd = Just ws, env = Just environment } ""
+        if code == ExitSuccess then pure out else fail err
+  _ <- git ["init", "--initial-branch=main"]
+  writeWorkspaceFile ws "tracked/marker" "fixture"
+  _ <- git ["add", "tracked"]
+  _ <- git ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture"]
+  action ws git
 
 expectWorkingDirError :: FilePath -> HachResult -> Expectation
 expectWorkingDirError path result = do

@@ -59,6 +59,7 @@ import Hach.UsageTelemetry (newUsageTelemetrySink)
 import Control.Exception (finally, tryJust)
 import Control.Monad (unless, void, when)
 import Data.Char (isSpace)
+import Data.List ((\\))
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
@@ -125,11 +126,14 @@ runHach = do
         exitFailure
 
   cwd <- requireCurrentDirectory (if optPrint then failConfiguration . T.unpack else dieCommand)
+  let failFlagDirectory = case intent of
+        IntentExec _ -> dieCommand . T.pack
+        _ -> failConfiguration
+  flagDirs <- validateWorkingDirs failFlagDirectory (resolveWorkingDirs optAddDir defaultSettings)
   activeWorkspace <- resolveStartupWorkspace cwd opts
 
   case intent of
     IntentExec cmd -> do
-      _ <- validateWorkingDirs (dieCommand . T.pack) (resolveWorkingDirs optAddDir defaultSettings)
       (code, out, err) <- runExecCommand activeWorkspace
           (Just (fromMaybe defaultExecTimeoutSeconds optExecTimeout)) cmd
       TIO.putStr out
@@ -208,6 +212,9 @@ runHach = do
       failConfiguration goalError
     _ -> pure ()
 
+  -- Settings paths are relative to the launch directory but may point into
+  -- the newly created worktree.
+  settingDirs <- validateWorkingDirs failConfiguration (resolveWorkingDirs [] envSettings \\ optAddDir)
   planModels <- if icInterface envConnection /= InterfaceChatGPT then pure Nothing else do
     available <- chatGPTModelOptions >>= either (failConfiguration . T.unpack) pure
     when (envModel `notElem` map fst available) $
@@ -229,10 +236,6 @@ runHach = do
         , iopRules       = setPermissionRules envSettings
         , iopHooks       = setHooks envSettings
         }
-  -- Additional working directories are resolved against the startup cwd so a
-  -- relative @--add-dir@ keeps meaning the same directory after the agent
-  -- enters a worktree.
-  workingDirs <- validateWorkingDirs failConfiguration (resolveWorkingDirs optAddDir envSettings)
   ioEnvResult <- trySync (newIOEnvWithPermissions perms envConnection envModel cwd (headlessVerbose opts))
   ioEnv0 <- case ioEnvResult of
     Left _ -> failConfiguration (T.unpack httpClientInitializationError)
@@ -240,7 +243,7 @@ runHach = do
   mTelemetrySink <- mapM newUsageTelemetrySink (resolveUsageLog optUsageLog envSettings)
   let ioEnv = ioEnv0
         { ioEffortLevel = effort
-        , ioWorkingDirs = workingDirs
+        , ioWorkingDirs = flagDirs <> settingDirs
         , ioToolProfile = toolProfile
         , ioUsageTelemetry = mTelemetrySink
         }
