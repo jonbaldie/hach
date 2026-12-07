@@ -163,7 +163,7 @@ class Terminal:
         self.workspace = home / "workspace"
         self.workspace.mkdir(exist_ok=True)
         self.argv = [
-            binary, "--provider", "openrouter", "--base-url", url + "/v1",
+            binary, "--extended", "--provider", "openrouter", "--base-url", url + "/v1",
             "--model", "fixture", "--permission-mode", permission_mode,
         ]
         self.env = {

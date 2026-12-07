@@ -22,6 +22,7 @@ import qualified Data.Text as T
 import GHC.Conc (atomically, newTVarIO, writeTVar)
 import System.Directory (createDirectory, listDirectory, removeDirectory, renameDirectory, removeFile)
 import System.Exit (ExitCode(..))
+import System.FilePath ((</>))
 import System.IO (Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering, BufferMode (..))
 import System.Posix.IO (fdToHandle)
 import System.Posix.Signals (sigKILL, signalProcess)
@@ -100,7 +101,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
     withSandbox $ \ws -> withInferenceFixture
       [completion "ordinary answer", completion "goal answer", completion "{\"ok\":true,\"reason\":\"observed\"}"] $ \fx -> do
         writeWorkspaceFile ws "AGENTS.md" "do-not-inline-this-marker"
-        withTui ws goalEnv ["--slimline", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+        withTui ws goalEnv ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
           submit tui "ordinary task"
           awaitText tui "ordinary answer"
           submit tui "/goal finish"
@@ -112,6 +113,21 @@ spec = describe "TUI on a pseudo-terminal" $ do
             crBody req `shouldNotSatisfy` BC.isInfixOf "do-not-inline-this-marker") [normal, goal]
           field ["tools"] evaluator `shouldBe` Nothing
 
+  it "runs an extended named tool in the TUI" $
+    withSandbox $ \ws -> withInferenceFixture
+      [ toolCallCompletion [toolCall "write" "write_file" (object ["path" .= ("tui-extended.txt" :: Text), "content" .= ("written" :: Text)])] Nothing
+      , completion "extended answer"
+      ] $ \fx -> do
+        withTui ws [] ["--extended", "--permission-mode", "acceptEdits", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+          submit tui "write a file"
+          awaitText tui "extended answer"
+          [first, second] <- fixtureRequests fx
+          Just (Array defs) <- pure (field ["tools"] first)
+          map (jsonAt ["function", "name"]) (toList defs)
+            `shouldSatisfy` elem (Just (String "write_file"))
+          contents second `shouldSatisfy` any (T.isPrefixOf "Successfully wrote 7 characters to tui-extended.txt")
+        BS.readFile (ws </> "tui-extended.txt") `shouldReturn` "written"
+
   forM_ ["openrouter", "openai-compatible"] $ \provider ->
     it ("continues a " ++ provider ++ " tool turn after a connection drops without another prompt") $
       withSandbox $ \ws -> withInferenceFixture
@@ -120,7 +136,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
          , Hangup
          , completion "recovered-answer"
          ]) $ \fx -> withTui ws [("OPENROUTER_API_KEY", "fixture")]
-          ["--provider", provider, "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+          ["--extended", "--provider", provider, "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
           submit tui "look around"
           awaitScreen tui "completion or terminal failure" (\s -> any (`isInfixOf` s) ["recovered-answer", "request failed"])
           rendered <- screenText tui
@@ -163,12 +179,12 @@ spec = describe "TUI on a pseudo-terminal" $ do
         , completion "done"
         ] $ \fx -> do
           result <- runHach (hachRun ws
-            [ "--no-tui", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx)
+            [ "--no-tui", "--extended", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx)
             , "--model", "fixture", "--permission-mode", "acceptEdits", "save checklist" ])
           hrStdout result `shouldSatisfy` ("Saved 1 todo items" `isInfixOf`)
       withInferenceFixture [] $ \fx ->
         withTui ws []
-          ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+          ["--extended", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
             submit tui "/tasks"
             awaitText tui "Checklist:"
             awaitText tui "[ ] ship-the-report"
@@ -196,7 +212,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
         , completion "fixture-answer-three"
         ] $ \fx ->
         withTui ws [("OPENAI_API_KEY", "sk-tui")]
-          ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
+          ["--extended", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"] $ \tui -> do
             -- A normal turn with a Tool Card.
             submit tui "look around"
             awaitText tui "fixture-answer-one"
@@ -282,7 +298,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
         , completion "receipt filed"
         , completion "{\"ok\":true,\"reason\":\"filing confirmed\"}"
         ] $ \fx -> do
-          withTui ws goalEnv (goalArgs fx) $ \tui -> do
+          withTui ws goalEnv ("--extended" : goalArgs fx) $ \tui -> do
             submit tui "/goal inspect the receipt"
             awaitRequestCount fx 2 `shouldReturn` True
             submit tui "/goal file the receipt"

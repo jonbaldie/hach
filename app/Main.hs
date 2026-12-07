@@ -102,6 +102,7 @@ runHach = do
     Right parsed -> pure parsed
 
   let intent = startupIntent opts
+      toolProfile = fromMaybe Slimline optToolProfile
   when (intent == IntentHeadless) $ mapM_ (`hSetEncoding` utf8) [stdout, stderr]
   case intent of
     IntentHelp -> do
@@ -233,7 +234,7 @@ runHach = do
   let ioEnv = ioEnv0
         { ioEffortLevel = effort
         , ioWorkingDirs = workingDirs
-        , ioToolProfile = optToolProfile
+        , ioToolProfile = toolProfile
         , ioUsageTelemetry = mTelemetrySink
         }
   case optWorktree of
@@ -318,8 +319,8 @@ runHach = do
         prompt <- case turn of
           NewGoal c -> pure (goalKickoff c)
           UserTurn input _ -> expandSlashInvokedPrompt currentWorkspace input
-        (sysPrompt, _) <- loadProfilePrompt optToolProfile currentWorkspace optAppendSystemPrompt
-        let tools = toolsForProfile optToolProfile
+        (sysPrompt, _) <- loadProfilePrompt toolProfile currentWorkspace optAppendSystemPrompt
+        let tools = toolsForProfile toolProfile
             agentConfig = AgentConfig envModel (Just sysPrompt) optMaxTurns maxBudgetUsd autoCompactLimit
             initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
             goalCheckpoint action = action `catchIOError` \err ->
