@@ -1274,6 +1274,31 @@ goalSpec = describe "goal evaluation" $ do
 
 sessionSpec :: Spec
 sessionSpec = describe "sessions" $ do
+  it "keeps the original created_at and continues the newest-created session (Issue #515)" $ do
+    let paid text cost = completionWith text (Just (usage 10 10 (Just cost)))
+    withSandbox $ \ws -> withInferenceFixture
+      [ paid "first receipt" 0.25, completion "second receipt"
+      , paid "first follow-up" 0.125, completion "latest follow-up" ] $ \fx -> do
+        let run args = do
+              result <- runWith ws [] (compatible fx <> args)
+              hrExit result `shouldBe` ExitSuccess
+              hrStderr result `shouldBe` ""
+        run ["Start the first session"]
+        dir <- sandboxSessionsDir ws
+        [name] <- filter (T.isSuffixOf ".meta.json" . T.pack) <$> listDirectory dir
+        let readField key = (>>= jsonAt [key]) . Aeson.decodeStrict <$> BS.readFile (dir </> name)
+        Just (String sid) <- readField "id"
+        Just created <- readField "created_at"
+        run ["Start the second session"]
+        run ["--session-id", T.unpack sid, "Resume the first session"]
+        latestTimestamp <- readField "created_at"
+        run ["--continue", "Continue the newest session"]
+        [_, _, resumed, latest] <- fixtureRequests fx
+        bodyText resumed `shouldSatisfy` T.isInfixOf "first receipt"
+        (latestTimestamp, T.isInfixOf "second receipt" (bodyText latest)) `shouldBe` (Just created, True)
+        bodyText latest `shouldNotSatisfy` T.isInfixOf "first receipt"
+        readField "cost_usd" `shouldReturn` Just (Number 0.375)
+
   it "starts and resumes in a checkout below a traversal-only ancestor" $
     withSandbox $ \ws -> do
       let parent = ws </> "traverse"
