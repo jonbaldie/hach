@@ -697,6 +697,20 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
       logged <- readFile logFile
       logged `shouldContain` "argv=['acp', '--login']"
 
+  it "returns a setup timeout when Antigravity does not answer initialize" $
+    withSandbox $ \ws -> do
+      agyBin <- installFakeAgy (takeDirectory ws)
+      let logFile = takeDirectory ws </> "agy-setup.log"
+          run = (hachRun ws ["--print", "--provider", "antigravity", "Say hi."])
+            { hrEnv = [("HACH_AGY_BIN", agyBin), ("FAKE_AGY_LOG", logFile), ("FAKE_AGY_MODE", "stalled-setup")] }
+      result <- timeout 14000000 (runHach run)
+      readFile logFile >>= (`shouldContain` "waiting for initialize")
+      case result of
+        Nothing -> expectationFailure "hach did not report an Antigravity setup timeout within 14 seconds"
+        Just res -> do
+          hrExit res `shouldBe` ExitFailure 1
+          hrStdout res `shouldContain` "Antigravity ACP session setup timed out."
+
   it "rejects unsupported CLI options, settings, and /goal before launching agy" $
     withSandbox $ \ws -> do
       let logFile = takeDirectory ws </> "agy-never.log"
@@ -1007,7 +1021,7 @@ stripAnsi = go
 fakeAgyPython :: String
 fakeAgyPython = unlines
   [ "#!/usr/bin/env python3"
-  , "import json, os, sys"
+  , "import json, os, select, sys"
   , ""
   , "log_path = os.environ.get('FAKE_AGY_LOG')"
   , "mode = os.environ.get('FAKE_AGY_MODE', 'normal')"
@@ -1036,6 +1050,10 @@ fakeAgyPython = unlines
   , "    rid = msg.get('id')"
   , "    params = msg.get('params') or {}"
   , "    if method == 'initialize':"
+  , "        if mode == 'stalled-setup':"
+  , "            log('waiting for initialize')"
+  , "            select.select([sys.stdin], [], [], 18)"
+  , "            break"
   , "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}}})"
   , "    elif method == 'session/new':"
   , "        session_counter += 1"
