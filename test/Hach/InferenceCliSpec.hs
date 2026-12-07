@@ -841,7 +841,7 @@ toolCycleSpec = describe "tool cycle" $ do
             , readFileCall "partial" [path "small.txt", fromLine 2]
             ]
       withInferenceFixture [toolCallCompletion calls Nothing, completion "done"] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["--permission-mode", "plan", "read the fixture"])
+        result <- runWith ws [] (compatible fx <> ["--extended", "--permission-mode", "plan", "read the fixture"])
         hrExit result `shouldBe` ExitSuccess
         [first, second] <- fixtureRequests fx
         bodyText first `shouldSatisfy` T.isInfixOf "\"start_line\""
@@ -863,7 +863,7 @@ toolCycleSpec = describe "tool cycle" $ do
                   , toolCall "window" "read_file" (object (args <> window))
                   ]
       withInferenceFixture [toolCallCompletion calls Nothing, completion "done"] $ \fx -> do
-        _ <- runWith ws [] (compatible fx <> ["--permission-mode", "plan", "check access"])
+        _ <- runWith ws [] (compatible fx <> ["--extended", "--permission-mode", "plan", "check access"])
         [_, second] <- fixtureRequests fx
         toolResults second `shouldMatchList`
           [ ("ordinary", "Error: Access denied: private Hach credential.")
