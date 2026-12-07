@@ -74,7 +74,9 @@ import System.IO.Error (catchIOError, isEOFError, tryIOError)
 -- | Background tasks run in their own process groups, so nothing else would
 -- stop them when Hach exits, however it exits.
 main :: IO ()
-main = runHach `finally` stopBackgroundTasks
+main = do
+  installForegroundSignalHandler
+  runHach `finally` stopBackgroundTasks
 
 runHach :: IO ()
 runHach = do

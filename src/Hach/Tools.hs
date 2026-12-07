@@ -115,6 +115,7 @@ module Hach.Tools
   , executeReplaceFileContent
   , executeRunCommand
   , runExecCommand
+  , installForegroundSignalHandler
   , stopBackgroundTasks
   , executeListDir
   , executeFindFiles
@@ -147,7 +148,7 @@ import Hach.Paths
   , relativeToWorkspace
   , resolveWorkspacePath
   )
-import Hach.ProcessGroup (withForegroundProcess)
+import Hach.ProcessGroup (installForegroundSignalHandler, withForegroundProcess)
 import Hach.ShellOutput (formatShellResult, needsShellSpill, spillShellOutput)
 import Hach.Skills (discoverSkills, expandSkillContent, skillContent, skillDisableModelInvocation)
 import Hach.Tasks
