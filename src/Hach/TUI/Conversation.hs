@@ -15,6 +15,9 @@ import Hach.TUI.Types
 import Hach.Types
 import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy as LBS
+import Data.Foldable (foldl')
+import qualified Data.IntMap.Strict as IntMap
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, mapMaybe)
 import qualified Data.Text.Encoding as TE
 import Data.Text (Text)
@@ -43,23 +46,34 @@ messagesToTranscriptItems = go
     isToolMessage ToolOutcomeMsg{} = True
     isToolMessage _ = False
 
+    pairCallResults [] results = ([], results)
     pairCallResults calls results =
-      let (cardsRev, unmatched) = foldl pairOne ([], results) calls
+      -- Prepend from the end so each ID's queue follows the saved order.
+      let indexedResults = foldl' indexResult Map.empty (reverse (zip [0..] results))
+          (cardsRev, remaining) = foldl' pairOne ([], indexedResults) calls
+          unmatched = IntMap.elems (IntMap.fromList (concat (Map.elems remaining)))
       in (reverse cardsRev, unmatched)
 
-    pairOne (cards, remaining) call =
-      let (before, after) = break (matchesCall (callId call)) remaining
-          (lifecycle, rest) = case after of
-            ToolMsg _ _ content : later -> (Finished (ToolSuccess content), before ++ later)
-            ToolOutcomeMsg outcome _ _ content : later -> (outcomeToLifecycle outcome content, before ++ later)
-            _ -> (Finished (ToolSuccess ""), remaining)
-          card = ToolCard (callId call) (functionName call) (callArgsRaw call) lifecycle False
-      in (TiToolCard card : cards, rest)
+    indexResult indexed entry@(_, result) = case result of
+      ToolMsg identifier _ _ -> add identifier
+      ToolOutcomeMsg _ identifier _ _ -> add identifier
+      _ -> indexed
+      where
+        add identifier = Map.insertWith (++) identifier [entry] indexed
 
-    matchesCall callIdentifier = \case
-      ToolMsg resultIdentifier _ _ -> resultIdentifier == callIdentifier
-      ToolOutcomeMsg _ resultIdentifier _ _ -> resultIdentifier == callIdentifier
-      _ -> False
+    pairOne (cards, remaining) call =
+      let identifier = callId call
+          (matched, updated) = Map.alterF popResult identifier remaining
+          lifecycle = case matched of
+            Just (ToolMsg _ _ content) -> Finished (ToolSuccess content)
+            Just (ToolOutcomeMsg outcome _ _ content) -> outcomeToLifecycle outcome content
+            _ -> Finished (ToolSuccess "")
+          card = ToolCard identifier (functionName call) (callArgsRaw call) lifecycle False
+      in updated `seq` card `seq` (TiToolCard card : cards, updated)
+
+    popResult (Just ((_, result) : later)) =
+      (Just result, if null later then Nothing else Just later)
+    popResult _ = (Nothing, Nothing)
 
     toolMessageToCard = \case
       ToolMsg callIdentifier name content ->
