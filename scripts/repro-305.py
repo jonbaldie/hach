@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check both HTTP User-Agent headers against the public CLI version."""
+"""Check HTTP User-Agent headers and WebFetch status handling through the CLI."""
 import json
 import os
 import pty
@@ -17,9 +17,11 @@ class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def reply(self, value):
+    def reply(self, value, status=200, location=None):
         body = json.dumps(value).encode()
-        self.send_response(200)
+        self.send_response(status)
+        if location is not None:
+            self.send_header("Location", location)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -27,17 +29,29 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.headers_seen[self.path] = self.headers.get("User-Agent")
-        self.reply({"data": []} if self.path == "/v1/models" else {"ok": True})
+        if self.path == "/v1/models":
+            self.reply({"data": []})
+        elif self.path == "/redirect":
+            self.reply({}, 302, "/fetch")
+        elif self.path in {"/302", "/404", "/500"}:
+            self.reply({"error": "fixture error page"}, int(self.path[1:]))
+        else:
+            self.reply({"ok": True})
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        done = any(m["role"] == "tool" for m in request["messages"])
+        results = {m["tool_call_id"]: m["content"] for m in request["messages"] if m["role"] == "tool"}
         message = {"role": "assistant", "content": "DONE"}
-        if not done:
-            message.update(content=None, tool_calls=[{"id": "fetch", "type": "function", "function": {
-                "name": "WebFetch", "arguments": json.dumps({"url": f"http://127.0.0.1:{self.server.server_port}/fetch"})}}])
+        if results:
+            self.server.fetch_results = results
+        else:
+            origin = f"http://127.0.0.1:{self.server.server_port}"
+            message.update(content=None, tool_calls=[
+                {"id": path, "type": "function", "function": {
+                    "name": "WebFetch", "arguments": json.dumps({"url": origin + "/" + path})}}
+                for path in ("fetch", "redirect", "302", "404", "500")])
         self.reply({"id": "fixture", "choices": [{"index": 0, "message": message,
-                    "finish_reason": "stop" if done else "tool_calls"}]})
+                    "finish_reason": "stop" if results else "tool_calls"}]})
 
 
 def main():
@@ -48,6 +62,7 @@ def main():
     expected = "hach/" + version.removeprefix("hach ")
     server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
     server.headers_seen = {}
+    server.fetch_results = {}
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -82,6 +97,14 @@ def main():
             if actual != expected:
                 errors.append(path)
         assert not errors, f"User-Agent mismatch: {errors}"
+        results = server.fetch_results
+        assert set(results) == {"fetch", "redirect", "302", "404", "500"}, results.keys()
+        for label in ("fetch", "redirect"):
+            assert json.loads(results[label]) == {"ok": True}, results[label]
+        for status in ("302", "404", "500"):
+            assert results[status].startswith(f"Error: HTTP {status}"), results[status]
+            assert "fixture error page" not in results[status], results[status]
+        print("WebFetch returned the 200 body through a redirect and reported 302, 404, and 500 as errors.")
     finally:
         server.shutdown()
         server.server_close()

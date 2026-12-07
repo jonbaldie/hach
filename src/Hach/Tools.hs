@@ -192,6 +192,7 @@ import qualified Data.Text.Encoding.Error as TE
 import System.IO.Unsafe (unsafePerformIO)
 import Network.HTTP.Client (Request(..), Response(..), httpLbs, newManager, parseRequest)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
+import Network.HTTP.Types.Status (statusCode, statusIsSuccessful)
 import System.Directory
   ( createDirectoryIfMissing
   , doesDirectoryExist
@@ -1532,10 +1533,12 @@ executeWebFetch (WebFetchArgs url) = do
           respRes <- trySync (httpLbs req' mgr)
           case respRes of
             Left ex -> pure $ ToolError ("HTTP fetch error: " <> T.pack (show ex))
-            Right resp -> do
-              let body = responseBody resp
-                  txt = TE.decodeUtf8With TE.lenientDecode (BSL.toStrict body)
-              pure $ ToolSuccess (truncateToolOutput txt)
+            Right resp
+              | let status = responseStatus resp, not (statusIsSuccessful status) ->
+                  pure $ ToolError ("HTTP " <> T.pack (show (statusCode status)) <> " fetching " <> url)
+              | otherwise ->
+                  let txt = TE.decodeUtf8With TE.lenientDecode (BSL.toStrict (responseBody resp))
+                  in pure $ ToolSuccess (truncateToolOutput txt)
 
 executeWebSearch :: WebSearchArgs -> IO ToolResult
 executeWebSearch (WebSearchArgs query) =
