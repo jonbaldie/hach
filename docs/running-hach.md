@@ -29,6 +29,8 @@ hach --version
 
 You can now run `hach` from the project you want to work on. To try an unsupported compiler, copy `cabal.project` to `cabal.source.project` and pass `--project-file=cabal.source.project` to Cabal. This keeps the project constraints but resolves dependencies without the release freeze.
 
+If a local build stops unexpectedly, [record the exit with `hach-dev`](development/hach-dev.md).
+
 ## Run in Docker
 
 From the Hach checkout, build the image:

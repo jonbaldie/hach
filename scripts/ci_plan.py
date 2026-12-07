@@ -9,6 +9,7 @@ from ci_hspec import haskell_impact
 
 # Each acceptance test consumes the executable in addition to the files listed here.
 CLI = {
+    'test-hach-dev.py': ('scripts/hach-dev',),
     'test-session-reads.py': (),
     'test-autocompact.py': (),
     'test-tui-paste.py': ('scripts/test-autocompact.py',),

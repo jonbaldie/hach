@@ -40,6 +40,11 @@ class Impact(unittest.TestCase):
         p = plan(['src/Hach/Skills.hs'])
         self.assertIn('check-sync-exceptions.py', p['scripts'])
 
+    def test_dev_launcher_runs_on_both_platforms(self):
+        p = plan(['scripts/hach-dev'])
+        self.assertEqual(p['cli'], ['test-hach-dev.py'])
+        self.assertEqual(p['runners'], ['ubuntu-latest', 'macos-15'])
+
     def test_full_fallback(self):
         for paths in (None, ['odd path\nwith whitespace'], ['cabal.project.freeze'],
                       ['.github/workflows/ci.yml'], ['scripts/ci_hspec.py']):
