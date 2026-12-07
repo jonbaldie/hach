@@ -20,7 +20,7 @@ module Hach.Skills
   , injectDynamicContext
   ) where
 
-import Hach.CredentialStore (readContextBytes)
+import Hach.CredentialStore (readContextBytes, readStartupContextBytes)
 import Hach.Exception (trySync)
 import Hach.Paths (resolveWorkspacePath, workspaceAt)
 import Hach.Tasks (signalGroup)
@@ -171,7 +171,7 @@ discoverSkillsFromDir source dir = do
       if not fileOk
         then pure Nothing
         else do
-          contentRes <- trySync (readContextBytes skillFile)
+          contentRes <- trySync (readStartupContextBytes skillFile)
           case contentRes of
             Left _ -> pure Nothing
             Right bytes ->

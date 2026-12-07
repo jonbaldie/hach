@@ -32,7 +32,7 @@ module Hach.Env
   , loadProfilePrompt
   ) where
 
-import Hach.CredentialStore (readContextBytes)
+import Hach.CredentialStore (readStartupContextBytes)
 import Hach.OpenRouterAuth (savedOpenRouterKey)
 import Hach.Memory (loadProjectInstructions, loadProjectInstructionsFile)
 import Hach.Settings
@@ -75,9 +75,8 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import System.Directory (doesFileExist)
 import System.Environment (lookupEnv)
-import System.IO.Error (ioeGetErrorString, tryIOError)
+import System.IO.Error (ioeGetErrorString, isDoesNotExistError, tryIOError)
 
 -- | Parsed environment configuration for running the agent harness.
 data EnvConfig = EnvConfig
@@ -389,10 +388,11 @@ readInferenceEnv = fmap (Map.fromList . catMaybes) . for inferenceEnvNames $ \na
 
 readDotEnv :: FilePath -> IO (Maybe Text)
 readDotEnv path = do
-  exists <- doesFileExist path
-  if not exists then pure Nothing else do
-    bytes <- readContextBytes path
-    either (const (ioError (userError "Invalid UTF-8"))) (pure . Just) (TE.decodeUtf8' bytes)
+  result <- tryIOError (readStartupContextBytes path)
+  case result of
+    Left err | isDoesNotExistError err -> pure Nothing
+             | otherwise -> ioError err
+    Right bytes -> either (const (ioError (userError "Invalid UTF-8"))) (pure . Just) (TE.decodeUtf8' bytes)
 
 -- | Load configuration from the environment and a .env file, as the live
 -- integration executable does.

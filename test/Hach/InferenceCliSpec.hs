@@ -401,6 +401,17 @@ textJourneySpec = describe "compatible text journey" $ do
 
 precedenceSpec :: Spec
 precedenceSpec = describe "configuration precedence" $ do
+  it "loads the model and project instructions from regular startup files" $
+    withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+      writeDotenv ws ["OPENAI_MODEL=fixture-dotenv-model"]
+      writeWorkspaceFile ws "AGENTS.md" "Fixture project instruction."
+      result <- runWith ws []
+        ["--print", "--extended", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "hello"]
+      hrExit result `shouldBe` ExitSuccess
+      req <- singleRequest fx
+      field ["model"] req `shouldBe` Just (String "fixture-dotenv-model")
+      bodyText req `shouldSatisfy` T.isInfixOf "Fixture project instruction."
+
   it "sends the model selected by user, project, local and flag in turn" $
     withSandbox $ \ws -> withInferenceFixture (replicate 4 (completion "ok")) $ \fx -> do
       writeWorkspaceFile (takeDirectory ws) ".config/hach/settings.json" $ TE.decodeUtf8 $ LBC.toStrict $ Aeson.encode $ object

@@ -15,7 +15,7 @@ module Hach.Memory
   , loadFullMemory
   ) where
 
-import Hach.CredentialStore (readContextBytes)
+import Hach.CredentialStore (readStartupContextBytes)
 import Hach.Exception (trySync)
 import Hach.Paths (resolveWorkspacePath, workspaceAt)
 import Hach.Permissions (matchGlob)
@@ -163,7 +163,7 @@ resolveMemoryImports baseDir maxDepth path = do
       if not exists
         then pure ""
         else do
-          res <- trySync (readContextBytes safeFp)
+          res <- trySync (readStartupContextBytes safeFp)
           case res of
             Left _ -> pure ""
             Right bytes -> do
@@ -212,7 +212,7 @@ findInstructionsFile workspace = go ["AGENTS.md", "AGENT.md", "CLAUDE.md"]
 
 readFileUtf8 :: FilePath -> IO (Maybe Text)
 readFileUtf8 fp = do
-  res <- trySync (readContextBytes fp)
+  res <- trySync (readStartupContextBytes fp)
   case res of
     Left _ -> pure Nothing
     Right bytes -> pure (Just (TE.decodeUtf8With (\_ _ -> Just ' ') bytes))
@@ -260,7 +260,7 @@ loadRules root activeFiles = do
               pure (catMaybes rules)
 
     loadOne fp = do
-      res <- trySync (readContextBytes fp)
+      res <- trySync (readStartupContextBytes fp)
       case res of
         Left _ -> pure Nothing
         Right bytes ->
