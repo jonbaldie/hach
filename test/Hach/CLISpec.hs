@@ -773,6 +773,21 @@ headlessCliSpec = describe "headless CLI prompt acquisition" $ do
         stdoutText `shouldContain` "Unknown flag: --bogus"
         stdoutText `shouldContain` "hach --help"
 
+  describe "CLI numeric limits" $ do
+    forM_ [ ("--max-turns", "18446744073709551617", "positive integer")
+          , ("--max-budget-usd", "Infinity", "positive number")
+          , ("--max-budget-usd", "1e400", "positive number")
+          ] $ \(flag, value, requirement) ->
+      forM_ [([flag, value], flag), ([flag <> "=" <> value], flag <> "=")] $ \(args, name) ->
+        it ("rejects " <> unwords args <> " before requesting inference") $ do
+          executable <- hachExecutable
+          withTemporaryWorkspace $ \workspace -> withRejectingEndpoint workspace 0 $ \envVars endpointArgs -> do
+            let command = (proc executable (endpointArgs <> args <> ["--print", "hello"]))
+                  { cwd = Just workspace, env = Just envVars }
+            (exitCode, stdoutText, _) <- readCreateProcessWithExitCode command ""
+            exitCode `shouldBe` ExitFailure 1
+            stdoutText `shouldContain` ("Argument error: " <> name <> " requires a " <> requirement)
+
   describe "--max-budget-usd enforcement (Issue #150)" $ do
     let runBudget executable workspace requests args = withRejectingEndpoint workspace requests $ \testEnvironment endpointArgs -> do
           let command =
