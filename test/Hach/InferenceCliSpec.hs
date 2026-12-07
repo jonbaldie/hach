@@ -508,6 +508,25 @@ precedenceSpec = describe "configuration precedence" $ do
       field ["model"] req `shouldBe` Just (String "dot-model")
       requestHeader "authorization" req `shouldBe` Just "Bearer sk-dot"
 
+  describe "env_allowlist (Issue #506)" $ do
+    it "names the unsupported setting without echoing its value, before resolving inference" $
+      withSandbox $ \ws -> do
+        writeWorkspaceFile ws ".hach/settings.local.json" "{\"env_allowlist\":[\"HACH_FIXTURE_PUBLIC\"]}"
+        result <- runWith ws [] ["--print", "--provider", "invalid-for-local-startup", "hi"]
+        hrExit result `shouldBe` ExitFailure 1
+        forM_ ["Configuration error", ".hach/settings.local.json", "env_allowlist", "not supported"] $ \part ->
+          output result `shouldContain` part
+        shouldNotLeak "HACH_FIXTURE_PUBLIC" result
+
+    forM_ ["{}", "{\"env_allowlist\":null}", "{\"env_allowlist\":[]}"] $ \settings ->
+      it ("starts normally with " <> T.unpack settings) $
+        withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+          writeWorkspaceFile ws ".hach/settings.json" settings
+          result <- runWith ws [] (compatible fx <> ["hi"])
+          hrExit result `shouldBe` ExitSuccess
+          _ <- singleRequest fx
+          pure ()
+
   it "reads llm_provider, llm_base_url, and model from layered settings" $
     withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
       writeSettings ws $ object
@@ -1608,6 +1627,14 @@ localOnlySpec = describe "local-only intents" $ do
       hrStdout result `shouldBe` ""
       hrStderr result `shouldContain` "missing"
       hrStderr result `shouldContain` "directory"
+
+  it "runs --exec without loading agent settings such as env_allowlist" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws ".hach/settings.json" "{\"env_allowlist\":[\"HACH_FIXTURE_PUBLIC\"]}"
+      result <- runWith ws [] ["--exec", "printf local-ok"]
+      hrExit result `shouldBe` ExitSuccess
+      hrStdout result `shouldBe` "local-ok"
+      hrStderr result `shouldBe` ""
 
 goalTrustSpec :: Spec
 goalTrustSpec = describe "persistent /goal trust" $ do

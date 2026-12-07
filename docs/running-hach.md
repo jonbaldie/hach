@@ -79,7 +79,7 @@ When upgrading:
 ## Long sessions and scripts
 
 - `hach --no-tui "TASK"` runs without the terminal UI. `hach --print "TASK"` prints the final answer; add `--output-format json` for JSON.
-- `hach --exec "COMMAND"` runs a shell command directly without starting the agent. Its default timeout is 60 seconds. Set `--exec-timeout SECONDS` for a longer command (up to 604800 seconds). This option does not change agent tool timeouts.
+- `hach --exec "COMMAND"` runs a shell command directly. It does not start the agent or load its settings files. Its default timeout is 60 seconds. Set `--exec-timeout SECONDS` for a longer command (up to 604800 seconds). This option does not change agent tool timeouts.
 
 These options apply when Hach runs tools. Grok Build and Antigravity reject them.
 

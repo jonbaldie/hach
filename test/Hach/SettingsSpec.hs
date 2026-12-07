@@ -40,7 +40,7 @@ spec = describe "Hach.Settings" $ do
         \  \"max_budget_usd\": 10.5,\n\
         \  \"permission_mode\": \"acceptEdits\",\n\
         \  \"theme\": \"nord\",\n\
-        \  \"env_allowlist\": [\"PATH\", \"HOME\"],\n\
+        \  \"env_allowlist\": [],\n\
         \  \"working_directories\": [\"/tmp\", \"/var\"],\n\
         \  \"output_style\": \"concise\"\n\
         \}"
@@ -53,7 +53,7 @@ spec = describe "Hach.Settings" $ do
           setMaxBudgetUsd s `shouldBe` Just 10.5
           setPermissionMode s `shouldBe` Just ModeAcceptEdits
           setTheme s `shouldBe` Just "nord"
-          setEnvAllowlist s `shouldBe` ["PATH", "HOME"]
+          setEnvAllowlist s `shouldBe` []
           setWorkingDirs s `shouldBe` ["/tmp", "/var"]
           setOutputStyle s `shouldBe` Just StyleConcise
 
