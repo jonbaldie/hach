@@ -373,13 +373,13 @@ class Suite:
             self.status_after_wheel(terminal, "MANUAL ANSWER 32", from_above=True)
 
     def latest(self, terminal):
-        with terminal.open():
+        with terminal.open("--mouse"):
             self.seed(terminal, "FIRST TOOL", tool=True)
             marker = self.seed(terminal, "TOOL SESSION", tool=True)
             terminal.key("Tab", "Down")
             pane = terminal.after_keys()
             self.check("Down at the last tool does not pin an old card", pane.bottom(marker), pane)
-            self.check("default terminal reports mouse input",
+            self.check("--mouse enables TUI mouse input",
                        terminal.tmux("display-message", "-p", "#{mouse_any_flag}").strip() == "1", pane)
             terminal.key("Up", "End", "Down")
             self.check("End then Down stays live with an older selected tool", terminal.after_keys().bottom(marker), terminal.last)

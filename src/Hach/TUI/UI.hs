@@ -810,7 +810,8 @@ helpSections :: [(Text, [(Text, Text)])]
 helpSections =
   [ ( "Navigation & Global:"
     , [ ("Tab / Shift+Tab", "Switch focus (Input ⇄ Transcript)")
-      , ("Mouse wheel", "Scroll transcript (unless started with --no-mouse)")
+      , ("Mouse wheel", "Scroll transcript (with --mouse)")
+      , ("Native selection", "Drag to select and copy (default)")
       , ("Tab (in input)", "Accept a /skill autocomplete suggestion, else switch focus")
       , ("Ctrl+Q", "Quit the application immediately")
       , ("Ctrl+P", "Cycle favorite models while idle")
