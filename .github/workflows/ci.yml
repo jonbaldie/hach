@@ -115,7 +115,7 @@ jobs:
         with:
           component: ${{ fromJSON(needs.plan.outputs.plan).specs[0] && 'hspec' || 'cli' }}
       - uses: actions/setup-python@v5
-        if: runner.os == 'macOS' && (contains(fromJSON(needs.plan.outputs.plan).cli, 'test-inference-retry-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-xai-quota-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-model-switch-tui.py'))
+        if: runner.os == 'macOS' && (contains(fromJSON(needs.plan.outputs.plan).cli, 'test-inference-retry-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-xai-quota-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-model-switch-tui.py') || contains(fromJSON(needs.plan.outputs.plan).cli, 'test-update.py'))
         with:
           python-version: '3.12'
       - name: Install tmux for the macOS TUI regressions
