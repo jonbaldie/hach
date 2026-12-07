@@ -248,19 +248,6 @@ Run `hach auth login openrouter` in a terminal and enter your key at the hidden 
 
 Hach saves your OpenRouter key in `~/.hach/auth/.hach-openrouter-key` and your ChatGPT session in `~/.hach/auth/.hach-chatgpt-session`. These owner-only files contain **unencrypted credentials**. Other processes running as you can read them, as can anyone with access to a backup of the files. When the file for a provider is absent, Hach can still read a private credential file of the same name directly under `~`. New logins and token refreshes write to `~/.hach/auth/` and leave the old file intact. When `HOME` points away from your OS account home, Hach skips saved credentials and refuses to save new ones.
 
-### Sign out of a provider
-
-Run `hach auth logout PROVIDER` with `openrouter`, `chatgpt`, `xai`, or
-`antigravity`. In a session, enter `/logout`, use the arrow keys to choose a
-provider, then press Enter. Press Esc to cancel. Signing out of the active or
-startup provider saves the conversation and closes the session.
-
-OpenRouter and ChatGPT sign-out removes Hach's saved credentials, including
-legacy files. An OpenRouter key supplied through the environment or `.env`
-still works. Grok Build signs out through its CLI using Hach's private Grok
-home. For Antigravity, Hach opens `agy` in your terminal. Enter `/logout` there
-to sign out of the shared Antigravity account, then exit `agy`.
-
 Alternatively, set the key and model as environment variables:
 
 ```bash
@@ -280,6 +267,19 @@ You can pass `--model` on the command line instead:
 ```bash
 hach --model "~openai/gpt-luna-latest" "Your prompt"
 ```
+
+### Sign out of a provider
+
+Run `hach auth logout PROVIDER` with `openrouter`, `chatgpt`, `xai`, or
+`antigravity`. In a session, enter `/logout`, use the arrow keys to choose a
+provider, then press Enter. Press Esc to cancel. Signing out of the active or
+startup provider saves the conversation and closes the session.
+
+Signing out of OpenRouter or ChatGPT removes Hach's saved credentials,
+including legacy files. An OpenRouter key supplied through the environment or
+`.env` still works. Grok Build signs out through its CLI using Hach's private
+Grok home. For Antigravity, Hach opens `agy` in your terminal. Enter `/logout`
+there to sign out of the shared Antigravity account, then exit `agy`.
 
 ### OpenAI-compatible APIs
 
