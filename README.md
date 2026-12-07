@@ -114,7 +114,7 @@ hach "Inspect the src directory and list all modules"
 
 Submitting a prompt keeps keyboard focus in the prompt box, so you can draft your next message while Hach works. Wait for the reply before pressing Enter, unless you want to interrupt the current run and start a new one.
 
-The transcript follows new output. Scroll up with the wheel, trackpad, or Page Up to read earlier messages without losing your place. Scroll to the bottom or click **↓ Latest** above Prompt to follow again. With Transcript focused, End also returns to the latest output. For plain drag-to-select and native terminal copying, start `hach --no-mouse`; Page Up, Page Down, and End still work.
+The transcript follows new output. Use Page Up or Page Down to browse earlier messages. With Transcript focused, press End to follow new output again. By default, drag to select text and copy it with your terminal's copy shortcut. Start `hach --mouse` to use the wheel, trackpad, or clickable **↓ Latest** button in Hach instead of plain drag-to-select. `--no-mouse` explicitly restores native selection.
 
 To run without the terminal user interface, add the --no-tui flag:
 

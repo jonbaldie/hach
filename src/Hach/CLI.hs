@@ -102,7 +102,7 @@ defaultCliOptions = CliOptions
   , optBaseUrl              = Nothing
   , optPrompt               = Nothing
   , optToolProfile          = StandardTools
-  , optMouse                = True
+  , optMouse                = False
   , optNoTui                = False
   , optPrint                = False
   , optOutputFormat         = OutputText
@@ -366,8 +366,8 @@ cliFlags =
   , CliFlag ["--base-url"] (Just "URL")
       "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)"
   , CliFlag ["--slimline"] Nothing "Offer only bash; read project instructions on demand"
-  , CliFlag ["--mouse"] Nothing "Enable TUI mouse controls (default)"
-  , CliFlag ["--no-mouse"] Nothing "Use native terminal text selection instead of TUI mouse controls"
+  , CliFlag ["--mouse"] Nothing "Enable TUI mouse controls for wheel and click"
+  , CliFlag ["--no-mouse"] Nothing "Use native terminal text selection (default)"
   , CliFlag ["--no-tui"] Nothing "Run the agent headless instead of the terminal UI"
   , CliFlag ["-p", "--print"] Nothing "Run headless and print only the final answer"
   , CliFlag ["--output-format"] (Just "text|json") "Format of the --print answer (default: text)"
