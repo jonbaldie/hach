@@ -1013,11 +1013,11 @@ toolRegistry =
   , registration "grep_search" ["grep_search", "Grep", "grep"] AuthorityRead [grepSearchToolDef, grepToolDef] (target parseGrepArgs grepQueryText) noTarget (run parseGrepArgs (\ws args -> executeGrepSearch ws (GrepSearchArgs (grepQueryText args) (grepPathText args) (grepArgCaseSensitive args))))
   , registration "WebFetch" ["WebFetch", "web_fetch", "webfetch"] AuthorityRead [webFetchToolDef] (target parseWebFetchArgs webFetchUrl) noTarget (run parseWebFetchArgs (\_ -> executeWebFetch))
   , registration "WebSearch" ["WebSearch", "web_search", "websearch"] AuthorityRead [webSearchToolDef] (target parseWebSearchArgs webSearchQuery) noTarget (run parseWebSearchArgs (\_ -> executeWebSearch))
-  , registration "Agent" ["Agent", "agent"] AuthorityInteraction [agentToolDef] (target parseAgentArgs agentArgName) noTarget (run parseAgentArgs (\_ args -> pure (ToolSuccess ("Spawned subagent '" <> agentArgName args <> "' with prompt: " <> agentArgPrompt args))))
+  , registration "Agent" ["Agent", "agent"] AuthorityInteraction [agentToolDef] (target parseAgentArgs agentArgName) noTarget (\_ _ -> subagentsUnavailable)
   , registration "TodoWrite" ["TodoWrite", "todo_write", "todowrite"] AuthorityWorkspaceWrite [todoWriteToolDef] (noArgs parseTodoWriteArgs) noTarget (run parseTodoWriteArgs (executeTodoWrite . wsRoot))
   , registration "Skill" ["Skill", "skill"] AuthorityCommand [skillToolDef] (target parseSkillToolArgs skillToolName) noTarget (run parseSkillToolArgs (executeSkill . wsRoot))
-  , registration "ListAgents" ["ListAgents", "list_agents", "listagents"] AuthorityRead [listAgentsToolDef] (noArgs (const (Right ()))) noTarget (const (const (pure (ToolSuccess "Available subagents: explore, plan."))))
-  , registration "SendMessage" ["SendMessage", "send_message"] AuthorityInteraction [sendMessageToolDef] (target parseSendMessageArgs (unAgentId . sendMsgRecipient)) noTarget (run parseSendMessageArgs (\_ args -> pure (ToolSuccess ("Message sent to agent " <> unAgentId (sendMsgRecipient args) <> ": " <> sendMsgContent args))))
+  , registration "ListAgents" ["ListAgents", "list_agents", "listagents"] AuthorityRead [listAgentsToolDef] (noArgs (const (Right ()))) noTarget (\_ _ -> subagentsUnavailable)
+  , registration "SendMessage" ["SendMessage", "send_message"] AuthorityInteraction [sendMessageToolDef] (target parseSendMessageArgs (unAgentId . sendMsgRecipient)) noTarget (\_ _ -> subagentsUnavailable)
   , registration "AskUserQuestion" ["AskUserQuestion", "ask_user_question"] AuthorityInteraction [askUserQuestionToolDef] (target parseAskUserQuestionArgs askQuestionText) noTarget (run parseAskUserQuestionArgs (\_ -> executeAskUserQuestion))
   , registration "PushNotification" ["PushNotification", "push_notification"] AuthorityInteraction [pushNotificationToolDef] (target parsePushNotificationArgs pushMessage) noTarget (run parsePushNotificationArgs (\_ -> executePushNotification))
   , registration "Monitor" ["Monitor", "monitor"] AuthorityRead [monitorToolDef] (target parseMonitorArgs (unTaskId . monitorTaskId)) noTarget (run parseMonitorArgs (\_ -> executeMonitor))
@@ -1030,9 +1030,10 @@ toolRegistry =
   , registration "ExitWorktree" ["ExitWorktree", "exit_worktree", "exitworktree"] AuthorityCommand [exitWorktreeToolDef] (noArgs (const (Right ()))) noTarget (\ws _ -> executeExitWorktree (wsRoot ws))
   , registration "EnterPlanMode" ["EnterPlanMode", "enter_plan_mode"] AuthorityInteraction [enterPlanModeToolDef] (noArgs (const (Right ()))) noTarget (const (const (pure (ToolSuccess "Entered plan mode. The agent is now in read-only planning mode."))))
   , registration "ExitPlanMode" ["ExitPlanMode", "exit_plan_mode"] AuthorityInteraction [exitPlanModeToolDef] (noArgs (const (Right ()))) noTarget (const (const (pure (ToolSuccess "Exited plan mode."))))
-  , registration "EndConversation" ["EndConversation", "end_conversation"] AuthorityInteraction [endConversationToolDef] (noArgs (const (Right ()))) noTarget (const (const (pure (ToolSuccess "Conversation completed by agent."))))
+  , registration "EndConversation" ["EndConversation", "end_conversation"] AuthorityInteraction [endConversationToolDef] (noArgs (const (Right ()))) noTarget (\_ _ -> pure (ToolError "Ending the conversation via this tool is not implemented."))
   ]
   where
+    subagentsUnavailable = pure (ToolError "Subagents are not implemented.")
     registration canonical aliases authority definitions resolver partial executor =
       ToolRegistration canonical aliases authority definitions (fmap ((,) authority) . resolver) partial executor
     target parser get call = fmap (Just . get) (parsed parser call)

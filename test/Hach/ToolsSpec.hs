@@ -742,17 +742,20 @@ spec = do
         r2 <- executeCodingTool (workspaceAt testSandbox) (ToolCall "w2" "exit_worktree" "{}")
         r2 `shouldBe` ToolError "Not currently inside a worktree."
 
-      it "executes ListAgents and list_agents" $ do
-        r1 <- executeCodingTool (workspaceAt ".") (ToolCall "a1" "ListAgents" "{}")
-        r1 `shouldBe` ToolSuccess "Available subagents: explore, plan."
-        r2 <- executeCodingTool (workspaceAt ".") (ToolCall "a2" "list_agents" "{}")
-        r2 `shouldBe` ToolSuccess "Available subagents: explore, plan."
+      it "reports that the subagent tools are not implemented" $ do
+        let calls =
+              [ (["Agent", "agent"], "{\"name\":\"reviewer\",\"prompt\":\"summarize the meeting\"}")
+              , (["ListAgents", "list_agents", "listagents"], "{}")
+              , (["SendMessage", "send_message"], "{\"agent_id\":\"reviewer\",\"message\":\"hello\"}")
+              ]
+        mapM_ (\(names, args) -> mapM_ (\name ->
+          executeCodingTool (workspaceAt ".") (ToolCall "agent-test" name args)
+            `shouldReturn` ToolError "Subagents are not implemented.") names) calls
 
-      it "executes EndConversation and end_conversation" $ do
-        r1 <- executeCodingTool (workspaceAt ".") (ToolCall "e1" "EndConversation" "{}")
-        r1 `shouldBe` ToolSuccess "Conversation completed by agent."
-        r2 <- executeCodingTool (workspaceAt ".") (ToolCall "e2" "end_conversation" "{}")
-        r2 `shouldBe` ToolSuccess "Conversation completed by agent."
+      it "reports that EndConversation is not implemented" $ do
+        mapM_ (\name -> executeCodingTool (workspaceAt ".") (ToolCall "end-test" name "{}")
+          `shouldReturn` ToolError "Ending the conversation via this tool is not implemented.")
+          ["EndConversation", "end_conversation"]
 
       it "manages tasks via TaskCreate and TaskList" $ do
         r1 <- executeCodingTool (workspaceAt ".") (ToolCall "t1" "TaskCreate" "{\"name\":\"Build feature\"}")
