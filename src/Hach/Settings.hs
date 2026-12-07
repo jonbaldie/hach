@@ -70,12 +70,12 @@ data Settings = Settings
   , setLlmBaseUrl       :: !(Maybe Text)
   } deriving (Show, Eq, Generic)
 
--- | Sensible initial empty settings.
 finiteNonNegativeUsd :: Double -> Maybe Double
 finiteNonNegativeUsd d
   | d >= 0 && not (isNaN d) && not (isInfinite d) = Just d
   | otherwise = Nothing
 
+-- | Sensible initial empty settings.
 defaultSettings :: Settings
 defaultSettings = Settings
   { setModel            = Nothing
