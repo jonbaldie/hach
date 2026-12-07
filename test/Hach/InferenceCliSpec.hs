@@ -738,7 +738,7 @@ toolCycleSpec = describe "tool cycle" $ do
       writeWorkspaceFile ws "search.txt" "alpha beta omega\nwrapped literal alpha.*omega text\n"
       let call = toolCall "call_grep" "Grep" (object ["query" .= ("alpha.*omega" :: Text), "path" .= ("search.txt" :: Text)])
       withInferenceFixture [toolCallCompletion [call] Nothing, completion "found it"] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["--permission-mode", "plan", "find alpha.*omega"])
+        result <- runWith ws [] (compatible fx <> ["--extended", "--permission-mode", "plan", "find alpha.*omega"])
         hrExit result `shouldBe` ExitSuccess
         [first, second] <- fixtureRequests fx
         let descriptions = [ jsonAt ["function", "description"] tool
