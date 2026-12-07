@@ -234,7 +234,7 @@ spec = describe "Hach.Sessions" $ do
               , AssistantMsg (Just "I'll read it.") [call]
               , ToolMsg "call_abc" "read_file" "hello"
               ]
-        saveRunSession dest "sess-164-tools" connection "test-model" Nothing 0 history
+        saveRunSession dest "sess-164-tools" connection "test-model" Nothing 0 history `shouldReturn` True
         mLoaded <- loadWorkspaceSession wsDir "sess-164-tools"
         case mLoaded of
           Nothing -> expectationFailure "Expected saved session"
@@ -251,7 +251,7 @@ spec = describe "Hach.Sessions" $ do
               , UserMsg "Use the read_file tool to read README.md"
               , AssistantMsg (Just "I'll read it.") [danglingCall]
               ]
-        saveRunSession dest "sess-164-dangling" connection "test-model" Nothing 0 history
+        saveRunSession dest "sess-164-dangling" connection "test-model" Nothing 0 history `shouldReturn` True
         mLoaded <- loadWorkspaceSession wsDir "sess-164-dangling"
         case mLoaded of
           Nothing -> expectationFailure "Expected saved session"
@@ -265,7 +265,7 @@ spec = describe "Hach.Sessions" $ do
 
       it "records the run's reported spend for a new session" $ \wsDir -> do
         Right (dest, _) <- resolveSessionLoad wsDir SessionNone
-        saveRunSession dest "sess-253-new" connection "test-model" Nothing 0.25 history
+        saveRunSession dest "sess-253-new" connection "test-model" Nothing 0.25 history `shouldReturn` True
         fmap (siCostUsd . fst) <$> loadWorkspaceSession wsDir "sess-253-new"
           `shouldReturn` Just 0.25
 
@@ -280,7 +280,7 @@ spec = describe "Hach.Sessions" $ do
         tsConversation interrupted `shouldBe` []
         tsIncurredSpendUsd interrupted `shouldBe` 0.75
         saveRunSession dest sid connection "test-model" Nothing
-          (tsIncurredSpendUsd interrupted) (tsConversation interrupted)
+          (tsIncurredSpendUsd interrupted) (tsConversation interrupted) `shouldReturn` True
         loaded <- resolveSessionLoad wsDir (SessionSpecific sid)
         case loaded of
           Right (_, Just (info, messages)) -> do
@@ -295,11 +295,11 @@ spec = describe "Hach.Sessions" $ do
             let (cleared, _) = updateTui (EvSubmit "/clear")
                   ((initialTuiState "test-model" Nothing) { tsConversation = messages })
             saveRunSession dest sid connection "test-model" (Just info)
-              (tsIncurredSpendUsd cleared) (tsConversation cleared)
+              (tsIncurredSpendUsd cleared) (tsConversation cleared) `shouldReturn` True
             unchanged <- loadWorkspaceSession wsDir sid
             fmap (\(i, ms) -> (siId i, siTurns i, siCostUsd i, ms)) unchanged
               `shouldBe` Just (sid, 0, 0.75, [])
-            saveRunSession dest sid connection "test-model" (Just info) 0.25 []
+            saveRunSession dest sid connection "test-model" (Just info) 0.25 [] `shouldReturn` True
             reloaded <- loadWorkspaceSession wsDir sid
             fmap (\(i, ms) -> (siTurns i, siCostUsd i, ms)) reloaded
               `shouldBe` Just (0, 1.0, [])
@@ -307,7 +307,7 @@ spec = describe "Hach.Sessions" $ do
 
       it "does not create an unused zero-spend session (Issue #278)" $ \wsDir -> do
         Right (dest, _) <- resolveSessionLoad wsDir SessionNone
-        saveRunSession dest "sess-278-unused" connection "test-model" Nothing 0 []
+        saveRunSession dest "sess-278-unused" connection "test-model" Nothing 0 [] `shouldReturn` False
         loadWorkspaceSession wsDir "sess-278-unused" `shouldReturn` Nothing
         dir <- defaultSessionsDir wsDir
         listDirectory dir `shouldReturn` []
@@ -332,10 +332,11 @@ spec = describe "Hach.Sessions" $ do
 
       it "adds a resumed run's spend to the saved total" $ \wsDir -> do
         Right (dest, _) <- resolveSessionLoad wsDir SessionNone
-        saveRunSession dest "sess-253-resume" connection "test-model" Nothing 0.25 history
+        saveRunSession dest "sess-253-resume" connection "test-model" Nothing 0.25 history `shouldReturn` True
         mFirst <- loadWorkspaceSession wsDir "sess-253-resume"
         let resumedHistory = history ++ [UserMsg "Again", AssistantMsg (Just "OK") []]
         saveRunSession dest "sess-253-resume" connection "test-model" (fmap fst mFirst) 0.5 resumedHistory
+          `shouldReturn` True
         fmap (siCostUsd . fst) <$> loadWorkspaceSession wsDir "sess-253-resume"
           `shouldReturn` Just 0.75
 
