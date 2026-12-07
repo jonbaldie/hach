@@ -5,6 +5,10 @@ module Hach.Antigravity.ACP
   ( resolveAcpExecutable
   , runAcpLogin
   , runAcpLoginFor
+  , grokSignedIn
+  , grokLogout
+  , antigravityAvailable
+  , antigravityLogout
   , AcpClient(..)
   , startAcpClient
   , startAcpClientFor
@@ -58,14 +62,14 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
-import System.Directory (canonicalizePath, findExecutablesInDirectories, getCurrentDirectory)
+import System.Directory (canonicalizePath, findExecutable, findExecutablesInDirectories, getCurrentDirectory, getHomeDirectory)
 import System.FilePath ((</>), getSearchPath, isAbsolute, searchPathSeparator, splitDirectories, takeDirectory)
 import System.Posix.Files
   ( FileStatus, fileMode, fileOwner, getSymbolicLinkStatus, intersectFileModes, isDirectory, isRegularFile )
 import System.Posix.User (getEffectiveUserID)
 import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (ExitCode(..))
-import System.IO (BufferMode(LineBuffering), Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering)
+import System.IO (BufferMode(LineBuffering), Handle, hClose, hFlush, hIsTerminalDevice, hSetBinaryMode, hSetBuffering, stdin, stdout)
 import System.IO.Error (catchIOError, isDoesNotExistError, isEOFError)
 import System.Posix.Signals (Signal, nullSignal, sigKILL, sigTERM, signalProcessGroup)
 import System.Posix.Types (ProcessGroupID, UserID)
@@ -78,6 +82,7 @@ import System.Process
   , getPid
   , proc
   , waitForProcess
+  , withCreateProcess
   )
 import System.Timeout (timeout)
 
@@ -93,9 +98,10 @@ resolveAcpExecutable = do
       in if T.null trimmed then "agy" else T.unpack trimmed
     Nothing -> "agy"
 
-data AcpCommand = Login | AgentStdio FilePath
+data AcpCommand = Login | Logout | AgentStdio FilePath
 
 acpArguments :: ExternalAgent -> AcpCommand -> [String]
+acpArguments _ Logout = ["logout"]
 acpArguments agent Login = externalAgentLoginArgs (externalAgentConfig agent)
 acpArguments agent (AgentStdio _) = externalAgentStdioArgs (externalAgentConfig agent)
 
@@ -105,6 +111,7 @@ prepareAcpProcess AntigravityAgent command = do
   let launch = proc exe (acpArguments AntigravityAgent command)
   case command of
     Login -> pure (Right launch)
+    Logout -> pure (Left (AcpSetupError "Use the Antigravity CLI to sign out."))
     AgentStdio workspace -> do
       parentEnv <- getEnvironment
       pure (Right launch
@@ -123,12 +130,14 @@ prepareAcpProcess GrokAgent command = prepare `catchIOError` \_ ->
       grokHome <- privateHachDirectory home >>= (`privateChild` "xai")
       workspace <- case command of
         Login -> getCurrentDirectory >>= canonicalizePath
+        Logout -> pure grokHome
         AgentStdio dir -> canonicalizePath dir
       (projectRoot, projectDirs) <- grokProjectDirectories workspace
       let policyFiles = map (grokHome </>) ["config.toml", ".env", ".envrc", ".mcp.json", ".grok"] ++
             [ dir </> name | dir <- [grokHome, "/etc/grok"], name <- ["managed_config.toml", "requirements.toml"] ]
           projectFiles = case command of
             Login -> []
+            Logout -> []
             AgentStdio _ -> grokProjectFiles projectDirs
       hasPolicy <- or <$> traverse entryExists (projectFiles ++ policyFiles)
       if hasPolicy
@@ -223,6 +232,44 @@ runAcpLoginFor agent = prepareAcpProcess agent Login >>= \case
           _ -> Left "Failed to start Antigravity login."
       (AntigravityAgent, Right (ExitFailure code)) ->
         Left ("Antigravity login exited with code " <> T.pack (show code) <> ". Run `agy acp --login` to retry.")
+
+grokSignedIn :: IO (Either Text Bool)
+grokSignedIn = do
+  result <- try @IOException $ do
+    home <- getHomeDirectory
+    let auth = home </> ".hach" </> "xai" </> "auth.json"
+    exists <- entryExists auth
+    if not exists then pure False else do
+      grokHome <- privateHachDirectory home >>= (`privateChild` "xai")
+      isRegularFile <$> getSymbolicLinkStatus (grokHome </> "auth.json")
+  pure (either (const (Left "Cannot inspect the private Grok credential store.")) Right result)
+
+grokLogout :: IO (Either Text ())
+grokLogout = prepareAcpProcess GrokAgent Logout >>= \case
+  Left err -> pure (Left (renderAcpErrorFor GrokAgent err))
+  Right command -> do
+    result <- try @IOException $ withCreateProcess
+      command { std_in = NoStream, std_out = NoStream, std_err = NoStream } $
+      \_ _ _ ph -> timeout 15000000 (waitForProcess ph)
+    pure $ case result of
+      Right (Just ExitSuccess) -> Right ()
+      _ -> Left "Grok Build could not sign out. Check your Grok CLI installation and try again."
+
+antigravityAvailable :: IO Bool
+antigravityAvailable = isJust <$> (resolveAcpExecutable >>= findExecutable)
+
+antigravityLogout :: IO (Either Text ())
+antigravityLogout = do
+  tty <- hIsTerminalDevice stdin
+  if not tty then pure (Left "Run agy in a terminal and enter /logout to sign out of Antigravity.")
+  else do
+    exe <- resolveAcpExecutable
+    putStrLn "Enter /logout in the Antigravity CLI, then exit it to return to your shell."
+    hFlush stdout
+    result <- try @IOException $ withCreateProcess (proc exe []) (\_ _ _ -> waitForProcess)
+    pure $ case result of
+      Right ExitSuccess -> Right ()
+      _ -> Left "Could not complete the Antigravity CLI handoff. Run agy and enter /logout."
 
 data AcpClient = AcpClient
   { acAgent        :: !ExternalAgent

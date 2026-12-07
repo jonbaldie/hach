@@ -82,6 +82,7 @@ module Hach.TUI.Types
 
 import Hach.Compaction (toolResultExcerpt)
 import Hach.Inference (CostPolicy(..), InferenceInterface(InterfaceOpenRouter), ModelInfo(..), ProviderCapabilities(..), providerCapabilities)
+import Hach.Logout (LogoutProvider)
 import Hach.Skills (SkillCatalog, inputSlashCompletion)
 import Hach.TUI.Models
 import Hach.TUI.Prompt (PromptBuffer, promptBuffer, promptText, caretFromEnd, leftCharsReversed)
@@ -537,7 +538,7 @@ data TuiState = TuiState
   , tsEffortChoices      :: ![EffortLevel]
   , tsModelCatalogs      :: !(Map InferenceInterface ProviderModels)
   , tsModelFavorites     :: ![ModelTarget]
-  , tsModelPicker        :: !(Maybe ModelPicker)
+  , tsPicker        :: !(Maybe SessionPicker)
   , tsCatalogGeneration :: !Int
   , tsDiscoveringModels  :: !Bool
   , tsProviderCaps       :: !ProviderCapabilities
@@ -628,7 +629,7 @@ initialTuiState model maxTurns = TuiState
   , tsEffortChoices      = []
   , tsModelCatalogs      = Map.empty
   , tsModelFavorites     = []
-  , tsModelPicker        = Nothing
+  , tsPicker        = Nothing
   , tsCatalogGeneration = 0
   , tsDiscoveringModels  = False
   , tsProviderCaps       = providerCapabilities InterfaceOpenRouter
@@ -732,6 +733,8 @@ data TuiAction
   | ActionSelectModel !ModelTarget
   | ActionToggleFavorite !ModelTarget
   | ActionEffort !(Maybe Text)
+  | ActionListLogouts
+  | ActionLogout !LogoutProvider
   deriving (Show, Eq)
 
 renderMaxTurns :: Maybe Int -> Text
@@ -741,6 +744,8 @@ renderMaxTurns = maybe "∞" (T.pack . show)
 builtinCommands :: [Text]
 builtinCommands =
   [ "/clear"
+  , "/new"
+  , "/logout"
   , "/help"
   , "/cost"
   , "/compact"
@@ -771,5 +776,5 @@ builtinCommands =
 pattern ActionScrollHistory :: Int -> TuiAction
 pattern ActionScrollHistory delta = ActionScrollTranscript delta
 
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionDiscoverModels, ActionSelectModel, ActionToggleFavorite, ActionEffort #-}
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionDiscoverModels, ActionSelectModel, ActionToggleFavorite, ActionEffort #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionDiscoverModels, ActionSelectModel, ActionToggleFavorite, ActionEffort, ActionListLogouts, ActionLogout #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionDiscoverModels, ActionSelectModel, ActionToggleFavorite, ActionEffort, ActionListLogouts, ActionLogout #-}

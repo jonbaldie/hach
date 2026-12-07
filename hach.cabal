@@ -53,6 +53,8 @@ library
         Hach.Interpreter.Pure
         Hach.Env
         Hach.OpenRouterAuth
+        Hach.Logout
+        Hach.Update
         Hach.CLI
         Hach.TUI.Types
         Hach.TUI.State

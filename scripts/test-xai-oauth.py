@@ -131,8 +131,14 @@ def verify(binary, root):
 
     expect_error(['Hello'], 'grok', [], updates={'PATH': os.defpath})
 
+    result, entries = run('auth', 'logout', 'xai')
+    assert 'Signed out of Grok Build.' in result.stdout, result
+    assert [entry['argv'] for entry in entries] == [['logout']], entries
+    expect_error(['Hello'], 'hach auth login xai', ['initialize'])
+    run('auth', 'logout', 'xai')
+
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='hach-xai-') as tmp:
         verify(str(Path(sys.argv[1]).resolve()), Path(tmp).resolve())
-    print('PASS: xAI OAuth CLI, ACP stream, credential isolation, provider lock, and fail-closed cases')
+    print('PASS: xAI OAuth CLI, ACP stream, credential isolation, provider lock, and sign-out')

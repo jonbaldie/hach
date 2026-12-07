@@ -31,8 +31,11 @@ log({'argv': argv, 'home': str(home), 'cwd': os.getcwd(),
 if argv == ['login', '--oauth']:
     if mode == 'login-failed':
         sys.exit(9)
-    (home / 'fixture-opt-in').touch()
+    (home / 'auth.json').touch()
     print('Fixture OAuth completed')
+    sys.exit(0)
+if argv == ['logout']:
+    (home / 'auth.json').unlink(missing_ok=True)
     sys.exit(0)
 assert argv == ['agent', 'stdio']
 assert os.environ['GROK_DISABLE_AUTOUPDATER'] == '1'
@@ -47,7 +50,7 @@ for line in sys.stdin:
     if method == 'initialize':
         assert params['protocolVersion'] == 1 and params['clientCapabilities'] == {}
         auth = ['grok.com', 'xai.api_key']
-        if (home / 'fixture-opt-in').exists() and mode != 'no-cached-method':
+        if (home / 'auth.json').exists() and mode != 'no-cached-method':
             auth += ['cached_token']
         send(id=req['id'], result={
             'protocolVersion': 9 if mode == 'wrong-version' else 1,
@@ -65,7 +68,7 @@ for line in sys.stdin:
         if mode == 'expired':
             send(id=req['id'], error={'code': -32000, 'message': f'Authentication required: {secret}'})
         else:
-            assert (home / 'fixture-opt-in').exists()
+            assert (home / 'auth.json').exists()
             authed = True
             send(id=req['id'], result={'_meta': None, 'fixtureExtension': 'ignored'} if mode == 'null-auth-metadata' else {})
     elif method in ('session/new', 'session/load'):

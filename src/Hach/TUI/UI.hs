@@ -20,6 +20,8 @@ module Hach.TUI.UI
   , installWideGlyphWidths
   ) where
 
+import Hach.Logout (logoutLabel)
+import qualified Data.List.NonEmpty as NonEmpty
 import Hach.Inference (ProviderCapabilities(..), interfaceName)
 import Hach.TUI.Models
 import Hach.TUI.Prompt (PromptBuffer, displayColWidth, displayWidth, expandPromptTabs, promptLength, promptWindow)
@@ -170,12 +172,12 @@ drawUI :: TuiState -> [Widget Name]
 drawUI state@TuiState{..} =
   case tsPendingAsk of
     Just prompt -> [permissionOverlay (pcToolOwner tsProviderCaps) prompt, baseLayout state]
-    Nothing | Just picker <- tsModelPicker -> [modelOverlay state picker, baseLayout state]
+    Nothing | Just picker <- tsPicker -> [pickerOverlay state picker, baseLayout state]
     Nothing | tsShowHelp -> [helpOverlay, baseLayout state]
     Nothing -> [baseLayout state]
 
-modelOverlay :: TuiState -> ModelPicker -> Widget Name
-modelOverlay state picker = Widget Greedy Greedy $ do
+pickerOverlay :: TuiState -> SessionPicker -> Widget Name
+pickerOverlay state picker = Widget Greedy Greedy $ do
   ctx <- getContext
   let width = max 1 (min 86 (ctx ^. availWidthL - 4))
       rowLimit = max 1 (min 12 (ctx ^. availHeightL - 10))
@@ -187,15 +189,18 @@ modelOverlay state picker = Widget Greedy Greedy $ do
         favorite target <> targetLabel target <> maybe "" ("  " <>) label
           <> if target == active then "  (current)" else ""
       effortRow = maybe "Provider default" effortLevelName
-      (title, input, rows, index, help) = case picker of
+      (title, header, input, rows, index, help) = case picker of
         PickModel query selected ->
           let value = "Search " <> T.takeEnd (max 0 (width - 8)) query
               search = showCursor ModelSearch (Location (min (width - 1) (displayWidth value), 0)) (txt value)
               hints = if tsDiscoveringModels state then "Discovering models…  " else ""
-          in ("Models", search, map modelRow (tuiModelChoices state query), selected,
+          in ("Models", current, search, map modelRow (tuiModelChoices state query), selected,
                 hints <> "Enter select  •  Tab favorite  •  Esc close")
         PickEffort selected ->
-          ("Reasoning effort", emptyWidget, map effortRow (tuiEffortChoices state), selected, "Enter apply  •  Esc close")
+          ("Reasoning effort", current, emptyWidget, map effortRow (tuiEffortChoices state), selected, "Enter apply  •  Esc close")
+        PickLogout providers selected ->
+          ("Sign out", "Choose a provider", emptyWidget, map logoutLabel (NonEmpty.toList providers),
+            selected, "↑/↓ choose  •  Enter sign out  •  Esc close")
       start = max 0 (index - rowLimit + 1)
       renderRow (i, label) = withAttr (if i == index then activeBorderAttr else dimAttr) $
         txt (elideDisplay width ((if i == index then "> " else "  ") <> label))
@@ -203,7 +208,7 @@ modelOverlay state picker = Widget Greedy Greedy $ do
       results = if null rows then [withAttr dimAttr (txt "No matching models")] else map renderRow visibleModels
   render $ centerLayer $ withBorderStyle unicodeBold $ withAttr activeBorderAttr $
     borderWithLabel (withAttr brandAttr (txt title)) $ padLeftRight 1 $ hLimit width $
-      vBox ([withAttr dimAttr (txt (elideDisplay width current)), input] ++ results
+      vBox ([withAttr dimAttr (txt (elideDisplay width header)), input] ++ results
         ++ [withAttr dimAttr (txt (elideDisplay width help))])
 
 -- | The core dashboard layout with Claude Code / AGY CLI proportions.
@@ -829,6 +834,8 @@ helpSections =
       , ("PgUp / PgDn", "Scroll transcript 5 lines")
       , ("Ctrl+U", "Clear the current prompt")
       , ("/model", "Search models, enter an ID, or press Tab to favorite a model")
+      , ("/clear / /new", "Start a new conversation")
+      , ("/logout", "Choose a provider to sign out of")
       , ("/effort", "Choose reasoning effort when the model supports it")
       ]
     )

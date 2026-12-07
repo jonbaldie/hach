@@ -3,7 +3,7 @@
 module Hach.TUI.Models
   ( ModelTarget(..)
   , ProviderModels(..)
-  , ModelPicker(..)
+  , SessionPicker(..)
   , ModelChoice(..)
   , modelTarget
   , targetLabel
@@ -14,6 +14,7 @@ module Hach.TUI.Models
   ) where
 
 import Hach.Inference
+import Hach.Logout (LogoutProvider)
 import Hach.SessionFiles (readSessionFile, withSessionDirectory)
 import Hach.UserData (privateHachDirectory)
 import Control.Exception (bracket, bracketOnError)
@@ -23,6 +24,7 @@ import qualified Data.ByteString.Lazy as LBS
 import Control.Monad (join)
 import Data.Char (GeneralCategory(Format), generalCategory, isControl, isSpace)
 import Data.Containers.ListUtils (nubOrd)
+import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -53,7 +55,10 @@ data ProviderModels = ProviderModels
   , providerAllowsManual :: !Bool
   } deriving (Show, Eq)
 
-data ModelPicker = PickModel !Text !Int | PickEffort !Int
+data SessionPicker
+  = PickModel !Text !Int
+  | PickEffort !Int
+  | PickLogout !(NonEmpty LogoutProvider) !Int
   deriving (Show, Eq)
 
 data ModelChoice = ListedModel !ModelTarget !(Maybe Text) | ManualModel !InferenceInterface

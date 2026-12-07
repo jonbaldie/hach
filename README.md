@@ -15,6 +15,13 @@ Hach is a coding harness written in Haskell. It runs an autonomous loop between 
 brew install jonbaldie/tap/hach
 ```
 
+### Update Hach
+
+Run `hach update` to install the latest stable release. For a Homebrew install,
+Hach uses the Homebrew installation that owns the executable. For a standalone
+install, Hach verifies the release checksum and replaces the executable you
+launched. Your user needs to own that file and have write access to its directory.
+
 ### Build from source
 
 The checked-in release freeze file requires GHC 9.12.1. Install GHC 9.12.1 and Cabal 3.10 or later, then clone and build:
@@ -115,6 +122,9 @@ hach "Inspect the src directory and list all modules"
 Submitting a prompt keeps keyboard focus in the prompt box, so you can draft your next message while Hach works. Wait for the reply before pressing Enter, unless you want to interrupt the current run and start a new one.
 
 The transcript follows new output. Use Page Up or Page Down to browse earlier messages. With Transcript focused, press End to follow new output again. By default, drag to select text and copy it with your terminal's copy shortcut. Start `hach --mouse` to use the wheel, trackpad, or clickable **↓ Latest** button in Hach instead of plain drag-to-select. `--no-mouse` explicitly restores native selection.
+
+Use `/new` or `/clear` to start a fresh conversation in the same window. Both
+commands cancel a running turn and clear the current transcript.
 
 To run without the terminal user interface, add the --no-tui flag:
 
@@ -236,7 +246,20 @@ or `.mcp.json`.
 
 Run `hach auth login openrouter` in a terminal and enter your key at the hidden prompt. Then run `hach --model MODEL` from any project. The saved key is used only for the default OpenRouter endpoint. An explicit process key takes precedence, followed by the project's `.env` key, then the saved key.
 
-Hach saves your OpenRouter key in `~/.hach/auth/.hach-openrouter-key` and your ChatGPT session in `~/.hach/auth/.hach-chatgpt-session`. These owner-only files contain **unencrypted credentials**. Other processes running as you can read them, as can anyone with access to a backup of the files. When the file for a provider is absent, Hach can still read a private credential file of the same name directly under `~`. New logins and token refreshes write to `~/.hach/auth/` and leave the old file intact. To forget a login locally, close Hach and remove that provider's file from both locations if present. This leaves access at the provider active. When `HOME` points away from your OS account home, Hach skips saved credentials and refuses to save new ones.
+Hach saves your OpenRouter key in `~/.hach/auth/.hach-openrouter-key` and your ChatGPT session in `~/.hach/auth/.hach-chatgpt-session`. These owner-only files contain **unencrypted credentials**. Other processes running as you can read them, as can anyone with access to a backup of the files. When the file for a provider is absent, Hach can still read a private credential file of the same name directly under `~`. New logins and token refreshes write to `~/.hach/auth/` and leave the old file intact. When `HOME` points away from your OS account home, Hach skips saved credentials and refuses to save new ones.
+
+### Sign out of a provider
+
+Run `hach auth logout PROVIDER` with `openrouter`, `chatgpt`, `xai`, or
+`antigravity`. In a session, enter `/logout`, use the arrow keys to choose a
+provider, then press Enter. Press Esc to cancel. Signing out of the active or
+startup provider saves the conversation and closes the session.
+
+OpenRouter and ChatGPT sign-out removes Hach's saved credentials, including
+legacy files. An OpenRouter key supplied through the environment or `.env`
+still works. Grok Build signs out through its CLI using Hach's private Grok
+home. For Antigravity, Hach opens `agy` in your terminal. Enter `/logout` there
+to sign out of the shared Antigravity account, then exit `agy`.
 
 Alternatively, set the key and model as environment variables:
 
