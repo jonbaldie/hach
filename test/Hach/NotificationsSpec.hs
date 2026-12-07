@@ -11,6 +11,10 @@ import Test.Hspec
 
 spec :: Spec
 spec = describe "Hach.Notifications" $ do
+  it "rejects NUL and identifies the invalid notification field" $ do
+    sendDesktopNotification "Hach\0!" "Reminder" `shouldReturn` Just "title must not contain NUL characters."
+    sendDesktopNotification "Hach" "Reminder\0!" `shouldReturn` Just "message must not contain NUL characters."
+
   describe "sendDesktopNotification security & escaping" $ do
     it "uses direct process execution (RawCommand) rather than shell to prevent injection" $ do
       let procSpec = notificationCreateProcess "Hach" "Notification body"

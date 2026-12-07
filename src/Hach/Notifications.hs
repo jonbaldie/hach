@@ -43,10 +43,13 @@ sendOsNotification msg = do
 
 -- | Dispatch an OS desktop notification with title and message.
 sendDesktopNotification :: Text -> Text -> IO (Maybe Text)
-sendDesktopNotification title msg = do
-  let procSpec = notificationCreateProcess title msg
-  res <- trySync (readCreateProcessWithExitCode procSpec "")
-  case res of
-    Left ex -> pure (Just (T.pack (show ex)))
-    Right (ExitSuccess, _, _) -> pure Nothing
-    Right (ExitFailure _, _, err) -> pure (Just (if null err then "Notification command failed" else T.pack err))
+sendDesktopNotification title msg
+  | T.any (== '\0') title = pure (Just "title must not contain NUL characters.")
+  | T.any (== '\0') msg = pure (Just "message must not contain NUL characters.")
+  | otherwise = do
+      let procSpec = notificationCreateProcess title msg
+      res <- trySync (readCreateProcessWithExitCode procSpec "")
+      case res of
+        Left ex -> pure (Just (T.pack (show ex)))
+        Right (ExitSuccess, _, _) -> pure Nothing
+        Right (ExitFailure _, _, err) -> pure (Just (if null err then "Notification command failed" else T.pack err))
