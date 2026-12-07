@@ -56,8 +56,8 @@ import Hach.Inference.Retry (withInferenceResponse)
 import Hach.WireTurn (providerMessage, wireTurns)
 import Control.Applicative ((<|>))
 import Control.Exception
-  ( IOException, SomeAsyncException, SomeException, displayException, fromException
-  , throwIO, toException, try
+  ( IOException, SomeAsyncException, SomeException, bracketOnError, displayException, finally
+  , fromException, throwIO, toException, try
   )
 import Data.Aeson
   ( FromJSON(..), ToJSON(..), Value, object, withObject, (.:), (.:?), (.=)
@@ -95,10 +95,12 @@ import Network.HTTP.Types.Header (hAuthorization, hContentType)
 import Network.HTTP.Types.Status (statusCode, statusMessage)
 import System.Directory
   ( createDirectoryIfMissing, doesFileExist, getHomeDirectory, getXdgDirectory
-  , XdgDirectory(XdgCache)
+  , removeFile, renameFile, XdgDirectory(XdgCache)
   )
 import System.Environment (lookupEnv)
 import System.FilePath ((</>), takeDirectory)
+import System.IO (hClose, openBinaryTempFile)
+import System.IO.Error (catchIOError, isDoesNotExistError)
 import Text.Read (readMaybe)
 
 --------------------------------------------------------------------------------
@@ -464,7 +466,13 @@ saveOpenRouterModelsCache :: FilePath -> ModelLimits -> IO ()
 saveOpenRouterModelsCache path limits = do
   let dir = takeDirectory path
   createDirectoryIfMissing True dir
-  LBS.writeFile path (Aeson.encode limits)
+  bracketOnError (openBinaryTempFile dir "openrouter-models.tmp") cleanup $ \(tmp, handle) -> do
+    LBS.hPut handle (Aeson.encode limits)
+    hClose handle
+    renameFile tmp path
+  where
+    cleanup (tmp, handle) = hClose handle `finally`
+      (removeFile tmp `catchIOError` \err -> if isDoesNotExistError err then pure () else ioError err)
 
 -- | Load model limits from disk cache. Supports both the map format and raw OpenRouter response.
 loadOpenRouterModelsCache :: FilePath -> IO (Maybe ModelLimits)
