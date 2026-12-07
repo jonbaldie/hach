@@ -77,6 +77,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import System.Directory (doesFileExist)
 import System.Environment (lookupEnv)
+import System.IO.Error (ioeGetErrorString, tryIOError)
 
 -- | Parsed environment configuration for running the agent harness.
 data EnvConfig = EnvConfig
@@ -334,6 +335,7 @@ resolveConfigWith mCliModel mOsApiKey mOsModel mDotEnvContent =
 -- | Why startup configuration could not be resolved.
 data EnvError
   = EnvSettingsInvalid SettingsError  -- ^ A settings file exists but could not be loaded.
+  | EnvDotEnvInvalid FilePath String
   | EnvConfigUnresolved String        -- ^ Provider, endpoint, key, or model could not be resolved.
   deriving (Show, Eq)
 
@@ -342,6 +344,9 @@ renderEnvError :: EnvError -> String
 renderEnvError (EnvSettingsInvalid err) =
   "Configuration error: " <> renderSettingsError err <> "\n" <>
   "Fix that file or move it aside; hach will not run with its settings ignored."
+renderEnvError (EnvDotEnvInvalid path err) =
+  "Configuration error: Could not load " <> show path <> ": " <> err <> "\n" <>
+  "Fix that file or move it aside."
 renderEnvError (EnvConfigUnresolved err) =
   "Configuration error: " <> err <> "\n" <>
   "Run hach --help for the inference configuration options."
@@ -351,12 +356,14 @@ resolveEnvConfig
   :: InferenceFlags   -- ^ Command-line inference choices
   -> Maybe FilePath   -- ^ Optional path to .env file
   -> IO (Either EnvError EnvConfig)
-resolveEnvConfig flags mDotEnvPath = do
-  processEnv <- readInferenceEnv
-  content <- maybe (pure Nothing) readDotEnv mDotEnvPath
-  loadLayeredSettings "." >>= \case
-    Left err -> pure (Left (EnvSettingsInvalid err))
-    Right settings -> first EnvConfigUnresolved <$> resolveStoredInferenceConfig flags processEnv content settings
+resolveEnvConfig flags mDotEnvPath = runExceptT $ do
+  content <- case mDotEnvPath of
+    Nothing -> pure Nothing
+    Just path -> ExceptT (first (EnvDotEnvInvalid path . ioeGetErrorString) <$> tryIOError (readDotEnv path))
+  settings <- ExceptT (first EnvSettingsInvalid <$> loadLayeredSettings ".")
+  ExceptT $ do
+    processEnv <- readInferenceEnv
+    first EnvConfigUnresolved <$> resolveStoredInferenceConfig flags processEnv content settings
 
 -- An alternate catalog must not send process or saved credentials to an
 -- endpoint supplied by the workspace. The startup connection is reused as-is.
@@ -385,7 +392,7 @@ readDotEnv path = do
   exists <- doesFileExist path
   if not exists then pure Nothing else do
     bytes <- readContextBytes path
-    either (const (ioError (userError "Invalid UTF-8 in .env"))) (pure . Just) (TE.decodeUtf8' bytes)
+    either (const (ioError (userError "Invalid UTF-8"))) (pure . Just) (TE.decodeUtf8' bytes)
 
 -- | Load configuration from the environment and a .env file, as the live
 -- integration executable does.

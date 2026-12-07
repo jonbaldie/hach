@@ -540,6 +540,21 @@ precedenceSpec = describe "configuration precedence" $ do
       output result `shouldSatisfy` ("llm_provider" `isInfixOf`)
       shouldHaveNoRequests fx
 
+  it "reports invalid UTF-8 in .env as a JSON configuration error" $
+    withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
+      BS.writeFile (ws </> ".env") (BS.singleton 255)
+      result <- runWith ws [] (compatible fx <> ["--output-format", "json", "hello"])
+      hrExit result `shouldBe` ExitFailure 1
+      output result `shouldNotContain` "Uncaught exception"
+      output result `shouldNotContain` "HasCallStack"
+      hrStderr result `shouldBe` ""
+      let message = jsonAt ["error"] =<< Aeson.decode (LBC.pack (hrStdout result))
+      case message of
+        Just (String err) -> forM_ ["Configuration error", ".env", "UTF-8"] $ \needle ->
+          err `shouldSatisfy` T.isInfixOf needle
+        _ -> expectationFailure "Expected a JSON configuration error"
+      shouldHaveNoRequests fx
+
   it "never uses OPENROUTER_API_KEY as a compatible credential or OPENAI_API_KEY for OpenRouter" $
     withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
       result <- runWith ws [("OPENAI_API_KEY", "sk-compat"), ("OPENROUTER_MODEL", "or/model")]
