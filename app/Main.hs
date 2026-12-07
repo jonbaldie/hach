@@ -85,14 +85,13 @@ runHach = do
       runAuth (logoutProvider selected) (mapM_ TIO.putStrLn)
     ["auth", "models", "chatgpt"] -> runAuth chatGPTModels (mapM_ TIO.putStrLn)
     ["auth", "models", provider] | Just agent <- authAgent provider ->
-      runAuth (getCurrentDirectory >>= externalAgentModels agent) (mapM_ TIO.putStrLn)
+      runAuth (requireCurrentDirectory dieCommand >>= externalAgentModels agent) (mapM_ TIO.putStrLn)
     "auth" : _ -> dieCommand "Usage: hach auth login {openrouter|chatgpt|antigravity|xai}; hach auth logout {openrouter|chatgpt|antigravity|xai}; hach auth models {chatgpt|antigravity|xai}"
     ["goal", "trust"] -> runGoalTrust TrustWorkspace "Saved /goal approval for "
     ["goal", "untrust"] -> runGoalTrust UntrustWorkspace "Removed saved /goal approval for "
     "goal" : action : _ | action `elem` ["trust", "untrust"] ->
       dieCommand "Usage: hach goal {trust|untrust}"
     _ -> pure ()
-  cwd     <- getCurrentDirectory
 
   opts@CliOptions{..} <- case parseCliArgs rawArgs of
     Left err -> do
@@ -113,6 +112,16 @@ runHach = do
       exitSuccess
     _ -> pure ()
 
+  -- Under '--print' even a configuration failure is the run's result, so it
+  -- honours '--output-format' like any other failed run.
+  let failConfiguration :: String -> IO a
+      failConfiguration err = do
+        if optPrint
+          then TIO.putStrLn (formatPrintResult optOutputFormat (AgentFailed (T.pack err)))
+          else putStrLn err
+        exitFailure
+
+  cwd <- requireCurrentDirectory (if optPrint then failConfiguration . T.unpack else dieCommand)
   activeWorkspace <- resolveStartupWorkspace cwd opts
 
   case intent of
@@ -138,15 +147,6 @@ runHach = do
     IntentHeadless -> pure ()
     IntentHelp -> pure ()
     IntentVersion -> pure ()
-
-  -- Under '--print' even a configuration failure is the run's result, so it
-  -- honours '--output-format' like any other failed run.
-  let failConfiguration :: String -> IO a
-      failConfiguration err = do
-        if optPrint
-          then TIO.putStrLn (formatPrintResult optOutputFormat (AgentFailed (T.pack err)))
-          else putStrLn err
-        exitFailure
 
   let sessionTarget = resolveSessionTarget optContinue optResume optSessionId
   sessionRes <- resolveSessionLoad activeWorkspace sessionTarget
@@ -397,6 +397,10 @@ runGoalTrust change message = do
   case result of
     Left err -> dieCommand ("Could not update workspace goal trust: " <> T.pack (show err))
     Right workspace -> putStrLn (message <> show workspace) >> exitSuccess
+
+requireCurrentDirectory :: (T.Text -> IO FilePath) -> IO FilePath
+requireCurrentDirectory failStartup = getCurrentDirectory `catchIOError` \_ ->
+  failStartup "Cannot determine the current working directory. Change to an existing directory and retry."
 
 dieCommand :: T.Text -> IO a
 dieCommand err = TIO.hPutStrLn stderr err >> exitFailure
