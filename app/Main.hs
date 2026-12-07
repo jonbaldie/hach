@@ -49,7 +49,7 @@ import Hach.Sessions
   , saveRunSession
   )
 import Hach.Skills (expandSlashInvokedPrompt)
-import Hach.Settings (Settings (..), goalUnavailable)
+import Hach.Settings (Settings (..), defaultSettings, goalUnavailable)
 import Hach.Tools
 import Hach.TUI.App (runTui)
 import Hach.Types
@@ -59,7 +59,7 @@ import Control.Monad (unless, when)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
-import System.Directory (getCurrentDirectory, makeAbsolute)
+import System.Directory (doesDirectoryExist, getCurrentDirectory, makeAbsolute)
 import System.Environment (getArgs)
 import Data.Version (showVersion)
 import qualified Paths_hach as Paths
@@ -126,6 +126,7 @@ runHach = do
 
   case intent of
     IntentExec cmd -> do
+      _ <- validateWorkingDirs (dieCommand . T.pack) (resolveWorkingDirs optAddDir defaultSettings)
       (code, out, err) <- runExecCommand activeWorkspace
           (Just (fromMaybe defaultExecTimeoutSeconds optExecTimeout)) cmd
       TIO.putStr out
@@ -228,7 +229,7 @@ runHach = do
   -- Additional working directories are resolved against the startup cwd so a
   -- relative @--add-dir@ keeps meaning the same directory after the agent
   -- enters a worktree.
-  workingDirs <- mapM makeAbsolute (resolveWorkingDirs optAddDir envSettings)
+  workingDirs <- validateWorkingDirs failConfiguration (resolveWorkingDirs optAddDir envSettings)
   ioEnv0 <- newIOEnvWithPermissions perms envConnection envModel cwd (headlessVerbose opts)
   mTelemetrySink <- mapM newUsageTelemetrySink (resolveUsageLog optUsageLog envSettings)
   let ioEnv = ioEnv0
@@ -463,6 +464,14 @@ exitOnHeadlessFailureWith mGs result =
   case resolveHeadlessExitCode result mGs of
     ExitSuccess      -> pure ()
     ExitFailure code -> exitWith (ExitFailure code)
+
+validateWorkingDirs :: (String -> IO FilePath) -> [FilePath] -> IO [FilePath]
+validateWorkingDirs failStartup = traverse $ \path -> do
+  absolute <- makeAbsolute path
+  exists <- doesDirectoryExist absolute
+  if exists then pure absolute else
+    failStartup ("Configuration error: Additional working directory " <> show path <>
+      " does not exist or is not a directory. Check --add-dir and working_directories.")
 
 -- | Resolve the workspace selected by the CLI before any task, command, or TUI
 -- work begins. The process remains rooted at the repository checkout so the

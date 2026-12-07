@@ -60,6 +60,7 @@ spec = describe "hach against an inference fixture" $ do
           output result `shouldNotContain` "Uncaught exception"
           output result `shouldNotContain` "HasCallStack"
           shouldHaveNoRequests fx
+  workingDirsStartupSpec
   goalSpec
   goalTrustSpec
   sessionSpec
@@ -1536,9 +1537,32 @@ budgetSpec = describe "budgets" $ do
         reqs <- fixtureRequests fx
         length reqs `shouldBe` 2
 
---------------------------------------------------------------------------------
--- Local-only intents
---------------------------------------------------------------------------------
+workingDirsStartupSpec :: Spec
+workingDirsStartupSpec = describe "additional directories at startup" $ do
+  forM_ [("missing flag path", ["--add-dir", "missing"], [], "missing")
+        , ("file flag path", ["--add-dir=ordinary.txt"], [], "ordinary.txt")
+        , ("missing settings path", [], ["missing-settings"], "missing-settings")
+        ] $ \(label, flags, paths, invalid) ->
+    it ("rejects a " <> label <> " before inference") $
+      withSandbox $ \ws -> withInferenceFixture [completion "unexpected"] $ \fx -> do
+        writeWorkspaceFile ws "ordinary.txt" "fixture"
+        writeSettings ws $ object ["working_directories" .= (paths :: [FilePath])]
+        result <- runWith ws [] (compatible fx <> flags <> ["--output-format", "json", "hello"])
+        hrExit result `shouldBe` ExitFailure 1
+        let message = jsonAt ["error"] =<< Aeson.decode (LBC.pack (hrStdout result))
+        case message of
+          Just (String err) -> forM_ ["Configuration error", invalid, "directory"] $ \needle ->
+            err `shouldSatisfy` T.isInfixOf needle
+          _ -> expectationFailure "Expected a JSON configuration error"
+        shouldHaveNoRequests fx
+
+  it "accepts a relative directory and reaches the provider" $
+    withSandbox $ \ws -> withInferenceFixture [completion "fixture reply"] $ \fx -> do
+      createDirectory (ws </> "extra")
+      result <- runWith ws [] (compatible fx <> ["--add-dir", "extra", "hello"])
+      hrExit result `shouldBe` ExitSuccess
+      hrStdout result `shouldContain` "fixture reply"
+      length <$> fixtureRequests fx `shouldReturn` 1
 
 localOnlySpec :: Spec
 localOnlySpec = describe "local-only intents" $ do
@@ -1552,6 +1576,14 @@ localOnlySpec = describe "local-only intents" $ do
         result <- runWith ws invalid args
         hrExit result `shouldBe` ExitSuccess
         output result `shouldNotSatisfy` ("Configuration error" `isInfixOf`)
+
+  it "rejects an invalid --add-dir before running --exec" $
+    withSandbox $ \ws -> do
+      result <- runWith ws [] ["--add-dir=missing", "--exec", "printf started"]
+      hrExit result `shouldBe` ExitFailure 1
+      hrStdout result `shouldBe` ""
+      hrStderr result `shouldContain` "missing"
+      hrStderr result `shouldContain` "directory"
 
 goalTrustSpec :: Spec
 goalTrustSpec = describe "persistent /goal trust" $ do
