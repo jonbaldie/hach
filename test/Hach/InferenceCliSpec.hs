@@ -733,6 +733,26 @@ requestShapeSpec = describe "request shape" $ do
 
 toolCycleSpec :: Spec
 toolCycleSpec = describe "tool cycle" $ do
+  it "advertises Grep as literal text search and returns literal substring matches" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws "search.txt" "alpha beta omega\nwrapped literal alpha.*omega text\n"
+      let call = toolCall "call_grep" "Grep" (object ["query" .= ("alpha.*omega" :: Text), "path" .= ("search.txt" :: Text)])
+      withInferenceFixture [toolCallCompletion [call] Nothing, completion "found it"] $ \fx -> do
+        result <- runWith ws [] (compatible fx <> ["--permission-mode", "plan", "find alpha.*omega"])
+        hrExit result `shouldBe` ExitSuccess
+        [first, second] <- fixtureRequests fx
+        let descriptions = [ jsonAt ["function", "description"] tool
+                           | tool <- maybe [] arrayItems (field ["tools"] first)
+                           , jsonAt ["function", "name"] tool == Just (String "Grep")
+                           ]
+        fmap T.lines (lookup "call_grep" (toolResults second)) `shouldBe`
+          Just ["search.txt:2: wrapped literal alpha.*omega text"]
+        descriptions `shouldSatisfy` \case
+          [Just (String description)] ->
+            let lower = T.toLower description
+            in "literal substring" `T.isInfixOf` lower && not ("regex" `T.isInfixOf` lower)
+          _ -> False
+
   forM_ ["workspace", "extra root"] $ \homeRole ->
     it ("keeps the private session store out of tools and context when HOME is the " <> homeRole) $
       withSandbox $ \sandbox -> do
