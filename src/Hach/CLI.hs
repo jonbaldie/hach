@@ -69,7 +69,7 @@ data CliOptions = CliOptions
   , optProvider             :: !(Maybe Text)
   , optBaseUrl              :: !(Maybe Text)
   , optPrompt               :: !(Maybe Text)
-  , optToolProfile          :: !ToolProfile
+  , optToolProfile          :: !(Maybe ToolProfile)
   , optMouse                :: !Bool
   , optNoTui                :: !Bool
   , optPrint                :: !Bool
@@ -101,7 +101,7 @@ defaultCliOptions = CliOptions
   , optProvider             = Nothing
   , optBaseUrl              = Nothing
   , optPrompt               = Nothing
-  , optToolProfile          = StandardTools
+  , optToolProfile          = Nothing
   , optMouse                = False
   , optNoTui                = False
   , optPrint                = False
@@ -365,7 +365,8 @@ cliFlags =
       "Inference provider: openrouter (default), openai-compatible, chatgpt, antigravity, or xai"
   , CliFlag ["--base-url"] (Just "URL")
       "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)"
-  , CliFlag ["--slimline"] Nothing "Offer only bash; read project instructions on demand"
+  , CliFlag ["--extended"] Nothing "Use the full tool set and include project instructions (Hach-owned tools only)"
+  , CliFlag ["--slimline"] Nothing "Alias for the default Bash-only tool set; read project instructions on demand"
   , CliFlag ["--mouse"] Nothing "Enable TUI mouse controls for wheel and click"
   , CliFlag ["--no-mouse"] Nothing "Use native terminal text selection (default)"
   , CliFlag ["--no-tui"] Nothing "Run the agent headless instead of the terminal UI"
@@ -463,8 +464,8 @@ validateProviderOptions ProviderCapabilities{..} CliOptions{..} Settings{..} = d
     "--usage-log is not supported when " <> runnerLabel <> " runs tools."
   rejectIf (pcToolOwner /= HachOwnedTools && isJust setUsageLog) $
     "settings usage_log is not supported when " <> runnerLabel <> " runs tools."
-  rejectIf (not pcSupportsToolProfiles && optToolProfile /= StandardTools) $
-    "--slimline is not supported when " <> runnerLabel <> " owns tools."
+  rejectIf (not pcSupportsToolProfiles && isJust optToolProfile) $
+    "--extended and --slimline are not supported when " <> runnerLabel <> " owns tools."
   rejectIf (not pcSupportsAppendSystemPrompt && isJust optAppendSystemPrompt) $
     "--append-system-prompt is not supported when " <> runnerLabel <> " owns the session prompt."
   rejectIf (not pcSupportsAddDir && not (null optAddDir)) $
@@ -542,7 +543,9 @@ parseCliArgs args = go args defaultCliOptions []
       | arg `elem` ["--help", "-h"] = Right opts { optHelp = True }
 
     go ("--slimline" : rest) opts promptWords =
-      go rest opts { optToolProfile = Slimline } promptWords
+      go rest opts { optToolProfile = Just Slimline } promptWords
+    go ("--extended" : rest) opts promptWords =
+      go rest opts { optToolProfile = Just StandardTools } promptWords
     go ("--no-mouse" : rest) opts promptWords =
       go rest opts { optMouse = False } promptWords
     go ("--mouse" : rest) opts promptWords =

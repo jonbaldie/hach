@@ -18,9 +18,15 @@ class Impact(unittest.TestCase):
 
     def test_shared_fixture_and_release_workflow(self):
         p = plan(['scripts/test-autocompact.py', '.github/workflows/release.yml'])
-        self.assertEqual(p['cli'], ['test-approval-tui.py', 'test-autocompact-tui.py', 'test-autocompact.py', 'test-tui-paste.py'])
+        self.assertEqual(p['cli'], ['test-approval-tui.py', 'test-autocompact-tui.py', 'test-autocompact.py',
+                                    'test-tool-profiles.py', 'test-tui-paste.py'])
         self.assertEqual(p['scripts'], ['test-release-homebrew.py', 'test-release-version.py'])
         self.assertFalse(p['build'] or p['specs'])
+
+    def test_profile_golden_triggers_its_public_gate(self):
+        p = plan(['scripts/fixtures/tool-profiles.json'])
+        self.assertEqual(p['cli'], ['test-tool-profiles.py'])
+        self.assertEqual(p['runners'], ['ubuntu-latest', 'macos-15'])
 
     def test_docker_fixture_needs_linux_only(self):
         p = plan(['scripts/chatgpt-plan/journey.py'])
