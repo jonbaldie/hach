@@ -7,6 +7,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - 'cabal.project*'
+      - hach.cabal
       - scripts/check-linux-release.sh
   workflow_dispatch:
 
@@ -82,7 +84,7 @@ jobs:
           path: |
             ~/.cabal/store
             dist-newstyle
-          key: ${{ env.CACHE_PLATFORM }}-ghc-9.12.1-cabal-${{ hashFiles('**/*.cabal') }}
+          key: ${{ env.CACHE_PLATFORM }}-ghc-9.12.1-cabal-${{ hashFiles('**/*.cabal', 'cabal.project*') }}
           restore-keys: |
             ${{ env.CACHE_PLATFORM }}-ghc-9.12.1-cabal-
 
@@ -139,6 +141,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.platform }}
+          if-no-files-found: error
           path: |
             hach_*_${{ matrix.platform }}.tar.gz
             hach_*_${{ matrix.platform }}.tar.gz.sha256
