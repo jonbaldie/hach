@@ -20,9 +20,12 @@ fi
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+tar -xzf "$archive" -C "$scratch" hach
 binary="$scratch/hach"
-tar -xOzf "$archive" hach > "$binary"
-chmod +x "$binary"
+if [[ ! -f "$binary" || ! -x "$binary" ]]; then
+  echo 'The archive must contain an executable hach.' >&2
+  exit 1
+fi
 
 actual=$("$@" "$binary" --version)
 if [[ "$actual" != "hach $version" && "$actual" != "hach $version.0" ]]; then
