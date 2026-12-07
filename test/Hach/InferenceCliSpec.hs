@@ -1715,6 +1715,21 @@ workingDirsStartupSpec = describe "additional directories at startup" $ do
       expectNoWorktree ws git
       shouldHaveNoRequests fx
 
+  forM_ [ ("headless", ["--print", "--output-format", "json"], expectWorkingDirError)
+        , ("TUI", [], \path result -> do
+            hrExit result `shouldBe` ExitFailure 1
+            hrStdout result `shouldContain` ("Additional working directory " <> show path))
+        ] $ \(mode, flags, expectError) ->
+    forM_ ["", "missing-settings", worktree </> "tracked"] $ \path ->
+      it ("rejects settings path " <> show path <> " before creating a " <> mode <> " worktree") $
+        withStartupRepo $ \ws git -> withInferenceFixture [] $ \fx -> do
+          writeSettings ws $ object ["working_directories" .= [path]]
+          result <- runWith ws [] (flags <> requestWorktree <>
+            ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "fixture", "hello"])
+          expectError path result
+          expectNoWorktree ws git
+          shouldHaveNoRequests fx
+
   it "rejects invalid flags before creating a worktree for --exec" $
     withStartupRepo $ \ws git -> do
       result <- runWith ws [] (requestWorktree <> ["--add-dir=missing", "--exec", "echo started"])
@@ -1730,16 +1745,36 @@ workingDirsStartupSpec = describe "additional directories at startup" $ do
         ["--print", "--output-format", "json", "--provider", "chatgpt", "--model", "fixture", "hello"]
       expectWorkingDirError "missing-settings" result
 
-  it "accepts startup-relative flags and a settings path created by the worktree" $
-    withStartupRepo $ \ws _ -> withInferenceFixture [completion "fixture reply"] $ \fx -> do
-      createDirectory (ws </> "launch-only")
-      writeSettings ws $ object ["working_directories" .= [worktree </> "tracked"]]
-      result <- runWith ws [] (compatible fx <> requestWorktree <> ["--add-dir=launch-only", "hello"])
+  it "uses absolute and startup-relative settings directories in the new worktree" $
+    withStartupRepo $ \ws _ -> withSandbox $ \external -> do
+      let launchOnly = ws </> "launch-only"
+          readMarker name dir = toolCall name "read_file" (object ["path" .= (dir </> "marker")])
+          calls = [readMarker "relative" launchOnly, readMarker "absolute" external]
+      writeWorkspaceFile ws "launch-only/marker" "relative marker"
+      writeWorkspaceFile external "marker" "absolute marker"
+      writeSettings ws $ object
+        ["working_directories" .= ["launch-only", external], "model" .= ("startup-model" :: Text)]
+      withInferenceFixture [toolCallCompletion calls Nothing, completion "fixture reply"] $ \fx -> do
+        result <- runWith ws [] (requestWorktree <>
+          ["--print", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx)
+          , "--extended", "--permission-mode", "dontAsk", "read the markers"])
+        hrExit result `shouldBe` ExitSuccess
+        hrStdout result `shouldContain` "fixture reply"
+        doesFileExist (ws </> worktree </> "tracked" </> "marker") `shouldReturn` True
+        doesDirectoryExist (ws </> worktree </> "launch-only") `shouldReturn` False
+        [first, second] <- fixtureRequests fx
+        field ["model"] first `shouldBe` Just (String "startup-model")
+        lookup "relative" (toolResults second) `shouldBe` Just "relative marker"
+        lookup "absolute" (toolResults second) `shouldBe` Just "absolute marker"
+
+  it "initializes the selected worktree despite invalid flags and settings directories" $
+    withStartupRepo $ \ws _ -> do
+      writeSettings ws $ object ["working_directories" .= ([""] :: [FilePath])]
+      result <- runWith ws [] (requestWorktree <> ["--init", "--add-dir=missing"])
       hrExit result `shouldBe` ExitSuccess
-      hrStdout result `shouldContain` "fixture reply"
-      doesFileExist (ws </> worktree </> "tracked" </> "marker") `shouldReturn` True
-      doesDirectoryExist (ws </> worktree </> "launch-only") `shouldReturn` False
-      length <$> fixtureRequests fx `shouldReturn` 1
+      hrStdout result `shouldContain` "Initialized CLAUDE.md"
+      doesFileExist (ws </> worktree </> "CLAUDE.md") `shouldReturn` True
+      doesFileExist (ws </> "CLAUDE.md") `shouldReturn` False
 
 withStartupRepo :: (FilePath -> ([String] -> IO String) -> IO a) -> IO a
 withStartupRepo action = withSandbox $ \ws -> do
@@ -1758,6 +1793,7 @@ withStartupRepo action = withSandbox $ \ws -> do
 expectWorkingDirError :: FilePath -> HachResult -> Expectation
 expectWorkingDirError path result = do
   hrExit result `shouldBe` ExitFailure 1
+  hrStderr result `shouldBe` ""
   let message = jsonAt ["error"] =<< Aeson.decode (LBC.pack (hrStdout result))
       diagnostic = "Configuration error: Additional working directory " <> T.pack (show path)
   case message of
@@ -1773,6 +1809,7 @@ localOnlySpec = describe "local-only intents" $ do
         , ["--provider", "bogus", "--base-url", "nope", "--version"] ] $ \args ->
     it ("runs " <> unwords args <> " with invalid inference configuration") $
       withSandbox $ \ws -> do
+        writeWorkspaceFile ws ".hach/settings.json" "{"
         result <- runWith ws invalid args
         hrExit result `shouldBe` ExitSuccess
         output result `shouldNotSatisfy` ("Configuration error" `isInfixOf`)

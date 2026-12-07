@@ -23,6 +23,7 @@ module Hach.Env
   , resolveConfigWith
   , resolveConfigWithSettings
   , resolveEnvConfig
+  , resolveEnvConfigWithSettings
   , resolveTuiModelConfig
   , loadEnvConfig
   , loadProjectInstructions
@@ -355,11 +356,21 @@ resolveEnvConfig
   :: InferenceFlags   -- ^ Command-line inference choices
   -> Maybe FilePath   -- ^ Optional path to .env file
   -> IO (Either EnvError EnvConfig)
-resolveEnvConfig flags mDotEnvPath = runExceptT $ do
+resolveEnvConfig flags mDotEnvPath =
+  resolveEnvConfigWith flags mDotEnvPath (loadLayeredSettings ".")
+
+-- | Resolve configuration using settings already loaded for startup.
+resolveEnvConfigWithSettings :: InferenceFlags -> Maybe FilePath -> Settings -> IO (Either EnvError EnvConfig)
+resolveEnvConfigWithSettings flags mDotEnvPath settings =
+  resolveEnvConfigWith flags mDotEnvPath (pure (Right settings))
+
+resolveEnvConfigWith
+  :: InferenceFlags -> Maybe FilePath -> IO (Either SettingsError Settings) -> IO (Either EnvError EnvConfig)
+resolveEnvConfigWith flags mDotEnvPath loadSettings = runExceptT $ do
   content <- case mDotEnvPath of
     Nothing -> pure Nothing
     Just path -> ExceptT (first (EnvDotEnvInvalid path . ioeGetErrorString) <$> tryIOError (readDotEnv path))
-  settings <- ExceptT (first EnvSettingsInvalid <$> loadLayeredSettings ".")
+  settings <- ExceptT (first EnvSettingsInvalid <$> loadSettings)
   ExceptT $ do
     processEnv <- readInferenceEnv
     first EnvConfigUnresolved <$> resolveStoredInferenceConfig flags processEnv content settings

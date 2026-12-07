@@ -51,7 +51,7 @@ import Hach.Sessions
   , saveRunSession
   )
 import Hach.Skills (expandSlashInvokedPrompt)
-import Hach.Settings (Settings (..), defaultSettings, goalUnavailable)
+import Hach.Settings (Settings (..), defaultSettings, goalUnavailable, loadLayeredSettings)
 import Hach.Tools
 import Hach.TUI.App (runTui)
 import Hach.Types
@@ -126,21 +126,21 @@ runHach = do
         exitFailure
 
   cwd <- requireCurrentDirectory (if optPrint then failConfiguration . T.unpack else dieCommand)
-  let failFlagDirectory = case intent of
-        IntentExec _ -> dieCommand . T.pack
-        _ -> failConfiguration
-  flagDirs <- validateWorkingDirs failFlagDirectory (resolveWorkingDirs optAddDir defaultSettings)
-  activeWorkspace <- resolveStartupWorkspace cwd opts
+  let resolveWorkspace = resolveStartupWorkspace cwd opts
+      validateFlagDirs onError = validateWorkingDirs onError (resolveWorkingDirs optAddDir defaultSettings)
 
   case intent of
     IntentExec cmd -> do
-      (code, out, err) <- runExecCommand activeWorkspace
+      _ <- validateFlagDirs (dieCommand . T.pack)
+      workspace <- resolveWorkspace
+      (code, out, err) <- runExecCommand workspace
           (Just (fromMaybe defaultExecTimeoutSeconds optExecTimeout)) cmd
       TIO.putStr out
       TIO.hPutStr stderr err
       exitWith code
     IntentInit -> do
-      result <- initializeWorkspaceInstructionsFile activeWorkspace
+      workspace <- resolveWorkspace
+      result <- initializeWorkspaceInstructionsFile workspace
       case result of
         ProjectInitialized -> do
           putStrLn "Initialized CLAUDE.md guidelines template."
@@ -151,10 +151,19 @@ runHach = do
         ProjectInitializationFailed err -> do
           TIO.putStrLn ("Error: " <> err)
           exitFailure
-    IntentTui -> pure ()
-    IntentHeadless -> pure ()
-    IntentHelp -> pure ()
-    IntentVersion -> pure ()
+    _ -> pure ()
+
+  flagDirs <- validateFlagDirs failConfiguration
+  let validateSettingsDirs settings =
+        validateWorkingDirs failConfiguration (resolveWorkingDirs [] settings \\ optAddDir)
+  -- Preflight only when worktree creation would otherwise happen first.
+  mWorktreeConfig <- case optWorktree of
+    Nothing -> pure Nothing
+    Just _ -> do
+      settings <- loadLayeredSettings cwd >>= either (failConfiguration . renderEnvError . EnvSettingsInvalid) pure
+      dirs <- validateSettingsDirs settings
+      pure (Just (settings, dirs))
+  activeWorkspace <- resolveWorkspace
 
   let sessionTarget = resolveSessionTarget optContinue optResume optSessionId
   sessionRes <- resolveSessionLoad activeWorkspace sessionTarget
@@ -189,7 +198,9 @@ runHach = do
             _ -> siModel info
       pure (InferenceFlags (Just locked) optBaseUrl (Just model))
     _ -> pure (InferenceFlags optProvider optBaseUrl optModel)
-  envRes <- resolveEnvConfig flags (Just ".env")
+  envRes <- case mWorktreeConfig of
+    Nothing -> resolveEnvConfig flags (Just ".env")
+    Just (settings, _) -> resolveEnvConfigWithSettings flags (Just ".env") settings
   EnvConfig{..} <- either (failConfiguration . renderEnvError) pure envRes
 
   let caps = providerCapabilities (icInterface envConnection)
@@ -212,9 +223,9 @@ runHach = do
       failConfiguration goalError
     _ -> pure ()
 
-  -- Settings paths are relative to the launch directory but may point into
-  -- the newly created worktree.
-  settingDirs <- validateWorkingDirs failConfiguration (resolveWorkingDirs [] envSettings \\ optAddDir)
+  settingDirs <- case mWorktreeConfig of
+    Nothing -> validateSettingsDirs envSettings
+    Just (_, dirs) -> pure dirs
   planModels <- if icInterface envConnection /= InterfaceChatGPT then pure Nothing else do
     available <- chatGPTModelOptions >>= either (failConfiguration . T.unpack) pure
     when (envModel `notElem` map fst available) $
