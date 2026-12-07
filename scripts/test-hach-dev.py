@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the public hach-dev launcher with an unmodified Hach executable."""
 
+from contextlib import contextmanager
 import errno
 import json
 import os
@@ -45,6 +46,24 @@ class HachDev(unittest.TestCase):
         self.assertEqual(events[1]["outcome"], {"exit": 0})
         for event in events:
             self.assertIn("time", event)
+
+    def test_cli_matches_unwrapped_hach(self):
+        (self.root / "cwd marker").touch()
+        env = dict(self.env, HACH_DEV_TEST_VALUE="value with spaces")
+        for args in (["--version"], ["--help"], ["--unknown-hach-dev-test-flag"],
+                     ["--exec", 'test -f "cwd marker" || exit 99; '
+                      'printf "%s\\n" "$HACH_DEV_TEST_VALUE"; printf "err\\n" >&2; exit 17'],
+                     ["--exec", "exit 137"]):
+            with self.subTest(args=args):
+                options = dict(cwd=self.root, env=env, capture_output=True, timeout=20)
+                plain = subprocess.run([self.binary, *args], **options)
+                wrapped = subprocess.run([LAUNCHER, *args], **options)
+                self.assertEqual((wrapped.returncode, wrapped.stdout, wrapped.stderr),
+                                 (plain.returncode, plain.stdout, plain.stderr))
+                path, events = self.logs()
+                self.assertEqual([event["event"] for event in events], ["start", "result"])
+                self.assertEqual(events[1]["outcome"], {"exit": plain.returncode})
+                path.unlink()
 
     def test_does_not_record_arguments_environment_or_output(self):
         env = dict(self.env, HACH_DEV_TEST_SECRET="private-env-value")
@@ -106,6 +125,41 @@ class HachDev(unittest.TestCase):
         self.assertEqual(result.returncode, 127)
         _, events = self.logs()
         self.assertEqual(events[1]["outcome"], {"launch_error": errno.ENOENT})
+
+    def test_full_stderr_does_not_prevent_launch(self):
+        env = dict(self.env, XDG_STATE_HOME="/dev/null/not-a-directory")
+        with self.full_pipe() as stderr:
+            result = subprocess.run([LAUNCHER, "--version"], env=env, stdout=subprocess.PIPE,
+                                    stderr=stderr, timeout=5)
+            self.assertTrue(os.get_blocking(stderr))
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(result.stdout.startswith(b"hach "), result.stdout)
+
+    def test_full_stderr_does_not_hide_launch_failure(self):
+        env = dict(self.env, HACH_DEV_BIN=str(self.root / "missing-hach"))
+        with self.full_pipe() as stderr:
+            result = subprocess.run([LAUNCHER], env=env, stderr=stderr, timeout=5)
+        self.assertEqual(result.returncode, 127)
+        _, events = self.logs()
+        self.assertEqual(events[1]["outcome"], {"launch_error": errno.ENOENT})
+
+    @staticmethod
+    @contextmanager
+    def full_pipe():
+        read_end, write_end = os.pipe()
+        try:
+            os.set_blocking(write_end, False)
+            for size in (4096, 1):
+                try:
+                    while True:
+                        os.write(write_end, b"x" * size)
+                except BlockingIOError:
+                    pass
+            os.set_blocking(write_end, True)
+            yield write_end
+        finally:
+            os.close(write_end)
+            os.close(read_end)
 
     @staticmethod
     def broken_pipe():
