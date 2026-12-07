@@ -5,16 +5,45 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from ci_plan import CLI, plan
+from ci_plan import CLI, plan, run_tests
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class Impact(unittest.TestCase):
+    def test_installed_hach_smoke_runs_for_cli_changes_and_on_its_own(self):
+        smoke = 'test-installed-hach.sh'
+        self.assertIn(smoke, plan(['app/Main.hs'])['cli'])
+        selected = plan([f'scripts/{smoke}'])
+        self.assertEqual(selected['cli'], [smoke])
+        self.assertEqual(selected['runners'], ['ubuntu-latest', 'macos-15'])
+
+    def test_rts_limit_goes_to_public_executable_checks_not_cabal(self):
+        with patch.dict(os.environ, GHCRTS='-N16'), patch('ci_plan.subprocess.run') as run, \
+                patch('ci_plan.subprocess.check_output', return_value='/build/hach\n') as list_bin:
+            run_tests({'specs': ['TUISpec'], 'cli': ['test-installed-hach.sh']}, 'macOS')
+        hspec, build, smoke = run.call_args_list
+        for call in (hspec, build, list_bin.call_args):
+            self.assertNotIn('GHCRTS', call.kwargs['env'])
+        self.assertEqual(hspec.kwargs['env']['HACH_CI_SPECS'], 'TUISpec')
+        self.assertEqual(smoke.kwargs['env']['GHCRTS'], '-N2')
+
     def test_docs_need_no_runner(self):
-        p = plan(['README.md', 'docs/agents/domain.md'])
+        p = plan(['README.md', 'AGENTS.md', 'CLAUDE.md', 'docs/user-guide.md'])
         self.assertFalse(any(p.values()))
+
+    def test_dev_wrapper_only_runs_its_script_test(self):
+        p = plan(['scripts/dev-container.sh'])
+        self.assertEqual(p['scripts'], ['test-dev-container.py'])
+        self.assertFalse(p['build'] or p['runners'])
+
+    def test_install_gate_changes_select_the_probe_and_its_self_test(self):
+        p = plan(['scripts/test-installed-hach.sh'])
+        self.assertEqual(p['scripts'], ['test-installed-hach-gate.py'])
+        self.assertEqual(p['cli'], ['test-installed-hach.sh'])
+        self.assertEqual(p['runners'], ['ubuntu-latest', 'macos-15'])
 
     def test_shared_fixture_and_release_workflow(self):
         p = plan(['scripts/test-autocompact.py', '.github/workflows/release.yml'])

@@ -1,0 +1,114 @@
+{
+  "scores": {
+    "A": [
+      5,
+      5,
+      9
+    ],
+    "B": [
+      9,
+      3,
+      5
+    ],
+    "C": [
+      9,
+      1,
+      9
+    ]
+  },
+  "medians": {
+    "A": 5,
+    "B": 5,
+    "C": 9
+  },
+  "winner": "C",
+  "prune_rule": "Prefer C. Promote B, then A, only on >= 2 median point improvement over current winner.",
+  "conditions": {
+    "A": "full",
+    "B": "domain",
+    "C": "minimal"
+  },
+  "baseline_commits": {
+    "current_text": "1e7761c",
+    "historical_broken": "aa91541",
+    "historical_fixed": "c78793d"
+  },
+  "method": {
+    "task": "One historical TUI /compact repro; three independent runs per condition; one blinded artifact judge.",
+    "implementer": "Codex gpt-6-luna, low",
+    "judge": "Codex gpt-6-sol",
+    "seed": 358
+  },
+  "root_prose_bytes": {
+    "A": 2746,
+    "B": 172,
+    "C": 70
+  },
+  "skill_teaser_bytes": {
+    "A": 2837,
+    "B": 0,
+    "C": 0
+  },
+  "visible_repo_skill_teasers": {
+    "A": 12,
+    "B": 0,
+    "C": 0
+  },
+  "median_conversation_input_tokens_incl_cached": {
+    "A": 259288,
+    "B": 374764,
+    "C": 373175
+  },
+  "limits": [
+    "Reconstructed first-prompt input measures automatic root and skill teaser visibility; tool opens are separate observations, not proof of prompt inclusion or exclusion.",
+    "One task and three runs per arm cannot isolate individual files or establish a general documentation effect. Full transcripts can cost more even with smaller automatic input.",
+    "User instructions, release recovery, and licenses are human reference material, not retained agent instructions. Both tested ADRs were deleted; their original records remain in Git history only."
+  ],
+  "deleted_text_files": 85,
+  "deleted_text_blob_bytes": 220621,
+  "agent_root_bytes_after": 71,
+  "agent_root_bytes_before": 2747,
+  "native_verification": {
+    "platform": "Darwin arm64",
+    "working_tree_base": "1e7761c98c1bed0c45bb2322e733839f355d7cd3",
+    "build_sha256": "2f778b66d16d43da8c113c045f5d0209edce836b285579de87fcb52c84783a22",
+    "installed_path": "$HOME/.local/bin/hach",
+    "installed_version": "hach 0.1.29.0",
+    "cli_exec_stdout": "hach-installed-smoke",
+    "hspec": {
+      "examples": 1390,
+      "failures": 0,
+      "pending": 1
+    },
+    "cli_tui_probes": [
+      "fresh-shell byte comparison and --exec",
+      "manual TUI compaction including the skipped-second-command control",
+      "goal interrupt/resume wire parity",
+      "96 path denials and two positive controls"
+    ]
+  },
+  "surviving_treatment_paths": {
+    "AGENTS.md": "Common minimal root used by C.",
+    "docs/goal-trust.md": "Public operational guide linked by docs/user-guide.md, not an agent rule.",
+    "docs/releasing.md": "Human release and recovery runbook, not agent instructions; duplicate workflow facts pruned."
+  },
+  "pruned_architecture_decisions": {
+    "docs/adr/0001-canonical-name-hach.md": 474,
+    "docs/adr/0002-dedicated-personal-homebrew-tap.md": 494
+  },
+  "file_open_audit": {
+    "not_observed": "never-tool-opened.txt",
+    "observed_by_run": "scorecard.tsv",
+    "meaning": "No confirmed content read by a tool in any scored run; does not establish prompt absence or checkout availability.",
+    "not_observed_count": 93
+  },
+  "pr_integration": {
+    "base": "f08677d7490162b063fcdf2e7a951cad327081d6",
+    "scope": "Historical inventory, prune counts, and scores are relative to the audited snapshot, not the newer PR base.",
+    "newly_removed_adr": {
+      "path": "docs/adr/0003-external-tool-execution-owner.md",
+      "basis": "Not in the ablation; restates typed ToolExecutionOwner / ProviderCapabilities and existing AntigravitySpec behavior checks."
+    },
+    "updated_root_contracts": "Existing check-wide-glyphs.py, check-sync-exceptions.py and Hspec CI gates remain in place."
+  }
+}
