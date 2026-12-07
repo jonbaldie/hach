@@ -18,6 +18,7 @@ import Hach.ChatGPT.Auth (chatGPTLogin, chatGPTModelOptions, chatGPTModels)
 import Hach.CLI
 import Hach.OpenRouterAuth (loginOpenRouter)
 import Hach.Env
+import Hach.Exception (trySync)
 import Hach.GoalCommand
 import Hach.GoalTrust (GoalTrustChange(..), changeGoalTrust)
 import Hach.Logout (logoutProvider, parseLogoutProvider)
@@ -230,7 +231,10 @@ runHach = do
   -- relative @--add-dir@ keeps meaning the same directory after the agent
   -- enters a worktree.
   workingDirs <- validateWorkingDirs failConfiguration (resolveWorkingDirs optAddDir envSettings)
-  ioEnv0 <- newIOEnvWithPermissions perms envConnection envModel cwd (headlessVerbose opts)
+  ioEnvResult <- trySync (newIOEnvWithPermissions perms envConnection envModel cwd (headlessVerbose opts))
+  ioEnv0 <- case ioEnvResult of
+    Left _ -> failConfiguration "Configuration error: Could not initialize the HTTP client. Check your proxy settings."
+    Right env -> pure env
   mTelemetrySink <- mapM newUsageTelemetrySink (resolveUsageLog optUsageLog envSettings)
   let ioEnv = ioEnv0
         { ioEffortLevel = effort

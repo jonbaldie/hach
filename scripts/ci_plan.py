@@ -29,6 +29,7 @@ CLI = {
     'repro-301.py': (),
     'test-chatgpt-plan.sh': ('scripts/chatgpt-plan/',),
     'test-xai-oauth.py': ('scripts/xai/',),
+    'test-startup-proxy.py': (),
     'test-model-switch-tui.py': (),
     'test-xai-quota-tui.py': ('scripts/xai/',),
     'test-update.py': (),

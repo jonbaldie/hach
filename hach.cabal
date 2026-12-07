@@ -76,10 +76,10 @@ library
         Hach.Clipboard
         Hach.ShellOutput
         Hach.UsageTelemetry
+        Hach.Exception
     other-modules:
         Hach.Compaction
         Hach.WireTurn
-        Hach.Exception
         Hach.TUI.Conversation
         Hach.TUI.Grapheme
         Hach.TUI.Prompt
