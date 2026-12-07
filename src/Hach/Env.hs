@@ -118,11 +118,6 @@ resolveUsageLog mFlag settings =
       let trimmed = T.strip (T.pack raw)
       in if T.null trimmed then Nothing else Just (T.unpack trimmed)
 
-finiteNonNegativeUsd :: Double -> Maybe Double
-finiteNonNegativeUsd d
-  | d >= 0 && not (isNaN d) && not (isInfinite d) = Just d
-  | otherwise = Nothing
-
 -- | Additional directories tools may reach, beyond the primary workspace
 -- root. @--add-dir@ flags and the @working_directories@ setting accumulate
 -- rather than override: a repeated directory is kept once, flags first.

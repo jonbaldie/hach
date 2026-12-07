@@ -7,6 +7,7 @@ module Hach.Settings
   , SettingsError(..)
   , renderSettingsError
   , defaultSettings
+  , finiteNonNegativeUsd
   , parseSessionEffortLevel
   , mergeSettings
   , loadSettingsFromFile
@@ -70,6 +71,11 @@ data Settings = Settings
   } deriving (Show, Eq, Generic)
 
 -- | Sensible initial empty settings.
+finiteNonNegativeUsd :: Double -> Maybe Double
+finiteNonNegativeUsd d
+  | d >= 0 && not (isNaN d) && not (isInfinite d) = Just d
+  | otherwise = Nothing
+
 defaultSettings :: Settings
 defaultSettings = Settings
   { setModel            = Nothing
