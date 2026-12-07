@@ -91,9 +91,11 @@ writeSession dir info msgs = do
       publish newMeta newTranscript rollback = mask_ $ do
         renameFile newMeta meta
         renameFile newTranscript transcript `onException` rollback
-  withStaged dir (Aeson.encode info) $ \newMeta ->
-    withStaged dir jsonl $ \newTranscript -> do
-      previous <- readStoredFile meta
+  previous <- readStoredFile meta
+  let storedInfo = previous >>= decodeMetadata (takeFileName meta)
+      metadata = info { siCreatedAt = maybe (siCreatedAt info) siCreatedAt storedInfo }
+  withStaged dir (Aeson.encode metadata) $ \newMeta ->
+    withStaged dir jsonl $ \newTranscript ->
       case previous of
         Nothing -> publish newMeta newTranscript (removeFile meta)
         Just bytes -> withStaged dir (BSL.fromStrict bytes) $ \backup ->
@@ -511,7 +513,7 @@ checkpointRunSession dest activeSid connection model mPrevInfo runSpendUsd final
              | otherwise -> ioError (userError "Unsafe saved goal file.")
   if totalTurns > 0 || totalCost /= 0 || active
     then do
-      timestamp <- currentTimestampIso8601
+      timestamp <- maybe currentTimestampIso8601 (pure . siCreatedAt) mPrevInfo
       let sessionInfo = SessionInfo
             { siId        = activeSid
             , siCreatedAt = timestamp
