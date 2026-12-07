@@ -48,6 +48,18 @@ spec = describe "hach against an inference fixture" $ do
   checklistSpec
   responseSpec
   failureSpec
+  describe "TUI startup with piped stdin" $
+    forM_ [("without a prompt", []), ("with a positional prompt", ["hello"])] $ \(label, args) ->
+      it ("reports how to run headless " <> label) $
+        withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
+          result <- runWith ws []
+            (["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "fixture"] <> args)
+          hrExit result `shouldNotBe` ExitSuccess
+          hrStderr result `shouldContain` "terminal"
+          hrStderr result `shouldContain` "--no-tui"
+          output result `shouldNotContain` "Uncaught exception"
+          output result `shouldNotContain` "HasCallStack"
+          shouldHaveNoRequests fx
   goalSpec
   goalTrustSpec
   sessionSpec
