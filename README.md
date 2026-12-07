@@ -290,7 +290,7 @@ You can also set the provider and API root for a project in `.hach/settings.json
 
 Plain `http://` URLs are unencrypted. Use them only for servers on your own machine or a network you trust.
 
-For the main session, Hach sends `reasoning_effort` only when `effort_level` is set. Many models served through compatible APIs do not accept it, so leave `effort_level` unset for those models. For `/goal` on those models, also set `CLAUDE_CODE_GOAL_REASONING_EFFORT=none`. If an API rejects the value, Hach reports the error. It does not retry the request without the setting.
+The main session defaults to `medium` reasoning effort. Set `effort_level` in settings to override it. If your compatible API does not accept `reasoning_effort`, set `"effort_level": "auto"` to omit the field and use the provider’s default. For `/goal` on those models, also set `CLAUDE_CODE_GOAL_REASONING_EFFORT=none`. If an API rejects the value, Hach reports the error. It does not retry the request without the setting.
 
 Compatible APIs often do not report a cost. When the cost is missing, the terminal UI's `/cost` report says so and does not show an estimate.
 

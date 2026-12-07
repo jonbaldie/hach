@@ -41,6 +41,7 @@ import Hach.Settings
   , defaultSettings
   , loadLayeredSettings
   , loadUserSettings
+  , parseSessionEffortLevel
   , renderSettingsError
   )
 import Hach.Inference
@@ -56,9 +57,8 @@ import Hach.Inference
   )
 import Hach.Types
   ( ToolProfile(..)
-  , EffortLevel
+  , EffortLevel(EffortMedium)
   , PermissionMode(..)
-  , parseEffortLevel
   )
 import Control.Monad.Trans.Except (ExceptT(..), except, runExceptT)
 import Data.Functor.Identity (runIdentity)
@@ -142,13 +142,10 @@ ordNubPaths = go Set.empty
       | x `Set.member` seen = go seen xs
       | otherwise           = x : go (Set.insert x seen) xs
 
--- | Resolve `effort_level` from layered settings. Unset stays unset so the
--- request omits reasoning options. Unsupported values are an error.
+-- | Resolve the main session's effort after layering settings.
 resolveEffortLevel :: Settings -> Either String (Maybe EffortLevel)
 resolveEffortLevel settings =
-  case setEffortLevel settings of
-    Nothing -> Right Nothing
-    Just raw -> Just <$> parseEffortLevel raw
+  maybe (Right (Just EffortMedium)) parseSessionEffortLevel (setEffortLevel settings)
 
 -- | Extract the model specifically from line two of the lines of .env.
 -- Follows the requirement: "always use the model on line two of the .env".

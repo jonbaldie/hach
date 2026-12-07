@@ -912,10 +912,10 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
         env <- envFromLoadedSettings
         reasoningEffort (productionJson env) `shouldBe` Just "low"
 
-      it "omits reasoning when effort is unset" $ withUserConfig $ do
+      it "emits medium reasoning when effort is unset" $ withUserConfig $ do
         writeSettings (".hach" </> "settings.json") "{\"permission_mode\":\"default\"}"
         env <- envFromLoadedSettings
-        reasoningEffort (productionJson env) `shouldBe` Nothing
+        reasoningEffort (productionJson env) `shouldBe` Just "medium"
 
       it "preserves effort when the active model changes" $ withUserConfig $ do
         writeSettings (".hach" </> "settings.json") "{\"effort_level\":\"high\"}"

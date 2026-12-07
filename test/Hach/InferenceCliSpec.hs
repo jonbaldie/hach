@@ -633,7 +633,7 @@ baseUrlSpec = describe "base URL handling" $ do
 
 requestShapeSpec :: Spec
 requestShapeSpec = describe "request shape" $ do
-  it "sends messages, function tools, and automatic tool choice without reasoning options" $
+  it "sends messages, function tools, and automatic tool choice with medium reasoning by default" $
     withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
       result <- runWith ws [] (compatible fx <> ["please list files"])
       hrExit result `shouldBe` ExitSuccess
@@ -646,6 +646,15 @@ requestShapeSpec = describe "request shape" $ do
       field ["tool_choice"] req `shouldBe` Just (String "auto")
       mapMaybe (jsonAt ["type"]) tools `shouldSatisfy` all (== String "function")
       mapMaybe (jsonAt ["function", "name"]) tools `shouldSatisfy` elem (String "write_file")
+      field ["reasoning"] req `shouldBe` Nothing
+      field ["reasoning_effort"] req `shouldBe` Just (String "medium")
+
+  it "omits reasoning options when effort is configured as auto" $
+    withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+      writeSettings ws $ object ["effort_level" .= ("auto" :: Text)]
+      result <- runWith ws [] (compatible fx <> ["hi"])
+      hrExit result `shouldBe` ExitSuccess
+      req <- singleRequest fx
       field ["reasoning"] req `shouldBe` Nothing
       field ["reasoning_effort"] req `shouldBe` Nothing
 
@@ -1620,7 +1629,7 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
         models judge `shouldReturn` [Just (String "typo-model")]
         models session `shouldReturn` replicate 2 (Just (String "session-model"))
         map (isJust . field ["tools"]) <$> fixtureRequests session `shouldReturn` [True, False]
-        map (field ["reasoning", "effort"]) <$> fixtureRequests session `shouldReturn` [Nothing, Just (String "medium")]
+        map (field ["reasoning", "effort"]) <$> fixtureRequests session `shouldReturn` replicate 2 (Just (String "medium"))
 
   it "recognizes a compatible model_not_found error object without a message" $
     withSandbox $ \ws -> withInferenceFixture
