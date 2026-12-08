@@ -117,7 +117,7 @@ class ReleaseWorkflow(unittest.TestCase):
         ):
             self.assertEqual(restore['with'], {'path': '${{ steps.' + path + ' }}', 'key': '${{ steps.keys.outputs.' + key + ' }}'})
             self.assertEqual(save['with'], restore['with'])
-            self.assertEqual(save['if'], f"needs.prepare.outputs.mode == 'seed' && {policy} && steps.{restore['id']}.outputs.cache-hit != 'true'")
+            self.assertEqual(save['if'], f"success() && needs.prepare.outputs.mode == 'seed' && {policy} && steps.{restore['id']}.outputs.cache-hit != 'true'")
 
     def test_cache_identity(self):
         keys = next(s for s in BUILD if s.get('id') == 'keys')

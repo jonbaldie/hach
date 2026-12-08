@@ -199,12 +199,12 @@ jobs:
             hach_*_${{ matrix.platform }}.tar.gz.sha256
 
       - uses: actions/cache/save@v4
-        if: needs.prepare.outputs.mode == 'seed' && (env.CACHE_POLICY == 'warm' || env.CACHE_POLICY == 'toolchain') && steps.compiler.outputs.cache-hit != 'true'
+        if: success() && needs.prepare.outputs.mode == 'seed' && (env.CACHE_POLICY == 'warm' || env.CACHE_POLICY == 'toolchain') && steps.compiler.outputs.cache-hit != 'true'
         with:
           path: ${{ steps.keys.outputs.ghc_dir }}
           key: ${{ steps.keys.outputs.compiler }}
       - uses: actions/cache/save@v4
-        if: needs.prepare.outputs.mode == 'seed' && env.CACHE_POLICY == 'warm' && steps.deps.outputs.cache-hit != 'true'
+        if: success() && needs.prepare.outputs.mode == 'seed' && env.CACHE_POLICY == 'warm' && steps.deps.outputs.cache-hit != 'true'
         with:
           path: ${{ steps.setup.outputs.cabal-store }}
           key: ${{ steps.keys.outputs.store }}
