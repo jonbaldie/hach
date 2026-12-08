@@ -22,6 +22,7 @@ module Hach.Interpreter.IO
   , evaluatorSystemPrompt
   , parseGoalEvaluation
   , chatRequestFor
+  , toolsForPermissionMode
   , sessionInference
   ) where
 
@@ -538,6 +539,17 @@ chatRequestFor IOEnv{..} msgs tools choice = ChatRequest
   , reqEffort     = ioEffortLevel
   }
 
+-- | Filter advertised tool schemas to what the active permission mode allows.
+-- In read-only plan mode, omitting write and command tools reduces prompt
+-- tokens and prevents the model from calling tools that ModePlan always denies.
+toolsForPermissionMode :: PermissionMode -> [ToolDef] -> [ToolDef]
+toolsForPermissionMode ModePlan = filter isPlanAllowed
+  where
+    isPlanAllowed td = case resolveToolIdentity (toolName td) of
+      Just (_, auth) -> auth `elem` [AuthorityRead, AuthorityInteraction]
+      Nothing        -> False
+toolsForPermissionMode _ = id
+
 -- | Concrete IO algebra parameterized by an event logger (useful for TUI piping).
 ioAlgebraWithLog :: (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
 ioAlgebraWithLog logger = ioAlgebraWithAsyncHookFailure logger (logger (EvWarning preToolHookFailureMessage))
@@ -545,7 +557,8 @@ ioAlgebraWithLog logger = ioAlgebraWithAsyncHookFailure logger (logger (EvWarnin
 ioAlgebraWithAsyncHookFailure :: (AgentEvent -> IO ()) -> IO () -> IOEnv -> AgentAlgebra IO
 ioAlgebraWithAsyncHookFailure logger asyncHookFailure env@IOEnv{..} = AgentAlgebra
   { interpPrompt = \msgs tools -> do
-      let req = chatRequestFor env msgs tools (Just "auto")
+      mode <- currentIOPermissionMode env
+      let req = chatRequestFor env msgs (toolsForPermissionMode mode tools) (Just "auto")
       sessionInference [] env req
 
   , interpTool = \call -> do
