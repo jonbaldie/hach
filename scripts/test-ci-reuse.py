@@ -27,7 +27,8 @@ class CIReuse(unittest.TestCase):
         self.cabal = self.cwd / 'hach.cabal'
         self.cabal.write_bytes(b'name: hach\nversion: 0.1.40\n')
         self.git('add', 'hach.cabal')
-        self.git('commit', '-m', 'base')
+        self.git('commit', '-m', 'initial package')
+        self.git('commit', '--allow-empty', '-m', 'base')
         self.base = self.git('rev-parse', 'HEAD')
         self.git('switch', '-c', 'pr')
         self.cabal.write_bytes(b'name: hach\nversion: 0.1.41\n')
@@ -98,6 +99,16 @@ jq -ec --arg route "$2" '.[$route] // error("unavailable")' "$FIXTURE"
         run['pull_requests'] = []
         self.assertEqual(self.lookup(), '47\n')
         pr['head']['ref'] = 'different-branch'
+        self.assertEqual(self.lookup(), '')
+
+    def test_changed_verifier_cannot_attest_its_own_pr_tree(self):
+        workflow = self.cwd / '.github/workflows/ci.yml'
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text('name: Changed gates\n')
+        self.git('add', str(workflow))
+        self.git('commit', '-m', 'change CI verifier')
+        self.env['GITHUB_SHA'] = self.git('rev-parse', 'HEAD')
+        self.receipt(47)
         self.assertEqual(self.lookup(), '')
 
     def test_ambiguous_verifier_job(self):
@@ -229,14 +240,13 @@ jq -ec --arg route "$2" '.[$route] // error("unavailable")' "$FIXTURE"
         self.receipt(49, focused=True)
         self.assertEqual(self.lookup(), '')
 
-    def test_stale_base_with_identical_candidate_tree(self):
+    def test_stale_base_commit_with_identical_trees(self):
         self.receipt(48, 'HEAD^1')
         self.receipt(49, focused=True)
         self.assertEqual(self.lookup(), '49\n')
         candidate = self.git('rev-parse', 'HEAD^{tree}')
         self.git('switch', '-c', 'new-base', self.base)
-        self.cabal.write_bytes(b'name: hach\nversion: 0.1.39\n')
-        self.git('commit', '-am', 'different first parent')
+        self.git('commit', '--allow-empty', '-m', 'different first parent, same tree')
         new_base = self.git('rev-parse', 'HEAD')
         new_merge = self.git('commit-tree', candidate, '-p', new_base, '-p', self.head, '-m', 'merge')
         self.git('checkout', '--detach', new_merge)

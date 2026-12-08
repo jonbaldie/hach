@@ -189,7 +189,7 @@ def run_tests(p, platform):
     if p.get('tree') != git('rev-parse', 'HEAD^{tree}').decode().strip():
         raise SystemExit('CI plan tree differs from checked-out tree')
     if platform == 'scripts':
-        if p['would_qualify']:
+        if p['scope'] == 'version-only':
             version = p['evidence']['new_version'].split('.')
             tag = 'v' + '.'.join(version[:3] if version[3:] == ['0'] else version)
             subprocess.run(['python3', 'scripts/check-release-version.py', tag], check=True)

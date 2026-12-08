@@ -58,7 +58,9 @@ def version_delta(base: str, head: str) -> VersionDelta | None:
     if surrounding[0] != surrounding[1]:
         return None
     old, new = tokens
-    old_patch, new_patch = old['patch'], new['patch']
-    if (len(new_patch), new_patch) <= (len(old_patch), old_patch):
+    try:
+        if int(new['patch']) != int(old['patch']) + 1:
+            return None
+    except ValueError:
         return None
     return VersionDelta(old_version=old['version'].decode(), new_version=new['version'].decode())

@@ -201,7 +201,7 @@ jq -ec --arg route "$2" '.[$route] // error("unavailable")' .git/api.json
              self.bumped.replace(b'version', b' version')),
             ('non-ASCII edit', self.base_cabal + b'-- \xff', self.bumped + b'-- \xfe'),
             *[(v.decode(), self.base_cabal, self.bumped.replace(b'0.1.41.0', v)) for v in
-              (b'0.1.9.0', b'0.2.41.0', b'1.1.41.0', b'0.1.41.1', b'0.1.041.0', b'0.1.41-rc1')],
+              (b'0.1.9.0', b'0.1.42.0', b'0.2.41.0', b'1.1.41.0', b'0.1.41.1', b'0.1.041.0', b'0.1.41-rc1')],
         ]:
             with self.subTest(label=label):
                 self.merge(before, after)
@@ -262,6 +262,14 @@ jq -ec --arg route "$2" '.[$route] // error("unavailable")' .git/api.json
         self.assertEqual(p['scope'], 'version-only')
         self.assertEqual(p['evidence']['new_version'], '0.1.10')
         self.assertFalse(self.select('--base', 'HEAD^2', HACH_VERSION_ONLY='true')['would_qualify'])
+
+    def test_shadow_eligibility_does_not_add_a_tag_gate(self):
+        self.merge()
+        plan = self.select()
+        self.assertTrue(plan['would_qualify'])
+        plan['scripts'] = []
+        result = self.command('--run', 'scripts', CI_PLAN=json.dumps(plan))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_runner_rejects_plan_for_another_checkout(self):
         self.merge()

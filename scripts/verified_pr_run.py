@@ -8,10 +8,13 @@ import subprocess
 import sys
 from typing import Literal, TypedDict
 
-from ci_version import Evidence, version_delta
+from ci_version import Evidence, git, version_delta
 
 FULL = 'pr-tree-'
 FOCUSED = 'pr-version-only-tree-'
+VERIFIER_PATHS = ('.github/workflows/ci.yml', '.github/actions/cabal',
+                  'scripts/ci_plan.py', 'scripts/ci_hspec.py', 'scripts/ci_version.py',
+                  'scripts/verified_pr_run.py', 'scripts/verified-pr-run.sh')
 BOTH = {'plan', 'scripts', 'test (ubuntu-latest)', 'test (macos-15)'}
 JOBS = {
     FULL: BOTH | {'tested-tree', 'lint', 'typecheck', 'build (ubuntu-latest)', 'build (macos-15)'},
@@ -69,6 +72,9 @@ def verified_run(ref, prefix, allow_main=False):
             continue
         if run['event'] == 'pull_request':
             if not merged_pr_run(run, commit):
+                continue
+            if prefix == FULL and git('ls-tree', '-z', commit, '--', *VERIFIER_PATHS) != git(
+                    'ls-tree', '-z', commit + '^1', '--', *VERIFIER_PATHS):
                 continue
         elif not (allow_main and prefix == FULL and run['event'] in ('push', 'workflow_dispatch')
                   and run['head_branch'] == 'main' and run['head_sha'] == commit):
