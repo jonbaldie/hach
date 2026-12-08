@@ -15,6 +15,8 @@ concurrency:
 
 jobs:
   plan:
+    env:
+      HACH_VERSION_ONLY: ${{ vars.HACH_VERSION_ONLY }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -22,32 +24,29 @@ jobs:
       pull-requests: read
     outputs:
       plan: ${{ steps.select.outputs.plan }}
-      reuse: ${{ steps.lookup.outputs.run }}
+      reuse: ${{ steps.select.outputs.run }}
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
-          fetch-depth: 2
-      - id: lookup
-        if: github.event_name == 'push'
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+      - id: select
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if run=$(bash scripts/verified-pr-run.sh) && [[ -n "$run" ]]; then
-            echo "run=$run" >> "$GITHUB_OUTPUT"
-            echo "Identical tree passed full [PR CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run)." >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - id: select
-        env:
-          EVENT: ${{ github.event_name }}
-        run: |
           args=()
-          if [[ "$EVENT" == pull_request ]]; then args+=(--base HEAD^1); fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then args+=(--base HEAD^1); fi
           python3 scripts/ci_plan.py "${args[@]}" > "$RUNNER_TEMP/ci-plan.json"
+          if run=$(jq -er '.reuse' "$RUNNER_TEMP/ci-plan.json"); then
+            echo "Reused [PR CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run)." >> "$GITHUB_STEP_SUMMARY"
+          fi
           cat "$RUNNER_TEMP/ci-plan.json" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: ci-plan
           path: ${{ runner.temp }}/ci-plan.json
+          if-no-files-found: error
           retention-days: 7
 
   lint:
@@ -55,7 +54,7 @@ jobs:
     if: ${{ !needs.plan.outputs.reuse && fromJSON(needs.plan.outputs.plan).haskell }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
       - uses: haskell-actions/hlint-setup@v2
         with:
           version: '3.10'
@@ -69,7 +68,7 @@ jobs:
     if: ${{ !needs.plan.outputs.reuse && fromJSON(needs.plan.outputs.plan).haskell }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
       - uses: ./.github/actions/cabal
         with:
           component: typecheck
@@ -85,7 +84,7 @@ jobs:
         os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
       - uses: ./.github/actions/cabal
         with:
           component: build
@@ -96,7 +95,7 @@ jobs:
     if: ${{ !needs.plan.outputs.reuse && fromJSON(needs.plan.outputs.plan).scripts[0] }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
       - run: python3 scripts/ci_plan.py --run scripts
         env:
           CI_PLAN: ${{ needs.plan.outputs.plan }}
@@ -110,7 +109,7 @@ jobs:
         os: ${{ fromJSON(needs.plan.outputs.plan).runners }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
       - uses: ./.github/actions/cabal
         with:
           component: ${{ fromJSON(needs.plan.outputs.plan).specs[0] && 'hspec' || 'cli' }}
@@ -151,16 +150,37 @@ jobs:
 
   tested-tree:
     needs: [plan, lint, typecheck, build, scripts, test]
-    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.plan).full
+    if: fromJSON(needs.plan.outputs.plan).scope == 'full' && !needs.plan.outputs.reuse && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - id: tree
+      - *checkout
+      - &record_tree
+        name: Record tested coverage
+        env:
+          CI_PLAN: ${{ needs.plan.outputs.plan }}
         run: |
-          git rev-parse 'HEAD^{tree}' > "$RUNNER_TEMP/tested-tree"
-          echo "id=$(cat "$RUNNER_TEMP/tested-tree")" >> "$GITHUB_OUTPUT"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          test "$tree" = "$(jq -er '.tree' <<< "$CI_PLAN")"
+          mkdir "$RUNNER_TEMP/ci-receipt"
+          echo "$tree" > "$RUNNER_TEMP/ci-receipt/tested-tree"
+          printf '%s\n' "$CI_PLAN" > "$RUNNER_TEMP/ci-receipt/ci-plan.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: pr-tree-${{ steps.tree.outputs.id }}
-          path: ${{ runner.temp }}/tested-tree
+          name: pr-tree-${{ fromJSON(needs.plan.outputs.plan).tree }}
+          path: ${{ runner.temp }}/ci-receipt
+          if-no-files-found: error
+          retention-days: 7
+
+  version-only-tree:
+    needs: [plan, scripts, test]
+    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.plan).scope == 'version-only'
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *record_tree
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr-version-only-tree-${{ fromJSON(needs.plan.outputs.plan).tree }}
+          path: ${{ runner.temp }}/ci-receipt
+          if-no-files-found: error
           retention-days: 7
