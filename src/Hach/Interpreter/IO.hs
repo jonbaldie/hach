@@ -500,7 +500,7 @@ evaluatorTarget env modelOverride provider =
             _ -> 200000)
       case requested of
         Nothing -> pure (target (ioModel env))
-        Just name | icInterface conn == InterfaceOpenAICompatible -> pure (target name)
+        Just name | icInterface conn `elem` [InterfaceOpenAICompatible, InterfaceChatGPT] -> pure (target name)
         Just name -> case limits >>= findCachedModel name . Map.keys of
           Just model -> pure (target model)
           Nothing | conn == session -> pure (target (ioModel env))
