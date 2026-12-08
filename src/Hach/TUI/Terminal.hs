@@ -5,8 +5,11 @@ import Control.Monad (unless, when)
 import Data.Bits (testBit)
 import Data.Char (ord)
 import Data.List (isPrefixOf)
+import Data.Maybe (isJust)
 import qualified Graphics.Vty as Vty
-import qualified Graphics.Vty.CrossPlatform as VtyCross
+import qualified Graphics.Vty.Platform.Unix as VtyUnix
+import Graphics.Vty.Platform.Unix.Settings (defaultSettings)
+import System.Console.Terminfo (getCapability, setupTerm, tiGetOutput)
 import System.Environment (lookupEnv)
 import System.Posix.IO (stdInput)
 import System.Posix.Terminal
@@ -14,19 +17,31 @@ import System.Posix.Terminal
 buildTuiVty :: Bool -> IO Vty.Vty
 buildTuiVty mouseEnabled = mask_ $ do
   program <- lookupEnv "TERM_PROGRAM"
-  term <- lookupEnv "TERM"
+  term <- lookupEnv "TERM" >>= \case
+    Just name | not (null name) -> pure name
+    _ -> fail "TERM is not set"
+  termInfo <- setupTerm term
+  -- Vty requires a cursor address, reset, clear screen, and clear line.
+  -- Validate these before Vty changes buffering or writes to the terminal.
+  outputInfo <- if term == "xterm-color" then setupTerm "xterm" else pure termInfo
+  unless (all (isJust . getCapability outputInfo . tiGetOutput) ["cup", "sgr0", "clear", "el"]) $
+    fail "TERM lacks display capabilities"
   multiplexers <- traverse lookupEnv ["TMUX", "STY"]
   let directITerm = program == Just "iTerm.app"
         && all (maybe True null) multiplexers
-        && all (\prefix -> maybe True (not . isPrefixOf prefix) term) ["screen", "tmux"]
+        && not (any (`isPrefixOf` term) ["screen", "tmux"])
       config = Vty.defaultConfig { Vty.configInputMap = ctrlJ : if directITerm then enhancedInput else [] }
       ctrlJ = (Nothing, "\r", Vty.EvKey (Vty.KChar 'j') [Vty.MCtrl])
   -- Vty sets ICRNL on startup and again on resize/resume. Set INLCR
   -- before it snapshots the tty: Return becomes LF (Vty Enter), Ctrl+J CR.
   original <- getTerminalAttributes stdInput
   let set attrs = setTerminalAttributes stdInput attrs Immediately
-  set (withMode original MapLFtoCR)
-  vty <- VtyCross.mkVty config `onException` set original
+  vty <- (do
+    -- defaultSettings changes stdin buffering, so the RTS must snapshot the
+    -- original tty before we set INLCR.
+    settings <- defaultSettings
+    set (withMode original MapLFtoCR)
+    VtyUnix.mkVtyWithSettings config settings) `onException` set original
   let output = Vty.outputIface vty
       send = Vty.outputByteBuffer output
       -- Vty only advertises this mode for a few TERM prefixes. Modern terminals

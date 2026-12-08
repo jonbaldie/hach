@@ -815,7 +815,11 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
   -- which shifts everything drawn after them and breaks border alignment.
   installWideGlyphWidths
 
-  let buildVty = buildTuiVty mouseEnabled
+  let buildVty = trySync (buildTuiVty mouseEnabled) >>= \case
+        Right vty -> pure vty
+        Left _ -> do
+          TIO.hPutStrLn stderr "The Hach TUI requires a usable terminal. Check TERM and retry or use --no-tui."
+          exitFailure
       stopRuntime = do
         route <- readIORef routeRef
         takeWorker runtime >>= mapM_ (\w -> cancelPermissionAsk (workerPermission w) >> cancel (workerThread w))

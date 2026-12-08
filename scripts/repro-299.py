@@ -5,9 +5,9 @@ Usage:
     python3 scripts/repro-299.py PATH-TO-HACH
     python3 scripts/repro-299.py --help
 
-The loopback OpenAI-compatible fixture drives the public CLI through
-TaskCreate -> run_command (waiting for the producer's ``done`` marker) ->
-Monitor -> final response.  The producer flushes a fixed-width workload and
+The loopback OpenAI-compatible fixture drives the public CLI with ``--extended``
+through TaskCreate -> run_command (waiting for the producer's ``done`` marker)
+-> Monitor -> final response.  The producer flushes a fixed-width workload and
 writes ``done``; that marker, rather than wall time or visibility of a final
 line, is the workload-completion signal.  Provider request tool names and
 selected tool-result fields are inspected, but request bodies and CLI output
@@ -17,14 +17,12 @@ child environment removes provider credential variables and uses GHCRTS
 time is retained only as a comparison.
 
 The verbose scaling cases use the same 4,000 -> 8,000-line, 100-byte-line
-workloads.  ``Monitor`` is a public response capped by
-``truncateToolOutput`` at 1,000 lines/30,000 characters, so it must contain
-the expected start and the existing truncation notice, but it cannot expose a
-``FINAL-*`` marker written after 4,000 or 8,000 lines.  The small-output case
-separately verifies that the actual ``issue-299-3`` Monitor response contains
-``FINAL-*`` and that the marker is not incorrectly accepted from the
-``issue-299-1`` TaskCreate response.  The Haskell small-output task regression
-tests cover final output; this fixture only checks the public protocol.
+workloads.  ``Monitor`` retains a bounded tail of background output, so large
+runs must start with the ``[Earlier background output discarded]`` notice and
+still retain trailing workload lines and the ``FINAL-*`` marker.  The
+small-output case separately verifies that ``issue-299-3`` returns output from
+the start with no discard notice, contains ``FINAL-*``, and that the marker is
+not incorrectly accepted from the ``issue-299-1`` TaskCreate response.
 
 Recorded evidence (macOS/aarch64, GHC 9.12.1, -N2; final verification
 appended to the issue run log): the small case (3 lines) allocated 14,524,728
@@ -60,7 +58,8 @@ LINE_BYTES = 101  # 100 x characters and a newline
 MAX_ALLOC_RATIO = 2.75
 TIMEOUT_SECONDS = 30
 ALLOC_RE = re.compile(r"([0-9,]+) bytes allocated in the heap")
-TRUNCATION_RE = re.compile(r"\[Output truncated: showing [0-9]+ lines / 30000 characters\]")
+MONITOR_HEADER = "Task bg-1 output:\n"
+DISCARD_NOTICE = "[Earlier background output discarded]\n"
 
 
 class Fixture(http.server.ThreadingHTTPServer):
@@ -236,8 +235,9 @@ def inspect_requests(server, expected_final):
     monitor_text = "\n".join(monitor_contents)
     taskcreate_text = "\n".join(taskcreate_contents)
     evidence = {
-        "monitor_start": monitor_text.startswith("Task bg-1 output:\n" + "x" * 100),
-        "monitor_truncated": bool(TRUNCATION_RE.search(monitor_text)),
+        "monitor_start": monitor_text.startswith(MONITOR_HEADER + "x" * 100),
+        "monitor_discarded": monitor_text.startswith(MONITOR_HEADER + DISCARD_NOTICE),
+        "monitor_tail": ("x" * 100 + "\n") in monitor_text,
         "monitor_final": expected_final in monitor_text,
         "taskcreate_final": expected_final in taskcreate_text,
         "taskcreate_decoy": "FINAL-DECOY-" in taskcreate_text,
@@ -257,7 +257,7 @@ def run_case(binary, lines, small=False):
         args = [
             binary, "--provider", "openai-compatible",
             "--base-url", f"http://127.0.0.1:{server.server_port}/v1",
-            "--model", "fixture", "--print", "--permission-mode", "bypassPermissions",
+            "--model", "fixture", "--print", "--extended", "--permission-mode", "bypassPermissions",
             "run issue-299 benchmark",
         ]
         started = time.monotonic()
@@ -289,8 +289,9 @@ def run_case(binary, lines, small=False):
             f"N={lines} bytes={lines * LINE_BYTES} seconds={elapsed:.6f} "
             f"allocated={allocated} exit={result.returncode if result else 'exception'} "
             f"requests={len(server.requests)} tools={request_tools} marker={marker!r} "
-            f"monitor_start={evidence['monitor_start']} monitor_truncated={evidence['monitor_truncated']} "
-            f"monitor_final={evidence['monitor_final']} taskcreate_final={evidence['taskcreate_final']} "
+            f"monitor_start={evidence['monitor_start']} monitor_discarded={evidence['monitor_discarded']} "
+            f"monitor_tail={evidence['monitor_tail']} monitor_final={evidence['monitor_final']} "
+            f"taskcreate_final={evidence['taskcreate_final']} "
             f"taskcreate_decoy={evidence['taskcreate_decoy']}", flush=True,
         )
         return {
@@ -333,6 +334,7 @@ def main(argv=None):
         small["result"] is None or small["result"].returncode != 0
         or not small["requests_ok"] or small["errors"] or small["marker"] != "ok"
         or not small["evidence"]["monitor_start"]
+        or small["evidence"]["monitor_discarded"]
         or not small["evidence"]["monitor_final"]
         or small["evidence"]["taskcreate_final"]
         or not small["evidence"]["taskcreate_decoy"]
@@ -346,9 +348,11 @@ def main(argv=None):
             result is None or result.returncode != 0 or item["allocated"] is None
             or item["requests_ok"] is False or item["errors"]
             or item["marker"] != "ok"
-            or not item["evidence"]["monitor_start"]
-            or not item["evidence"]["monitor_truncated"]
-            or item["evidence"]["monitor_final"]
+            or not item["evidence"]["monitor_discarded"]
+            or not item["evidence"]["monitor_tail"]
+            or not item["evidence"]["monitor_final"]
+            or item["evidence"]["taskcreate_final"]
+            or not item["evidence"]["taskcreate_decoy"]
         ):
             return fail(f"CLI/fixture/Monitor contract failed for N={item['lines']}", [small] + measurements)
 

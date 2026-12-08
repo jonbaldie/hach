@@ -192,7 +192,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
 import System.IO.Unsafe (unsafePerformIO)
-import Network.HTTP.Client (Request(..), Response(..), httpLbs, newManager, parseRequest)
+import Network.HTTP.Client (Request(..), Response(..), brReadSome, newManager, parseRequest, withResponse)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types.Status (statusCode, statusIsSuccessful)
 import System.Directory
@@ -1133,12 +1133,15 @@ executeResolvedTool ws call ResolvedTool{..} = resolvedToolExecute ws call
 -- Output Truncation
 --------------------------------------------------------------------------------
 
+maxToolOutputChars :: Int
+maxToolOutputChars = 30000
+
 -- | Truncate excessive tool output (capped at 30,000 characters and 1,000 lines).
 truncateToolOutput :: Text -> Text
 truncateToolOutput raw
-  | T.length raw > maxChars || length (T.lines raw) > maxLines =
+  | T.length raw > maxToolOutputChars || length (T.lines raw) > maxLines =
       let lineSubset = take maxLines (T.lines raw)
-          charSubset = T.take maxChars (T.unlines lineSubset)
+          charSubset = T.take maxToolOutputChars (T.unlines lineSubset)
           truncatedNotice = "\n\n[Output truncated: showing "
             <> T.pack (show (length (T.lines charSubset)))
             <> " lines / "
@@ -1147,7 +1150,6 @@ truncateToolOutput raw
       in charSubset <> truncatedNotice
   | otherwise = raw
   where
-    maxChars = 30000
     maxLines = 1000
 
 --------------------------------------------------------------------------------
@@ -1527,15 +1529,19 @@ executeWebFetch (WebFetchArgs url) = do
         Left ex -> pure $ ToolError ("Invalid URL '" <> url <> "': " <> T.pack (show ex))
         Right req -> do
           let req' = req { requestHeaders = [("User-Agent", userAgent)] }
-          respRes <- trySync (httpLbs req' mgr)
+          respRes <- trySync $ withResponse req' mgr $ \resp -> do
+            let status = responseStatus resp
+            if not (statusIsSuccessful status)
+              then pure $ ToolError ("HTTP " <> T.pack (show (statusCode status)) <> " fetching " <> url)
+              else do
+                -- Allow one extra code point, at up to four UTF-8 bytes each,
+                -- so the existing character cap still detects truncation.
+                bytes <- brReadSome (responseBody resp) (4 * (maxToolOutputChars + 1))
+                let txt = TE.decodeUtf8With TE.lenientDecode (BSL.toStrict bytes)
+                pure $ ToolSuccess (truncateToolOutput txt)
           case respRes of
             Left ex -> pure $ ToolError ("HTTP fetch error: " <> T.pack (show ex))
-            Right resp
-              | let status = responseStatus resp, not (statusIsSuccessful status) ->
-                  pure $ ToolError ("HTTP " <> T.pack (show (statusCode status)) <> " fetching " <> url)
-              | otherwise ->
-                  let txt = TE.decodeUtf8With TE.lenientDecode (BSL.toStrict (responseBody resp))
-                  in pure $ ToolSuccess (truncateToolOutput txt)
+            Right result -> pure result
 
 executeWebSearch :: WebSearchArgs -> IO ToolResult
 executeWebSearch (WebSearchArgs query) =

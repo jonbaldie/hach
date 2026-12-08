@@ -50,7 +50,7 @@ constraints: any.HUnit ==1.6.2.0,
              contravariant +statevar,
              any.cookie ==0.5.1,
              any.cryptohash-md5 ==0.11.101.0,
-             any.crypton ==2.1.2,
+             any.crypton ==2.1.4,
              any.crypton-asn1-encoding ==0.10.0,
              any.crypton-asn1-parse ==0.10.0,
              any.crypton-asn1-types ==0.4.1,
@@ -184,11 +184,10 @@ constraints: any.HUnit ==1.6.2.0,
              vector +boundschecks -internalchecks -unsafechecks -wall,
              any.vector-stream ==0.1.0.1,
              any.vty ==6.6,
-             any.vty-crossplatform ==0.5.0.0,
-             vty-crossplatform -demos,
              any.vty-unix ==0.5.0.0,
              any.witherable ==0.5,
              any.word-wrap ==0.5,
              any.zlib ==0.7.1.1,
              zlib -bundled-c-zlib +non-blocking-ffi -pkg-config
-index-state: hackage.haskell.org 2026-10-28T13:40:14Z
+-- Include crypton 2.1.4's base16 bound revision.
+index-state: hackage.haskell.org 2026-11-07T05:30:53Z
