@@ -7,6 +7,7 @@ module Hach.Settings
   , SettingsError(..)
   , renderSettingsError
   , defaultSettings
+  , finiteNonNegativeUsd
   , parseSessionEffortLevel
   , mergeSettings
   , loadSettingsFromFile
@@ -69,6 +70,11 @@ data Settings = Settings
   , setLlmBaseUrl       :: !(Maybe Text)
   } deriving (Show, Eq, Generic)
 
+finiteNonNegativeUsd :: Double -> Maybe Double
+finiteNonNegativeUsd d
+  | d >= 0 && not (isNaN d) && not (isInfinite d) = Just d
+  | otherwise = Nothing
+
 -- | Sensible initial empty settings.
 defaultSettings :: Settings
 defaultSettings = Settings
@@ -116,7 +122,7 @@ instance FromJSON Settings where
   parseJSON = withObject "Settings" $ \o ->
     Settings
       <$> o .:? "model"
-      <*> o .:? "fallback_model"
+      <*> explicitParseFieldMaybe (checkedText rejectFallbackModel) o "fallback_model"
       <*> explicitParseFieldMaybe (checkedText parseSessionEffortLevel) o "effort_level"
       <*> o .:? "max_budget_usd"
       <*> o .:? "permission_mode"
@@ -125,7 +131,7 @@ instance FromJSON Settings where
       <*> o .:? "theme"
       <*> o .:? "keybindings"      .!= Map.empty
       <*> o .:? "status_line"
-      <*> o .:? "env_allowlist"    .!= []
+      <*> explicitParseFieldMaybe parseEnvAllowlist o "env_allowlist" .!= []
       <*> o .:? "working_directories" .!= []
       <*> o .:? "output_style"
       <*> o .:? "auto_compact_limit"
@@ -134,6 +140,9 @@ instance FromJSON Settings where
       <*> explicitParseFieldMaybe (checkedText chatCompletionsEndpoint) o "llm_base_url"
     where
       checkedText check = parseJSON >=> \raw -> either fail (const (pure raw)) (check raw)
+      rejectFallbackModel raw
+        | T.null raw = Right ()
+        | otherwise = Left "fallback_model is not supported. Remove it or use an empty string."
 
 -- | Parse an explicit session effort. Auto leaves the choice to the provider.
 parseSessionEffortLevel :: Text -> Either String (Maybe EffortLevel)
@@ -147,6 +156,12 @@ parseSessionEffortLevel raw
 parseHooks :: Aeson.Value -> Parser (Map HookEvent [HookHandler])
 parseHooks v@(Aeson.Array _) = Map.fromList <$> parseJSON v
 parseHooks v                 = parseJSON v
+
+parseEnvAllowlist :: Aeson.Value -> Parser [Text]
+parseEnvAllowlist value = do
+  names <- parseJSON value
+  unless (null names) (fail "env_allowlist is not supported. Remove it or use an empty list.")
+  pure names
 
 -- | Merge two settings layers. The second (later) layer takes precedence over the first.
 mergeSettings :: Settings -> Settings -> Settings

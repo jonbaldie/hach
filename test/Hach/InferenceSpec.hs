@@ -3,15 +3,68 @@
 module Hach.InferenceSpec (spec) where
 
 import Hach.Inference
+import qualified Hach.InferenceFixture as Fixture
 import Hach.Types
+import Control.Exception (bracket)
+import Control.Monad (void)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString.Lazy as LBS
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
+import qualified Network.HTTP.Client as HTTP
+import System.Directory (listDirectory)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
+import System.Exit (ExitCode(..))
+import System.FilePath ((</>), takeDirectory)
+import System.IO.Error (tryIOError)
+import System.Posix.IO (OpenMode(ReadOnly), closeFd, defaultFileFlags, openFd)
+import qualified System.Posix.IO.ByteString as Posix
+import System.Posix.Process (ProcessStatus(Exited), exitImmediately, forkProcess, getProcessStatus)
+import System.Posix.Resource (Resource(ResourceFileSize), ResourceLimit(ResourceLimit), ResourceLimits(..), getResourceLimit, setResourceLimit)
+import System.Posix.Signals (Handler(Ignore), installHandler, sigXFSZ)
 import Test.Hspec
 
 spec :: Spec
 spec = do
+  describe "OpenRouter cache replacement" $ do
+    it "keeps an already-open reader on the old complete snapshot" $
+      Fixture.withSandbox $ \ws -> do
+        let path = ws </> "openrouter-models.json"
+            old = Map.singleton "fixture/old" 4096
+            new = Map.singleton "fixture/new" 8192
+        saveOpenRouterModelsCache path old
+        bracket (openFd path ReadOnly defaultFileFlags) closeFd $ \reader -> do
+          saveOpenRouterModelsCache path new
+          snapshot <- Posix.fdRead reader 1024
+          Aeson.decodeStrict snapshot `shouldBe` Just old
+        loadOpenRouterModelsCache path `shouldReturn` Just new
+
+    it "falls back to the previous cache after a replacement write fails" $
+      Fixture.withSandbox $ \ws -> do
+        let path = ws </> "openrouter-models.json"
+            old = Map.singleton "fixture/old" 4096
+            new = Map.singleton ("fixture/" <> T.replicate 256 "x") 8192
+        saveOpenRouterModelsCache path old
+        writer <- forkProcess $ do
+          void (installHandler sigXFSZ Ignore Nothing)
+          limits <- getResourceLimit ResourceFileSize
+          setResourceLimit ResourceFileSize limits { softLimit = ResourceLimit 64 }
+          result <- tryIOError (saveOpenRouterModelsCache path new)
+          exitImmediately (either (const ExitSuccess) (const (ExitFailure 1)) result)
+        getProcessStatus True False writer `shouldReturn` Just (Exited ExitSuccess)
+        listDirectory ws `shouldReturn` ["openrouter-models.json"]
+        bracket (lookupEnv "HACH_CACHE_DIR") (maybe (unsetEnv "HACH_CACHE_DIR") (setEnv "HACH_CACHE_DIR")) $ \_ -> do
+          setEnv "HACH_CACHE_DIR" (takeDirectory path)
+          Fixture.withInferenceFixture [Fixture.reply 503 "{}"] $ \fixture -> do
+            let settings = HTTP.defaultManagerSettings
+                  { HTTP.managerModifyRequest = \req -> pure req
+                      { HTTP.host = "127.0.0.1", HTTP.port = Fixture.fixturePort fixture, HTTP.secure = False }
+                  }
+            manager <- HTTP.newManager (HTTP.managerSetProxy HTTP.noProxy settings)
+            fetchOpenRouterModels manager (openRouterConnection "fixture-key") `shouldReturn` Just old
+            map Fixture.crPath <$> Fixture.fixtureRequests fixture `shouldReturn` ["/api/v1/models"]
+
   describe "parseChatResponse" $ do
     it "parses standard text assistant completion" $ do
       let rawJson = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hello there!\"}}]}"

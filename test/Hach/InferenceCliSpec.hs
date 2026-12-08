@@ -29,6 +29,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>), dropExtension, takeDirectory, takeFileName)
 import System.Posix.Files (setFileMode)
 import System.Posix.User (getEffectiveUserID, getUserEntryForID, homeDirectory)
+import System.Process (CreateProcess(..), proc, readCreateProcessWithExitCode)
 import Test.Hspec
 
 import Hach.ExecutableFixture
@@ -60,6 +61,7 @@ spec = describe "hach against an inference fixture" $ do
           output result `shouldNotContain` "Uncaught exception"
           output result `shouldNotContain` "HasCallStack"
           shouldHaveNoRequests fx
+  workingDirsStartupSpec
   goalSpec
   goalTrustSpec
   sessionSpec
@@ -222,6 +224,7 @@ checklistSpec = describe "workspace checklist visibility (#222)" $ do
         [ toolCall "save" "TodoWrite" (object ["tasks" .= (["ship-the-report"] :: [Text])])
         , toolCall "list" "TaskList" (object [])
         ]
+      BS.readFile (ws </> ".claude" </> "todos.json") `shouldReturn` "[\"ship-the-report\"]"
       output result `shouldSatisfy` ("Checklist:\n- [ ] ship-the-report" `isInfixOf`)
 
   it "reads a saved checklist in a new process and keeps it workspace-local" $
@@ -232,6 +235,18 @@ checklistSpec = describe "workspace checklist visibility (#222)" $ do
       elsewhere <- checklistRun other [toolCall "list" "TaskList" (object [])]
       output elsewhere `shouldSatisfy` ("No active tasks." `isInfixOf`)
       output elsewhere `shouldNotSatisfy` ("persisted-item" `isInfixOf`)
+
+  it "lists and updates a known checklist in search-only directories" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws ".claude/todos.json" "[\"original-item\"]"
+      let dir = ws </> ".claude"
+      bracket_ (setFileMode ws 0o100) (setFileMode ws 0o700) $
+        bracket_ (setFileMode dir 0o100) (setFileMode dir 0o700) $ do
+          original <- checklistRun ws [toolCall "list" "TaskList" (object [])]
+          output original `shouldContain` "Checklist:\n- [ ] original-item"
+          _ <- checklistRun ws [toolCall "save" "TodoWrite" (object ["tasks" .= (["updated-item"] :: [Text])])]
+          updated <- checklistRun ws [toolCall "list" "TaskList" (object [])]
+          output updated `shouldContain` "Checklist:\n- [ ] updated-item"
 
   it "preserves TodoWrite replacement and clearing semantics" $
     withSandbox $ \ws -> do
@@ -400,6 +415,17 @@ textJourneySpec = describe "compatible text journey" $ do
 
 precedenceSpec :: Spec
 precedenceSpec = describe "configuration precedence" $ do
+  it "loads the model and project instructions from regular startup files" $
+    withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+      writeDotenv ws ["OPENAI_MODEL=fixture-dotenv-model"]
+      writeWorkspaceFile ws "AGENTS.md" "Fixture project instruction."
+      result <- runWith ws []
+        ["--print", "--extended", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "hello"]
+      hrExit result `shouldBe` ExitSuccess
+      req <- singleRequest fx
+      field ["model"] req `shouldBe` Just (String "fixture-dotenv-model")
+      bodyText req `shouldSatisfy` T.isInfixOf "Fixture project instruction."
+
   it "sends the model selected by user, project, local and flag in turn" $
     withSandbox $ \ws -> withInferenceFixture (replicate 4 (completion "ok")) $ \fx -> do
       writeWorkspaceFile (takeDirectory ws) ".config/hach/settings.json" $ TE.decodeUtf8 $ LBC.toStrict $ Aeson.encode $ object
@@ -413,6 +439,30 @@ precedenceSpec = describe "configuration precedence" $ do
       send ["--model", "flag"]
       requests <- fixtureRequests fx
       map (field ["model"]) requests `shouldBe` map (Just . String) ["user", "project", "local", "flag"]
+
+  describe "fallback_model (Issue #505)" $ do
+    it "names the unsupported setting without echoing its value or sending a request" $
+      withSandbox $ \ws -> withInferenceFixture [completion "unexpected"] $ \fx -> do
+        writeWorkspaceFile ws ".hach/settings.json" "{\"fallback_model\":\"fixture-backup\"}"
+        writeWorkspaceFile ws ".hach/settings.local.json" "{\"fallback_model\":\"\"}"
+        result <- runWith ws [] (compatible fx <> ["--output-format", "json", "hi"])
+        let json = Aeson.decodeStrict (BC.pack (hrStdout result))
+        hrExit result `shouldBe` ExitFailure 1
+        (json >>= jsonAt ["error"]) `shouldSatisfy` \case
+          Just (String err) -> all (`T.isInfixOf` err)
+            ["Configuration error", ".hach/settings.json", "fallback_model", "not supported"]
+          _ -> False
+        shouldNotLeak "fixture-backup" result
+        shouldHaveNoRequests fx
+
+    forM_ ["{}", "{\"fallback_model\":null}", "{\"fallback_model\":\"\"}"] $ \settings ->
+      it ("starts normally with " <> T.unpack settings) $
+        withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+          writeWorkspaceFile ws ".hach/settings.json" settings
+          result <- runWith ws [] (compatible fx <> ["hi"])
+          hrExit result `shouldBe` ExitSuccess
+          _ <- singleRequest fx
+          pure ()
 
   it "names an invalid provider setting even when a flag would override it" $
     withSandbox $ \ws -> do
@@ -483,6 +533,25 @@ precedenceSpec = describe "configuration precedence" $ do
       field ["model"] req `shouldBe` Just (String "dot-model")
       requestHeader "authorization" req `shouldBe` Just "Bearer sk-dot"
 
+  describe "env_allowlist (Issue #506)" $ do
+    it "names the unsupported setting without echoing its value, before resolving inference" $
+      withSandbox $ \ws -> do
+        writeWorkspaceFile ws ".hach/settings.local.json" "{\"env_allowlist\":[\"HACH_FIXTURE_PUBLIC\"]}"
+        result <- runWith ws [] ["--print", "--provider", "invalid-for-local-startup", "hi"]
+        hrExit result `shouldBe` ExitFailure 1
+        forM_ ["Configuration error", ".hach/settings.local.json", "env_allowlist", "not supported"] $ \part ->
+          output result `shouldContain` part
+        shouldNotLeak "HACH_FIXTURE_PUBLIC" result
+
+    forM_ ["{}", "{\"env_allowlist\":null}", "{\"env_allowlist\":[]}"] $ \settings ->
+      it ("starts normally with " <> T.unpack settings) $
+        withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+          writeWorkspaceFile ws ".hach/settings.json" settings
+          result <- runWith ws [] (compatible fx <> ["hi"])
+          hrExit result `shouldBe` ExitSuccess
+          _ <- singleRequest fx
+          pure ()
+
   it "reads llm_provider, llm_base_url, and model from layered settings" $
     withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
       writeSettings ws $ object
@@ -538,6 +607,21 @@ precedenceSpec = describe "configuration precedence" $ do
       result <- runWith ws [] (compatible fx <> ["hi"])
       hrExit result `shouldNotBe` ExitSuccess
       output result `shouldSatisfy` ("llm_provider" `isInfixOf`)
+      shouldHaveNoRequests fx
+
+  it "reports invalid UTF-8 in .env as a JSON configuration error" $
+    withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
+      BS.writeFile (ws </> ".env") (BS.singleton 255)
+      result <- runWith ws [] (compatible fx <> ["--output-format", "json", "hello"])
+      hrExit result `shouldBe` ExitFailure 1
+      output result `shouldNotContain` "Uncaught exception"
+      output result `shouldNotContain` "HasCallStack"
+      hrStderr result `shouldBe` ""
+      let message = jsonAt ["error"] =<< Aeson.decode (LBC.pack (hrStdout result))
+      case message of
+        Just (String err) -> forM_ ["Configuration error", ".env", "UTF-8"] $ \needle ->
+          err `shouldSatisfy` T.isInfixOf needle
+        _ -> expectationFailure "Expected a JSON configuration error"
       shouldHaveNoRequests fx
 
   it "never uses OPENROUTER_API_KEY as a compatible credential or OPENAI_API_KEY for OpenRouter" $
@@ -1260,6 +1344,31 @@ goalSpec = describe "goal evaluation" $ do
 
 sessionSpec :: Spec
 sessionSpec = describe "sessions" $ do
+  it "keeps the original created_at and continues the newest-created session (Issue #515)" $ do
+    let paid text cost = completionWith text (Just (usage 10 10 (Just cost)))
+    withSandbox $ \ws -> withInferenceFixture
+      [ paid "first receipt" 0.25, completion "second receipt"
+      , paid "first follow-up" 0.125, completion "latest follow-up" ] $ \fx -> do
+        let run args = do
+              result <- runWith ws [] (compatible fx <> args)
+              hrExit result `shouldBe` ExitSuccess
+              hrStderr result `shouldBe` ""
+        run ["Start the first session"]
+        dir <- sandboxSessionsDir ws
+        [name] <- filter (T.isSuffixOf ".meta.json" . T.pack) <$> listDirectory dir
+        let readField key = (>>= jsonAt [key]) . Aeson.decodeStrict <$> BS.readFile (dir </> name)
+        Just (String sid) <- readField "id"
+        Just created <- readField "created_at"
+        run ["Start the second session"]
+        run ["--session-id", T.unpack sid, "Resume the first session"]
+        latestTimestamp <- readField "created_at"
+        run ["--continue", "Continue the newest session"]
+        [_, _, resumed, latest] <- fixtureRequests fx
+        bodyText resumed `shouldSatisfy` T.isInfixOf "first receipt"
+        (latestTimestamp, T.isInfixOf "second receipt" (bodyText latest)) `shouldBe` (Just created, True)
+        bodyText latest `shouldNotSatisfy` T.isInfixOf "first receipt"
+        readField "cost_usd" `shouldReturn` Just (Number 0.375)
+
   it "starts and resumes in a checkout below a traversal-only ancestor" $
     withSandbox $ \ws -> do
       let parent = ws </> "traverse"
@@ -1566,9 +1675,130 @@ budgetSpec = describe "budgets" $ do
         reqs <- fixtureRequests fx
         length reqs `shouldBe` 2
 
---------------------------------------------------------------------------------
--- Local-only intents
---------------------------------------------------------------------------------
+workingDirsStartupSpec :: Spec
+workingDirsStartupSpec = describe "additional directories at startup" $ do
+  forM_ [("a missing flag path", ["--add-dir", "missing"], [], "missing")
+        , ("a file flag path", ["--add-dir=ordinary.txt"], [], "ordinary.txt")
+        , ("an empty flag value after =", ["--add-dir="], [], "")
+        , ("an empty flag argument", ["--add-dir", ""], [], "")
+        , ("a missing settings path", [], ["missing-settings"], "missing-settings")
+        , ("an empty settings path", [], [""], "")
+        , ("a whitespace-only settings path", [], [" \t"], " \t")
+        ] $ \(label, flags, paths, invalid) ->
+    it ("rejects " <> label <> " before inference") $
+      withSandbox $ \ws -> withInferenceFixture [completion "unexpected"] $ \fx -> do
+        writeWorkspaceFile ws "ordinary.txt" "fixture"
+        createDirectory (ws </> " \t")
+        writeSettings ws $ object ["working_directories" .= (paths :: [FilePath])]
+        result <- runWith ws [] (compatible fx <> flags <> ["--output-format", "json", "hello"])
+        expectWorkingDirError invalid result
+        shouldHaveNoRequests fx
+
+  it "accepts a relative directory and reaches the provider" $
+    withSandbox $ \ws -> withInferenceFixture [completion "fixture reply"] $ \fx -> do
+      createDirectory (ws </> "extra")
+      result <- runWith ws [] (compatible fx <> ["--add-dir", "extra", "hello"])
+      hrExit result `shouldBe` ExitSuccess
+      hrStdout result `shouldContain` "fixture reply"
+      length <$> fixtureRequests fx `shouldReturn` 1
+
+  let worktree = ".agents" </> "worktrees" </> "requested"
+      requestWorktree = ["--worktree", "requested"]
+      expectNoWorktree ws git = do
+        doesDirectoryExist (ws </> worktree) `shouldReturn` False
+        git ["branch", "--list", "requested"] `shouldReturn` ""
+  it "rejects invalid flags before creating a worktree for inference" $
+    withStartupRepo $ \ws git -> withInferenceFixture [] $ \fx -> do
+      result <- runWith ws [] (compatible fx <> requestWorktree <>
+        ["--add-dir=missing", "--output-format", "json", "hello"])
+      expectWorkingDirError "missing" result
+      expectNoWorktree ws git
+      shouldHaveNoRequests fx
+
+  forM_ [ ("headless", ["--print", "--output-format", "json"], expectWorkingDirError)
+        , ("TUI", [], \path result -> do
+            hrExit result `shouldBe` ExitFailure 1
+            hrStdout result `shouldContain` ("Additional working directory " <> show path))
+        ] $ \(mode, flags, expectError) ->
+    forM_ ["", "missing-settings", worktree </> "tracked"] $ \path ->
+      it ("rejects settings path " <> show path <> " before creating a " <> mode <> " worktree") $
+        withStartupRepo $ \ws git -> withInferenceFixture [] $ \fx -> do
+          writeSettings ws $ object ["working_directories" .= [path]]
+          result <- runWith ws [] (flags <> requestWorktree <>
+            ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "fixture", "hello"])
+          expectError path result
+          expectNoWorktree ws git
+          shouldHaveNoRequests fx
+
+  it "rejects invalid flags before creating a worktree for --exec" $
+    withStartupRepo $ \ws git -> do
+      result <- runWith ws [] (requestWorktree <> ["--add-dir=missing", "--exec", "echo started"])
+      hrExit result `shouldBe` ExitFailure 1
+      hrStderr result `shouldContain` "Additional working directory \"missing\""
+      hrStdout result `shouldBe` ""
+      expectNoWorktree ws git
+
+  it "validates settings before ChatGPT model discovery" $
+    withSandbox $ \ws -> do
+      writeSettings ws $ object ["working_directories" .= (["missing-settings"] :: [FilePath])]
+      result <- runWith ws []
+        ["--print", "--output-format", "json", "--provider", "chatgpt", "--model", "fixture", "hello"]
+      expectWorkingDirError "missing-settings" result
+
+  it "uses absolute and startup-relative settings directories in the new worktree" $
+    withStartupRepo $ \ws _ -> withSandbox $ \external -> do
+      let launchOnly = ws </> "launch-only"
+          readMarker name dir = toolCall name "read_file" (object ["path" .= (dir </> "marker")])
+          calls = [readMarker "relative" launchOnly, readMarker "absolute" external]
+      writeWorkspaceFile ws "launch-only/marker" "relative marker"
+      writeWorkspaceFile external "marker" "absolute marker"
+      writeSettings ws $ object
+        ["working_directories" .= ["launch-only", external], "model" .= ("startup-model" :: Text)]
+      withInferenceFixture [toolCallCompletion calls Nothing, completion "fixture reply"] $ \fx -> do
+        result <- runWith ws [] (requestWorktree <>
+          ["--print", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx)
+          , "--extended", "--permission-mode", "dontAsk", "read the markers"])
+        hrExit result `shouldBe` ExitSuccess
+        hrStdout result `shouldContain` "fixture reply"
+        doesFileExist (ws </> worktree </> "tracked" </> "marker") `shouldReturn` True
+        doesDirectoryExist (ws </> worktree </> "launch-only") `shouldReturn` False
+        [first, second] <- fixtureRequests fx
+        field ["model"] first `shouldBe` Just (String "startup-model")
+        lookup "relative" (toolResults second) `shouldBe` Just "relative marker"
+        lookup "absolute" (toolResults second) `shouldBe` Just "absolute marker"
+
+  it "initializes the selected worktree despite invalid flags and settings directories" $
+    withStartupRepo $ \ws _ -> do
+      writeSettings ws $ object ["working_directories" .= ([""] :: [FilePath])]
+      result <- runWith ws [] (requestWorktree <> ["--init", "--add-dir=missing"])
+      hrExit result `shouldBe` ExitSuccess
+      hrStdout result `shouldContain` "Initialized CLAUDE.md"
+      doesFileExist (ws </> worktree </> "CLAUDE.md") `shouldReturn` True
+      doesFileExist (ws </> "CLAUDE.md") `shouldReturn` False
+
+withStartupRepo :: (FilePath -> ([String] -> IO String) -> IO a) -> IO a
+withStartupRepo action = withSandbox $ \ws -> do
+  environment <- sandboxEnvironment ws
+    [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_TEMPLATE_DIR", "")]
+  let git args = do
+        (code, out, err) <- readCreateProcessWithExitCode (proc "git" args)
+          { cwd = Just ws, env = Just environment } ""
+        if code == ExitSuccess then pure out else fail err
+  _ <- git ["init", "--initial-branch=main"]
+  writeWorkspaceFile ws "tracked/marker" "fixture"
+  _ <- git ["add", "tracked"]
+  _ <- git ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture"]
+  action ws git
+
+expectWorkingDirError :: FilePath -> HachResult -> Expectation
+expectWorkingDirError path result = do
+  hrExit result `shouldBe` ExitFailure 1
+  hrStderr result `shouldBe` ""
+  let message = jsonAt ["error"] =<< Aeson.decode (LBC.pack (hrStdout result))
+      diagnostic = "Configuration error: Additional working directory " <> T.pack (show path)
+  case message of
+    Just (String err) -> err `shouldSatisfy` T.isPrefixOf diagnostic
+    _ -> expectationFailure "Expected a JSON configuration error"
 
 localOnlySpec :: Spec
 localOnlySpec = describe "local-only intents" $ do
@@ -1579,9 +1809,26 @@ localOnlySpec = describe "local-only intents" $ do
         , ["--provider", "bogus", "--base-url", "nope", "--version"] ] $ \args ->
     it ("runs " <> unwords args <> " with invalid inference configuration") $
       withSandbox $ \ws -> do
+        writeWorkspaceFile ws ".hach/settings.json" "{"
         result <- runWith ws invalid args
         hrExit result `shouldBe` ExitSuccess
         output result `shouldNotSatisfy` ("Configuration error" `isInfixOf`)
+
+  forM_ [(["--add-dir=missing"], "missing" :: FilePath), (["--add-dir="], ""), (["--add-dir", ""], "")] $ \(flags, path) ->
+    it ("rejects " <> show flags <> " before running --exec") $
+      withSandbox $ \ws -> do
+        result <- runWith ws [] (flags <> ["--exec", "printf started"])
+        hrExit result `shouldBe` ExitFailure 1
+        hrStdout result `shouldBe` ""
+        hrStderr result `shouldContain` ("Additional working directory " <> show path)
+
+  it "runs --exec without loading agent settings such as env_allowlist" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws ".hach/settings.json" "{\"env_allowlist\":[\"HACH_FIXTURE_PUBLIC\"]}"
+      result <- runWith ws [] ["--exec", "printf local-ok"]
+      hrExit result `shouldBe` ExitSuccess
+      hrStdout result `shouldBe` "local-ok"
+      hrStderr result `shouldBe` ""
 
 goalTrustSpec :: Spec
 goalTrustSpec = describe "persistent /goal trust" $ do

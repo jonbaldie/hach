@@ -125,11 +125,15 @@ spec = describe "High-level regression laws" $ do
           === any (`elem` protectedSegments) segments
 
   describe "resolveWorkingDirs" $
-    it "drops empty directories and keeps the first spelling, flags before settings" $
+    it "preserves blank entries for validation and keeps the first spelling, flags before settings" $
       forAll genDirs $ \flagDirs ->
         forAll genDirs $ \settingsDirs ->
-          resolveWorkingDirs flagDirs (defaultSettings { setWorkingDirs = settingsDirs })
-            === nub (filter (not . null) (flagDirs ++ settingsDirs))
+          let combined = flagDirs ++ settingsDirs
+          in checkCoverage $
+               cover 20 ("" `elem` combined) "empty entry" $
+               cover 20 (" \t" `elem` combined) "whitespace-only entry" $
+                 resolveWorkingDirs flagDirs (defaultSettings { setWorkingDirs = settingsDirs })
+                   === nub combined
 
   describe "resolveMaxBudgetUsd" $ do
     it "keeps the CLI ceiling, including a negative or infinite one" $
@@ -294,7 +298,7 @@ genPathSegments =
     ]
 
 genDirs :: Gen [FilePath]
-genDirs = resize 4 $ listOf $ elements ["", "/tmp/a", "/tmp/b", "docs", "/srv/shared"]
+genDirs = resize 4 $ listOf $ elements ["", " \t", "/tmp/a", "/tmp/b", "docs", "/srv/shared"]
 
 genFinite :: Gen Double
 genFinite = suchThat arbitrary (\d -> not (isNaN d) && not (isInfinite d))

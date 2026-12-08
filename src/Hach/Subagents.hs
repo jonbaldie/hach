@@ -24,7 +24,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import GHC.Generics (Generic)
-import Hach.CredentialStore (readContextBytes)
+import Hach.CredentialStore (readStartupContextBytes)
 import System.Directory (doesDirectoryExist, listDirectory)
 import System.FilePath ((</>), takeExtension)
 
@@ -136,7 +136,7 @@ discoverAgents workspace = do
               pure (catMaybes defs)
 
     loadOne fp = do
-      res <- trySync (readContextBytes fp)
+      res <- trySync (readStartupContextBytes fp)
       case res of
         Left _ -> pure Nothing
         Right bytes ->

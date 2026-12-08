@@ -18,8 +18,10 @@ import Hach.ChatGPT.Auth (chatGPTLogin, chatGPTModelOptions, chatGPTModels)
 import Hach.CLI
 import Hach.OpenRouterAuth (loginOpenRouter)
 import Hach.Env
+import Hach.Exception (trySync)
 import Hach.GoalCommand
 import Hach.GoalTrust (GoalTrustChange(..), changeGoalTrust)
+import Hach.HTTP (httpClientInitializationError)
 import Hach.Logout (logoutProvider, parseLogoutProvider)
 import Hach.Update (updateHach)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile)
@@ -49,17 +51,19 @@ import Hach.Sessions
   , saveRunSession
   )
 import Hach.Skills (expandSlashInvokedPrompt)
-import Hach.Settings (Settings (..), goalUnavailable)
+import Hach.Settings (Settings (..), defaultSettings, goalUnavailable, loadLayeredSettings)
 import Hach.Tools
 import Hach.TUI.App (runTui)
 import Hach.Types
 import Hach.UsageTelemetry (newUsageTelemetrySink)
 import Control.Exception (finally, tryJust)
-import Control.Monad (unless, when)
+import Control.Monad (unless, void, when)
+import Data.Char (isSpace)
+import Data.List ((\\))
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
-import System.Directory (getCurrentDirectory, makeAbsolute)
+import System.Directory (doesDirectoryExist, getCurrentDirectory, makeAbsolute)
 import System.Environment (getArgs)
 import Data.Version (showVersion)
 import qualified Paths_hach as Paths
@@ -70,7 +74,9 @@ import System.IO.Error (catchIOError, isEOFError, tryIOError)
 -- | Background tasks run in their own process groups, so nothing else would
 -- stop them when Hach exits, however it exits.
 main :: IO ()
-main = runHach `finally` stopBackgroundTasks
+main = do
+  installForegroundSignalHandler
+  runHach `finally` stopBackgroundTasks
 
 runHach :: IO ()
 runHach = do
@@ -85,14 +91,13 @@ runHach = do
       runAuth (logoutProvider selected) (mapM_ TIO.putStrLn)
     ["auth", "models", "chatgpt"] -> runAuth chatGPTModels (mapM_ TIO.putStrLn)
     ["auth", "models", provider] | Just agent <- authAgent provider ->
-      runAuth (getCurrentDirectory >>= externalAgentModels agent) (mapM_ TIO.putStrLn)
+      runAuth (requireCurrentDirectory dieCommand >>= externalAgentModels agent) (mapM_ TIO.putStrLn)
     "auth" : _ -> dieCommand "Usage: hach auth login {openrouter|chatgpt|antigravity|xai}; hach auth logout {openrouter|chatgpt|antigravity|xai}; hach auth models {chatgpt|antigravity|xai}"
     ["goal", "trust"] -> runGoalTrust TrustWorkspace "Saved /goal approval for "
     ["goal", "untrust"] -> runGoalTrust UntrustWorkspace "Removed saved /goal approval for "
     "goal" : action : _ | action `elem` ["trust", "untrust"] ->
       dieCommand "Usage: hach goal {trust|untrust}"
     _ -> pure ()
-  cwd     <- getCurrentDirectory
 
   opts@CliOptions{..} <- case parseCliArgs rawArgs of
     Left err -> do
@@ -113,17 +118,31 @@ runHach = do
       exitSuccess
     _ -> pure ()
 
-  activeWorkspace <- resolveStartupWorkspace cwd opts
+  -- Under '--print' even a configuration failure is the run's result, so it
+  -- honours '--output-format' like any other failed run.
+  let failConfiguration :: String -> IO a
+      failConfiguration err = do
+        if optPrint
+          then TIO.putStrLn (formatPrintResult optOutputFormat (AgentFailed (T.pack err)))
+          else putStrLn err
+        exitFailure
+
+  cwd <- requireCurrentDirectory (if optPrint then failConfiguration . T.unpack else dieCommand)
+  let resolveWorkspace = resolveStartupWorkspace cwd opts
+      validateFlagDirs onError = validateWorkingDirs onError (resolveWorkingDirs optAddDir defaultSettings)
 
   case intent of
     IntentExec cmd -> do
-      (code, out, err) <- runExecCommand activeWorkspace
+      _ <- validateFlagDirs (dieCommand . T.pack)
+      workspace <- resolveWorkspace
+      (code, out, err) <- runExecCommand workspace
           (Just (fromMaybe defaultExecTimeoutSeconds optExecTimeout)) cmd
       TIO.putStr out
       TIO.hPutStr stderr err
       exitWith code
     IntentInit -> do
-      result <- initializeWorkspaceInstructionsFile activeWorkspace
+      workspace <- resolveWorkspace
+      result <- initializeWorkspaceInstructionsFile workspace
       case result of
         ProjectInitialized -> do
           putStrLn "Initialized CLAUDE.md guidelines template."
@@ -134,19 +153,19 @@ runHach = do
         ProjectInitializationFailed err -> do
           TIO.putStrLn ("Error: " <> err)
           exitFailure
-    IntentTui -> pure ()
-    IntentHeadless -> pure ()
-    IntentHelp -> pure ()
-    IntentVersion -> pure ()
+    _ -> pure ()
 
-  -- Under '--print' even a configuration failure is the run's result, so it
-  -- honours '--output-format' like any other failed run.
-  let failConfiguration :: String -> IO a
-      failConfiguration err = do
-        if optPrint
-          then TIO.putStrLn (formatPrintResult optOutputFormat (AgentFailed (T.pack err)))
-          else putStrLn err
-        exitFailure
+  flagDirs <- validateFlagDirs failConfiguration
+  let validateSettingsDirs settings =
+        validateWorkingDirs failConfiguration (resolveWorkingDirs [] settings \\ optAddDir)
+  -- Preflight only when worktree creation would otherwise happen first.
+  mWorktreeConfig <- case optWorktree of
+    Nothing -> pure Nothing
+    Just _ -> do
+      settings <- loadLayeredSettings cwd >>= either (failConfiguration . renderEnvError . EnvSettingsInvalid) pure
+      dirs <- validateSettingsDirs settings
+      pure (Just (settings, dirs))
+  activeWorkspace <- resolveWorkspace
 
   let sessionTarget = resolveSessionTarget optContinue optResume optSessionId
   sessionRes <- resolveSessionLoad activeWorkspace sessionTarget
@@ -181,7 +200,9 @@ runHach = do
             _ -> siModel info
       pure (InferenceFlags (Just locked) optBaseUrl (Just model))
     _ -> pure (InferenceFlags optProvider optBaseUrl optModel)
-  envRes <- resolveEnvConfig flags (Just ".env")
+  envRes <- case mWorktreeConfig of
+    Nothing -> resolveEnvConfig flags (Just ".env")
+    Just (settings, _) -> resolveEnvConfigWithSettings flags (Just ".env") settings
   EnvConfig{..} <- either (failConfiguration . renderEnvError) pure envRes
 
   let caps = providerCapabilities (icInterface envConnection)
@@ -204,6 +225,9 @@ runHach = do
       failConfiguration goalError
     _ -> pure ()
 
+  settingDirs <- case mWorktreeConfig of
+    Nothing -> validateSettingsDirs envSettings
+    Just (_, dirs) -> pure dirs
   planModels <- if icInterface envConnection /= InterfaceChatGPT then pure Nothing else do
     available <- chatGPTModelOptions >>= either (failConfiguration . T.unpack) pure
     when (envModel `notElem` map fst available) $
@@ -225,15 +249,14 @@ runHach = do
         , iopRules       = setPermissionRules envSettings
         , iopHooks       = setHooks envSettings
         }
-  -- Additional working directories are resolved against the startup cwd so a
-  -- relative @--add-dir@ keeps meaning the same directory after the agent
-  -- enters a worktree.
-  workingDirs <- mapM makeAbsolute (resolveWorkingDirs optAddDir envSettings)
-  ioEnv0 <- newIOEnvWithPermissions perms envConnection envModel cwd (headlessVerbose opts)
+  ioEnvResult <- trySync (newIOEnvWithPermissions perms envConnection envModel cwd (headlessVerbose opts))
+  ioEnv0 <- case ioEnvResult of
+    Left _ -> failConfiguration (T.unpack httpClientInitializationError)
+    Right env -> pure env
   mTelemetrySink <- mapM newUsageTelemetrySink (resolveUsageLog optUsageLog envSettings)
   let ioEnv = ioEnv0
         { ioEffortLevel = effort
-        , ioWorkingDirs = workingDirs
+        , ioWorkingDirs = flagDirs <> settingDirs
         , ioToolProfile = toolProfile
         , ioUsageTelemetry = mTelemetrySink
         }
@@ -293,9 +316,8 @@ runHach = do
           turnRes <- runAntigravityTurn (alRuntime launch) ioEnv' emitEvent rawPrompt
           let priorHistory = maybe [] (cleanHistoryForSession . snd) loadedExternal
               fullHistory = priorHistory ++ map markAcpMessage (atrMessages turnRes)
-              hasSessionHistory = not (null (cleanHistoryForSession fullHistory))
-          saveRunSession destination activeSid envConnection (ioModel ioEnv') mPrevInfo 0 fullHistory
-          when (agent == AntigravityAgent && hasSessionHistory) $
+          saved <- saveRunSession destination activeSid envConnection (ioModel ioEnv') mPrevInfo 0 fullHistory
+          when (agent == AntigravityAgent && saved) $
             saveSessionAcpId destination activeSid (atrSessionId turnRes)
               `catchIOError` \err -> hPutStrLn stderr ("ACP session sidecar save error: " <> show err)
           if optPrint
@@ -325,7 +347,8 @@ runHach = do
             initialHistory = buildSessionHistory sysPrompt mLoadedHistory prompt
             goalCheckpoint action = action `catchIOError` \err ->
               failConfiguration ("Goal checkpoint failed: " <> show err)
-            save spent history = goalCheckpoint (checkpointRunSession destination activeSid envConnection envModel mPrevInfo spent history)
+            save spent history = goalCheckpoint $ void
+              (checkpointRunSession destination activeSid envConnection envModel mPrevInfo spent history)
             saveGoal condition = goalCheckpoint (saveSessionGoal destination activeSid condition)
 
         let goalRun = case turn of
@@ -361,7 +384,7 @@ runHach = do
             when (not optPrint) $
               putStrLn ("\nStarting agent loop for task: " <> T.unpack prompt)
             (result, finalHistory, spentUsd) <- runIO ioEnv (agentLoop agentConfig tools initialHistory)
-            saveRunSession destination activeSid envConnection envModel mPrevInfo spentUsd finalHistory
+            _ <- saveRunSession destination activeSid envConnection envModel mPrevInfo spentUsd finalHistory
 
             if optPrint
               then TIO.putStrLn (formatPrintResult optOutputFormat result)
@@ -397,6 +420,10 @@ runGoalTrust change message = do
   case result of
     Left err -> dieCommand ("Could not update workspace goal trust: " <> T.pack (show err))
     Right workspace -> putStrLn (message <> show workspace) >> exitSuccess
+
+requireCurrentDirectory :: (T.Text -> IO FilePath) -> IO FilePath
+requireCurrentDirectory failStartup = getCurrentDirectory `catchIOError` \_ ->
+  failStartup "Cannot determine the current working directory. Change to an existing directory and retry."
 
 dieCommand :: T.Text -> IO a
 dieCommand err = TIO.hPutStrLn stderr err >> exitFailure
@@ -459,6 +486,19 @@ exitOnHeadlessFailureWith mGs result =
   case resolveHeadlessExitCode result mGs of
     ExitSuccess      -> pure ()
     ExitFailure code -> exitWith (ExitFailure code)
+
+validateWorkingDirs :: (String -> IO FilePath) -> [FilePath] -> IO [FilePath]
+validateWorkingDirs failStartup = traverse validate
+  where
+    validate path
+      | all isSpace path = invalid
+      | otherwise = do
+          absolute <- makeAbsolute path
+          exists <- doesDirectoryExist absolute
+          if exists then pure absolute else invalid
+      where
+        invalid = failStartup ("Configuration error: Additional working directory " <> show path <>
+          " does not exist or is not a directory. Check --add-dir and working_directories.")
 
 -- | Resolve the workspace selected by the CLI before any task, command, or TUI
 -- work begins. The process remains rooted at the repository checkout so the

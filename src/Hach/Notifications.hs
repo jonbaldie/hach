@@ -4,6 +4,7 @@ module Hach.Notifications
   ( sendOsNotification
   , sendDesktopNotification
   , notificationCreateProcess
+  , limitNotificationText
   , escapeAppleScript
   ) where
 
@@ -21,19 +22,20 @@ escapeAppleScript :: Text -> Text
 escapeAppleScript t =
   T.replace "\"" "\\\"" (T.replace "\\" "\\\\" t)
 
+limitNotificationText :: Text -> Text -> (Text, Text)
+limitNotificationText title msg = (T.take 100 title, T.take 200 msg)
+
 -- | Construct the process specification for an OS desktop notification.
 -- Uses direct executable dispatch (proc) rather than shell execution to prevent
 -- command injection.
 notificationCreateProcess :: Text -> Text -> CreateProcess
 notificationCreateProcess title msg =
-  let cleanTitle = escapeAppleScript (T.take 100 title)
-      cleanMsg   = escapeAppleScript (T.take 200 msg)
+  let (limitedTitle, limitedMsg) = limitNotificationText title msg
+      appleScriptLiteral text = "\"" ++ T.unpack (escapeAppleScript text) ++ "\""
   in if os == "darwin"
-       then
-         let script = "display notification \"" ++ T.unpack cleanMsg ++ "\" with title \"" ++ T.unpack cleanTitle ++ "\""
-         in proc "osascript" ["-e", script]
-       else
-         proc "notify-send" [T.unpack (T.take 100 title), T.unpack (T.take 200 msg)]
+       then proc "osascript" ["-e", "display notification " ++ appleScriptLiteral limitedMsg
+                                      ++ " with title " ++ appleScriptLiteral limitedTitle]
+       else proc "notify-send" [T.unpack limitedTitle, T.unpack limitedMsg]
 
 -- | Dispatch an OS desktop notification.
 sendOsNotification :: Text -> IO ()
@@ -43,10 +45,13 @@ sendOsNotification msg = do
 
 -- | Dispatch an OS desktop notification with title and message.
 sendDesktopNotification :: Text -> Text -> IO (Maybe Text)
-sendDesktopNotification title msg = do
-  let procSpec = notificationCreateProcess title msg
-  res <- trySync (readCreateProcessWithExitCode procSpec "")
-  case res of
-    Left ex -> pure (Just (T.pack (show ex)))
-    Right (ExitSuccess, _, _) -> pure Nothing
-    Right (ExitFailure _, _, err) -> pure (Just (if null err then "Notification command failed" else T.pack err))
+sendDesktopNotification title msg
+  | T.any (== '\0') title = pure (Just "title must not contain NUL characters.")
+  | T.any (== '\0') msg = pure (Just "message must not contain NUL characters.")
+  | otherwise = do
+      let procSpec = notificationCreateProcess title msg
+      res <- trySync (readCreateProcessWithExitCode procSpec "")
+      case res of
+        Left ex -> pure (Just (T.pack (show ex)))
+        Right (ExitSuccess, _, _) -> pure Nothing
+        Right (ExitFailure _, _, err) -> pure (Just (if null err then "Notification command failed" else T.pack err))

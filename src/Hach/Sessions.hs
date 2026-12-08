@@ -91,9 +91,11 @@ writeSession dir info msgs = do
       publish newMeta newTranscript rollback = mask_ $ do
         renameFile newMeta meta
         renameFile newTranscript transcript `onException` rollback
-  withStaged dir (Aeson.encode info) $ \newMeta ->
-    withStaged dir jsonl $ \newTranscript -> do
-      previous <- readStoredFile meta
+  previous <- readStoredFile meta
+  let storedInfo = previous >>= decodeMetadata (takeFileName meta)
+      metadata = info { siCreatedAt = maybe (siCreatedAt info) siCreatedAt storedInfo }
+  withStaged dir (Aeson.encode metadata) $ \newMeta ->
+    withStaged dir jsonl $ \newTranscript ->
       case previous of
         Nothing -> publish newMeta newTranscript (removeFile meta)
         Just bytes -> withStaged dir (BSL.fromStrict bytes) $ \backup ->
@@ -492,10 +494,11 @@ saveRunSession, checkpointRunSession
   -> Maybe SessionInfo
   -> Double          -- ^ reported spend of this run, in USD
   -> [Message]
-  -> IO ()
+  -> IO Bool
 saveRunSession dest sid connection model previous spend history =
-  checkpointRunSession dest sid connection model previous spend history `catchIOError` \err ->
+  checkpointRunSession dest sid connection model previous spend history `catchIOError` \err -> do
     hPutStrLn stderr ("Session save error: " <> show err)
+    pure False
 
 checkpointRunSession dest activeSid connection model mPrevInfo runSpendUsd finalHistory = do
   let cleanHistory = cleanHistoryForSession finalHistory
@@ -508,15 +511,18 @@ checkpointRunSession dest activeSid connection model mPrevInfo runSpendUsd final
            | otherwise -> ioError e
     Right st | Posix.isRegularFile st && Posix.linkCount st == 1 -> pure True
              | otherwise -> ioError (userError "Unsafe saved goal file.")
-  when (totalTurns > 0 || totalCost /= 0 || active) $ do
-    timestamp <- currentTimestampIso8601
-    let sessionInfo = SessionInfo
-          { siId        = activeSid
-          , siCreatedAt = timestamp
-          , siModel     = model
-          , siTurns     = totalTurns
-          , siCostUsd   = totalCost
-          , siProvider  = Just (interfaceName (icInterface connection))
-          }
-    writeSession (takeDirectory path) sessionInfo cleanHistory
+  if totalTurns > 0 || totalCost /= 0 || active
+    then do
+      timestamp <- maybe currentTimestampIso8601 (pure . siCreatedAt) mPrevInfo
+      let sessionInfo = SessionInfo
+            { siId        = activeSid
+            , siCreatedAt = timestamp
+            , siModel     = model
+            , siTurns     = totalTurns
+            , siCostUsd   = totalCost
+            , siProvider  = Just (interfaceName (icInterface connection))
+            }
+      writeSession (takeDirectory path) sessionInfo cleanHistory
+      pure True
+    else pure False
 

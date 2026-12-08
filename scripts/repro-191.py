@@ -78,7 +78,7 @@ def run(binary, mode, interaction, write=False, ask=False):
         else:
             assert result.returncode == 0, result.stderr
         if not ask:
-            expected = ("Message sent to agent agent-1: hello" if interaction["id"] == "SendMessage"
+            expected = ("Error: Subagents are not implemented." if interaction["id"] == "SendMessage"
                         else "Prompted user: hello")
             assert contents[0] == expected, contents
 

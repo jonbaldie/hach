@@ -78,22 +78,30 @@ class HachDev(unittest.TestCase):
         for value in ("private-env-value", "private-stdout", "private-stderr", "--exec", str(self.root)):
             self.assertNotIn(value, content)
 
-    def test_real_uncaught_exception_from_removed_cwd(self):
+    def test_removed_cwd_records_the_exit_for_each_cli_intent(self):
         gone = self.root / "removed-cwd"
-        gone.mkdir()
 
         def remove_cwd():
             os.chdir(gone)
             os.rmdir(gone)
 
-        result = subprocess.run([LAUNCHER, "--version"], env=self.env,
-                                preexec_fn=remove_cwd, capture_output=True, text=True, timeout=20)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("Uncaught exception", result.stderr)
-        self.assertIn("getWorkingDirectory", result.stderr)
-        _, events = self.logs()
-        self.assertEqual([event["event"] for event in events], ["start", "result"])
-        self.assertEqual(events[1]["outcome"], {"exit": 1})
+        for args, exit_code in ((["--version"], 0), (["--exec", "printf unexpected"], 1)):
+            with self.subTest(args=args):
+                gone.mkdir()
+                result = subprocess.run([LAUNCHER, *args], env=self.env, preexec_fn=remove_cwd,
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, exit_code, result.stderr)
+                if exit_code == 0:
+                    self.assertTrue(result.stdout.startswith("hach "), result.stdout)
+                    self.assertEqual(result.stderr, "")
+                else:
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("working directory", result.stderr.lower())
+                    self.assertNotIn("Uncaught exception", result.stderr)
+                path, events = self.logs()
+                self.assertEqual([event["event"] for event in events], ["start", "result"])
+                self.assertEqual(events[1]["outcome"], {"exit": exit_code})
+                path.unlink()
 
     def test_missing_executable(self):
         env = dict(self.env, HACH_DEV_BIN=str(self.root / "missing-hach"))

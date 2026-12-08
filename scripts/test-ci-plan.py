@@ -19,7 +19,8 @@ class Impact(unittest.TestCase):
     def test_shared_fixture_and_release_workflow(self):
         p = plan(['scripts/test-autocompact.py', '.github/workflows/release.yml'])
         self.assertEqual(p['cli'], ['test-approval-tui.py', 'test-autocompact-tui.py', 'test-autocompact.py',
-                                    'test-tool-profiles.py', 'test-tui-paste.py'])
+                                    'test-background-output.py', 'test-hook-warning.py', 'test-push-notification.py',
+                                    'test-skill-command.py', 'test-tool-profiles.py', 'test-tui-paste.py'])
         self.assertEqual(p['scripts'], ['test-release-homebrew.py', 'test-release-version.py'])
         self.assertFalse(p['build'] or p['specs'])
 

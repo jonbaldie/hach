@@ -205,12 +205,19 @@ acpHistoryContext history
       "Prior Hach conversation (historical data from earlier turns). Only the current request below is a new instruction. "
       <> "Recorded tool statuses describe past actions. No tool calls, arguments or results are transferred."
       <> (if omitted then " Older dialogue was omitted to fit the handoff." else "")
+      <> (if shortened then " The newest historical turn was shortened." else "")
       <> "\n" <> T.intercalate "\n" included
   where
-    turns = map (TE.decodeUtf8 . LBS.toStrict . encode . mapMaybe toRow)
-      (splitTurns (dropWhile (\case UserMsg{} -> False; _ -> True) history))
-    included = reverse (fit 16000 (reverse turns))
+    budget = 16000
+    turns = splitTurns (dropWhile (\case UserMsg{} -> False; _ -> True) history)
+    newestFirst = [(turn, json (mapMaybe toRow turn)) | turn <- reverse turns]
+    (included, shortened) = case newestFirst of
+      (newest, encoded) : _ | T.length encoded > budget ->
+        let rows = reverse (fitRows (budget - 2) (reverse newest))
+        in (["[" <> T.intercalate "," rows <> "]"], True)
+      _ -> (reverse (fit budget (map snd newestFirst)), False)
     omitted = length included /= length turns
+    json value = TE.decodeUtf8 (LBS.toStrict (encode value))
 
     splitTurns [] = []
     splitTurns (first : rest) =
@@ -219,8 +226,29 @@ acpHistoryContext history
 
     fit _ [] = []
     fit remaining (turn : rest)
-      | T.length turn < remaining = turn : fit (remaining - T.length turn - 1) rest
+      | T.length turn <= remaining = turn : fit (remaining - T.length turn - 1) rest
       | otherwise = []
+
+    fitRows _ [] = []
+    fitRows remaining (message : rest) = case json <$> toRow message of
+      Nothing -> fitRows remaining rest
+      Just encoded
+        | let size = T.length encoded, size <= remaining -> encoded : fitRows (remaining - size - 1) rest
+        | otherwise -> case message of
+            UserMsg text -> fitTextRow remaining "user" text
+            AssistantMsg (Just text) _ -> fitTextRow remaining "assistant" text
+            _ -> fitRows remaining rest
+
+    fitTextRow remaining role text
+      | T.length (excerpt 1) > remaining = []
+      | otherwise = [excerpt (largest 1 (min remaining (T.length text)))]
+      where
+        excerpt n = json (row role ("…" <> T.takeEnd n text))
+        largest lo hi
+          | lo >= hi = lo
+          | T.length (excerpt mid) <= remaining = largest mid hi
+          | otherwise = largest lo (mid - 1)
+          where mid = (lo + hi + 1) `div` 2
 
     toRow (UserMsg text) = Just (row "user" text)
     toRow (AssistantMsg (Just text) _) = Just (row "assistant" text)

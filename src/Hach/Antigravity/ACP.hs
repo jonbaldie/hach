@@ -518,17 +518,16 @@ acpInitialize client = withSetupDeadline client $ do
     _ -> pure initialized
 
 withSetupDeadline :: AcpClient -> IO (Either AcpError a) -> IO (Either AcpError a)
-withSetupDeadline client action = case acAgent client of
-  AntigravityAgent -> action
-  GrokAgent -> do
-    outcome <- timeout 10000000 action
-    case outcome of
-      Just result -> pure result
-      Nothing -> do
-        let err = AcpSetupError "Grok ACP session setup timed out."
-        atomically $ modifyTVar' (acClosed client) (<|> Just err)
-        acpKillGroup client
-        pure (Left err)
+withSetupDeadline client action = do
+  outcome <- timeout 10000000 action
+  case outcome of
+    Just result -> pure result
+    Nothing -> do
+      let agent = externalAgentName (externalAgentConfig (acAgent client))
+          err = AcpSetupError (agent <> " ACP session setup timed out.")
+      atomically $ modifyTVar' (acClosed client) (<|> Just err)
+      acpKillGroup client
+      pure (Left err)
 
 withSessionWorkspace
   :: AcpClient

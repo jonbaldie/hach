@@ -742,17 +742,20 @@ spec = do
         r2 <- executeCodingTool (workspaceAt testSandbox) (ToolCall "w2" "exit_worktree" "{}")
         r2 `shouldBe` ToolError "Not currently inside a worktree."
 
-      it "executes ListAgents and list_agents" $ do
-        r1 <- executeCodingTool (workspaceAt ".") (ToolCall "a1" "ListAgents" "{}")
-        r1 `shouldBe` ToolSuccess "Available subagents: explore, plan."
-        r2 <- executeCodingTool (workspaceAt ".") (ToolCall "a2" "list_agents" "{}")
-        r2 `shouldBe` ToolSuccess "Available subagents: explore, plan."
+      it "reports that the subagent tools are not implemented" $ do
+        let calls =
+              [ (["Agent", "agent"], "{\"name\":\"reviewer\",\"prompt\":\"summarize the meeting\"}")
+              , (["ListAgents", "list_agents", "listagents"], "{}")
+              , (["SendMessage", "send_message"], "{\"agent_id\":\"reviewer\",\"message\":\"hello\"}")
+              ]
+        mapM_ (\(names, args) -> mapM_ (\name ->
+          executeCodingTool (workspaceAt ".") (ToolCall "agent-test" name args)
+            `shouldReturn` ToolError "Subagents are not implemented.") names) calls
 
-      it "executes EndConversation and end_conversation" $ do
-        r1 <- executeCodingTool (workspaceAt ".") (ToolCall "e1" "EndConversation" "{}")
-        r1 `shouldBe` ToolSuccess "Conversation completed by agent."
-        r2 <- executeCodingTool (workspaceAt ".") (ToolCall "e2" "end_conversation" "{}")
-        r2 `shouldBe` ToolSuccess "Conversation completed by agent."
+      it "reports that EndConversation is not implemented" $ do
+        mapM_ (\name -> executeCodingTool (workspaceAt ".") (ToolCall "end-test" name "{}")
+          `shouldReturn` ToolError "Ending the conversation via this tool is not implemented.")
+          ["EndConversation", "end_conversation"]
 
       it "manages tasks via TaskCreate and TaskList" $ do
         r1 <- executeCodingTool (workspaceAt ".") (ToolCall "t1" "TaskCreate" "{\"name\":\"Build feature\"}")
@@ -818,9 +821,9 @@ spec = do
             indexOf "stderr-1" out `shouldSatisfy` (< indexOf "stderr-final" out)
           Just (ToolError err) -> expectationFailure (T.unpack err)
           Nothing -> expectationFailure "Timed out waiting for final background output"
-      it "cancels a large-output public TaskCreate without truncating collected output" $ do
+      it "cancels a public TaskCreate and preserves output below the retention limit" $ do
         let marker = testSandbox </> "large-output-emitted"
-            command = "python3 -c 'import sys,time; [sys.stdout.write(\"x\"*100+\"\\n\") for _ in range(1000)]; sys.stdout.flush(); open(\"large-output-emitted\",\"w\").write(\"ok\"); time.sleep(30)'"
+            command = "python3 -c 'import sys,time; [sys.stdout.write(\"x\"*100+\"\\n\") for _ in range(200)]; sys.stdout.flush(); open(\"large-output-emitted\",\"w\").write(\"ok\"); time.sleep(30)'"
             args = "{\"name\":\"large-output\",\"command\":" <> T.pack (show command) <> "}"
             waitForMarker = do
               exists <- doesFileExist marker
@@ -849,8 +852,8 @@ spec = do
               case output of
                 ToolSuccess out -> do
                   let completeLines = filter (== T.replicate 100 "x") (T.lines out)
-                  length completeLines `shouldBe` 1000
-                  out `shouldNotSatisfy` T.isInfixOf "[Output truncated"
+                  length completeLines `shouldBe` 200
+                  out `shouldNotSatisfy` T.isInfixOf "[Earlier background output discarded]"
                 ToolError err -> expectationFailure (T.unpack err)
         run `finally` cleanupMarker
 

@@ -20,11 +20,16 @@ module Hach.Skills
   , injectDynamicContext
   ) where
 
-import Hach.CredentialStore (readContextBytes)
+import Hach.CredentialStore (readContextBytes, readStartupContextBytes)
 import Hach.Exception (trySync)
 import Hach.Paths (resolveWorkspacePath, workspaceAt)
+import Hach.ProcessGroup (withForegroundProcess)
 import Control.Applicative ((<|>))
+import Control.Concurrent (threadDelay)
 import Control.Monad (guard)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (ExceptT(ExceptT), runExceptT)
+import qualified Data.ByteString as BS
 import Data.Char (isSpace, toLower)
 import Data.List (dropWhileEnd, nubBy, sort)
 import Data.Map.Strict (Map)
@@ -33,11 +38,14 @@ import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import qualified Data.Text.Encoding.Error as TE
 import System.Directory (doesDirectoryExist, doesFileExist, getHomeDirectory, listDirectory)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
-import System.Process (CreateProcess(cwd), readCreateProcessWithExitCode, shell)
+import System.IO (IOMode(ReadWriteMode), withBinaryFile)
+import System.Process (CreateProcess(..), StdStream(..), getProcessExitCode, shell)
+import System.Timeout (timeout)
 
 -- | Source location of a discovered skill.
 data SkillSource
@@ -161,7 +169,7 @@ discoverSkillsFromDir source dir = do
       if not fileOk
         then pure Nothing
         else do
-          contentRes <- trySync (readContextBytes skillFile)
+          contentRes <- trySync (readStartupContextBytes skillFile)
           case contentRes of
             Left _ -> pure Nothing
             Right bytes ->
@@ -197,27 +205,25 @@ substituteArguments args content = T.replace "$ARGUMENTS" args content
 --
 -- Dynamic context expansion can execute commands and read files, so caller
 -- text must be inserted only after that expansion has completed.
-expandSkillContent :: FilePath -> Maybe Text -> Text -> IO Text
-expandSkillContent root mArgs content = do
-  expanded <- injectDynamicContext root content
+expandSkillContent :: FilePath -> Maybe Text -> Text -> IO (Either Text Text)
+expandSkillContent root mArgs content = runExceptT $ do
+  expanded <- expandDynamicContext root content
   pure $ maybe expanded (`substituteArguments` expanded) mArgs
 
 -- | Inject dynamic context into skill content: !command lines and {{file:path}} placeholders.
 injectDynamicContext :: FilePath -> Text -> IO Text
-injectDynamicContext root raw = do
-  let ls = T.lines raw
-  expandedLines <- mapM processLine ls
-  pure (T.unlines expandedLines)
+injectDynamicContext root raw = either id id <$> runExceptT (expandDynamicContext root raw)
+
+expandDynamicContext :: FilePath -> Text -> ExceptT Text IO Text
+expandDynamicContext root raw = T.unlines <$> mapM processLine (T.lines raw)
   where
     processLine line
-      | "!" `T.isPrefixOf` T.stripStart line = do
-          let cmd = T.unpack (T.drop 1 (T.stripStart line))
-              procSpec = (shell cmd) { cwd = Just root }
-          res <- trySync (readCreateProcessWithExitCode procSpec "")
-          pure $ case res of
-            Right (ExitSuccess, out, _) -> T.stripEnd (T.pack out)
-            _                           -> line
-      | "{{file:" `T.isInfixOf` line = replaceFilePlaceholders line
+      | Just cmd <- T.stripPrefix "!" (T.stripStart line) = ExceptT $ do
+          result <- trySync (runSkillCommand root cmd)
+          pure $ case result of
+            Right outcome -> fromMaybe line <$> outcome
+            Left _ -> Right line
+      | "{{file:" `T.isInfixOf` line = lift (replaceFilePlaceholders line)
       | otherwise = pure line
 
     replaceFilePlaceholders line =
@@ -243,6 +249,38 @@ injectDynamicContext root raw = do
               pure (before <> fileContent <> nextTrailing)
             _ -> pure line
         _ -> pure line
+
+runSkillCommand :: FilePath -> Text -> IO (Either Text (Maybe Text))
+runSkillCommand root cmd = withBinaryFile "/dev/null" ReadWriteMode $ \devNull -> do
+  let spec = (shell (T.unpack cmd))
+        { cwd = Just root
+        , std_in = UseHandle devNull
+        , std_out = CreatePipe
+        , std_err = UseHandle devNull
+        }
+      seconds = 10 :: Int
+      outputKiB = 64 :: Int
+      outputLimit = outputKiB * 1024
+      waitForExit ph = do
+        status <- getProcessExitCode ph
+        maybe (threadDelay 20000 >> waitForExit ph) pure status
+  withForegroundProcess spec $ \killGroup (_, mOut, _, ph) -> do
+    let collect = case mOut of
+          Nothing -> pure (Right Nothing)
+          Just out -> do
+            bytes <- BS.hGet out (outputLimit + 1)
+            if BS.length bytes > outputLimit
+              then pure (Left ("Skill command output exceeded " <> T.pack (show outputKiB) <> " KiB."))
+              else do
+                status <- waitForExit ph
+                pure $ Right $ if status == ExitSuccess
+                  then Just (T.stripEnd (TE.decodeUtf8With TE.lenientDecode bytes))
+                  else Nothing
+    result <- timeout (seconds * 1000000) collect
+    case result of
+      Nothing -> killGroup >> pure (Left ("Skill command timed out after " <> T.pack (show seconds) <> " seconds."))
+      Just (Left err) -> killGroup >> pure (Left err)
+      Just success -> pure success
 
 -- | Inspect a user message for skill invocation tokens (e.g. '/to-spec').
 parseSkillInvocations :: SkillCatalog -> Text -> (Text, [Skill])
@@ -301,7 +339,8 @@ expandSlashInvokedPrompt root rawInput = do
   where
     expandOne args sk = do
       expanded <- expandSkillContent root (Just args) (skillContent sk)
-      pure sk { skillContent = T.stripEnd expanded }
+      let content = either (\err -> "[Skill expansion failed: " <> err <> "]") T.stripEnd expanded
+      pure sk { skillContent = content }
 
 -- | Compute the inline completion suffix for the slash-command currently being typed.
 -- Only user-invocable skills participate.

@@ -32,7 +32,7 @@ module Hach.CLI
 
 import Hach.Core (RunFailure(..), RunOutcome(..), StopReason(..), runOutcome)
 import Hach.Inference (ProviderCapabilities(..))
-import Hach.Settings (Settings(..), parseSessionEffortLevel)
+import Hach.Settings (Settings(..), finiteNonNegativeUsd, parseSessionEffortLevel)
 import Hach.Types
   ( AgentResult(..)
   , externalAgentRunnerLabel
@@ -145,6 +145,11 @@ parseExecTimeout val
   | otherwise = case readMaybe val :: Maybe Integer of
       Just n | n >= 1 && n <= toInteger maxExecTimeoutSeconds -> Just (fromInteger n)
       _ -> Nothing
+
+parseMaxTurns :: String -> Maybe Int
+parseMaxTurns val = case readMaybe val :: Maybe Integer of
+  Just n | n > 0 && n <= toInteger (maxBound :: Int) -> Just (fromInteger n)
+  _ -> Nothing
 
 parseAutoCompactLimit :: String -> Maybe Int
 parseAutoCompactLimit = digits 0
@@ -650,15 +655,15 @@ parseCliArgs args = go args defaultCliOptions []
 
       | arg == "--max-turns" =
           case rest of
-            (val : rest') -> case readMaybe val of
-              Just n | n > 0 -> go rest' opts { optMaxTurns = Just n } promptWords
-              _              -> Left "--max-turns requires a positive integer"
+            (val : rest') -> case parseMaxTurns val of
+              Just n  -> go rest' opts { optMaxTurns = Just n } promptWords
+              Nothing -> Left "--max-turns requires a positive integer"
             [] -> Left "--max-turns requires an argument"
 
       | Just val <- stripPrefix "--max-turns=" arg =
-          case readMaybe val of
-            Just n | n > 0 -> go rest opts { optMaxTurns = Just n } promptWords
-            _              -> Left "--max-turns= requires a positive integer"
+          case parseMaxTurns val of
+            Just n  -> go rest opts { optMaxTurns = Just n } promptWords
+            Nothing -> Left "--max-turns= requires a positive integer"
 
       | arg == "--autocompact" =
           case rest of
@@ -684,15 +689,15 @@ parseCliArgs args = go args defaultCliOptions []
 
       | arg == "--max-budget-usd" =
           case rest of
-            (val : rest') -> case readMaybe val of
-              Just d | d >= 0 -> go rest' opts { optMaxBudgetUsd = Just d } promptWords
-              _               -> Left "--max-budget-usd requires a positive number"
+            (val : rest') -> case readMaybe val >>= finiteNonNegativeUsd of
+              Just d  -> go rest' opts { optMaxBudgetUsd = Just d } promptWords
+              Nothing -> Left "--max-budget-usd requires a positive number"
             [] -> Left "--max-budget-usd requires an argument"
 
       | Just val <- stripPrefix "--max-budget-usd=" arg =
-          case readMaybe val of
-            Just d | d >= 0 -> go rest opts { optMaxBudgetUsd = Just d } promptWords
-            _               -> Left "--max-budget-usd= requires a positive number"
+          case readMaybe val >>= finiteNonNegativeUsd of
+            Just d  -> go rest opts { optMaxBudgetUsd = Just d } promptWords
+            Nothing -> Left "--max-budget-usd= requires a positive number"
 
       | arg == "--append-system-prompt" =
           case rest of

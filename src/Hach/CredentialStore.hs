@@ -1,7 +1,10 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 
-module Hach.CredentialStore (Credential(..), readRecord, writeRecord, removeRecord, authDirectory, reservedCredentialName, readContextBytes) where
+module Hach.CredentialStore
+  ( Credential(..), readRecord, writeRecord, removeRecord, authDirectory
+  , reservedCredentialName, readContextBytes, readStartupContextBytes, screenContextBytes
+  ) where
 
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, bracket, bracketOnError, onException, try)
@@ -19,7 +22,7 @@ import System.FilePath (isAbsolute, takeFileName, (</>))
 import System.IO (hClose, openBinaryTempFile)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (fileMode, fileOwner, getFdStatus, getFileStatus, getSymbolicLinkStatus, isDirectory, intersectFileModes, isRegularFile, linkCount)
-import System.Posix.IO (OpenMode(ReadOnly), closeFd, cloexec, defaultFileFlags, fdToHandle, handleToFd, nofollow, nonBlock, openFd)
+import System.Posix.IO (OpenMode(ReadOnly), closeFd, cloexec, defaultFileFlags, fdToHandle, handleToFd, noctty, nofollow, nonBlock, openFd)
 import System.Posix.Types (Fd(..))
 #if defined(darwin_HOST_OS)
 import Foreign.C.Types (CInt(..))
@@ -42,11 +45,27 @@ recordPrefix :: BS.ByteString
 recordPrefix = "\NULHACH-PRIVATE-v1\NUL"
 
 readContextBytes :: FilePath -> IO BS.ByteString
-readContextBytes path = do
+readContextBytes = readContextWith BS.readFile
+
+readStartupContextBytes :: FilePath -> IO BS.ByteString
+readStartupContextBytes = readContextWith $ \path ->
+  let open = openFd path ReadOnly defaultFileFlags
+        { nofollow = True, nonBlock = True, cloexec = True, noctty = True }
+      checkedHandle fd = do
+        status <- getFdStatus fd
+        unless (isRegularFile status) $ ioError (userError "expected a regular file")
+        fdToHandle fd
+  in bracket (bracketOnError open closeFd checkedHandle) hClose BS.hGetContents
+
+readContextWith :: (FilePath -> IO BS.ByteString) -> FilePath -> IO BS.ByteString
+readContextWith readBytes path = do
   resolved <- canonicalizePath path
   inSessionStore <- sessionStoreExclusion
   when (inSessionStore resolved) (fail "Access denied: private Hach session store.")
-  bytes <- BS.readFile resolved
+  readBytes resolved >>= screenContextBytes
+
+screenContextBytes :: BS.ByteString -> IO BS.ByteString
+screenContextBytes bytes = do
   when (recordPrefix `BS.isPrefixOf` bytes) (fail "Private Hach credential record.")
   pure bytes
 

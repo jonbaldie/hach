@@ -36,14 +36,17 @@ class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.calls.append(('POST', self.path, self.headers.get('Authorization'), body))
-        self.respond({'choices': [{'finish_reason': 'stop', 'message': {'content': self.server.receipt}}]})
+        if self.server.turn_status != 200:
+            self.respond({'error': {'message': 'Fixture rejected this turn'}}, self.server.turn_status)
+        else:
+            self.respond({'choices': [{'finish_reason': 'stop', 'message': {'content': self.server.receipt}}]})
 
 
 def verify(binary, root, stack):
     def listen(receipt, catalog_model):
         server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Endpoint))
         server.calls, server.receipt, server.catalog_model = [], receipt, catalog_model
-        server.catalog_status = 200
+        server.catalog_status = server.turn_status = 200
         Thread(target=server.serve_forever, daemon=True).start()
         stack.callback(server.shutdown)
         return server, f'http://127.0.0.1:{server.server_port}/v1'
@@ -61,7 +64,7 @@ def verify(binary, root, stack):
     socket = root / 'catalog.sock'
 
     def tmux(*args, check=True):
-        result = subprocess.run(['tmux', '-S', str(socket), '-f', '/dev/null', '-u', *args],
+        result = subprocess.run(['tmux', '-S', os.path.relpath(socket, workspace), '-f', '/dev/null', '-u', *args],
                                 cwd=workspace, env=env, capture_output=True, text=True, timeout=8)
         if check and result.returncode:
             raise RuntimeError(f'tmux {args[0]} failed on {socket.name}: {result.stderr.strip()}')
@@ -155,6 +158,61 @@ def verify(binary, root, stack):
         assert 'reasoning_effort' not in manual[3]
     finally:
         tmux('kill-server', check=False)
+
+    socket = root / 'unused-acp.sock'
+    agy = root / 'agy'
+    agy.write_text('''#!/usr/bin/env python3
+import json
+import sys
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'initialize':
+        result = {'protocolVersion': 1}
+    elif method == 'session/new':
+        result = {'sessionId': 'fixture-acp-id', 'models': {
+            'availableModels': [{'modelId': 'acp-fixture-model'}],
+            'currentModelId': 'acp-fixture-model'}}
+    elif method == 'session/close':
+        result = {}
+    else:
+        raise SystemExit('Unexpected fixture method: ' + method)
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+''')
+    agy.chmod(0o700)
+    env['HACH_AGY_BIN'] = str(agy)
+    second.turn_status = 401
+    sessions = home / '.hach' / 'sessions'
+    before_meta = set(sessions.glob('*/*.meta.json'))
+    before_acp = set(sessions.glob('*/*.acp.json'))
+    acp_argv = [binary, '--provider', 'antigravity']
+    stderr = root / 'unused-acp.stderr'
+    try:
+        tmux('new-session', '-d', '-x', '120', '-y', '32',
+             shlex.join(acp_argv) + ' 2>' + shlex.quote(str(stderr)))
+        wait('Prompt (Active)')
+        submit('/model openai-compatible second-catalog-model')
+        wait('Model switched to: second-catalog-model')
+        submit('Say hello')
+        wait('HTTP 401')
+        submit('/quit')
+        deadline = time.monotonic() + 8
+        while tmux('list-sessions', check=False):
+            assert time.monotonic() < deadline, 'TUI did not exit on /quit'
+            time.sleep(0.04)
+        sidecar_attempt = 'ACP session sidecar update error.' in stderr.read_text()
+        print(f'ACP sidecar attempted after failed save: {sidecar_attempt}', flush=True)
+        assert not sidecar_attempt, 'sidecar update ran after session save failed'
+        assert any(sessions.glob('*/')), 'private session storage is unavailable'
+        assert set(sessions.glob('*/*.meta.json')) == before_meta, 'unexpected saved session'
+        added = set(sessions.glob('*/*.acp.json')) - before_acp
+        print(f'Unanswered switched turn left {len(added)} ACP sidecars', flush=True)
+        assert not added, 'ACP sidecar without a saved session'
+    finally:
+        tmux('kill-server', check=False)
+        second.turn_status = 200
+        env.pop('HACH_AGY_BIN')
 
     socket = root / 'workspace.sock'
     env.pop('OPENAI_BASE_URL')

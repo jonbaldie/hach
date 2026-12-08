@@ -480,6 +480,7 @@ data TranscriptScrollEffect = ScrollByRows !Int | ScrollToEnd
 -- | Full screen state for the TUI.
 data TuiState = TuiState
   { tsModelName          :: !Text
+  , tsModelEpoch         :: !Int
   , tsCurrentTurn        :: !Int
   , tsMaxTurns           :: !(Maybe Int)
   , tsStatus             :: !TuiStatus
@@ -585,6 +586,7 @@ tsHistoryScroll = tsTranscriptScroll
 initialTuiState :: Text -> Maybe Int -> TuiState
 initialTuiState model maxTurns = TuiState
   { tsModelName          = model
+  , tsModelEpoch         = 0
   , tsCurrentTurn        = 0
   , tsMaxTurns           = maxTurns
   , tsStatus             = StatusIdle
@@ -684,6 +686,7 @@ data TuiEvent
   | EvHarness !AgentEvent
   | EvConversation ![Message]
   | EvWorker !Int !WorkerEvent
+  | EvAsyncPreToolHookFailure !Int !Int  -- ^ Session and model epochs, independent of the active turn.
   | EvGoalTick
   | EvProviderModels !Int !InferenceInterface !ProviderModels
   | EvModelDiscoveryDone !Int

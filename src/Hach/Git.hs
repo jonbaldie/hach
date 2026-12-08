@@ -176,19 +176,23 @@ getGitStatus root = do
     then pure (parsePorcelainStatus "HEAD" (T.pack out))
     else pure (GitStatusInfo "unknown" False [] [])
 
--- | Fetch the working tree's diff against @HEAD@, or git's error output.
+-- | Fetch the working tree's diff against @HEAD@, or a short Git diagnostic.
 getGitDiff :: FilePath -> IO (Either Text Text)
 getGitDiff root = do
-  (headCode, _, _) <- runGit root ["rev-parse", "--verify", "--quiet", "HEAD"]
-  baseline <- if headCode == ExitFailure 1
-    then do
+  (headCode, _, headErr) <- runGit root ["rev-parse", "--verify", "--quiet", "HEAD"]
+  case headCode of
+    ExitSuccess -> diffAgainst "HEAD"
+    ExitFailure 1 -> do
       (code, hash, _) <- runGit root ["hash-object", "-t", "tree", "/dev/null"]
-      pure $ if code == ExitSuccess then takeWhile (/= '\n') hash else "HEAD"
-    else pure "HEAD"
-  (code, out, err) <- runGit root ["diff", baseline]
-  pure $ if code == ExitSuccess
-    then Right (T.pack out)
-    else Left (T.strip (T.pack err))
+      diffAgainst (if code == ExitSuccess then takeWhile (/= '\n') hash else "HEAD")
+    ExitFailure _ -> pure (Left (shortDiagnostic headErr))
+  where
+    diffAgainst baseline = do
+      (code, out, err) <- runGit root ["diff", baseline]
+      pure $ if code == ExitSuccess
+        then Right (T.pack out)
+        else Left (shortDiagnostic err)
+    shortDiagnostic = T.take 200 . T.stripEnd . T.takeWhile (/= '\n') . T.stripStart . T.pack
 
 -- | Validate that a worktree name is safe (alphanumeric, no traversal, no leading dashes, no path separators, and no invalid Git ref patterns).
 isValidWorktreeName :: Text -> Bool

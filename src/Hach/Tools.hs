@@ -115,6 +115,7 @@ module Hach.Tools
   , executeReplaceFileContent
   , executeRunCommand
   , runExecCommand
+  , installForegroundSignalHandler
   , stopBackgroundTasks
   , executeListDir
   , executeFindFiles
@@ -136,8 +137,9 @@ module Hach.Tools
   , executeAskUserQuestion
   ) where
 
+import Hach.Checklist (readChecklist, writeChecklist)
 import Hach.Git (createWorktree, isWorktreeDirectory)
-import Hach.Notifications (sendDesktopNotification)
+import Hach.Notifications (limitNotificationText, sendDesktopNotification)
 import Hach.CredentialStore (reservedCredentialName, readContextBytes)
 import Hach.Paths
   ( Workspace(..)
@@ -146,6 +148,7 @@ import Hach.Paths
   , relativeToWorkspace
   , resolveWorkspacePath
   )
+import Hach.ProcessGroup (installForegroundSignalHandler, withForegroundProcess)
 import Hach.ShellOutput (formatShellResult, needsShellSpill, spillShellOutput)
 import Hach.Skills (discoverSkills, expandSkillContent, skillContent, skillDisableModelInvocation)
 import Hach.Tasks
@@ -164,7 +167,6 @@ import Hach.Tasks
   , getBackgroundOutput
   , stopBackgroundProcess
   , stopAllBackgroundProcesses
-  , signalGroup
   )
 import Hach.Types
 import Hach.UserData (sessionStoreExclusion)
@@ -172,7 +174,6 @@ import Hach.Version (userAgent)
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Concurrent.Async (wait, withAsync)
-import Control.Exception (IOException, finally, onException, try)
 import Control.Monad (when)
 import Hach.Exception (trySync)
 import Data.Aeson
@@ -185,6 +186,7 @@ import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BSL
 import qualified Data.Map.Strict as Map
 import Data.List (find)
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -192,6 +194,7 @@ import qualified Data.Text.Encoding.Error as TE
 import System.IO.Unsafe (unsafePerformIO)
 import Network.HTTP.Client (Request(..), Response(..), httpLbs, newManager, parseRequest)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
+import Network.HTTP.Types.Status (statusCode, statusIsSuccessful)
 import System.Directory
   ( createDirectoryIfMissing
   , doesDirectoryExist
@@ -207,10 +210,7 @@ import System.FilePath
   , takeFileName
   )
 import System.IO (IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hIsEOF, hSeek, withBinaryFile)
-import System.IO.Error (isDoesNotExistError)
-import System.Posix.Signals (Handler(..), installHandler, raiseSignal, sigKILL, sigTERM)
-import System.Posix.Types (ProcessGroupID)
-import System.Process (CreateProcess(..), StdStream(CreatePipe), cleanupProcess, createProcess, getPid, proc, shell, waitForProcess)
+import System.Process (CreateProcess(..), StdStream(CreatePipe), proc, shell, waitForProcess)
 import System.Timeout (timeout)
 
 --------------------------------------------------------------------------------
@@ -1039,11 +1039,11 @@ toolRegistry =
   , registration "grep_search" ["grep_search", "Grep", "grep"] AuthorityRead [grepSearchToolDef, grepToolDef] (target parseGrepArgs grepQueryText) noTarget (run parseGrepArgs (\ws args -> executeGrepSearch ws (GrepSearchArgs (grepQueryText args) (grepPathText args) (grepArgCaseSensitive args))))
   , registration "WebFetch" ["WebFetch", "web_fetch", "webfetch"] AuthorityRead [webFetchToolDef] (target parseWebFetchArgs webFetchUrl) noTarget (run parseWebFetchArgs (\_ -> executeWebFetch))
   , registration "WebSearch" ["WebSearch", "web_search", "websearch"] AuthorityRead [webSearchToolDef] (target parseWebSearchArgs webSearchQuery) noTarget (run parseWebSearchArgs (\_ -> executeWebSearch))
-  , registration "Agent" ["Agent", "agent"] AuthorityInteraction [agentToolDef] (target parseAgentArgs agentArgName) noTarget (run parseAgentArgs (\_ args -> pure (ToolSuccess ("Spawned subagent '" <> agentArgName args <> "' with prompt: " <> agentArgPrompt args))))
+  , registration "Agent" ["Agent", "agent"] AuthorityInteraction [agentToolDef] (target parseAgentArgs agentArgName) noTarget (\_ _ -> subagentsUnavailable)
   , registration "TodoWrite" ["TodoWrite", "todo_write", "todowrite"] AuthorityWorkspaceWrite [todoWriteToolDef] (noArgs parseTodoWriteArgs) noTarget (run parseTodoWriteArgs (executeTodoWrite . wsRoot))
   , registration "Skill" ["Skill", "skill"] AuthorityCommand [skillToolDef] (target parseSkillToolArgs skillToolName) noTarget (run parseSkillToolArgs (executeSkill . wsRoot))
-  , registration "ListAgents" ["ListAgents", "list_agents", "listagents"] AuthorityRead [listAgentsToolDef] (noArgs (const (Right ()))) noTarget (const (const (pure (ToolSuccess "Available subagents: explore, plan."))))
-  , registration "SendMessage" ["SendMessage", "send_message"] AuthorityInteraction [sendMessageToolDef] (target parseSendMessageArgs (unAgentId . sendMsgRecipient)) noTarget (run parseSendMessageArgs (\_ args -> pure (ToolSuccess ("Message sent to agent " <> unAgentId (sendMsgRecipient args) <> ": " <> sendMsgContent args))))
+  , registration "ListAgents" ["ListAgents", "list_agents", "listagents"] AuthorityRead [listAgentsToolDef] (noArgs (const (Right ()))) noTarget (\_ _ -> subagentsUnavailable)
+  , registration "SendMessage" ["SendMessage", "send_message"] AuthorityInteraction [sendMessageToolDef] (target parseSendMessageArgs (unAgentId . sendMsgRecipient)) noTarget (\_ _ -> subagentsUnavailable)
   , registration "AskUserQuestion" ["AskUserQuestion", "ask_user_question"] AuthorityInteraction [askUserQuestionToolDef] (target parseAskUserQuestionArgs askQuestionText) noTarget (run parseAskUserQuestionArgs (\_ -> executeAskUserQuestion))
   , registration "PushNotification" ["PushNotification", "push_notification"] AuthorityInteraction [pushNotificationToolDef] (target parsePushNotificationArgs pushMessage) noTarget (run parsePushNotificationArgs (\_ -> executePushNotification))
   , registration "Monitor" ["Monitor", "monitor"] AuthorityRead [monitorToolDef] (target parseMonitorArgs (unTaskId . monitorTaskId)) noTarget (run parseMonitorArgs (\_ -> executeMonitor))
@@ -1056,9 +1056,10 @@ toolRegistry =
   , registration "ExitWorktree" ["ExitWorktree", "exit_worktree", "exitworktree"] AuthorityCommand [exitWorktreeToolDef] (noArgs (const (Right ()))) noTarget (\ws _ -> executeExitWorktree (wsRoot ws))
   , registration "EnterPlanMode" ["EnterPlanMode", "enter_plan_mode"] AuthorityInteraction [enterPlanModeToolDef] (noArgs (const (Right ()))) noTarget (const (const (pure (ToolSuccess "Entered plan mode. The agent is now in read-only planning mode."))))
   , registration "ExitPlanMode" ["ExitPlanMode", "exit_plan_mode"] AuthorityInteraction [exitPlanModeToolDef] (noArgs (const (Right ()))) noTarget (const (const (pure (ToolSuccess "Exited plan mode."))))
-  , registration "EndConversation" ["EndConversation", "end_conversation"] AuthorityInteraction [endConversationToolDef] (noArgs (const (Right ()))) noTarget (const (const (pure (ToolSuccess "Conversation completed by agent."))))
+  , registration "EndConversation" ["EndConversation", "end_conversation"] AuthorityInteraction [endConversationToolDef] (noArgs (const (Right ()))) noTarget (\_ _ -> pure (ToolError "Ending the conversation via this tool is not implemented."))
   ]
   where
+    subagentsUnavailable = pure (ToolError "Subagents are not implemented.")
     registration canonical aliases authority definitions resolver partial executor =
       ToolRegistration canonical aliases authority definitions (fmap ((,) authority) . resolver) partial executor
     target parser get call = fmap (Just . get) (parsed parser call)
@@ -1304,7 +1305,6 @@ runWorkspaceShell launch root cmd mTimeout = do
         , std_in = CreatePipe
         , std_out = CreatePipe
         , std_err = CreatePipe
-        , create_group = True
         }
   res <- trySync (runGroupWithTimeout (secs * 1000000) sh)
   case res of
@@ -1313,66 +1313,24 @@ runWorkspaceShell launch root cmd mTimeout = do
       pure $ Left ("Command timed out after " <> T.pack (show secs) <> " seconds: " <> cmd)
     Right (Just triple) -> pure $ Right triple
 
--- | Run a command in its own process group, killing the group on timeout,
--- on interrupt, and on SIGTERM.
---
--- SIGINT raises 'UserInterrupt', so 'onException' below already cleans up
--- for it, but the default SIGTERM disposition kills Hach without a
--- catchable exception, which would leave the group running (#325).
--- Install a SIGTERM handler for the duration of the command: it records
--- the signal before killing the group, so the waiting thread cannot reap
--- the killed command and return before the signal is visible. Once the
--- command has been reaped and the previous handler restored, re-raise
--- SIGTERM so Hach still dies by the signal (143 for callers) after
--- cleaning up. If the previous disposition ignores SIGTERM, 'raiseSignal'
--- returns and the result is returned as usual.
 runGroupWithTimeout :: Int -> CreateProcess -> IO (Maybe (ExitCode, Text, Text))
-runGroupWithTimeout micros cp = do
-  signalled <- newTVarIO False
-  groupVar <- newTVarIO (Nothing :: Maybe ProcessGroupID)
-  prevHandler <- installHandler sigTERM (Catch (onSigTerm signalled groupVar)) Nothing
-  result <- runGroup signalled groupVar `finally` restoreHandler prevHandler
-  signalledAfter <- readTVarIO signalled
-  when signalledAfter $ raiseSignal sigTERM
+runGroupWithTimeout micros cp = withForegroundProcess cp $ \killGroup (mIn, mOut, mErr, ph) -> do
+  let collect = case (mIn, mOut, mErr) of
+        (Just hIn, Just hOut, Just hErr) -> do
+          hClose hIn
+          let readLenient h = TE.decodeUtf8With TE.lenientDecode <$> BS.hGetContents h
+          withAsync (readLenient hOut) $ \outA ->
+            withAsync (readLenient hErr) $ \errA -> do
+              -- Drain the pipes before waiting: 'waitForProcess' is a blocking
+              -- foreign call the timeout cannot always interrupt.
+              out <- wait outA
+              err <- wait errA
+              code <- waitForProcess ph
+              pure (code, out, err)
+        _ -> ioError (userError "runWorkspaceShell: process pipes were not created")
+  result <- timeout micros collect
+  when (isNothing result) killGroup
   pure result
-  where
-    restoreHandler prevHandler = installHandler sigTERM prevHandler Nothing >> pure ()
-    onSigTerm signalled groupVar = do
-      atomically $ writeTVar signalled True
-      mGroup <- readTVarIO groupVar
-      mapM_ (signalGroup sigKILL) mGroup
-    runGroup signalled groupVar = do
-      procs@(mIn, mOut, mErr, ph) <- createProcess cp
-      -- Capture the pid now: once the shell is reaped 'getPid' returns Nothing,
-      -- but its backgrounded children still live in the group it led.
-      mPid <- getPid ph
-      atomically $ writeTVar groupVar mPid
-      -- SIGTERM may have arrived before the group was known; kill it now.
-      wasSignalled <- readTVarIO signalled
-      when wasSignalled $ mapM_ (signalGroup sigKILL) mPid
-      let killGroup = do
-            mapM_ (signalGroup sigKILL) mPid
-            cleanupProcess procs
-          collect = case (mIn, mOut, mErr) of
-            (Just hIn, Just hOut, Just hErr) -> do
-              hClose hIn
-              -- Read raw bytes and decode leniently: commands may emit output that
-              -- is not valid UTF-8, which must not abort the whole call.
-              let readLenient h = TE.decodeUtf8With TE.lenientDecode <$> BS.hGetContents h
-              withAsync (readLenient hOut) $ \outA ->
-                withAsync (readLenient hErr) $ \errA -> do
-                  -- Drain the pipes before waiting: 'waitForProcess' is a blocking
-                  -- foreign call the timeout cannot always interrupt.
-                  out <- wait outA
-                  err <- wait errA
-                  code <- waitForProcess ph
-                  pure (code, out, err)
-            _ -> ioError (userError "runWorkspaceShell: process pipes were not created")
-      result <- timeout micros collect `onException` killGroup
-      case result of
-        Nothing -> killGroup
-        Just _ -> cleanupProcess procs
-      pure result
 
 executeRunCommand :: FilePath -> RunCommandArgs -> IO ToolResult
 executeRunCommand = executeCommandWith shell
@@ -1572,10 +1530,12 @@ executeWebFetch (WebFetchArgs url) = do
           respRes <- trySync (httpLbs req' mgr)
           case respRes of
             Left ex -> pure $ ToolError ("HTTP fetch error: " <> T.pack (show ex))
-            Right resp -> do
-              let body = responseBody resp
-                  txt = TE.decodeUtf8With TE.lenientDecode (BSL.toStrict body)
-              pure $ ToolSuccess (truncateToolOutput txt)
+            Right resp
+              | let status = responseStatus resp, not (statusIsSuccessful status) ->
+                  pure $ ToolError ("HTTP " <> T.pack (show (statusCode status)) <> " fetching " <> url)
+              | otherwise ->
+                  let txt = TE.decodeUtf8With TE.lenientDecode (BSL.toStrict (responseBody resp))
+                  in pure $ ToolSuccess (truncateToolOutput txt)
 
 executeWebSearch :: WebSearchArgs -> IO ToolResult
 executeWebSearch (WebSearchArgs query) =
@@ -1583,11 +1543,7 @@ executeWebSearch (WebSearchArgs query) =
 
 executeTodoWrite :: FilePath -> TodoWriteArgs -> IO ToolResult
 executeTodoWrite root (TodoWriteArgs tasks) = do
-  let todoDir = root </> ".claude"
-      todoFile = todoDir </> "todos.json"
-  result <- trySync $ do
-    createDirectoryIfMissing True todoDir
-    BS.writeFile todoFile (BSL.toStrict (Aeson.encode tasks))
+  result <- trySync (writeChecklist root tasks)
   case result of
     Left ex ->
       pure $ ToolError ("TodoWrite error: " <> T.pack (show ex))
@@ -1599,7 +1555,12 @@ executePushNotification (PushNotificationArgs title msg) = do
   res <- sendDesktopNotification title msg
   case res of
     Just err -> pure $ ToolError ("Notification failed: " <> err)
-    Nothing  -> pure $ ToolSuccess ("Dispatched notification: " <> title <> " - " <> msg)
+    Nothing -> do
+      let (sentTitle, sentMsg) = limitNotificationText title msg
+          prefix = if sentTitle /= title || sentMsg /= msg
+                   then "Dispatched notification (truncated): "
+                   else "Dispatched notification: "
+      pure $ ToolSuccess (prefix <> sentTitle <> " - " <> sentMsg)
 
 executeEnterWorktree :: FilePath -> EnterWorktreeArgs -> IO ToolResult
 executeEnterWorktree root (EnterWorktreeArgs name) = do
@@ -1625,7 +1586,9 @@ executeSkill root (SkillToolArgs name mArgs) = do
           pure $ ToolError ("Model invocation is disabled for skill '" <> name <> "'.")
       | otherwise -> do
           expanded <- expandSkillContent root mArgs (skillContent sk)
-          pure $ ToolSuccess ("Skill '" <> name <> "' content:\n" <> expanded)
+          pure $ case expanded of
+            Left err -> ToolError ("Skill '" <> name <> "': " <> err)
+            Right content -> ToolSuccess ("Skill '" <> name <> "' content:\n" <> content)
 
 globalBgRegistry :: BackgroundRegistry
 globalBgRegistry = unsafePerformIO newBackgroundRegistry
@@ -1675,17 +1638,6 @@ executeTaskList root = do
       taskSections = ["Background tasks:\n" <> formatTaskList ts | not (null ts)]
       sections = checklistSections <> taskSections
   pure $ ToolSuccess $ if null sections then "No active tasks." else T.intercalate "\n" sections
-
-readChecklist :: FilePath -> IO (Either Text [Text])
-readChecklist root = do
-  result <- try (readContextBytes (root </> ".claude" </> "todos.json"))
-  pure $ case result of
-    Left (ex :: IOException)
-      | isDoesNotExistError ex -> Right []
-      | otherwise -> Left (T.pack (show ex))
-    Right bytes -> case Aeson.eitherDecodeStrict' bytes of
-      Left err -> Left (T.pack err)
-      Right items -> Right items
 
 executeTaskUpdate :: TaskUpdateArgs -> IO ToolResult
 executeTaskUpdate (TaskUpdateArgs (TaskId tid) st) = do

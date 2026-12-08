@@ -11,12 +11,13 @@ module Hach.Hooks
 import Hach.Types
 import Hach.Tools (toolNameSpellings)
 import Control.Concurrent.Async (async)
+import Control.Monad (when)
 import Hach.Exception (trySync)
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString.Lazy as BSL
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -100,15 +101,16 @@ postHookPayload url payload = do
     } manager
 
 -- | Execute all configured handlers for an event sequentially, merging results.
--- Async handlers are spawned in the background.
+-- Async handlers report failure in the background and never merge results.
 executeHooks
-  :: FilePath
+  :: IO ()
+  -> FilePath
   -> Map HookEvent [HookHandler]
   -> HookEvent
   -> Maybe Text
   -> Aeson.Value
   -> IO HookResult
-executeHooks root allHooks event mTool payload = do
+executeHooks onAsyncFailure root allHooks event mTool payload = do
   let handlers = fromMaybe [] (Map.lookup event allHooks)
       matching = filterMatchingHandlers mTool handlers
   foldHandlers defaultHookResult matching
@@ -116,7 +118,9 @@ executeHooks root allHooks event mTool payload = do
     foldHandlers acc [] = pure acc
     foldHandlers acc (h : hs)
       | hhAsync h = do
-          _ <- async (runHookHandler root payload h)
+          _ <- async $ do
+            res <- runHookHandler root payload h
+            when (isJust (hrError res)) onAsyncFailure
           foldHandlers acc hs
       | otherwise = do
           res <- runHookHandler root payload h

@@ -39,6 +39,7 @@ module Hach.Core
     -- * Pure Agent Harness Loop
   , agentLoop
   , agentStep
+  , preToolHookFailureMessage
   , unproductiveRepeatLimit
 
     -- * Goal-Directed Loop
@@ -67,7 +68,7 @@ import Data.Aeson.Types (Pair)
 import qualified Data.ByteString.Lazy as BSL
 import Data.Foldable (traverse_)
 import Data.List (dropWhileEnd)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -135,6 +136,9 @@ executeTool call = Free (ExecuteTool call Pure)
 -- | Record a harness event (telemetry, step tracking, debugging).
 logEvent :: AgentEvent -> AgentProgram ()
 logEvent ev = Free (LogEvent ev (Pure ()))
+
+preToolHookFailureMessage :: Text
+preToolHookFailureMessage = "pre_tool_use hook failed."
 
 -- | Request a goal evaluation: send the condition and transcript to the
 -- evaluator LLM and receive a verdict plus reason.
@@ -465,6 +469,8 @@ agentStepWhen permit cfg tools turn spent outcomes currentHistory freshGoalTools
                   Just (Right _) -> do
                     -- 1. Hook PreToolUse
                     preHook <- runHook HookPreToolUse (functionName call <> " " <> callArgsRaw call)
+                    when (isJust (hrError preHook)) $
+                      logEvent (EvWarning preToolHookFailureMessage)
                     let isBlocked = case hrDecision preHook of
                           Just (PermDeny _) -> True
                           _                 -> False
