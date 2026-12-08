@@ -149,7 +149,17 @@ import Hach.Paths
   , resolveWorkspacePath
   )
 import Hach.ProcessGroup (installForegroundSignalHandler, withForegroundProcess)
-import Hach.ShellOutput (formatShellResult, needsShellSpill, spillShellOutput)
+import Hach.ShellOutput
+  ( CapturedStream
+  , appendBoundedChunk
+  , emptyBoundedCapture
+  , finalizeBoundedCapture
+  , formatCapturedShellResult
+  , needsCapturedShellSpill
+  , shellCaptureHeadBytes
+  , shellCaptureTailBytes
+  , spillCapturedShellOutput
+  )
 import Hach.Skills (discoverSkills, expandSkillContent, skillContent, skillDisableModelInvocation)
 import Hach.Tasks
   ( Task(..)
@@ -209,7 +219,8 @@ import System.FilePath
   , takeDirectory
   , takeFileName
   )
-import System.IO (IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hIsEOF, hSeek, withBinaryFile)
+import System.IO (Handle, IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hFlush, hIsEOF, hSeek, withBinaryFile)
+import System.IO.Error (catchIOError, isResourceVanishedError)
 import System.Process (CreateProcess(..), StdStream(CreatePipe), proc, shell, waitForProcess)
 import System.Timeout (timeout)
 
@@ -1297,10 +1308,53 @@ executeReplaceFileContent ws (ReplaceFileContentArgs path oldContent newContent)
                                   Left ex -> pure $ ToolError ("Write error: " <> T.pack (show ex))
                                   Right () -> pure $ ToolSuccess ("Successfully replaced content in " <> T.pack path <> ".")
 
+shellReadChunkBytes :: Int
+shellReadChunkBytes = 8192
+
+readBoundedStream :: Int -> Int -> Handle -> IO CapturedStream
+readBoundedStream headCap tailCap h = go (emptyBoundedCapture headCap tailCap)
+  where
+    go !acc = do
+      chunk <- BS.hGetSome h shellReadChunkBytes
+      if BS.null chunk
+        then pure (finalizeBoundedCapture acc)
+        else
+          let !acc' = appendBoundedChunk chunk acc
+          in go acc'
+
+streamLenientToHandle :: Handle -> Handle -> IO ()
+streamLenientToHandle src dst = go BS.empty (TE.streamDecodeUtf8With TE.lenientDecode)
+  where
+    writeDecoded txt
+      | T.null txt = pure True
+      | otherwise =
+          (BS.hPut dst (TE.encodeUtf8 txt) >> hFlush dst >> pure True) `catchIOError` \e ->
+            if isResourceVanishedError e
+              then hClose src >> pure False
+              else ioError e
+
+    go !pending decode = do
+      chunk <- BS.hGetSome src shellReadChunkBytes
+      if BS.null chunk
+        then do
+          _ <- writeDecoded (TE.decodeUtf8With TE.lenientDecode pending)
+          pure ()
+        else case decode chunk of
+          TE.Some txt rest next -> do
+            keepGoing <- writeDecoded txt
+            when keepGoing (go rest next)
+
 -- | Run a shell command in the workspace, killing its whole process group
 -- (the shell plus anything it backgrounded) if it times out or is interrupted.
-runWorkspaceShell :: (String -> CreateProcess) -> FilePath -> Text -> Maybe Int -> IO (Either Text (ExitCode, Text, Text))
-runWorkspaceShell launch root cmd mTimeout = do
+runForegroundShellWith
+  :: (String -> CreateProcess)
+  -> FilePath
+  -> Text
+  -> Maybe Int
+  -> (Handle -> IO a)
+  -> (Handle -> IO b)
+  -> IO (Either Text (ExitCode, a, b))
+runForegroundShellWith launch root cmd mTimeout drainOut drainErr = do
   let secs = maybe 60 (max 1) mTimeout
       sh = (launch (T.unpack cmd))
         { cwd = Just root
@@ -1308,60 +1362,72 @@ runWorkspaceShell launch root cmd mTimeout = do
         , std_out = CreatePipe
         , std_err = CreatePipe
         }
-  res <- trySync (runGroupWithTimeout (secs * 1000000) sh)
+  res <- trySync (runGroupWithTimeout (secs * 1000000) sh drainOut drainErr)
   case res of
     Left ex -> pure $ Left ("Process execution failed: " <> T.pack (show ex))
     Right Nothing ->
       pure $ Left ("Command timed out after " <> T.pack (show secs) <> " seconds: " <> cmd)
     Right (Just triple) -> pure $ Right triple
 
-runGroupWithTimeout :: Int -> CreateProcess -> IO (Maybe (ExitCode, Text, Text))
-runGroupWithTimeout micros cp = withForegroundProcess cp $ \killGroup (mIn, mOut, mErr, ph) -> do
-  let collect = case (mIn, mOut, mErr) of
-        (Just hIn, Just hOut, Just hErr) -> do
-          hClose hIn
-          let readLenient h = TE.decodeUtf8With TE.lenientDecode <$> BS.hGetContents h
-          withAsync (readLenient hOut) $ \outA ->
-            withAsync (readLenient hErr) $ \errA -> do
-              -- Drain the pipes before waiting: 'waitForProcess' is a blocking
-              -- foreign call the timeout cannot always interrupt.
-              out <- wait outA
-              err <- wait errA
-              code <- waitForProcess ph
-              pure (code, out, err)
-        _ -> ioError (userError "runWorkspaceShell: process pipes were not created")
-  result <- timeout micros collect
-  when (isNothing result) killGroup
-  pure result
+runGroupWithTimeout
+  :: Int
+  -> CreateProcess
+  -> (Handle -> IO a)
+  -> (Handle -> IO b)
+  -> IO (Maybe (ExitCode, a, b))
+runGroupWithTimeout micros cp drainOut drainErr =
+  withForegroundProcess cp $ \killGroup (mIn, mOut, mErr, ph) -> do
+    let collect = case (mIn, mOut, mErr) of
+          (Just hIn, Just hOut, Just hErr) -> do
+            hClose hIn
+            withAsync (drainOut hOut) $ \outA ->
+              withAsync (drainErr hErr) $ \errA -> do
+                -- Drain the pipes before waiting: 'waitForProcess' is a blocking
+                -- foreign call the timeout cannot always interrupt.
+                out <- wait outA
+                err <- wait errA
+                code <- waitForProcess ph
+                pure (code, out, err)
+          _ -> ioError (userError "runForegroundShellWith: process pipes were not created")
+    result <- timeout micros collect
+    when (isNothing result) killGroup
+    pure result
 
 executeRunCommand :: FilePath -> RunCommandArgs -> IO ToolResult
 executeRunCommand = executeCommandWith shell
 
 executeCommandWith :: (String -> CreateProcess) -> FilePath -> RunCommandArgs -> IO ToolResult
 executeCommandWith launch root (RunCommandArgs cmd mTimeout) = do
-  outcome <- runWorkspaceShell launch root cmd mTimeout
+  let drain = readBoundedStream shellCaptureHeadBytes shellCaptureTailBytes
+  outcome <- runForegroundShellWith launch root cmd mTimeout drain drain
   case outcome of
     Left err -> pure $ ToolError err
-    Right (exitCode, outTxt, errTxt) -> do
+    Right (exitCode, outStream, errStream) -> do
       let codeInt = case exitCode of
             ExitSuccess   -> 0
             ExitFailure c -> c
       mLogPath <-
-        if needsShellSpill outTxt errTxt
-          then spillShellOutput codeInt outTxt errTxt
+        if needsCapturedShellSpill outStream errStream
+          then spillCapturedShellOutput codeInt outStream errStream
           else pure Nothing
-      pure $ ToolSuccess (formatShellResult codeInt outTxt errTxt mLogPath)
+      pure $ ToolSuccess (formatCapturedShellResult codeInt outStream errStream mLogPath)
 
--- | Run a '--exec' command in the workspace and return its status plus streams.
--- 'Nothing' keeps the shell runner's 60-second default timeout. A timeout or
--- launch failure becomes exit status 1 with a newline-terminated message on
--- the error stream.
-runExecCommand :: FilePath -> Maybe Int -> Text -> IO (ExitCode, Text, Text)
-runExecCommand root mTimeout cmd = do
-  outcome <- runWorkspaceShell shell root cmd mTimeout
+-- | Run a '--exec' command in the workspace, streaming leniently decoded UTF-8
+-- stdout and stderr directly to the provided handles so output is neither
+-- buffered unboundedly in memory nor silently truncated. 'Nothing' keeps the
+-- shell runner's 60-second default timeout. A timeout or launch failure writes
+-- a newline-terminated message to @errHandle@ and returns exit status 1.
+runExecCommand :: FilePath -> Maybe Int -> Text -> Handle -> Handle -> IO ExitCode
+runExecCommand root mTimeout cmd outHandle errHandle = do
+  outcome <- runForegroundShellWith shell root cmd mTimeout
+    (`streamLenientToHandle` outHandle)
+    (`streamLenientToHandle` errHandle)
   case outcome of
-    Left err -> pure (ExitFailure 1, T.empty, err <> "\n")
-    Right triple -> pure triple
+    Left err -> do
+      BS.hPut errHandle (TE.encodeUtf8 (err <> "\n"))
+      hFlush errHandle
+      pure (ExitFailure 1)
+    Right (code, (), ()) -> pure code
 
 executeListDir :: Workspace -> ListDirArgs -> IO ToolResult
 executeListDir ws (ListDirArgs path) = do

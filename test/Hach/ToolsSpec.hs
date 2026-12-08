@@ -6,16 +6,19 @@ import Hach.Paths (Workspace(..), workspaceAt)
 import Hach.Tools
 import Hach.Types
 import Control.Monad (forM_)
+import qualified Data.ByteString as BS
 import Data.List (sort)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
-import System.Directory (Permissions(..), canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesFileExist, getPermissions, listDirectory, removeDirectoryRecursive, removeFile, removePathForcibly, setPermissions)
+import System.Directory (Permissions(..), canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesFileExist, getPermissions, getTemporaryDirectory, listDirectory, removeDirectoryRecursive, removeFile, removePathForcibly, setPermissions)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
+import System.IO (hClose, openBinaryTempFile)
 import System.Process (readProcessWithExitCode)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (async, cancel)
-import Control.Exception (finally)
+import Control.Exception (bracket, finally)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import System.Timeout (timeout)
 import Test.Hspec
@@ -628,21 +631,45 @@ spec = do
             readRes `shouldBe` ToolSuccess "apple orange cherry"
           ToolError err -> expectationFailure ("Edit execution failed: " ++ T.unpack err)
 
+      let captureExec root mTimeout cmd = do
+            tmp <- getTemporaryDirectory
+            bracket (openBinaryTempFile tmp "hach-exec-out-") (\(p, h) -> hClose h >> removePathForcibly p) $ \(outPath, outH) ->
+              bracket (openBinaryTempFile tmp "hach-exec-err-") (\(p, h) -> hClose h >> removePathForcibly p) $ \(errPath, errH) -> do
+                code <- runExecCommand root mTimeout cmd outH errH
+                hClose outH
+                hClose errH
+                out <- TE.decodeUtf8 <$> BS.readFile outPath
+                err <- TE.decodeUtf8 <$> BS.readFile errPath
+                pure (code, out, err)
+
       it "runExecCommand runs the command in the workspace and returns its status" $ do
-        (code, out, err) <- runExecCommand testSandbox Nothing "echo hello-from-exec"
+        (code, out, err) <- captureExec testSandbox Nothing "echo hello-from-exec"
         code `shouldBe` ExitSuccess
         out `shouldSatisfy` ("hello-from-exec" `T.isInfixOf`)
         err `shouldBe` ""
 
       it "runExecCommand propagates a non-zero exit status" $ do
-        (code, _, _) <- runExecCommand testSandbox Nothing "sh -c 'exit 7'"
+        (code, _, _) <- captureExec testSandbox Nothing "sh -c 'exit 7'"
         code `shouldBe` ExitFailure 7
 
       it "runExecCommand leniently decodes non-UTF-8 output and keeps the exit status (issue #240)" $ do
-        (code, out, err) <- runExecCommand testSandbox Nothing "printf 'hello \\377\\376 world\\n'; printf 'e\\377\\n' >&2; exit 3"
+        (code, out, err) <- captureExec testSandbox Nothing "printf 'hello \\377\\376 world\\n'; printf 'e\\377\\n' >&2; exit 3"
         code `shouldBe` ExitFailure 3
         out `shouldBe` "hello \xFFFD\xFFFD world\n"
         err `shouldBe` "e\xFFFD\n"
+
+      it "runExecCommand preserves whole stdout and stderr above the tool capture bound on non-zero exit (issue #521)" $ do
+        let bigOut = T.unlines [ "exec-out-" <> T.pack (show i) <> " 0123456789abcdefghijklmnopqrstuvwxyz0123456789" | i <- [1 .. 11000 :: Int] ]
+            bigErr = T.unlines [ "exec-err-" <> T.pack (show i) <> " abcdefghijklmnopqrstuvwxyz" | i <- [1 .. 1000 :: Int] ]
+            outFile = testSandbox </> "exec-big-out.txt"
+            errFile = testSandbox </> "exec-big-err.txt"
+        TIO.writeFile outFile bigOut
+        TIO.writeFile errFile bigErr
+        (code, out, err) <- captureExec testSandbox Nothing "cat exec-big-out.txt; cat exec-big-err.txt >&2; exit 5"
+          `finally` (removePathForcibly outFile >> removePathForcibly errFile)
+        code `shouldBe` ExitFailure 5
+        out `shouldBe` bigOut
+        err `shouldBe` bigErr
 
       it "run_command returns leniently decoded non-UTF-8 output (issue #240)" $ do
         root <- canonicalizePath testSandbox

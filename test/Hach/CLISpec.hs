@@ -28,6 +28,7 @@ import System.Directory
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), takeDirectory)
+import System.IO (hClose, hGetLine)
 import System.Posix.Signals (sigINT, sigTERM, signalProcess)
 import System.Process
   ( CreateProcess (..)
@@ -257,6 +258,50 @@ headlessCliSpec = describe "headless CLI prompt acquisition" $ do
       withTemporaryWorkspace $ \workspace -> do
         (exitCode, _, _) <- runExec workspace ["--exec-timeout", "5", "--exec", "exit 7"]
         exitCode `shouldBe` ExitFailure 7
+
+    it "preserves whole stdout and stderr above the tool capture limit on non-zero exit (issue #521)" $
+      withTemporaryWorkspace $ \workspace -> do
+        let bigOut = T.unlines [ "cli-out-" <> T.pack (show i) <> " 0123456789abcdefghijklmnopqrstuvwxyz0123456789" | i <- [1 .. 11000 :: Int] ]
+            bigErr = T.unlines [ "cli-err-" <> T.pack (show i) <> " abcdefghijklmnopqrstuvwxyz" | i <- [1 .. 1000 :: Int] ]
+        TIO.writeFile (workspace </> "big-out.txt") bigOut
+        TIO.writeFile (workspace </> "big-err.txt") bigErr
+        (exitCode, stdoutText, stderrText) <-
+          runExec workspace ["--exec-timeout", "10", "--exec", "cat big-out.txt; cat big-err.txt >&2; exit 5"]
+        exitCode `shouldBe` ExitFailure 5
+        T.pack stdoutText `shouldBe` bigOut
+        T.pack stderrText `shouldBe` bigErr
+
+    it "streams stdout before the child exits instead of buffering until EOF (issue #521)" $
+      withTemporaryWorkspace $ \workspace -> do
+        executable <- hachExecutable
+        environment <- hachEnvironment
+        let gate = workspace </> "go.flag"
+            command =
+              (proc executable
+                [ "--exec-timeout", "10", "--exec"
+                , "printf 'chunk-1\\n'; while [ ! -f go.flag ]; do sleep 0.05; done; printf 'chunk-2\\n'"
+                ])
+                { cwd = Just workspace
+                , env = Just environment
+                , std_in = NoStream
+                , std_out = CreatePipe
+                , std_err = CreatePipe
+                }
+            cleanup (_, mOut, mErr, ph) = do
+              mapM_ hClose mOut
+              mapM_ hClose mErr
+              terminateProcess ph
+        bracket (createProcess command) cleanup $ \(_, mOut, mErr, ph) -> case (mOut, mErr) of
+          (Just hOut, Just _) -> do
+            mFirst <- timeout 2000000 (hGetLine hOut)
+            mFirst `shouldBe` Just "chunk-1"
+            TIO.writeFile gate "ok"
+            mSecond <- timeout 5000000 (hGetLine hOut)
+            mSecond `shouldBe` Just "chunk-2"
+            let awaitExit = getProcessExitCode ph >>= maybe (threadDelay 20000 >> awaitExit) pure
+            mExit <- timeout 5000000 awaitExit
+            mExit `shouldBe` Just ExitSuccess
+          _ -> expectationFailure "Expected stdout and stderr pipes"
 
     it "rejects an invalid timeout without running the command" $
       withTemporaryWorkspace $ \workspace -> do

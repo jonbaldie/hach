@@ -135,10 +135,8 @@ runHach = do
     IntentExec cmd -> do
       _ <- validateFlagDirs (dieCommand . T.pack)
       workspace <- resolveWorkspace
-      (code, out, err) <- runExecCommand workspace
-          (Just (fromMaybe defaultExecTimeoutSeconds optExecTimeout)) cmd
-      TIO.putStr out
-      TIO.hPutStr stderr err
+      code <- runExecCommand workspace
+          (Just (fromMaybe defaultExecTimeoutSeconds optExecTimeout)) cmd stdout stderr
       exitWith code
     IntentInit -> do
       workspace <- resolveWorkspace

@@ -7,10 +7,12 @@ import Hach.ShellOutput
 import Hach.Tools (RunCommandArgs(..), executeProfileTool, executeRunCommand)
 import Hach.Types (ToolCall(..), ToolProfile(..), ToolResult(..))
 import Data.List (isPrefixOf)
+import qualified Data.ByteString as BS
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
-import System.Directory (doesFileExist, getTemporaryDirectory, removeFile)
-import System.FilePath (takeDirectory)
+import System.Directory (createDirectoryIfMissing, doesFileExist, getFileSize, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
+import System.FilePath ((</>), takeDirectory)
 import System.Posix.Files (accessModes, fileMode, getFileStatus, intersectFileModes)
 import Test.Hspec
 
@@ -76,6 +78,47 @@ spec = do
       summary `shouldNotSatisfy` T.isInfixOf "Diagnostics:"
       summary `shouldSatisfy` T.isInfixOf "FINAL_TEST_SUMMARY: 42 passed, 0 skipped"
 
+    it "keeps complete UTF-8 intact across chunk boundaries within the capture limit" $ do
+      let chunks = ["hi \xe2", "\x82\xac", " \xf0\x9f", "\x98\x80\n"]
+          captured = finalizeBoundedCapture (foldl' (flip appendBoundedChunk) (emptyBoundedCapture 4 16) chunks)
+      captured `shouldBe` CompleteStream "hi \x20AC \x1F600\n"
+
+    it "bounds capture with clean UTF-8 cuts and exact discarded byte accounting" $ do
+      let payload = TE.encodeUtf8 ("HEAD:" <> T.replicate 4 "\x20AC" <> "MIDDLE-BODY" <> T.replicate 4 "\x20AC" <> ":TAIL")
+          headCapThroughEuro = 7
+          tailCapThroughEuro = 9
+          captured = finalizeBoundedCapture (appendBoundedChunk payload (emptyBoundedCapture headCapThroughEuro tailCapThroughEuro))
+      case captured of
+        CompleteStream _ -> expectationFailure "Expected TruncatedStream"
+        TruncatedStream h t disc -> do
+          h `shouldBe` "HEAD:"
+          t `shouldBe` "\x20AC:TAIL"
+          BS.length (TE.encodeUtf8 h) + BS.length (TE.encodeUtf8 t) + fromIntegral disc `shouldBe` BS.length payload
+
+    it "preserves invalid UTF-8 bytes as replacement characters even when truncated" $ do
+      let payload = "bad \xff\xfe" <> BS.replicate 40 0x61 <> "end \xff"
+          captured = finalizeBoundedCapture (appendBoundedChunk payload (emptyBoundedCapture 6 6))
+      case captured of
+        CompleteStream _ -> expectationFailure "Expected TruncatedStream"
+        TruncatedStream h t disc -> do
+          h `shouldBe` "bad \xFFFD\xFFFD"
+          t `shouldBe` "aend \xFFFD"
+          disc `shouldBe` 39
+
+    it "formats truncated streams with honest discard notices both with and without a spill path" $ do
+      let outS = TruncatedStream "head-1\nerror: early\n" "tail-99\n" 12345
+          errS = TruncatedStream "err-head\n" "FAIL: late\n" 678
+          withPath = formatCapturedShellResult 2 outS errS (Just "/tmp/hach-shell-logs/cap.log")
+          noPath = formatCapturedShellResult 2 outS errS Nothing
+      withPath `shouldSatisfy` T.isInfixOf "Output capture limit reached: discarded 12345 bytes from STDOUT, 678 bytes from STDERR"
+      withPath `shouldSatisfy` T.isInfixOf "Captured output saved to: /tmp/hach-shell-logs/cap.log"
+      withPath `shouldNotSatisfy` T.isInfixOf "Full output saved to:"
+      withPath `shouldSatisfy` T.isInfixOf "error: early"
+      withPath `shouldSatisfy` T.isInfixOf "FAIL: late"
+      noPath `shouldSatisfy` T.isInfixOf "Output capture limit reached: discarded 12345 bytes from STDOUT, 678 bytes from STDERR"
+      noPath `shouldSatisfy` T.isInfixOf "Captured output could not be saved to disk."
+      noPath `shouldNotSatisfy` T.isInfixOf "Full output saved to:"
+
   describe "Hach.ShellOutput disk spill and tool integration" $ do
     it "writes complete untruncated output to a 0600 file in a 0700 directory via spillShellOutput" $ do
       let fullOut = T.unlines ["row-" <> T.pack (show i) | i <- [1 .. 120 :: Int]]
@@ -137,10 +180,49 @@ spec = do
           disk `shouldSatisfy` T.isInfixOf "slim 50"
           removeFile logPath
 
+    it "bounds capture above the limit and reports discarded bytes honestly (issue #521)" $ do
+      tmp <- getTemporaryDirectory
+      let workDir = tmp </> "hach-shell-521-fixture"
+      createDirectoryIfMissing True workDir
+      let fixtureLines =
+            ["START-MARKER-521"]
+              ++ [ "line-" <> T.pack (show i) <> " 0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+                 | i <- [1 .. 11000 :: Int]
+                 ]
+              ++ ["END-MARKER-521"]
+          fixtureText = T.unlines fixtureLines
+          fixturePath = workDir </> "big.txt"
+      TIO.writeFile fixturePath fixtureText
+      fixtureSize <- getFileSize fixturePath
+      res <- executeRunCommand workDir (RunCommandArgs "cat big.txt; printf 'STDERR-MARKER-521\\n' >&2; exit 4" Nothing)
+      removeDirectoryRecursive workDir
+      case res of
+        ToolError err -> expectationFailure ("executeRunCommand failed: " <> T.unpack err)
+        ToolSuccess out -> do
+          T.length out `shouldSatisfy` (< 5000)
+          out `shouldSatisfy` T.isInfixOf "Exit Code: 4"
+          out `shouldSatisfy` T.isInfixOf "START-MARKER-521"
+          out `shouldSatisfy` T.isInfixOf "END-MARKER-521"
+          out `shouldSatisfy` T.isInfixOf "STDERR-MARKER-521"
+          out `shouldSatisfy` T.isInfixOf "Output capture limit reached:"
+          out `shouldSatisfy` T.isInfixOf "discarded"
+          out `shouldSatisfy` T.isInfixOf "Captured output saved to: "
+          out `shouldNotSatisfy` T.isInfixOf "Full output saved to: "
+          logPath <- extractSavedPathWith "Captured output saved to: " out
+          savedSize <- getFileSize logPath
+          savedSize `shouldSatisfy` (< fixtureSize - 50000)
+          disk <- TIO.readFile logPath
+          disk `shouldSatisfy` T.isInfixOf "START-MARKER-521"
+          disk `shouldSatisfy` T.isInfixOf "END-MARKER-521"
+          disk `shouldSatisfy` T.isInfixOf "STDERR-MARKER-521"
+          disk `shouldSatisfy` T.isInfixOf "discarded"
+          removeFile logPath
+
 extractSavedPath :: T.Text -> IO FilePath
-extractSavedPath summary =
+extractSavedPath = extractSavedPathWith "Full output saved to: "
+
+extractSavedPathWith :: String -> T.Text -> IO FilePath
+extractSavedPathWith prefix summary =
   case [ drop (length prefix) line | line <- lines (T.unpack summary), prefix `isPrefixOf` line ] of
     (p : _) -> pure p
-    []      -> fail ("Missing saved log path in summary:\n" <> T.unpack summary)
-  where
-    prefix = "Full output saved to: "
+    []      -> fail ("Missing saved log path (" <> prefix <> ") in summary:\n" <> T.unpack summary)
