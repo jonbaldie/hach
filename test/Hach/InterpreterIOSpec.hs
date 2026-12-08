@@ -141,6 +141,16 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
         permissionText alg "read_file" "{\"path\":\"out.txt\"}"
           `shouldReturn` Nothing
 
+      it "omits write and command tools from toolsForPermissionMode in ModePlan" $ do
+        let planNames = map toolName (toolsForPermissionMode ModePlan allToolDefs)
+            defaultNames = map toolName (toolsForPermissionMode ModeDefault allToolDefs)
+        defaultNames `shouldBe` map toolName allToolDefs
+        mapM_ (\allowed -> planNames `shouldContain` [allowed])
+          ["read_file", "grep_search", "find_files", "list_dir"]
+        mapM_ (\denied -> planNames `shouldNotContain` [denied])
+          ["write_file", "replace_file_content", "Edit", "run_command", "Bash", "TodoWrite", "Skill", "EnterWorktree", "ExitWorktree"]
+        length planNames `shouldSatisfy` (< length allToolDefs)
+
       it "does not auto-deny default-mode write_file when the ask resolver approves (Issue #91)" $ do
         env0 <- newIOEnv "k" "test-model" testDir False
         let env = env0 { ioResolveAsk = \_ _ _ -> pure Nothing }

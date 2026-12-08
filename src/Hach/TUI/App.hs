@@ -270,8 +270,10 @@ tuiAlgebra chan = liveAlgebra (pure True) emit (emit (EvWarning preToolHookFailu
 
 liveAlgebra :: IO Bool -> (AgentEvent -> IO ()) -> IO () -> IOEnv -> AgentAlgebra IO
 liveAlgebra goalAttached emit asyncHookFailure env = (ioAlgebraWithAsyncHookFailure forward asyncHookFailure env)
-  { interpPrompt = \msgs tools -> sessionInference (retryActions msgs) env
-      (chatRequestFor env msgs tools (Just "auto")) }
+  { interpPrompt = \msgs tools -> do
+      mode <- currentIOPermissionMode env
+      sessionInference (retryActions msgs) env
+        (chatRequestFor env msgs (toolsForPermissionMode mode tools) (Just "auto")) }
   where
     retryActions msgs = zipWith backoff [1 :: Int ..] delays
       where
