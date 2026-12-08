@@ -1322,27 +1322,26 @@ readBoundedStream headCap tailCap h = go (emptyBoundedCapture headCap tailCap)
           let !acc' = appendBoundedChunk chunk acc
           in go acc'
 
+writeExecOutput :: Handle -> Text -> IO Bool
+writeExecOutput dst txt
+  | T.null txt = pure True
+  | otherwise =
+      (BS.hPut dst (TE.encodeUtf8 txt) >> hFlush dst >> pure True) `catchIOError` \e ->
+        if isResourceVanishedError e then pure False else ioError e
+
 streamLenientToHandle :: Handle -> Handle -> IO ()
 streamLenientToHandle src dst = go BS.empty (TE.streamDecodeUtf8With TE.lenientDecode)
   where
-    writeDecoded txt
-      | T.null txt = pure True
-      | otherwise =
-          (BS.hPut dst (TE.encodeUtf8 txt) >> hFlush dst >> pure True) `catchIOError` \e ->
-            if isResourceVanishedError e
-              then hClose src >> pure False
-              else ioError e
-
     go !pending decode = do
       chunk <- BS.hGetSome src shellReadChunkBytes
       if BS.null chunk
         then do
-          _ <- writeDecoded (TE.decodeUtf8With TE.lenientDecode pending)
+          _ <- writeExecOutput dst (TE.decodeUtf8With TE.lenientDecode pending)
           pure ()
         else case decode chunk of
           TE.Some txt rest next -> do
-            keepGoing <- writeDecoded txt
-            when keepGoing (go rest next)
+            keepGoing <- writeExecOutput dst txt
+            if keepGoing then go rest next else hClose src
 
 -- | Run a shell command in the workspace, killing its whole process group
 -- (the shell plus anything it backgrounded) if it times out or is interrupted.
@@ -1424,8 +1423,7 @@ runExecCommand root mTimeout cmd outHandle errHandle = do
     (`streamLenientToHandle` errHandle)
   case outcome of
     Left err -> do
-      BS.hPut errHandle (TE.encodeUtf8 (err <> "\n"))
-      hFlush errHandle
+      _ <- writeExecOutput errHandle (err <> "\n")
       pure (ExitFailure 1)
     Right (code, (), ()) -> pure code
 
