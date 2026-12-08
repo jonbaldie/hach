@@ -1,0 +1,31 @@
+{
+  "repos/owner/hach/actions/artifacts?name=pr-tree-TREE&per_page=10": {
+    "artifacts": [{
+      "id": 12, "name": "pr-tree-TREE", "expired": false,
+      "workflow_run": {"id": 972, "head_sha": "COMMIT", "head_repository_id": 15, "repository_id": 15}
+    }]
+  },
+  "repos/owner/hach/actions/runs/972": {
+    "id": 972, "path": ".github/workflows/ci.yml", "run_attempt": 1,
+    "event": "push", "head_sha": "COMMIT", "head_branch": "main", "status": "completed", "conclusion": "success",
+    "repository": {"full_name": "owner/hach", "id": 15}, "head_repository": {"full_name": "owner/hach", "id": 15}
+  },
+  "repos/owner/hach/actions/runs/972/attempts/1/jobs?per_page=100": {
+    "total_count": 10,
+    "jobs": [
+      {"name": "plan", "status": "completed", "conclusion": "success"},
+      {"name": "scripts", "status": "completed", "conclusion": "success"},
+      {"name": "lint", "status": "completed", "conclusion": "success"},
+      {"name": "typecheck", "status": "completed", "conclusion": "success"},
+      {"name": "build (ubuntu-latest)", "status": "completed", "conclusion": "success"},
+      {"name": "build (macos-15)", "status": "completed", "conclusion": "success"},
+      {"name": "test (ubuntu-latest)", "status": "completed", "conclusion": "success"},
+      {"name": "test (macos-15)", "status": "completed", "conclusion": "success"},
+      {"name": "tested-tree", "status": "completed", "conclusion": "success"},
+      {"name": "version-only-tree", "status": "completed", "conclusion": "skipped"}
+    ]
+  },
+  "repos/owner/hach/actions/runs/972/artifacts?per_page=100": {
+    "total_count": 1, "artifacts": [{"id": 12, "name": "pr-tree-TREE", "expired": false}]
+  }
+}
