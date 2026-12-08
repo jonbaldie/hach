@@ -1,0 +1,2 @@
+{"label": "wd-valid-readable", "exit": 0, "tool_result": {"content": "extra-note\n", "name": "read_file", "role": "tool", "tool_call_id": "c1"}}
+{"label": "wd-missing-accepted", "exit": 0, "tool_result": {"content": "Error: File not found: /Users/jonathanbaldie/Code/pstack/.audit/hach-exploratory-20261207/work/j34-does-not-exist/x.txt", "name": "read_file", "role": "tool", "tool_call_id": "c1"}}
