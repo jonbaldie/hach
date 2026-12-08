@@ -1049,6 +1049,23 @@ evaluatorSpec = describe "goal evaluator" $ do
           request <- evaluatorTestRequest fx
           requestField ["model"] request `shouldBe` Just (Aeson.String "session-model")
 
+    it "routes a ChatGPT goal provider override with its requested model instead of falling back to the session" $
+      Fixture.withInferenceFixture [] $ \sessionFx ->
+        Fixture.withSandbox $ \homeDir ->
+          withTestEnvs
+            [ ("HOME", Just homeDir)
+            , ("CLAUDE_CODE_GOAL_PROVIDER", Just "chatgpt")
+            , ("ANTHROPIC_DEFAULT_HAIKU_MODEL", Just "gpt-6.1-terra")
+            , ("CLAUDE_CODE_GOAL_REASONING_EFFORT", Just "medium")
+            ] $ do
+              env <- evaluatorTestEnv InterfaceOpenAICompatible sessionFx Nothing "."
+              result <- interpEvaluate (ioAlgebra env) "done" []
+              result `shouldSatisfy` \case
+                GoalEvaluatorError err Nothing -> "ChatGPT" `T.isInfixOf` err
+                _ -> False
+              Fixture.fixtureRequests sessionFx `shouldReturn` []
+              readIORef (ioLastGoalEvalTarget env) `shouldReturn` Just ("chatgpt", "gpt-6.1-terra")
+
     it "retains usage on unreadable output and redacts credentials from the diagnostic" $ do
       let reply = Fixture.completionWith "unclear judge-key" (Just (Fixture.usage 12 5 Nothing))
       Fixture.withInferenceFixture [reply] $ \fx -> do

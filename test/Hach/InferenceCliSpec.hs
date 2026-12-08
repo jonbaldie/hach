@@ -1967,7 +1967,9 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
   let runGoal ws args extra = do
         root <- canonicalizePath ws
         let trust = LBC.unpack (Aeson.encode (object [Key.fromString root .= True]))
-        runWith ws (extra <> [("HACH_GOAL_TRUST", trust), ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "typo-model")])
+            defaults = ("HACH_GOAL_TRUST", trust)
+              : [("ANTHROPIC_DEFAULT_HAIKU_MODEL", "typo-model") | lookup "ANTHROPIC_DEFAULT_HAIKU_MODEL" extra == Nothing]
+        runWith ws (extra <> defaults)
           (args <> ["/goal finish"])
       achieved = evaluatorReply "met" "receipt observed"
       models fx = map (field ["model"]) <$> fixtureRequests fx
@@ -2019,3 +2021,14 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
         hrExit result `shouldNotBe` ExitSuccess
         hrStderr result `shouldSatisfy` (LBC.unpack detail `isInfixOf`)
         models fx `shouldReturn` map (Just . String) ["local-model", "typo-model"]
+
+  it "routes a ChatGPT goal provider override off the local compatible session" $
+    withSandbox $ \ws -> withInferenceFixture [completion "receipt"] $ \fx -> do
+      result <- runGoal ws (compatible fx)
+        [ ("CLAUDE_CODE_GOAL_PROVIDER", "chatgpt")
+        , ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "gpt-6.1-terra")
+        , ("CLAUDE_CODE_GOAL_REASONING_EFFORT", "medium")
+        ]
+      hrExit result `shouldNotBe` ExitSuccess
+      hrStderr result `shouldSatisfy` ("ChatGPT" `isInfixOf`)
+      models fx `shouldReturn` [Just (String "local-model")]
