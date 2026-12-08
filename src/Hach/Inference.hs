@@ -41,6 +41,7 @@ module Hach.Inference
   , parseCompletion
     -- * Transport
   , newInferenceManager
+  , newInferenceManagerFor
   , sendInference
   , sendInteractiveInference
   , sendInferenceWithMaxTokens
@@ -85,6 +86,7 @@ import Network.HTTP.Client
   , RequestBody(RequestBodyLBS)
   , Response(..)
   , brConsume
+  , defaultManagerSettings
   , httpLbs
   , newManager
   , parseRequest
@@ -683,6 +685,12 @@ errorPayloadMessage o =
 newInferenceManager :: IO Manager
 newInferenceManager =
   newManager tlsManagerSettings { managerRetryableException = const False }
+
+newInferenceManagerFor :: InferenceConnection -> IO Manager
+newInferenceManagerFor conn
+  | "http://" `T.isPrefixOf` T.toLower (icEndpoint conn) =
+      newManager defaultManagerSettings { managerRetryableException = const False }
+  | otherwise = newInferenceManager
 
 -- | Send one request over the connection. There is exactly one attempt: no
 -- redirect is followed, nothing is retried, and nothing falls back to

@@ -123,7 +123,7 @@ newIOEnv apiKey = newIOEnvWithPermissions defaultIOEnvPermissions (openRouterCon
 newIOEnvWithPermissions
   :: IOEnvPermissions -> InferenceConnection -> Text -> FilePath -> Bool -> IO IOEnv
 newIOEnvWithPermissions perms conn model workspace verbose = do
-  mgr <- newInferenceManager
+  mgr <- newInferenceManagerFor conn
   replay <- newIORef Nothing
   modeRef <- newIORef (iopInitialMode perms)
   modeBeforePlanRef <- newIORef Nothing
