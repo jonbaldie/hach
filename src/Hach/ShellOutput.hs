@@ -7,21 +7,41 @@ module Hach.ShellOutput
   , shellTailLines
   , shellMaxDiagnosticLines
   , shellDiagnosticLineCap
+  , shellCaptureHeadBytes
+  , shellCaptureTailBytes
+  , shellCaptureMaxBytes
   , ShellOutputMode(..)
+  , CapturedStream(..)
+  , BoundedCapture
+  , emptyBoundedCapture
+  , appendBoundedChunk
+  , finalizeBoundedCapture
+  , streamDiscardedBytes
   , needsShellSpill
+  , needsCapturedShellSpill
   , formatShellResult
+  , formatCapturedShellResult
   , spillShellOutput
+  , spillCapturedShellOutput
   ) where
 
 import Control.Exception (IOException, bracket, bracketOnError, catch)
 import Control.Monad (unless)
+import qualified Data.ByteString as BS
+import Data.Foldable (toList)
+import Data.Int (Int64)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Data.Sequence (Seq)
+import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import qualified Data.Text.Encoding.Error as TE
 import qualified Data.Text.IO as TIO
 import Data.Time.Clock (getCurrentTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
+import Data.Word (Word8)
 import System.Directory (getTemporaryDirectory)
 import System.FilePath ((</>))
 import System.IO (hClose, hSetEncoding, utf8)
@@ -74,10 +94,137 @@ shellSummaryMaxChars = 4200
 shellDiagnosticBudgetChars :: Int
 shellDiagnosticBudgetChars = 1400
 
+shellCaptureHeadBytes :: Int
+shellCaptureHeadBytes = 128 * 1024
+
+shellCaptureTailBytes :: Int
+shellCaptureTailBytes = 384 * 1024
+
+shellCaptureMaxBytes :: Int
+shellCaptureMaxBytes = shellCaptureHeadBytes + shellCaptureTailBytes
+
 data ShellOutputMode
   = InlineOutput
   | SpilledOutput !FilePath
   deriving (Show, Eq)
+
+data CapturedStream
+  = CompleteStream !Text
+  | TruncatedStream
+      { tsHead           :: !Text
+      , tsTail           :: !Text
+      , tsDiscardedBytes :: !Int64
+      }
+  deriving (Show, Eq)
+
+data BoundedCapture = BoundedCapture
+  { bcHeadLimit :: !Int
+  , bcTailLimit :: !Int
+  , bcHead      :: ![BS.ByteString]
+  , bcHeadBytes :: !Int
+  , bcTail      :: !(Seq BS.ByteString)
+  , bcTailBytes :: !Int
+  , bcDiscarded :: !Int64
+  }
+
+emptyBoundedCapture :: Int -> Int -> BoundedCapture
+emptyBoundedCapture headCap tailCap =
+  BoundedCapture (max 0 headCap) (max 0 tailCap) [] 0 Seq.empty 0 0
+
+appendBoundedChunk :: BS.ByteString -> BoundedCapture -> BoundedCapture
+appendBoundedChunk chunk bc@BoundedCapture{..}
+  | BS.null chunk = bc
+  | otherwise =
+      let headRoom = bcHeadLimit - bcHeadBytes
+          (forHead, forTail) =
+            if headRoom > 0
+              then BS.splitAt headRoom chunk
+              else (BS.empty, chunk)
+          head' = if BS.null forHead then bcHead else BS.copy forHead : bcHead
+          !headBytes' = bcHeadBytes + BS.length forHead
+      in if BS.null forTail
+           then bc { bcHead = head', bcHeadBytes = headBytes' }
+           else
+             let (tail', tailBytes', discarded') = pushTail bcTailLimit forTail bcTail bcTailBytes bcDiscarded
+             in BoundedCapture bcHeadLimit bcTailLimit head' headBytes' tail' tailBytes' discarded'
+
+pushTail :: Int -> BS.ByteString -> Seq BS.ByteString -> Int -> Int64 -> (Seq BS.ByteString, Int, Int64)
+pushTail tailLimit chunk queue queueBytes discarded
+  | tailLimit <= 0 =
+      (Seq.empty, 0, discarded + fromIntegral (BS.length chunk))
+  | BS.length chunk >= tailLimit =
+      let excess = BS.length chunk - tailLimit
+          kept = BS.copy (BS.drop excess chunk)
+          !discarded' = discarded + fromIntegral queueBytes + fromIntegral excess
+      in (Seq.singleton kept, BS.length kept, discarded')
+  | otherwise =
+      trimTail tailLimit (queue Seq.|> BS.copy chunk) (queueBytes + BS.length chunk) discarded
+
+trimTail :: Int -> Seq BS.ByteString -> Int -> Int64 -> (Seq BS.ByteString, Int, Int64)
+trimTail tailLimit !queue !queueBytes !discarded
+  | queueBytes <= tailLimit = (queue, queueBytes, discarded)
+  | otherwise = case Seq.viewl queue of
+      Seq.EmptyL -> (Seq.empty, 0, discarded)
+      first Seq.:< rest ->
+        let excess = queueBytes - tailLimit
+            len = BS.length first
+        in if len <= excess
+             then trimTail tailLimit rest (queueBytes - len) (discarded + fromIntegral len)
+             else
+               let kept = BS.copy (BS.drop excess first)
+               in (kept Seq.<| rest, tailLimit, discarded + fromIntegral excess)
+
+finalizeBoundedCapture :: BoundedCapture -> CapturedStream
+finalizeBoundedCapture BoundedCapture{..}
+  | bcDiscarded == 0 =
+      CompleteStream (TE.decodeUtf8With TE.lenientDecode (BS.concat (reverse bcHead ++ toList bcTail)))
+  | otherwise =
+      let rawHead = BS.concat (reverse bcHead)
+          rawTail = BS.concat (toList bcTail)
+          (cleanHead, headCut) = trimIncompleteUtf8Suffix rawHead
+          (tailCutBytes, cleanTail) = BS.span isUtf8Continuation rawTail
+          totalDiscarded = bcDiscarded + fromIntegral headCut + fromIntegral (BS.length tailCutBytes)
+      in TruncatedStream
+           (TE.decodeUtf8With TE.lenientDecode cleanHead)
+           (TE.decodeUtf8With TE.lenientDecode cleanTail)
+           totalDiscarded
+
+isUtf8Continuation :: Word8 -> Bool
+isUtf8Continuation b = b >= 0x80 && b < 0xC0
+
+utf8LeadLength :: Word8 -> Int
+utf8LeadLength b
+  | b >= 0xC2 && b <= 0xDF = 2
+  | b >= 0xE0 && b <= 0xEF = 3
+  | b >= 0xF0 && b <= 0xF4 = 4
+  | otherwise              = 0
+
+trimIncompleteUtf8Suffix :: BS.ByteString -> (BS.ByteString, Int)
+trimIncompleteUtf8Suffix bs
+  | BS.null bs = (bs, 0)
+  | otherwise = go (BS.length bs - 1) 1
+  where
+    go idx seen
+      | idx < 0 || seen > 4 = (bs, 0)
+      | otherwise =
+          let b = BS.index bs idx
+          in if isUtf8Continuation b
+               then go (idx - 1) (seen + 1)
+               else
+                 let expected = utf8LeadLength b
+                 in if expected > 0 && seen < expected
+                      then (BS.take idx bs, seen)
+                      else (bs, 0)
+
+streamDiscardedBytes :: CapturedStream -> Int64
+streamDiscardedBytes = \case
+  CompleteStream _ -> 0
+  TruncatedStream _ _ n -> n
+
+isStreamEmpty :: CapturedStream -> Bool
+isStreamEmpty = \case
+  CompleteStream t -> T.null t
+  TruncatedStream h t d -> T.null h && T.null t && d == 0
 
 needsShellSpill :: Text -> Text -> Bool
 needsShellSpill outTxt errTxt =
@@ -86,42 +233,80 @@ needsShellSpill outTxt errTxt =
     totalLines = countLines outTxt + countLines errTxt
     totalChars = T.length outTxt + T.length errTxt
 
+needsCapturedShellSpill :: CapturedStream -> CapturedStream -> Bool
+needsCapturedShellSpill outS errS =
+  case (outS, errS) of
+    (CompleteStream outTxt, CompleteStream errTxt) -> needsShellSpill outTxt errTxt
+    _ -> True
+
 formatShellResult :: Int -> Text -> Text -> Maybe FilePath -> Text
-formatShellResult codeInt outTxt errTxt mLogPath
-  | not (needsShellSpill outTxt errTxt) =
-      formatFullShellText codeInt outTxt errTxt
-  | Nothing <- mLogPath =
-      formatFullShellText codeInt outTxt errTxt
-  | Just path <- mLogPath =
-      let header = T.unlines
-            [ "Exit Code: " <> T.pack (show codeInt)
-            , streamCountLine "STDOUT" outTxt
-            , streamCountLine "STDERR" errTxt
-            , "Full output saved to: " <> T.pack path
-            ]
-          diagLines = extractDiagnosticLines outTxt errTxt
-          diagSection =
-            if null diagLines
-              then T.empty
-              else capText shellDiagnosticBudgetChars
-                     ("Diagnostics:\n" <> T.unlines (map ("  " <>) diagLines))
-                   <> "\n"
-          remaining = max 400 (shellSummaryMaxChars - T.length header - T.length diagSection - 4)
-          nonEmptyStreams =
-            [ ("STDOUT", outTxt) | not (T.null outTxt) ]
-            ++ [ ("STDERR", errTxt) | not (T.null errTxt) ]
-          perStreamBudget =
-            case length nonEmptyStreams of
-              0 -> 0
-              n -> max 200 (remaining `div` n)
-          excerpts = T.concat
-            [ renderStreamExcerpt label content perStreamBudget
-            | (label, content) <- nonEmptyStreams
-            ]
-          assembled = header <> diagSection <> excerpts
-      in if T.length assembled <= shellSummaryMaxChars
-           then assembled
-           else T.take (shellSummaryMaxChars - 24) assembled <> "\n... (summary capped)\n"
+formatShellResult codeInt outTxt errTxt mLogPath =
+  formatCapturedShellResult codeInt (CompleteStream outTxt) (CompleteStream errTxt) mLogPath
+
+formatCapturedShellResult :: Int -> CapturedStream -> CapturedStream -> Maybe FilePath -> Text
+formatCapturedShellResult codeInt outS errS mLogPath =
+  case (outS, errS) of
+    (CompleteStream outTxt, CompleteStream errTxt)
+      | not (needsShellSpill outTxt errTxt) ->
+          formatFullShellText codeInt outTxt errTxt
+      | Nothing <- mLogPath ->
+          formatFullShellText codeInt outTxt errTxt
+      | Just path <- mLogPath ->
+          renderSummary codeInt outS errS False (Just path)
+    _ ->
+      renderSummary codeInt outS errS True mLogPath
+
+renderSummary :: Int -> CapturedStream -> CapturedStream -> Bool -> Maybe FilePath -> Text
+renderSummary codeInt outS errS truncated mLogPath =
+  let discardLine = renderDiscardNotice outS errS
+      savedLine = case (truncated, mLogPath) of
+        (False, Just path) -> ["Full output saved to: " <> T.pack path]
+        (True, Just path)  -> ["Captured output saved to: " <> T.pack path]
+        (True, Nothing)    -> ["Captured output could not be saved to disk."]
+        (False, Nothing)   -> []
+      header = T.unlines $
+        [ "Exit Code: " <> T.pack (show codeInt)
+        , capturedStreamCountLine "STDOUT" outS
+        , capturedStreamCountLine "STDERR" errS
+        ]
+        ++ [ notice | Just notice <- [discardLine] ]
+        ++ savedLine
+      diagLines = extractCapturedDiagnosticLines outS errS
+      diagSection =
+        if null diagLines
+          then T.empty
+          else capText shellDiagnosticBudgetChars
+                 ("Diagnostics:\n" <> T.unlines (map ("  " <>) diagLines))
+               <> "\n"
+      remaining = max 400 (shellSummaryMaxChars - T.length header - T.length diagSection - 4)
+      nonEmptyStreams =
+        [ ("STDOUT", outS) | not (isStreamEmpty outS) ]
+        ++ [ ("STDERR", errS) | not (isStreamEmpty errS) ]
+      perStreamBudget =
+        case length nonEmptyStreams of
+          0 -> 0
+          n -> max 200 (remaining `div` n)
+      excerpts = T.concat
+        [ renderCapturedStreamExcerpt label stream perStreamBudget
+        | (label, stream) <- nonEmptyStreams
+        ]
+      assembled = header <> diagSection <> excerpts
+  in if T.length assembled <= shellSummaryMaxChars
+       then assembled
+       else T.take (shellSummaryMaxChars - 24) assembled <> "\n... (summary capped)\n"
+
+renderDiscardNotice :: CapturedStream -> CapturedStream -> Maybe Text
+renderDiscardNotice outS errS =
+  case parts of
+    [] -> Nothing
+    _  -> Just ("Output capture limit reached: discarded " <> T.intercalate ", " parts)
+  where
+    parts =
+      [ T.pack (show d) <> " bytes from " <> label
+      | (label, s) <- [("STDOUT", outS), ("STDERR", errS)]
+      , let d = streamDiscardedBytes s
+      , d > 0
+      ]
 
 formatFullShellText :: Int -> Text -> Text -> Text
 formatFullShellText codeInt outTxt errTxt =
@@ -130,6 +315,29 @@ formatFullShellText codeInt outTxt errTxt =
     , "STDOUT:\n" <> if T.null outTxt then "(empty)" else outTxt
     , "STDERR:\n" <> if T.null errTxt then "(empty)" else errTxt
     ]
+
+formatFullCapturedShellText :: Int -> CapturedStream -> CapturedStream -> Text
+formatFullCapturedShellText codeInt outS errS =
+  case (outS, errS) of
+    (CompleteStream outTxt, CompleteStream errTxt) ->
+      formatFullShellText codeInt outTxt errTxt
+    _ ->
+      T.unlines $
+        [ "Exit Code: " <> T.pack (show codeInt) ]
+        ++ [ notice | Just notice <- [renderDiscardNotice outS errS] ]
+        ++ [ "STDOUT:\n" <> renderCapturedBody "STDOUT" outS
+           , "STDERR:\n" <> renderCapturedBody "STDERR" errS
+           ]
+
+renderCapturedBody :: Text -> CapturedStream -> Text
+renderCapturedBody _ (CompleteStream t) =
+  if T.null t then "(empty)" else t
+renderCapturedBody label (TruncatedStream h t d) =
+  let lead = if T.null h || "\n" `T.isSuffixOf` h then "" else "\n"
+      trail = if T.null t then "" else "\n"
+      marker = lead <> "... [" <> label <> " output discarded during capture: "
+        <> T.pack (show d) <> " bytes omitted] ..." <> trail
+  in h <> marker <> t
 
 countLines :: Text -> Int
 countLines t
@@ -140,6 +348,14 @@ streamCountLine :: Text -> Text -> Text
 streamCountLine label content =
   label <> ": " <> T.pack (show (countLines content)) <> " lines ("
     <> T.pack (show (T.length content)) <> " chars)"
+
+capturedStreamCountLine :: Text -> CapturedStream -> Text
+capturedStreamCountLine label = \case
+  CompleteStream content -> streamCountLine label content
+  TruncatedStream h t d ->
+    label <> ": " <> T.pack (show (countLines h + countLines t)) <> " captured lines ("
+      <> T.pack (show (T.length h + T.length t)) <> " chars; "
+      <> T.pack (show d) <> " bytes discarded)"
 
 diagnosticTokens :: [Text]
 diagnosticTokens =
@@ -157,15 +373,49 @@ isDiagnosticLine line =
   let folded = T.toLower line
   in any (`T.isInfixOf` folded) diagnosticTokens
 
-extractDiagnosticLines :: Text -> Text -> [Text]
-extractDiagnosticLines outTxt errTxt =
+streamLines :: CapturedStream -> [Text]
+streamLines = \case
+  CompleteStream txt -> T.lines txt
+  TruncatedStream h t _ -> T.lines h ++ T.lines t
+
+extractCapturedDiagnosticLines :: CapturedStream -> CapturedStream -> [Text]
+extractCapturedDiagnosticLines outS errS =
   take shellMaxDiagnosticLines . ordNub $
     [ capLine shellDiagnosticLineCap cleaned
-    | rawLine <- T.lines errTxt ++ T.lines outTxt
+    | rawLine <- streamLines errS ++ streamLines outS
     , let cleaned = T.strip rawLine
     , not (T.null cleaned)
     , isDiagnosticLine cleaned
     ]
+
+renderCapturedStreamExcerpt :: Text -> CapturedStream -> Int -> Text
+renderCapturedStreamExcerpt label stream budget = case stream of
+  CompleteStream content -> renderStreamExcerpt label content budget
+  TruncatedStream h t d -> renderTruncatedStreamExcerpt label h t d budget
+
+renderTruncatedStreamExcerpt :: Text -> Text -> Text -> Int64 -> Int -> Text
+renderTruncatedStreamExcerpt label headTxt tailTxt discarded budget =
+  let headerLine = label <> " excerpt:\n"
+      bodyBudget = max 80 (budget - T.length headerLine)
+      markerReserve = 72
+      avail = max 40 (bodyBudget - markerReserve)
+      headBudget = (avail * 40) `div` 100
+      tailBudget = avail - headBudget
+      headLs = map (capLine shellExcerptLineCap) (T.lines headTxt)
+      tailLs = map (capLine shellExcerptLineCap) (T.lines tailTxt)
+      keptHead = takeLinesWithin headBudget (take shellHeadLines headLs)
+      tailCandidates = drop (max 0 (length tailLs - shellTailLines)) tailLs
+      keptTail = reverse (takeTailLinesWithin tailBudget (reverse tailCandidates))
+      omittedCaptured = (length headLs - length keptHead) + (length tailLs - length keptTail)
+      marker =
+        "... (" <> T.pack (show discarded) <> " bytes discarded during capture"
+          <> (if omittedCaptured > 0
+                then "; " <> T.pack (show omittedCaptured) <> " captured lines omitted"
+                else "")
+          <> ") ..."
+      excerptLines = keptHead ++ [marker] ++ keptTail
+      body = headerLine <> T.unlines excerptLines
+  in capText budget body <> "\n"
 
 renderStreamExcerpt :: Text -> Text -> Int -> Text
 renderStreamExcerpt label content budget =
@@ -242,6 +492,10 @@ nextSpillId = atomicModifyIORef' spillCounter (\n -> let n' = n + 1 in (n', n'))
 
 spillShellOutput :: Int -> Text -> Text -> IO (Maybe FilePath)
 spillShellOutput codeInt outTxt errTxt =
+  spillCapturedShellOutput codeInt (CompleteStream outTxt) (CompleteStream errTxt)
+
+spillCapturedShellOutput :: Int -> CapturedStream -> CapturedStream -> IO (Maybe FilePath)
+spillCapturedShellOutput codeInt outS errS =
   writeSpill `catch` (\(_ :: IOException) -> pure Nothing)
   where
     dirFlags = defaultFileFlags { nofollow = True, nonBlock = True, cloexec = True }
@@ -264,7 +518,7 @@ spillShellOutput codeInt outTxt errTxt =
       let stamp = formatTime defaultTimeLocale "%Y%m%dT%H%M%S%q" now
           fileName = "shell-" <> stamp <> "-" <> show pid <> "-" <> show seqId <> ".log"
           path = dir </> fileName
-          body = formatFullShellText codeInt outTxt errTxt
+          body = formatFullCapturedShellText codeInt outS errS
       bracket (openFd dir ReadOnly dirFlags) closeFd $ \dirFd -> do
         st <- getFdStatus dirFd
         unless (isDirectory st && fileOwner st == uid && fileMode st `intersectFileModes` 0o7777 == 0o700) $

@@ -149,7 +149,17 @@ import Hach.Paths
   , resolveWorkspacePath
   )
 import Hach.ProcessGroup (installForegroundSignalHandler, withForegroundProcess)
-import Hach.ShellOutput (formatShellResult, needsShellSpill, spillShellOutput)
+import Hach.ShellOutput
+  ( CapturedStream
+  , appendBoundedChunk
+  , emptyBoundedCapture
+  , finalizeBoundedCapture
+  , formatCapturedShellResult
+  , needsCapturedShellSpill
+  , shellCaptureHeadBytes
+  , shellCaptureTailBytes
+  , spillCapturedShellOutput
+  )
 import Hach.Skills (discoverSkills, expandSkillContent, skillContent, skillDisableModelInvocation)
 import Hach.Tasks
   ( Task(..)
@@ -192,7 +202,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
 import System.IO.Unsafe (unsafePerformIO)
-import Network.HTTP.Client (Request(..), Response(..), httpLbs, newManager, parseRequest)
+import Network.HTTP.Client (Request(..), Response(..), brReadSome, newManager, parseRequest, withResponse)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types.Status (statusCode, statusIsSuccessful)
 import System.Directory
@@ -209,7 +219,8 @@ import System.FilePath
   , takeDirectory
   , takeFileName
   )
-import System.IO (IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hIsEOF, hSeek, withBinaryFile)
+import System.IO (Handle, IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hFlush, hIsEOF, hSeek, withBinaryFile)
+import System.IO.Error (catchIOError, isResourceVanishedError)
 import System.Process (CreateProcess(..), StdStream(CreatePipe), proc, shell, waitForProcess)
 import System.Timeout (timeout)
 
@@ -1133,12 +1144,15 @@ executeResolvedTool ws call ResolvedTool{..} = resolvedToolExecute ws call
 -- Output Truncation
 --------------------------------------------------------------------------------
 
+maxToolOutputChars :: Int
+maxToolOutputChars = 30000
+
 -- | Truncate excessive tool output (capped at 30,000 characters and 1,000 lines).
 truncateToolOutput :: Text -> Text
 truncateToolOutput raw
-  | T.length raw > maxChars || length (T.lines raw) > maxLines =
+  | T.length raw > maxToolOutputChars || length (T.lines raw) > maxLines =
       let lineSubset = take maxLines (T.lines raw)
-          charSubset = T.take maxChars (T.unlines lineSubset)
+          charSubset = T.take maxToolOutputChars (T.unlines lineSubset)
           truncatedNotice = "\n\n[Output truncated: showing "
             <> T.pack (show (length (T.lines charSubset)))
             <> " lines / "
@@ -1147,7 +1161,6 @@ truncateToolOutput raw
       in charSubset <> truncatedNotice
   | otherwise = raw
   where
-    maxChars = 30000
     maxLines = 1000
 
 --------------------------------------------------------------------------------
@@ -1295,10 +1308,52 @@ executeReplaceFileContent ws (ReplaceFileContentArgs path oldContent newContent)
                                   Left ex -> pure $ ToolError ("Write error: " <> T.pack (show ex))
                                   Right () -> pure $ ToolSuccess ("Successfully replaced content in " <> T.pack path <> ".")
 
+shellReadChunkBytes :: Int
+shellReadChunkBytes = 8192
+
+readBoundedStream :: Int -> Int -> Handle -> IO CapturedStream
+readBoundedStream headCap tailCap h = go (emptyBoundedCapture headCap tailCap)
+  where
+    go !acc = do
+      chunk <- BS.hGetSome h shellReadChunkBytes
+      if BS.null chunk
+        then pure (finalizeBoundedCapture acc)
+        else
+          let !acc' = appendBoundedChunk chunk acc
+          in go acc'
+
+writeExecOutput :: Handle -> Text -> IO Bool
+writeExecOutput dst txt
+  | T.null txt = pure True
+  | otherwise =
+      (BS.hPut dst (TE.encodeUtf8 txt) >> hFlush dst >> pure True) `catchIOError` \e ->
+        if isResourceVanishedError e then pure False else ioError e
+
+streamLenientToHandle :: Handle -> Handle -> IO ()
+streamLenientToHandle src dst = go BS.empty (TE.streamDecodeUtf8With TE.lenientDecode)
+  where
+    go !pending decode = do
+      chunk <- BS.hGetSome src shellReadChunkBytes
+      if BS.null chunk
+        then do
+          _ <- writeExecOutput dst (TE.decodeUtf8With TE.lenientDecode pending)
+          pure ()
+        else case decode chunk of
+          TE.Some txt rest next -> do
+            keepGoing <- writeExecOutput dst txt
+            if keepGoing then go rest next else hClose src
+
 -- | Run a shell command in the workspace, killing its whole process group
 -- (the shell plus anything it backgrounded) if it times out or is interrupted.
-runWorkspaceShell :: (String -> CreateProcess) -> FilePath -> Text -> Maybe Int -> IO (Either Text (ExitCode, Text, Text))
-runWorkspaceShell launch root cmd mTimeout = do
+runForegroundShellWith
+  :: (String -> CreateProcess)
+  -> FilePath
+  -> Text
+  -> Maybe Int
+  -> (Handle -> IO a)
+  -> (Handle -> IO b)
+  -> IO (Either Text (ExitCode, a, b))
+runForegroundShellWith launch root cmd mTimeout drainOut drainErr = do
   let secs = maybe 60 (max 1) mTimeout
       sh = (launch (T.unpack cmd))
         { cwd = Just root
@@ -1306,60 +1361,71 @@ runWorkspaceShell launch root cmd mTimeout = do
         , std_out = CreatePipe
         , std_err = CreatePipe
         }
-  res <- trySync (runGroupWithTimeout (secs * 1000000) sh)
+  res <- trySync (runGroupWithTimeout (secs * 1000000) sh drainOut drainErr)
   case res of
     Left ex -> pure $ Left ("Process execution failed: " <> T.pack (show ex))
     Right Nothing ->
       pure $ Left ("Command timed out after " <> T.pack (show secs) <> " seconds: " <> cmd)
     Right (Just triple) -> pure $ Right triple
 
-runGroupWithTimeout :: Int -> CreateProcess -> IO (Maybe (ExitCode, Text, Text))
-runGroupWithTimeout micros cp = withForegroundProcess cp $ \killGroup (mIn, mOut, mErr, ph) -> do
-  let collect = case (mIn, mOut, mErr) of
-        (Just hIn, Just hOut, Just hErr) -> do
-          hClose hIn
-          let readLenient h = TE.decodeUtf8With TE.lenientDecode <$> BS.hGetContents h
-          withAsync (readLenient hOut) $ \outA ->
-            withAsync (readLenient hErr) $ \errA -> do
-              -- Drain the pipes before waiting: 'waitForProcess' is a blocking
-              -- foreign call the timeout cannot always interrupt.
-              out <- wait outA
-              err <- wait errA
-              code <- waitForProcess ph
-              pure (code, out, err)
-        _ -> ioError (userError "runWorkspaceShell: process pipes were not created")
-  result <- timeout micros collect
-  when (isNothing result) killGroup
-  pure result
+runGroupWithTimeout
+  :: Int
+  -> CreateProcess
+  -> (Handle -> IO a)
+  -> (Handle -> IO b)
+  -> IO (Maybe (ExitCode, a, b))
+runGroupWithTimeout micros cp drainOut drainErr =
+  withForegroundProcess cp $ \killGroup (mIn, mOut, mErr, ph) -> do
+    let collect = case (mIn, mOut, mErr) of
+          (Just hIn, Just hOut, Just hErr) -> do
+            hClose hIn
+            withAsync (drainOut hOut) $ \outA ->
+              withAsync (drainErr hErr) $ \errA -> do
+                -- Drain the pipes before waiting: 'waitForProcess' is a blocking
+                -- foreign call the timeout cannot always interrupt.
+                out <- wait outA
+                err <- wait errA
+                code <- waitForProcess ph
+                pure (code, out, err)
+          _ -> ioError (userError "runForegroundShellWith: process pipes were not created")
+    result <- timeout micros collect
+    when (isNothing result) killGroup
+    pure result
 
 executeRunCommand :: FilePath -> RunCommandArgs -> IO ToolResult
 executeRunCommand = executeCommandWith shell
 
 executeCommandWith :: (String -> CreateProcess) -> FilePath -> RunCommandArgs -> IO ToolResult
 executeCommandWith launch root (RunCommandArgs cmd mTimeout) = do
-  outcome <- runWorkspaceShell launch root cmd mTimeout
+  let drain = readBoundedStream shellCaptureHeadBytes shellCaptureTailBytes
+  outcome <- runForegroundShellWith launch root cmd mTimeout drain drain
   case outcome of
     Left err -> pure $ ToolError err
-    Right (exitCode, outTxt, errTxt) -> do
+    Right (exitCode, outStream, errStream) -> do
       let codeInt = case exitCode of
             ExitSuccess   -> 0
             ExitFailure c -> c
       mLogPath <-
-        if needsShellSpill outTxt errTxt
-          then spillShellOutput codeInt outTxt errTxt
+        if needsCapturedShellSpill outStream errStream
+          then spillCapturedShellOutput codeInt outStream errStream
           else pure Nothing
-      pure $ ToolSuccess (formatShellResult codeInt outTxt errTxt mLogPath)
+      pure $ ToolSuccess (formatCapturedShellResult codeInt outStream errStream mLogPath)
 
--- | Run a '--exec' command in the workspace and return its status plus streams.
--- 'Nothing' keeps the shell runner's 60-second default timeout. A timeout or
--- launch failure becomes exit status 1 with a newline-terminated message on
--- the error stream.
-runExecCommand :: FilePath -> Maybe Int -> Text -> IO (ExitCode, Text, Text)
-runExecCommand root mTimeout cmd = do
-  outcome <- runWorkspaceShell shell root cmd mTimeout
+-- | Run a '--exec' command in the workspace, streaming leniently decoded UTF-8
+-- stdout and stderr directly to the provided handles so output is neither
+-- buffered unboundedly in memory nor silently truncated. 'Nothing' keeps the
+-- shell runner's 60-second default timeout. A timeout or launch failure writes
+-- a newline-terminated message to @errHandle@ and returns exit status 1.
+runExecCommand :: FilePath -> Maybe Int -> Text -> Handle -> Handle -> IO ExitCode
+runExecCommand root mTimeout cmd outHandle errHandle = do
+  outcome <- runForegroundShellWith shell root cmd mTimeout
+    (`streamLenientToHandle` outHandle)
+    (`streamLenientToHandle` errHandle)
   case outcome of
-    Left err -> pure (ExitFailure 1, T.empty, err <> "\n")
-    Right triple -> pure triple
+    Left err -> do
+      _ <- writeExecOutput errHandle (err <> "\n")
+      pure (ExitFailure 1)
+    Right (code, (), ()) -> pure code
 
 executeListDir :: Workspace -> ListDirArgs -> IO ToolResult
 executeListDir ws (ListDirArgs path) = do
@@ -1527,15 +1593,19 @@ executeWebFetch (WebFetchArgs url) = do
         Left ex -> pure $ ToolError ("Invalid URL '" <> url <> "': " <> T.pack (show ex))
         Right req -> do
           let req' = req { requestHeaders = [("User-Agent", userAgent)] }
-          respRes <- trySync (httpLbs req' mgr)
+          respRes <- trySync $ withResponse req' mgr $ \resp -> do
+            let status = responseStatus resp
+            if not (statusIsSuccessful status)
+              then pure $ ToolError ("HTTP " <> T.pack (show (statusCode status)) <> " fetching " <> url)
+              else do
+                -- Allow one extra code point, at up to four UTF-8 bytes each,
+                -- so the existing character cap still detects truncation.
+                bytes <- brReadSome (responseBody resp) (4 * (maxToolOutputChars + 1))
+                let txt = TE.decodeUtf8With TE.lenientDecode (BSL.toStrict bytes)
+                pure $ ToolSuccess (truncateToolOutput txt)
           case respRes of
             Left ex -> pure $ ToolError ("HTTP fetch error: " <> T.pack (show ex))
-            Right resp
-              | let status = responseStatus resp, not (statusIsSuccessful status) ->
-                  pure $ ToolError ("HTTP " <> T.pack (show (statusCode status)) <> " fetching " <> url)
-              | otherwise ->
-                  let txt = TE.decodeUtf8With TE.lenientDecode (BSL.toStrict (responseBody resp))
-                  in pure $ ToolSuccess (truncateToolOutput txt)
+            Right result -> pure result
 
 executeWebSearch :: WebSearchArgs -> IO ToolResult
 executeWebSearch (WebSearchArgs query) =

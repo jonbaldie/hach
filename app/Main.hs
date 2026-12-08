@@ -57,7 +57,7 @@ import Hach.TUI.App (runTui)
 import Hach.Types
 import Hach.UsageTelemetry (newUsageTelemetrySink)
 import Control.Exception (finally, tryJust)
-import Control.Monad (unless, void, when)
+import Control.Monad (forM_, unless, void, when)
 import Data.Char (isSpace)
 import Data.List ((\\))
 import Data.Maybe (fromMaybe, isJust)
@@ -135,10 +135,8 @@ runHach = do
     IntentExec cmd -> do
       _ <- validateFlagDirs (dieCommand . T.pack)
       workspace <- resolveWorkspace
-      (code, out, err) <- runExecCommand workspace
-          (Just (fromMaybe defaultExecTimeoutSeconds optExecTimeout)) cmd
-      TIO.putStr out
-      TIO.hPutStr stderr err
+      code <- runExecCommand workspace
+          (Just (fromMaybe defaultExecTimeoutSeconds optExecTimeout)) cmd stdout stderr
       exitWith code
     IntentInit -> do
       workspace <- resolveWorkspace
@@ -240,9 +238,10 @@ runHach = do
       (resolveEffortLevel envSettings)
 
   when (intent == IntentTui) $ do
-    terminal <- hIsTerminalDevice stdin
-    unless terminal $
-      dieCommand "The Hach TUI requires a terminal on stdin. Run in a terminal or use --no-tui."
+    forM_ [(stdin, "stdin"), (stdout, "stdout")] $ \(handle, stream) -> do
+      terminal <- hIsTerminalDevice handle
+      unless terminal $
+        dieCommand ("The Hach TUI requires a terminal on " <> stream <> ". Run in a terminal or use --no-tui.")
 
   let perms = defaultIOEnvPermissions
         { iopInitialMode = resolvePermissionMode optPermissionMode optDangerouslySkipPerms envSettings

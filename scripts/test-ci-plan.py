@@ -20,8 +20,10 @@ class Impact(unittest.TestCase):
     def test_shared_fixture_and_release_workflow(self):
         p = plan(['scripts/test-autocompact.py', '.github/workflows/release.yml'])
         self.assertEqual(p['cli'], ['test-approval-tui.py', 'test-autocompact-tui.py', 'test-autocompact.py',
-                                    'test-background-output.py', 'test-hook-warning.py', 'test-push-notification.py',
-                                    'test-skill-command.py', 'test-tool-profiles.py', 'test-tui-paste.py'])
+                                    'test-background-output.py', 'test-foreground-output.py',
+                                    'test-hook-warning.py', 'test-push-notification.py',
+                                    'test-skill-command.py', 'test-tool-profiles.py', 'test-tui-paste.py',
+                                    'test-web-fetch.py'])
         self.assertEqual(p['scripts'], ['test-release-homebrew.py', 'test-release-version.py'])
         self.assertFalse(p['build'] or p['specs'])
 
@@ -52,6 +54,19 @@ class Impact(unittest.TestCase):
         p = plan(['scripts/hach-dev'])
         self.assertEqual(p['cli'], ['test-hach-dev.py'])
         self.assertEqual(p['runners'], ['ubuntu-latest', 'macos-15'])
+
+    def test_repro_299_runs_on_both_platforms(self):
+        p = plan(['scripts/repro-299.py'])
+        self.assertEqual(p['cli'], ['repro-299.py'])
+        self.assertEqual(p['runners'], ['ubuntu-latest', 'macos-15'])
+        self.assertFalse(p['full'] or p['build'] or p['specs'])
+
+    def test_new_public_fixtures_run_on_both_platforms(self):
+        for fixture in ('test-tui-startup.py', 'test-web-fetch.py', 'test-foreground-output.py'):
+            with self.subTest(fixture=fixture):
+                p = plan(['scripts/' + fixture])
+                self.assertEqual(p['cli'], [fixture])
+                self.assertEqual(p['runners'], ['ubuntu-latest', 'macos-15'])
 
     def test_full_fallback(self):
         for paths in (None, ['odd path\nwith whitespace'], ['cabal.project.freeze'],
