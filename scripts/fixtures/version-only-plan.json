@@ -1,0 +1,20 @@
+{
+  "reuse": null,
+  "scope": "version-only",
+  "reason": "Exact patch bump and verified full base",
+  "would_qualify": true,
+  "evidence": {
+    "old_version": "0.1.40.0",
+    "new_version": "0.1.41.0",
+    "base_tree": "<first parent tree>",
+    "full_run": "972"
+  },
+  "tree": "<tested tree>",
+  "full": false,
+  "build": false,
+  "haskell": false,
+  "specs": [],
+  "cli": ["repro-305.py", "test-update.py", "test-version-surfaces.py"],
+  "scripts": ["test-ci-plan.py", "test-ci-reuse.py", "test-ci-workflow.py", "test-publish-release.py", "test-release-homebrew.py", "test-release-version.py"],
+  "runners": ["ubuntu-latest", "macos-15"]
+}

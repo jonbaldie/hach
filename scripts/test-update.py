@@ -27,7 +27,7 @@ class QuietHandler(http.server.BaseHTTPRequestHandler):
 
 class ReleaseHandler(QuietHandler):
     def do_GET(self):
-        self.server.requests.append(self.path)
+        self.server.requests.append((self.path, self.headers.get_all('User-Agent')))
         status, headers, body = self.server.responses.get(self.path, (404, {}, b''))
         self.send_response(status)
         for key, value in headers.items():
@@ -116,7 +116,7 @@ def verify(binary, root, server, env):
         server.requests.clear()
         result = subprocess.run([launcher, 'update'], env=env, text=True, capture_output=True, timeout=25)
         assert result.returncode == status, result
-        assert server.requests == list(expected), server.requests
+        assert server.requests == [(path, [f'hach/{current}']) for path in expected], server.requests
         assert launcher.readlink() == Path('../installed/hach')
         assert decoy.read_text() == 'Separate Hach installation\n'
         assert target.stat().st_mode & 0o777 == 0o751
@@ -127,7 +127,7 @@ def verify(binary, root, server, env):
     current_parts = current.split('.')
     same_version = '.'.join(current_parts[:3]) if current_parts[3:] == ['0'] else current
     server.responses[LATEST] = metadata(same_version)
-    assert 'up to date' in run(0, LATEST).stdout
+    assert run(0, LATEST).stdout == f'Hach {current} is up to date.\n'
     assert hashlib.sha256(target.read_bytes()).digest() == before
 
     major, minor, patch = map(int, current_parts[:3])
