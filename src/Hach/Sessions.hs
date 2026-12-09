@@ -510,17 +510,21 @@ saveRunSession dest sid connection model previous spend history =
     hPutStrLn stderr ("Session save error: " <> show err)
     pure False
 
+hasSavedGoalFile :: FilePath -> IO Bool
+hasSavedGoalFile path = tryIOError (Posix.getSymbolicLinkStatus path) >>= \case
+  Left e
+    | isDoesNotExistError e -> pure False
+    | otherwise -> ioError e
+  Right st
+    | Posix.isRegularFile st && Posix.linkCount st == 1 -> pure True
+    | otherwise -> ioError (userError "Unsafe saved goal file.")
+
 checkpointRunSession dest activeSid connection model mPrevInfo runSpendUsd finalHistory = do
   let cleanHistory = cleanHistoryForSession finalHistory
       totalTurns = length [() | AssistantMsg _ _ <- cleanHistory]
       totalCost = maybe 0.0 siCostUsd mPrevInfo + runSpendUsd
   path <- goalPath dest activeSid
-  goalStatus <- tryIOError (Posix.getSymbolicLinkStatus path)
-  active <- case goalStatus of
-    Left e | isDoesNotExistError e -> pure False
-           | otherwise -> ioError e
-    Right st | Posix.isRegularFile st && Posix.linkCount st == 1 -> pure True
-             | otherwise -> ioError (userError "Unsafe saved goal file.")
+  active <- hasSavedGoalFile path
   if totalTurns > 0 || totalCost /= 0 || active
     then do
       timestamp <- maybe currentTimestampIso8601 (pure . siCreatedAt) mPrevInfo

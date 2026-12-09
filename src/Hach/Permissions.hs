@@ -193,7 +193,9 @@ modeDefaultDecision mode authority displayName = case mode of
   ModeDefault ->
     allowOrAsk (`elem` [AuthorityRead, AuthorityInteraction]) "Tool execution requires approval: "
   ModeAcceptEdits ->
-    allowOrAsk (/= AuthorityCommand) "Command execution requires approval: "
+    allowOrAsk
+      (`elem` [AuthorityRead, AuthorityWorkspaceWrite, AuthorityInteraction])
+      "Command execution requires approval: "
   ModeAuto ->
     allowOrAsk (`elem` [AuthorityRead, AuthorityWorkspaceWrite]) "Auto mode requires approval for: "
   where

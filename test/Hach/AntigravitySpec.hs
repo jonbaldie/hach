@@ -665,6 +665,54 @@ runnerSpec = describe "Runner lifecycle, FIFO buffering, permissions, and cancel
       atrResult turnRes `shouldBe` AgentFailed "Turn cancelled by user."
       atrStopReason turnRes `shouldBe` "cancelled"
 
+  it "keeps cancellation active during final event delivery so an outstanding approval replies cancelled" $ do
+    withPipeClient $ \client serverIn serverOut -> do
+      askEntered <- newEmptyMVar
+      askRelease <- newEmptyMVar
+      finalEmitEntered <- newEmptyMVar
+      finalEmitRelease <- newEmptyMVar
+      permReplyReceived <- newEmptyMVar
+      server <- async $ do
+        handshakeServer serverIn serverOut "sess-final-cancel"
+        Just pReq <- readJsonObj serverIn
+        rid <- requireField "id" pReq
+        sendPermReq serverOut "pc-final" "sess-final-cancel" "tc-pc-final" "run_command" "execute"
+        takeMVar askEntered
+        sendJson serverOut $ Aeson.object
+          [ "jsonrpc" Aeson..= ("2.0" :: Text)
+          , "id" Aeson..= rid
+          , "result" Aeson..= Aeson.object ["stopReason" Aeson..= ("end_turn" :: Text)]
+          ]
+        Just permResp <- readJsonObj serverIn
+        putMVar permReplyReceived permResp
+      link server
+
+      Right launch <- startAntigravityRuntimeWithClient client "/tmp" Nothing Nothing
+      ioEnv <- dummyIOEnv ModeDefault $ \_ _ _ -> do
+        putMVar askEntered ()
+        takeMVar askRelease
+        pure Nothing
+      let emit ev = case ev of
+            EvDone _ -> do
+              putMVar finalEmitEntered ()
+              takeMVar finalEmitRelease
+            _ -> pure ()
+      turnTask <- async (runAntigravityTurn (alRuntime launch) ioEnv emit "Finish while approval waits")
+      takeMVar finalEmitEntered
+      cancelAntigravityTurn (alRuntime launch)
+      mPermResp <- timeout 2000000 (takeMVar permReplyReceived)
+      putMVar finalEmitRelease ()
+      putMVar askRelease ()
+      turnRes <- wait turnTask
+      wait server
+      case mPermResp of
+        Nothing -> expectationFailure "Expected cancelled permission reply before releasing final event delivery"
+        Just permResp -> do
+          KM.lookup "id" permResp `shouldBe` Just (Aeson.String "pc-final")
+          KM.lookup "result" permResp `shouldBe`
+            Just (Aeson.object ["outcome" Aeson..= Aeson.object ["outcome" Aeson..= ("cancelled" :: Text)]])
+      atrResult turnRes `shouldBe` AgentCompleted ""
+
 cliAndTuiAcceptanceSpec :: Spec
 cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI integration" $ do
   it "dispatches auth login, auth models, and auth usage help" $

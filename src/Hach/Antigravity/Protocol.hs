@@ -93,6 +93,15 @@ data AcpError
   | AcpModelUnavailable !Text
   deriving (Show, Eq)
 
+formatRpcErrorDetail :: Text -> Maybe Value -> Text
+formatRpcErrorDetail msg mData = case mData of
+  Just v | v /= Aeson.Null ->
+    let extra = T.strip (valueText v)
+    in if T.null extra || extra == T.strip msg
+         then msg
+         else msg <> " (" <> extra <> ")"
+  _ -> msg
+
 classifyRpcError :: Int -> Text -> Maybe Value -> AcpError
 classifyRpcError code msg mData
   | matchesAny quotaPhrases = AcpQuotaError detail
@@ -101,12 +110,7 @@ classifyRpcError code msg mData
   | code == -32000 || matchesAny authPhrases = AcpAuthError detail
   | otherwise = AcpRpcError code msg mData
   where
-    extra = case mData of
-      Just v | v /= Aeson.Null -> T.strip (valueText v)
-      _ -> ""
-    detail
-      | T.null extra || extra == T.strip msg = msg
-      | otherwise = msg <> " (" <> extra <> ")"
+    detail = formatRpcErrorDetail msg mData
     lower = T.toLower detail
     matchesAny = any (`T.isInfixOf` lower)
 
@@ -431,27 +435,17 @@ parseRpcErrorTuple :: Value -> Parser (Int, Text, Maybe Value)
 parseRpcErrorTuple =
   withObject "JsonRpcError" (\e -> (,,) <$> e .: "code" <*> e .: "message" <*> e .:? "data")
 
-serverRequestParsers :: [(Text, JsonRpcId -> Aeson.Object -> Parser AcpIncoming)]
-serverRequestParsers =
-  [ ( "session/request_permission"
-    , \rid o -> AcpIncomingPermission rid <$> (o .: "params" >>= parsePermissionRequest)
-    )
-  ]
-
-serverNotificationParsers :: [(Text, Aeson.Object -> Parser AcpIncoming)]
-serverNotificationParsers =
-  [ ("session/update", \o -> o .: "params" >>= parseSessionUpdateParams)
-  ]
-
 parseServerRequest :: Text -> JsonRpcId -> Aeson.Object -> Parser AcpIncoming
-parseServerRequest method rid o = case lookup method serverRequestParsers of
-  Just handler -> handler rid o
-  Nothing -> fail ("Unsupported ACP server request: " <> T.unpack method)
+parseServerRequest "session/request_permission" rid o =
+  AcpIncomingPermission rid <$> (o .: "params" >>= parsePermissionRequest)
+parseServerRequest method _ _ =
+  fail ("Unsupported ACP server request: " <> T.unpack method)
 
 parseServerNotification :: Text -> Aeson.Object -> Parser AcpIncoming
-parseServerNotification method o = case lookup method serverNotificationParsers of
-  Just handler -> handler o
-  Nothing -> AcpIncomingOtherNotification method . fromMaybe Aeson.Null <$> o .:? "params"
+parseServerNotification "session/update" o =
+  o .: "params" >>= parseSessionUpdateParams
+parseServerNotification method o =
+  AcpIncomingOtherNotification method . fromMaybe Aeson.Null <$> o .:? "params"
 
 parseSessionUpdateParams :: Value -> Parser AcpIncoming
 parseSessionUpdateParams = withObject "SessionUpdateParams" $ \p ->

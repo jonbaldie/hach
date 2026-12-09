@@ -29,7 +29,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base64.URL as Base64
 import Data.Char (isAlphaNum, isAscii, isControl, isSpace)
-import Data.Maybe (catMaybes, fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -200,26 +200,39 @@ validBearer token = not (T.null content) && T.length token <= 16384
 modelCatalog :: Value -> Either Text [Text]
 modelCatalog = fmap (map fst) . modelOptions
 
+validModelField :: Text -> Bool
+validModelField value = not (T.null (T.strip value)) && T.length value <= 200
+
+validModelSlug :: Text -> Bool
+validModelSlug slug =
+  validModelField slug && T.all (\ch -> isAscii ch && not (isControl ch || isSpace ch)) slug
+
+parseSupportedEfforts :: Object -> [EffortLevel]
+parseSupportedEfforts obj =
+  let entries = fromMaybe [] (KM.lookup "supported_reasoning_levels" obj >>= parseMaybe parseJSON)
+      parseEntry entry = do
+        rawLevel <- parseMaybe (withObject "effort" (.: "effort")) entry
+        either (const Nothing) Just (parseEffortLevel rawLevel)
+  in mapMaybe parseEntry entries
+
+parseCatalogModel :: Value -> Parser (Maybe (Text, [EffortLevel]))
+parseCatalogModel = withObject "model" $ \obj -> do
+  visibility <- obj .:? "visibility"
+  case (visibility :: Maybe Text) of
+    Just "list" -> do
+      slug <- obj .: "slug"
+      label <- obj .: "display_name"
+      if validModelSlug slug && validModelField label
+        then pure (Just (slug, parseSupportedEfforts obj))
+        else fail "invalid listed model"
+    _ -> pure Nothing
+
 modelOptions :: Value -> Either Text [(Text, [EffortLevel])]
-modelOptions raw = maybe (Left "ChatGPT returned an invalid model catalog.") Right
-  (parseMaybe (withObject "model catalog" (\obj -> catMaybes <$> (obj .: "models" >>= traverse parseModel))) raw)
-  where
-    parseModel = withObject "model" $ \obj -> do
-      visibility <- obj .:? "visibility"
-      case (visibility :: Maybe Text) of
-        Just "list" -> do
-          slug <- obj .: "slug"
-          label <- obj .: "display_name"
-          if all (\value -> not (T.null (T.strip value)) && T.length value <= 200) [slug, label]
-             && T.all (\ch -> isAscii ch && not (isControl ch || isSpace ch)) slug
-            then do
-              let levels = KM.lookup "supported_reasoning_levels" obj >>= parseMaybe (parseJSON :: Value -> Parser [Value])
-                  efforts = [level | Just entries <- [levels], entry <- entries
-                    , Just rawLevel <- [parseMaybe (withObject "effort" (.: "effort")) entry]
-                    , Right level <- [parseEffortLevel rawLevel]]
-              pure (Just (slug, efforts))
-            else fail "invalid listed model"
-        _ -> pure Nothing
+modelOptions raw =
+  maybe (Left "ChatGPT returned an invalid model catalog.") Right $
+    parseMaybe
+      (withObject "model catalog" (\obj -> catMaybes <$> (obj .: "models" >>= traverse parseCatalogModel)))
+      raw
 
 data DecodedJwt = DecodedJwt
   { jwtHeader :: !Value

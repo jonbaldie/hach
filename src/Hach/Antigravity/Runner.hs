@@ -275,11 +275,11 @@ runAntigravityTurnWithContext rt ioEnv emit context prompt = withMVar (arTurnLoc
   stateVar <- newMVar emptyTurnState
   let client = arClient rt
       wirePrompt = buildWirePrompt context prompt
-  promptRes <- withTurnCallbacks rt sid stateVar cancelVar ioEnv emit $
-    runCancellablePrompt client sid wirePrompt cancelVar
-  wasCancelled <- readTVarIO cancelVar
-  st <- flushTurnState wasCancelled stateVar emit
-  finalizeTurnResult (acAgent client) sid prompt st wasCancelled emit promptRes
+  withTurnCallbacks rt sid stateVar cancelVar ioEnv emit $ do
+    promptRes <- runCancellablePrompt client sid wirePrompt cancelVar
+    wasCancelled <- readTVarIO cancelVar
+    st <- flushTurnState wasCancelled stateVar emit
+    finalizeTurnResult (acAgent client) sid prompt st wasCancelled emit promptRes
 
 buildWirePrompt :: Maybe Text -> Text -> Text
 buildWirePrompt Nothing prompt = prompt
@@ -575,24 +575,43 @@ applySessionUpdate upd st = case upd of
   AcpUsageUpdate _ _ -> (st, [])
   AcpOtherUpdate _ _ -> (st, [])
 
+data TerminalToolStatus
+  = TerminalCompleted
+  | TerminalFailed
+  | TerminalCancelled
+
+terminalToolStatus :: AcpToolStatus -> Maybe TerminalToolStatus
+terminalToolStatus = \case
+  AcpToolCompleted -> Just TerminalCompleted
+  AcpToolFailed    -> Just TerminalFailed
+  AcpToolCancelled -> Just TerminalCancelled
+  _                -> Nothing
+
+resolveCompletedTool
+  :: AcpToolCallData
+  -> TerminalToolStatus
+  -> Text
+  -> Maybe (Text, Text)
+  -> CompletedTool
+resolveCompletedTool _ _ _ (Just (dName, dReason)) = CompletedToolDenied dName dReason
+resolveCompletedTool tc status infoName Nothing = case status of
+  TerminalCompleted -> CompletedToolResult infoName (ToolSuccess (acpToolOutputText tc))
+  TerminalFailed ->
+    let out = acpToolOutputText tc
+        msg = if T.null (T.strip out) then "Tool execution failed." else out
+    in CompletedToolResult infoName (ToolError msg)
+  TerminalCancelled -> CompletedToolCancelled infoName
+
 applyToolData :: AcpToolCallData -> TurnState -> (TurnState, [AgentEvent])
 applyToolData tc st0 =
   let (st1, startEvs) = ensureToolStarted tc st0
       cid = atcToolCallId tc
-      alreadyDone = maybe False (isJust . ttiFinished) (Map.lookup cid (tsToolInfo st1))
-  in case atcStatus tc of
-    Just status | not alreadyDone, isTerminalToolStatus status ->
-      let infoName = maybe (acpToolDisplayName tc) ttiName (Map.lookup cid (tsToolInfo st1))
-          completed = case Map.lookup cid (tsDenied st1) of
-            Just (dName, dReason) -> CompletedToolDenied dName dReason
-            Nothing -> case status of
-              AcpToolCompleted -> CompletedToolResult infoName (ToolSuccess (acpToolOutputText tc))
-              AcpToolFailed ->
-                let out = acpToolOutputText tc
-                    msg = if T.null (T.strip out) then "Tool execution failed." else out
-                in CompletedToolResult infoName (ToolError msg)
-              AcpToolCancelled -> CompletedToolCancelled infoName
-              _ -> CompletedToolResult infoName (ToolSuccess (acpToolOutputText tc))
+      mInfo = Map.lookup cid (tsToolInfo st1)
+      alreadyDone = maybe False (isJust . ttiFinished) mInfo
+  in case atcStatus tc >>= terminalToolStatus of
+    Just status | not alreadyDone ->
+      let infoName = maybe (acpToolDisplayName tc) ttiName mInfo
+          completed = resolveCompletedTool tc status infoName (Map.lookup cid (tsDenied st1))
           st2 = st1
             { tsToolInfo  = Map.adjust (\info -> info { ttiFinished = Just completed }) cid (tsToolInfo st1)
             , tsCompleted = Map.insert cid completed (tsCompleted st1)
@@ -600,13 +619,6 @@ applyToolData tc st0 =
           (st3, drainEvs) = drainCompletedFIFO st2
       in (st3, startEvs ++ drainEvs)
     _ -> (st1, startEvs)
-
-isTerminalToolStatus :: AcpToolStatus -> Bool
-isTerminalToolStatus = \case
-  AcpToolCompleted -> True
-  AcpToolFailed    -> True
-  AcpToolCancelled -> True
-  _                -> False
 
 ensureToolStarted :: AcpToolCallData -> TurnState -> (TurnState, [AgentEvent])
 ensureToolStarted tc st =

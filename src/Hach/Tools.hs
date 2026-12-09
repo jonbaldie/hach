@@ -222,6 +222,7 @@ import System.FilePath
   )
 import System.IO (Handle, IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hFlush, hIsEOF, hSeek, withBinaryFile)
 import System.IO.Error (catchIOError, isResourceVanishedError)
+import qualified System.Posix.Files as Posix
 import System.Process (CreateProcess(..), StdStream(CreatePipe), proc, shell, waitForProcess)
 import System.Timeout (timeout)
 
@@ -1587,17 +1588,24 @@ grepDirectory ws matchesLine startPath =
       found <- grepFileLimited matchesLine (grepMatchLimit - length matches) rel full
       pure (reverse found ++ matches)
 
+data GrepTarget = GrepDirectory | GrepFile | GrepMissing
+
+classifyGrepTarget :: FilePath -> IO GrepTarget
+classifyGrepTarget path =
+  (classify <$> Posix.getFileStatus path) `catchIOError` const (pure GrepMissing)
+  where
+    classify st = if Posix.isDirectory st then GrepDirectory else GrepFile
+
 grepResolvedPath :: Workspace -> (Text -> Bool) -> FilePath -> FilePath -> IO ToolResult
-grepResolvedPath ws matchesLine searchPath startPath = do
-  isFile <- doesFileExist startPath
-  isDir <- doesDirectoryExist startPath
-  if isFile
-    then do
+grepResolvedPath ws matchesLine searchPath startPath =
+  classifyGrepTarget startPath >>= \case
+    GrepFile -> do
       rel <- relativeToWorkspace ws startPath
       ToolSuccess . formatGrepResults <$> grepSingleFile matchesLine rel startPath
-    else if isDir
-      then ToolSuccess . formatGrepResults <$> grepDirectory ws matchesLine startPath
-      else pure $ ToolError ("Path does not exist: " <> T.pack searchPath)
+    GrepDirectory ->
+      ToolSuccess . formatGrepResults <$> grepDirectory ws matchesLine startPath
+    GrepMissing ->
+      pure $ ToolError ("Path does not exist: " <> T.pack searchPath)
 
 executeGrepSearch :: Workspace -> GrepSearchArgs -> IO ToolResult
 executeGrepSearch ws (GrepSearchArgs query searchPath caseSensitive) = do

@@ -2,7 +2,6 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
-{-# LANGUAGE TupleSections #-}
 
 module Hach.CLI
   ( CliOptions(..)
@@ -52,6 +51,7 @@ import Data.Maybe (isJust)
 import System.Exit (ExitCode(..))
 import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
+import Data.Aeson.Types (Pair)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isDigit, isSpace, ord, toLower)
 import Data.List (intercalate, isPrefixOf)
@@ -162,14 +162,15 @@ autoCompactMultipliers = Map.fromList
   , ("M", 1000000)
   ]
 
-parseBoundedPositiveInt :: String -> Maybe Int
+parseBoundedPositiveInt :: String -> Maybe (Int, String)
 parseBoundedPositiveInt = go 0
   where
-    go !n [] = if n > 0 then Just n else Nothing
-    go !n (c : rest) = do
-      let digit = ord c - ord '0'
-      guard (n <= (maxBound - digit) `quot` 10)
-      go (n * 10 + digit) rest
+    go !n (c : rest)
+      | isDigit c = do
+          let digit = ord c - ord '0'
+          guard (n <= (maxBound - digit) `quot` 10)
+          go (n * 10 + digit) rest
+    go !n suffix = (n, suffix) <$ guard (n > 0)
 
 scaleAutoCompactCount :: Int -> Int -> Maybe Int
 scaleAutoCompactCount count factor
@@ -178,9 +179,8 @@ scaleAutoCompactCount count factor
 
 parseAutoCompactLimit :: String -> Maybe Int
 parseAutoCompactLimit raw = do
-  let (digitPart, suffix) = span isDigit raw
+  (count, suffix) <- parseBoundedPositiveInt raw
   factor <- Map.lookup suffix autoCompactMultipliers
-  count <- parseBoundedPositiveInt digitPart
   scaleAutoCompactCount count factor
 
 -- | Parse output format string.
@@ -247,27 +247,35 @@ headlessEmitsBanners CliOptions{..} = not optPrint
 headlessVerbose :: CliOptions -> Bool
 headlessVerbose CliOptions{..} = not optPrint
 
+encodeJsonText :: Aeson.Value -> Text
+encodeJsonText = TE.decodeUtf8 . LBS.toStrict . Aeson.encode
+
+agentResultJsonFields :: AgentResult -> [Pair]
+agentResultJsonFields = \case
+  AgentCompleted ans -> ["answer" .= ans]
+  AgentMaxTurnsReached turns ->
+    [ "error" .= ("max_turns" :: Text)
+    , "turns" .= turns
+    ]
+  AgentBudgetExceeded spent budget ->
+    [ "error" .= ("max_budget" :: Text)
+    , "spent" .= spent
+    , "budget" .= budget
+    ]
+  AgentFailed err -> ["error" .= err]
+
+goalUnmetExtraFields :: AgentResult -> [Pair]
+goalUnmetExtraFields = \case
+  AgentCompleted ans | not (T.null ans) -> ["answer" .= ans]
+  AgentMaxTurnsReached n -> ["turns" .= n]
+  AgentBudgetExceeded spent budget -> ["spent" .= spent, "budget" .= budget]
+  AgentFailed err -> ["failure_error" .= err]
+  _ -> []
+
 -- | Format the agent result for '--print' / '-p' stdout.
 formatPrintResult :: OutputFormat -> AgentResult -> Text
-formatPrintResult fmt result = case fmt of
-  OutputText -> renderRunOutcome (runOutcome result Nothing)
-  OutputJson ->
-    TE.decodeUtf8 . LBS.toStrict . Aeson.encode $ case result of
-      AgentCompleted ans ->
-        Aeson.object ["answer" .= ans]
-      AgentMaxTurnsReached turns ->
-        Aeson.object
-          [ "error" .= ("max_turns" :: Text)
-          , "turns" .= turns
-          ]
-      AgentBudgetExceeded spent budget ->
-        Aeson.object
-          [ "error" .= ("max_budget" :: Text)
-          , "spent" .= spent
-          , "budget" .= budget
-          ]
-      AgentFailed err ->
-        Aeson.object ["error" .= err]
+formatPrintResult OutputText result = renderRunOutcome (runOutcome result Nothing)
+formatPrintResult OutputJson result = encodeJsonText (Aeson.object (agentResultJsonFields result))
 
 -- | Plain-text description of a run outcome. Success renders the answer
 -- itself; every other outcome renders the reason the run did not succeed.
@@ -318,52 +326,22 @@ formatHeadlessGoalOutcome gs result =
 
 -- | Format the goal result for '--print' / '-p' stdout.
 formatPrintGoalResult :: OutputFormat -> GoalState -> AgentResult -> Text
-formatPrintGoalResult fmt gs result = case fmt of
-  OutputText -> renderRunOutcome (runOutcome result (Just gs))
-  OutputJson ->
-    TE.decodeUtf8 . LBS.toStrict . Aeson.encode $
-      let statusText = goalStatusName (gsStatus gs)
-          baseFields =
-            [ "status"      .= statusText
-            , "goal_status" .= statusText
-            ]
-      in case gsStatus gs of
-        GoalAchieved -> case result of
-          AgentCompleted ans ->
-            Aeson.object (("answer" .= ans) : baseFields)
-          AgentMaxTurnsReached turns ->
-            Aeson.object
-              ( [ "error" .= ("max_turns" :: Text)
-                , "turns" .= turns
-                ]
-                ++ baseFields
-              )
-          AgentBudgetExceeded spent budget ->
-            Aeson.object
-              ( [ "error" .= ("max_budget" :: Text)
-                , "spent" .= spent
-                , "budget" .= budget
-                ]
-                ++ baseFields
-              )
-          AgentFailed err ->
-            Aeson.object (("error" .= err) : baseFields)
-        _ ->
-          let outcome = formatHeadlessGoalOutcome gs result
-              errReason = goalShortfallReason gs result
-              extraFields = case result of
-                AgentCompleted ans | not (T.null ans) -> ["answer" .= ans]
-                AgentMaxTurnsReached n -> ["turns" .= n]
-                AgentBudgetExceeded spent budget -> ["spent" .= spent, "budget" .= budget]
-                AgentFailed err -> ["failure_error" .= err]
-                _ -> []
-          in Aeson.object
-            ( [ "error"   .= outcome
-              , "reason"  .= errReason
-              ]
-              ++ baseFields
-              ++ extraFields
-            )
+formatPrintGoalResult OutputText gs result = renderRunOutcome (runOutcome result (Just gs))
+formatPrintGoalResult OutputJson gs result = encodeJsonText . Aeson.object $
+  case gsStatus gs of
+    GoalAchieved -> agentResultJsonFields result ++ baseFields
+    _ ->
+      [ "error"  .= formatHeadlessGoalOutcome gs result
+      , "reason" .= goalShortfallReason gs result
+      ]
+      ++ baseFields
+      ++ goalUnmetExtraFields result
+  where
+    statusText = goalStatusName (gsStatus gs)
+    baseFields =
+      [ "status"      .= statusText
+      , "goal_status" .= statusText
+      ]
 
 -- | One documented command-line option. 'cliFlags' sits beside
 -- 'parseCliArgs' so the help text and the parser are kept in step; the test
@@ -376,43 +354,7 @@ data CliFlag = CliFlag
 
 -- | Every option 'parseCliArgs' accepts, in help-text order.
 cliFlags :: [CliFlag]
-cliFlags =
-  [ CliFlag ["-h", "--help"] Nothing "Show this help and exit"
-  , CliFlag ["-v", "--version"] Nothing "Print the version and exit"
-  , CliFlag ["-m", "--model"] (Just "MODEL") "Model identifier to request, passed unchanged (overrides .env)"
-  , CliFlag ["--provider"] (Just "PROVIDER")
-      "Inference provider: openrouter (default), openai-compatible, chatgpt, antigravity, or xai"
-  , CliFlag ["--base-url"] (Just "URL")
-      "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)"
-  , CliFlag ["--extended"] Nothing "Use the full tool set and include project instructions (Hach-owned tools only)"
-  , CliFlag ["--slimline"] Nothing "Alias for the default Bash-only tool set; read project instructions on demand"
-  , CliFlag ["--mouse"] Nothing "Enable TUI mouse controls for wheel and click"
-  , CliFlag ["--no-mouse"] Nothing "Use native terminal text selection (default)"
-  , CliFlag ["--no-tui"] Nothing "Run the agent headless instead of the terminal UI"
-  , CliFlag ["-p", "--print"] Nothing "Run headless and print only the final answer"
-  , CliFlag ["--output-format"] (Just "text|json") "Format of the --print answer (default: text)"
-  , CliFlag ["-c", "--continue"] Nothing "Continue the most recent session in this workspace"
-  , CliFlag ["-r", "--resume"] Nothing "Resume the most recent session in this workspace"
-  , CliFlag ["--session-id"] (Just "ID") "Resume the session with this ID"
-  , CliFlag ["--effort"] (Just "LEVEL") "Session reasoning effort (overrides effort_level; auto omits the field)"
-  , CliFlag ["--max-turns"] (Just "N") "Stop the agent after N turns"
-  , CliFlag ["--max-budget-usd"] (Just "USD") "Stop the agent after spending this many US dollars"
-  , CliFlag ["--autocompact"] (Just "TOKENS") "Compact conversation history at this token threshold (e.g. 150k)"
-  , CliFlag ["--usage-log"] (Just "PATH") "Append per-request token and cache telemetry JSONL to PATH"
-  , CliFlag ["--append-system-prompt"] (Just "TEXT") "Append TEXT to the system prompt"
-  , CliFlag ["--add-dir"] (Just "DIR") "Add a working directory tools may reach (repeatable)"
-  , CliFlag ["-w", "--worktree"] (Just "NAME") "Work in the git worktree NAME, creating it if needed"
-  , CliFlag ["--init"] Nothing "Create a CLAUDE.md guidelines template and exit"
-  , CliFlag ["--exec"] (Just "CMD")
-      "Run the shell command CMD in the workspace and exit (stopped after --exec-timeout)"
-  , CliFlag ["--exec-timeout"] (Just "SECONDS")
-      ( "Stop --exec CMD after SECONDS seconds (default "
-          ++ show defaultExecTimeoutSeconds ++ ", max " ++ show maxExecTimeoutSeconds ++ ")" )
-  , CliFlag ["--permission-mode"] (Just "MODE")
-      "default, acceptEdits, plan, auto, dontAsk or bypassPermissions"
-  , CliFlag ["--dangerously-skip-permissions"] Nothing "Skip all permission prompts"
-  , CliFlag ["--"] Nothing "Treat every remaining argument as prompt text"
-  ]
+cliFlags = map cfsFlag cliFlagSpecs
 
 -- | Full '--help' output: a usage line and one aligned row per 'CliFlag'.
 cliHelpText :: String
@@ -537,6 +479,12 @@ data FlagHandler
   = ShortCircuitFlag !(CliOptions -> CliOptions)
   | SwitchFlag !(CliOptions -> CliOptions)
   | ValueFlag !(FlagValueForm -> String -> CliOptions -> Either String CliOptions)
+  | EndOfOptionsFlag
+
+data CliFlagSpec = CliFlagSpec
+  { cfsFlag    :: !CliFlag
+  , cfsHandler :: !FlagHandler
+  }
 
 data CliParseStep
   = ParseContinue ![String] !CliOptions ![String]
@@ -587,39 +535,109 @@ autoCompactError =
     ++ show (maxBound :: Int)
     ++ " tokens (optional k or m suffix)"
 
-cliFlagHandlers :: Map.Map String FlagHandler
-cliFlagHandlers = Map.fromList $ concatMap expand
-  [ (["--help", "-h"], ShortCircuitFlag (\o -> o { optHelp = True }))
-  , (["--slimline"], SwitchFlag (\o -> o { optToolProfile = Just Slimline }))
-  , (["--extended"], SwitchFlag (\o -> o { optToolProfile = Just StandardTools }))
-  , (["--no-mouse"], SwitchFlag (\o -> o { optMouse = False }))
-  , (["--mouse"], SwitchFlag (\o -> o { optMouse = True }))
-  , (["--no-tui"], SwitchFlag (\o -> o { optNoTui = True }))
-  , (["--print", "-p"], SwitchFlag (\o -> o { optPrint = True, optNoTui = True }))
-  , (["--continue", "-c"], SwitchFlag (\o -> o { optContinue = True }))
-  , (["--resume", "-r"], SwitchFlag (\o -> o { optResume = True }))
-  , (["--init"], SwitchFlag (\o -> o { optInit = True }))
-  , (["--dangerously-skip-permissions"], SwitchFlag (\o -> o { optDangerouslySkipPerms = True }))
-  , (["--version", "-v"], SwitchFlag (\o -> o { optVersion = True }))
-  , (["--provider"], nonEmptyTextFlag True (\v o -> o { optProvider = Just v }))
-  , (["--base-url"], nonEmptyTextFlag True (\v o -> o { optBaseUrl = Just v }))
-  , (["--model", "-m"], nonEmptyTextFlag True (\v o -> o { optModel = Just v }))
-  , (["--usage-log"], nonEmptyTextFlag True (\v o -> o { optUsageLog = Just (T.unpack v) }))
-  , (["--session-id"], nonEmptyTextFlag False (\v o -> o { optSessionId = Just v }))
-  , (["--worktree", "-w"], nonEmptyTextFlag False (\v o -> o { optWorktree = Just v }))
-  , (["--effort"], ValueFlag parseEffortFlag)
-  , (["--output-format"], parsedValueFlag parseOutputFormat (\_ v -> "Invalid output format: " ++ v) (\fmt o -> o { optOutputFormat = fmt }))
-  , (["--max-turns"], parsedValueFlag parseMaxTurns (\f _ -> flagSpelling f ++ " requires a positive integer") (\n o -> o { optMaxTurns = Just n }))
-  , (["--autocompact"], parsedValueFlag parseAutoCompactLimit (\_ _ -> autoCompactError) (\n o -> o { optAutoCompactLimit = Just n }))
-  , (["--max-budget-usd"], parsedValueFlag (readMaybe >=> finiteNonNegativeUsd) (\f _ -> flagSpelling f ++ " requires a positive number") (\d o -> o { optMaxBudgetUsd = Just d }))
-  , (["--append-system-prompt"], rawValueFlag (\v o -> o { optAppendSystemPrompt = Just (T.pack v) }))
-  , (["--add-dir"], rawValueFlag (\v o -> o { optAddDir = optAddDir o ++ [v] }))
-  , (["--exec"], rawValueFlag (\v o -> o { optExec = Just (T.pack v), optNoTui = True }))
-  , (["--exec-timeout"], parsedValueFlag parseExecTimeout (\_ _ -> execTimeoutError) (\n o -> o { optExecTimeout = Just n }))
-  , (["--permission-mode"], parsedValueFlag parsePermMode (\_ v -> "Unknown permission mode: " ++ v) (\m o -> o { optPermissionMode = Just m }))
+cliFlagSpecs :: [CliFlagSpec]
+cliFlagSpecs =
+  [ CliFlagSpec
+      (CliFlag ["-h", "--help"] Nothing "Show this help and exit")
+      (ShortCircuitFlag (\o -> o { optHelp = True }))
+  , CliFlagSpec
+      (CliFlag ["-v", "--version"] Nothing "Print the version and exit")
+      (SwitchFlag (\o -> o { optVersion = True }))
+  , CliFlagSpec
+      (CliFlag ["-m", "--model"] (Just "MODEL") "Model identifier to request, passed unchanged (overrides .env)")
+      (nonEmptyTextFlag True (\v o -> o { optModel = Just v }))
+  , CliFlagSpec
+      (CliFlag ["--provider"] (Just "PROVIDER")
+        "Inference provider: openrouter (default), openai-compatible, chatgpt, antigravity, or xai")
+      (nonEmptyTextFlag True (\v o -> o { optProvider = Just v }))
+  , CliFlagSpec
+      (CliFlag ["--base-url"] (Just "URL")
+        "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)")
+      (nonEmptyTextFlag True (\v o -> o { optBaseUrl = Just v }))
+  , CliFlagSpec
+      (CliFlag ["--extended"] Nothing "Use the full tool set and include project instructions (Hach-owned tools only)")
+      (SwitchFlag (\o -> o { optToolProfile = Just StandardTools }))
+  , CliFlagSpec
+      (CliFlag ["--slimline"] Nothing "Alias for the default Bash-only tool set; read project instructions on demand")
+      (SwitchFlag (\o -> o { optToolProfile = Just Slimline }))
+  , CliFlagSpec
+      (CliFlag ["--mouse"] Nothing "Enable TUI mouse controls for wheel and click")
+      (SwitchFlag (\o -> o { optMouse = True }))
+  , CliFlagSpec
+      (CliFlag ["--no-mouse"] Nothing "Use native terminal text selection (default)")
+      (SwitchFlag (\o -> o { optMouse = False }))
+  , CliFlagSpec
+      (CliFlag ["--no-tui"] Nothing "Run the agent headless instead of the terminal UI")
+      (SwitchFlag (\o -> o { optNoTui = True }))
+  , CliFlagSpec
+      (CliFlag ["-p", "--print"] Nothing "Run headless and print only the final answer")
+      (SwitchFlag (\o -> o { optPrint = True, optNoTui = True }))
+  , CliFlagSpec
+      (CliFlag ["--output-format"] (Just "text|json") "Format of the --print answer (default: text)")
+      (parsedValueFlag parseOutputFormat (\_ v -> "Invalid output format: " ++ v) (\fmt o -> o { optOutputFormat = fmt }))
+  , CliFlagSpec
+      (CliFlag ["-c", "--continue"] Nothing "Continue the most recent session in this workspace")
+      (SwitchFlag (\o -> o { optContinue = True }))
+  , CliFlagSpec
+      (CliFlag ["-r", "--resume"] Nothing "Resume the most recent session in this workspace")
+      (SwitchFlag (\o -> o { optResume = True }))
+  , CliFlagSpec
+      (CliFlag ["--session-id"] (Just "ID") "Resume the session with this ID")
+      (nonEmptyTextFlag False (\v o -> o { optSessionId = Just v }))
+  , CliFlagSpec
+      (CliFlag ["--effort"] (Just "LEVEL") "Session reasoning effort (overrides effort_level; auto omits the field)")
+      (ValueFlag parseEffortFlag)
+  , CliFlagSpec
+      (CliFlag ["--max-turns"] (Just "N") "Stop the agent after N turns")
+      (parsedValueFlag parseMaxTurns (\f _ -> flagSpelling f ++ " requires a positive integer") (\n o -> o { optMaxTurns = Just n }))
+  , CliFlagSpec
+      (CliFlag ["--max-budget-usd"] (Just "USD") "Stop the agent after spending this many US dollars")
+      (parsedValueFlag (readMaybe >=> finiteNonNegativeUsd) (\f _ -> flagSpelling f ++ " requires a positive number") (\d o -> o { optMaxBudgetUsd = Just d }))
+  , CliFlagSpec
+      (CliFlag ["--autocompact"] (Just "TOKENS") "Compact conversation history at this token threshold (e.g. 150k)")
+      (parsedValueFlag parseAutoCompactLimit (\_ _ -> autoCompactError) (\n o -> o { optAutoCompactLimit = Just n }))
+  , CliFlagSpec
+      (CliFlag ["--usage-log"] (Just "PATH") "Append per-request token and cache telemetry JSONL to PATH")
+      (nonEmptyTextFlag True (\v o -> o { optUsageLog = Just (T.unpack v) }))
+  , CliFlagSpec
+      (CliFlag ["--append-system-prompt"] (Just "TEXT") "Append TEXT to the system prompt")
+      (rawValueFlag (\v o -> o { optAppendSystemPrompt = Just (T.pack v) }))
+  , CliFlagSpec
+      (CliFlag ["--add-dir"] (Just "DIR") "Add a working directory tools may reach (repeatable)")
+      (rawValueFlag (\v o -> o { optAddDir = optAddDir o ++ [v] }))
+  , CliFlagSpec
+      (CliFlag ["-w", "--worktree"] (Just "NAME") "Work in the git worktree NAME, creating it if needed")
+      (nonEmptyTextFlag False (\v o -> o { optWorktree = Just v }))
+  , CliFlagSpec
+      (CliFlag ["--init"] Nothing "Create a CLAUDE.md guidelines template and exit")
+      (SwitchFlag (\o -> o { optInit = True }))
+  , CliFlagSpec
+      (CliFlag ["--exec"] (Just "CMD")
+        "Run the shell command CMD in the workspace and exit (stopped after --exec-timeout)")
+      (rawValueFlag (\v o -> o { optExec = Just (T.pack v), optNoTui = True }))
+  , CliFlagSpec
+      (CliFlag ["--exec-timeout"] (Just "SECONDS")
+        ( "Stop --exec CMD after SECONDS seconds (default "
+            ++ show defaultExecTimeoutSeconds ++ ", max " ++ show maxExecTimeoutSeconds ++ ")" ))
+      (parsedValueFlag parseExecTimeout (\_ _ -> execTimeoutError) (\n o -> o { optExecTimeout = Just n }))
+  , CliFlagSpec
+      (CliFlag ["--permission-mode"] (Just "MODE")
+        "default, acceptEdits, plan, auto, dontAsk or bypassPermissions")
+      (parsedValueFlag parsePermMode (\_ v -> "Unknown permission mode: " ++ v) (\m o -> o { optPermissionMode = Just m }))
+  , CliFlagSpec
+      (CliFlag ["--dangerously-skip-permissions"] Nothing "Skip all permission prompts")
+      (SwitchFlag (\o -> o { optDangerouslySkipPerms = True }))
+  , CliFlagSpec
+      (CliFlag ["--"] Nothing "Treat every remaining argument as prompt text")
+      EndOfOptionsFlag
   ]
-  where
-    expand (names, handler) = map (, handler) names
+
+cliFlagHandlers :: Map.Map String FlagHandler
+cliFlagHandlers = Map.fromList
+  [ (name, cfsHandler spec)
+  | spec <- cliFlagSpecs
+  , name <- cliFlagNames (cfsFlag spec)
+  ]
 
 finalizeCliArgs :: CliOptions -> [String] -> Either String CliOptions
 finalizeCliArgs opts promptWords
@@ -659,6 +677,7 @@ stepCliArg arg rest opts promptWords =
     Just (ShortCircuitFlag f) -> Right (ParseDone (f opts))
     Just (SwitchFlag f) -> Right (ParseContinue rest (f opts) promptWords)
     Just (ValueFlag parseVal) -> applySeparateFlag arg parseVal rest opts promptWords
+    Just EndOfOptionsFlag -> ParseDone <$> finalizeCliArgs opts (promptWords ++ rest)
     Nothing -> stepNonExactArg arg rest opts promptWords
 
 -- | Parse command line arguments into 'CliOptions'.
@@ -666,7 +685,6 @@ parseCliArgs :: [String] -> Either String CliOptions
 parseCliArgs initialArgs = loop initialArgs defaultCliOptions []
   where
     loop [] opts promptWords = finalizeCliArgs opts promptWords
-    loop ("--" : rest) opts promptWords = finalizeCliArgs opts (promptWords ++ rest)
     loop (arg : rest) opts promptWords =
       stepCliArg arg rest opts promptWords >>= \case
         ParseDone finalOpts -> Right finalOpts

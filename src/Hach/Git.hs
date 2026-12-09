@@ -21,10 +21,10 @@ import Control.Monad (unless, when)
 import qualified Data.ByteString as BS
 import Data.Char (digitToInt, isAlphaNum, isOctDigit, isSpace)
 import Data.Either (fromRight)
-import Data.List (find, isInfixOf)
+import Data.List (find, isInfixOf, partition)
 import qualified Data.List as List
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -125,42 +125,41 @@ appendCoAuthor msg author =
 worktreePath :: FilePath -> Text -> FilePath
 worktreePath root name = root </> ".agents" </> "worktrees" </> T.unpack name
 
+parseBranchHeader :: Text -> Text -> Text
+parseBranchHeader defaultBranch header =
+  let bName = case T.breakOn "..." header of
+        (b, _) | not (T.null b) -> T.takeWhile (not . isSpace) b
+        _                       -> T.takeWhile (not . isSpace) header
+  in if T.null bName || bName == "HEAD" || "No commits yet" `T.isPrefixOf` header
+       then defaultBranch
+       else bName
+
+parsePorcelainEntry :: Text -> Maybe (Text, FilePath)
+parsePorcelainEntry line =
+  let st = T.take 2 line
+      rawPath = T.strip (T.drop 2 line)
+      fp = extractPath st rawPath
+  in if T.null (T.strip fp)
+       then Nothing
+       else Just (st, T.unpack fp)
+
 -- | Parse git status --porcelain=v1 output into GitStatusInfo.
 -- Splits upstream tracking on "..." rather than "." so branch names with version dots
 -- (e.g. "release-1.0", "v2.0") are not prematurely truncated.
 parsePorcelainStatus :: Text -> Text -> GitStatusInfo
 parsePorcelainStatus defaultBranch raw =
-  let ls = T.lines raw
-      (mBranch, fileLines) = case ls of
-        (firstLine : rest) | "## " `T.isPrefixOf` firstLine ->
-            let header = T.drop 3 firstLine
-                bName = case T.breakOn "..." header of
-                  (b, _) | not (T.null b) -> T.takeWhile (not . isSpace) b
-                  _                       -> T.takeWhile (not . isSpace) header
-                cleanB = if T.null bName || bName == "HEAD" || "No commits yet" `T.isPrefixOf` header
-                           then defaultBranch
-                           else bName
-            in (cleanB, rest)
-        _ -> (defaultBranch, ls)
-
-      parseLine l =
-        let trimmed = l
-            st = T.take 2 trimmed
-            rawPath = T.strip (T.drop 2 trimmed)
-            fp = T.unpack (extractPath st rawPath)
-        in if T.null (T.strip (T.pack fp))
-             then Nothing
-             else Just (st, fp)
-
-      entries = [ e | l <- fileLines, Just e <- [parseLine l] ]
-      untracked = [ fp | (st, fp) <- entries, st == "??" ]
-      modified  = [ fp | (st, fp) <- entries, st /= "??" ]
-      isClean   = null untracked && null modified
+  let (mBranch, fileLines) = case T.lines raw of
+        (firstLine : rest)
+          | Just header <- T.stripPrefix "## " firstLine ->
+              (parseBranchHeader defaultBranch header, rest)
+        ls -> (defaultBranch, ls)
+      entries = mapMaybe parsePorcelainEntry fileLines
+      (untrackedEntries, modifiedEntries) = partition ((== "??") . fst) entries
   in GitStatusInfo
     { gsiBranch    = mBranch
-    , gsiClean     = isClean
-    , gsiModified  = modified
-    , gsiUntracked = untracked
+    , gsiClean     = null entries
+    , gsiModified  = map snd modifiedEntries
+    , gsiUntracked = map snd untrackedEntries
     }
 
 -- | Run git command with direct argument vector (proc) to avoid shell injection.
