@@ -382,11 +382,22 @@ data ToolCallOutcome
 
 type StepResult = Either (AgentResult, [Message], Double) ([Message], Double)
 
+data StepEvidence = StepEvidence
+  { seAssistant :: !(Maybe Message)
+  , seToolResults :: ![Message]
+  }
+
+emptyStepEvidence :: StepEvidence
+emptyStepEvidence = StepEvidence Nothing []
+
+stepEvidenceMessages :: StepEvidence -> [Message]
+stepEvidenceMessages ev = maybe id (:) (seAssistant ev) (seToolResults ev)
+
 data StepObservation
   = NoPrompt
   | DetachedFollowup
   | PromptFailed
-  | PromptSucceeded !(Maybe TokenUsage) ![ToolCallOutcome] ![Message]
+  | PromptSucceeded !(Maybe TokenUsage) ![ToolCallOutcome] !StepEvidence
 
 stepOutcomes :: StepObservation -> [ToolCallOutcome]
 stepOutcomes (PromptSucceeded _ outcomes _) = outcomes
@@ -443,9 +454,12 @@ isToolResultMessage ToolMsg{} = True
 isToolResultMessage ToolOutcomeMsg{} = True
 isToolResultMessage _ = False
 
-observePromptSuccess :: Maybe [Message] -> Maybe TokenUsage -> [ToolCallOutcome] -> [Message] -> StepObservation
-observePromptSuccess freshGoalTools usage newOutcomes additions =
-  PromptSucceeded usage newOutcomes (if isJust freshGoalTools then additions else [])
+observePromptSuccess :: Maybe [Message] -> Maybe TokenUsage -> [ToolCallOutcome] -> Message -> [Message] -> StepObservation
+observePromptSuccess freshGoalTools usage newOutcomes asstMsg toolMsgs =
+  PromptSucceeded usage newOutcomes $
+    if isJust freshGoalTools
+      then StepEvidence (Just asstMsg) toolMsgs
+      else emptyStepEvidence
 
 handlePromptResponse :: TurnContext -> Either Text AssistantResponse -> AgentProgram (StepResult, StepObservation)
 handlePromptResponse ctx (Left err) = do
@@ -463,14 +477,14 @@ finishAnswerTurn :: TurnContext -> AssistantResponse -> Double -> AgentProgram (
 finishAnswerTurn ctx resp spent' = do
   let usage = respUsage resp
       content = fromMaybe "" (respContent resp)
-      additions = [AssistantMsg (respContent resp) []]
+      asstMsg = AssistantMsg (respContent resp) []
       result
         | outcomesBlockedByHeadlessAsks (tcOutcomes ctx) =
             AgentFailed (headlessAskBlockedMessageForOutcomes (tcOutcomes ctx))
         | otherwise = AgentCompleted content
-  finalHistory <- compactHistory (tcConfig ctx) usage (tcHistory ctx ++ additions)
+  finalHistory <- compactHistory (tcConfig ctx) usage (tcHistory ctx ++ [asstMsg])
   logFinalAnswerResult result
-  pure (Left (result, finalHistory, spent'), observePromptSuccess (tcFreshGoalTools ctx) usage [] additions)
+  pure (Left (result, finalHistory, spent'), observePromptSuccess (tcFreshGoalTools ctx) usage [] asstMsg [])
 
 logFinalAnswerResult :: AgentResult -> AgentProgram ()
 logFinalAnswerResult (AgentCompleted answer) = logEvent (EvDone answer)
@@ -484,7 +498,7 @@ executeToolTurn ctx resp calls spent' = do
   toolResults <- forM calls (executeSingleToolCall (tcTools ctx))
   let (toolMsgs, newOutcomes) = unzip toolResults
       additions = asstMsg : toolMsgs
-      observation = observePromptSuccess (tcFreshGoalTools ctx) usage newOutcomes additions
+      observation = observePromptSuccess (tcFreshGoalTools ctx) usage newOutcomes asstMsg toolMsgs
   updatedHistory <- compactHistory (tcConfig ctx) usage (tcHistory ctx ++ additions)
   logEvent (EvTurnComplete (tcTurn ctx))
   case unproductiveRepeatedToolCall updatedHistory of
@@ -778,10 +792,9 @@ applyObservationTokens (PromptSucceeded usage _ _) = addGoalTokens usage
 applyObservationTokens _ = id
 
 updateGoalEvidence :: AgentConfig -> StepObservation -> Maybe [Message] -> (Maybe [Message], [Message])
-updateGoalEvidence cfg (PromptSucceeded usage _ additions) evidence =
-  -- The first addition is the assistant message; only trailing tool results are fresh.
-  ( (reverse additions ++) <$> evidence
-  , if compactionTriggered cfg usage then drop 1 additions else []
+updateGoalEvidence cfg (PromptSucceeded usage _ stepEv) evidence =
+  ( (reverse (stepEvidenceMessages stepEv) ++) <$> evidence
+  , if compactionTriggered cfg usage then seToolResults stepEv else []
   )
 updateGoalEvidence _ _ evidence = (evidence, [])
 

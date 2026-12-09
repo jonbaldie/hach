@@ -167,7 +167,6 @@ evalPermissionForAuthorityAs
 evalPermissionForAuthorityAs mode rules canonical displayName args authority =
   evalPermissionForAuthorityPaths mode rules canonical displayName authority (maybeToList (extractPathArg args))
 
--- | Policy invariants that take precedence over user rules.
 hardPolicyOverride :: PermissionMode -> ToolAuthority -> [FilePath] -> Maybe PermissionDecision
 hardPolicyOverride ModeBypassPermissions _ _ = Just PermAllow
 hardPolicyOverride _ AuthorityWorkspaceWrite paths

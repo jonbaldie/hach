@@ -833,7 +833,6 @@ asciiBoundary l r = printableAscii l && printableAscii r
   where
     printableAscii c = c >= ' ' && c <= '~'
 
--- | Notice text produced directly by an informational Harness event.
 agentEventNotice :: AgentEvent -> Maybe T.Text
 agentEventNotice = \case
   EvWarning message        -> Just ("Warning: " <> message)

@@ -575,14 +575,14 @@ runScrollTranscriptAction prevMode delta = do
     Just ScrollToEnd -> vScrollToEnd scroller
     Nothing -> pure ()
 
--- | Leave a full terminal of rows below the anchor for a shrinking draft.
 shiftHistoryWindow :: TranscriptWindow -> Int -> TranscriptViewport -> Maybe (Int, Int)
 shiftHistoryWindow (TranscriptWindow start size) rows vp
   | newStart /= start = Just (newStart, target)
   | otherwise = Nothing
   where
     target = tvTop vp + rows
-    lastTop = tvContentHeight vp - size `div` 2
+    trailingDraftReserve = size `div` 2
+    lastTop = tvContentHeight vp - trailingDraftReserve
     newStart
       | target < 0 = max 0 (start - transcriptWindowStep)
       | rows > 0 && target > lastTop && not (tvIncludesTail vp) = start + transcriptWindowStep

@@ -157,10 +157,11 @@ parseMemoryLine line = case T.stripPrefix "@import " (T.strip line) of
   Just rawRel ->
     ImportDirective line (T.unpack (stripQuotesAndSpace (T.strip rawRel)))
 
--- | Expand a file that has already passed 'resolveWorkspacePath'.
-expandMemoryFile :: FilePath -> Int -> FilePath -> IO Text
+newtype ValidatedWorkspacePath = ValidatedWorkspacePath FilePath
+
+expandMemoryFile :: FilePath -> Int -> ValidatedWorkspacePath -> IO Text
 expandMemoryFile _ depth _ | depth <= 0 = pure ""
-expandMemoryFile base depth safeFp = do
+expandMemoryFile base depth (ValidatedWorkspacePath safeFp) = do
   exists <- doesFileExist safeFp
   mTxt <- if exists then readFileUtf8 safeFp else pure Nothing
   case mTxt of
@@ -178,7 +179,7 @@ expandMemoryLine base depth dir rawLine = case parseMemoryLine rawLine of
     pathRes <- resolveWorkspacePath (workspaceAt base) (dir </> cleanRel)
     case pathRes of
       Left _ -> pure ["[Import denied: path escapes workspace]"]
-      Right safeFp -> T.lines <$> expandMemoryFile base depth safeFp
+      Right safeFp -> T.lines <$> expandMemoryFile base depth (ValidatedWorkspacePath safeFp)
 
 -- | Recursively resolve @import directives up to a maximum recursion depth (default 4).
 -- Imported paths are resolved relative to the importing file, then rejected
@@ -190,7 +191,7 @@ resolveMemoryImports baseDir maxDepth path = do
   pathRes <- resolveWorkspacePath (workspaceAt absBase) absPath
   case pathRes of
     Left _       -> pure ""
-    Right safeFp -> expandMemoryFile absBase maxDepth safeFp
+    Right safeFp -> expandMemoryFile absBase maxDepth (ValidatedWorkspacePath safeFp)
 
 -- | Discover the workspace-level instructions file using the public policy:
 -- AGENTS.md, then AGENT.md, then CLAUDE.md.
