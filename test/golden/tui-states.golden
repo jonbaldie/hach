@@ -1,7 +1,7 @@
 === INITIAL ===
  ✻ agent │ ● idle                   │ model: openai/gpt-5
  turn: 0/∞      │ ctx: 0/?                      │ ses: 0
-───────────────────────────────── 💬 Transcript ─────────────────────────────────
+───────────────────────────────── 💬 Transcript ────────────────────────────────
 
  No dialogue yet. Type a prompt below and press Enter to start.
 
@@ -53,7 +53,7 @@
 === AFTER PERMISSION ASK ===
  ✻ agent │ ● approve write_file?    │ model: openai/gpt-5
  turn: 0/∞      │ ctx: 0/?                      │ ses: 0
-───────────────────────────────── 💬 Transcript ─────────────────────────────────
+───────────────────────────────── 💬 Transcript ────────────────────────────────
 
  No dialogue yet. Type a prompt below and press Enter to start.
 

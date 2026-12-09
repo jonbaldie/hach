@@ -51,7 +51,7 @@ import Hach.TUI.Types
   , UserKey (..)
   , initialTuiState
   )
-import Hach.TUI.UI (drawUI, tuiAttrMap)
+import Hach.TUI.UI (drawUI, installWideGlyphWidths, tuiAttrMap)
 import Hach.Types
   ( AgentEvent (..)
   , EffortLevel (..)
@@ -353,7 +353,8 @@ spec = describe "Golden behavior pins" $ do
   it "pins wire protocol encoding, parsing, errors, and conversation projection" $
     assertGolden "protocol-wire" renderProtocolWire
 
-  it "pins TUI rendering frames and slash command transitions" $
+  it "pins TUI rendering frames and slash command transitions" $ do
+    installWideGlyphWidths
     assertGolden "tui-states" renderTuiGolden
 
   it "pins goal unrecoverable error classification" $
