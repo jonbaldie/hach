@@ -16,49 +16,81 @@ import System.Posix.Terminal
 
 buildTuiVty :: Bool -> IO Vty.Vty
 buildTuiVty mouseEnabled = mask_ $ do
-  program <- lookupEnv "TERM_PROGRAM"
-  term <- lookupEnv "TERM" >>= \case
+  term <- resolveTermName
+  validateTerminalCapabilities term
+  directITerm <- isDirectITerm term
+  original <- getTerminalAttributes stdInput
+  vty <- initVtyWithInlcr (buildVtyConfig directITerm) original
+  configureOutputModes mouseEnabled directITerm original vty
+
+resolveTermName :: IO String
+resolveTermName =
+  lookupEnv "TERM" >>= \case
     Just name | not (null name) -> pure name
     _ -> fail "TERM is not set"
+
+-- Vty requires a cursor address, reset, clear screen, and clear line.
+-- Validate these before Vty changes buffering or writes to the terminal.
+validateTerminalCapabilities :: String -> IO ()
+validateTerminalCapabilities term = do
   termInfo <- setupTerm term
-  -- Vty requires a cursor address, reset, clear screen, and clear line.
-  -- Validate these before Vty changes buffering or writes to the terminal.
   outputInfo <- if term == "xterm-color" then setupTerm "xterm" else pure termInfo
   unless (all (isJust . getCapability outputInfo . tiGetOutput) ["cup", "sgr0", "clear", "el"]) $
     fail "TERM lacks display capabilities"
+
+isDirectITerm :: String -> IO Bool
+isDirectITerm term = do
+  program <- lookupEnv "TERM_PROGRAM"
   multiplexers <- traverse lookupEnv ["TMUX", "STY"]
-  let directITerm = program == Just "iTerm.app"
-        && all (maybe True null) multiplexers
-        && not (any (`isPrefixOf` term) ["screen", "tmux"])
-      config = Vty.defaultConfig { Vty.configInputMap = ctrlJ : if directITerm then enhancedInput else [] }
-      ctrlJ = (Nothing, "\r", Vty.EvKey (Vty.KChar 'j') [Vty.MCtrl])
-  -- Vty sets ICRNL on startup and again on resize/resume. Set INLCR
-  -- before it snapshots the tty: Return becomes LF (Vty Enter), Ctrl+J CR.
-  original <- getTerminalAttributes stdInput
-  let set attrs = setTerminalAttributes stdInput attrs Immediately
-  vty <- (do
-    -- defaultSettings changes stdin buffering, so the RTS must snapshot the
-    -- original tty before we set INLCR.
+  pure $
+    program == Just "iTerm.app"
+      && all (maybe True null) multiplexers
+      && not (any (`isPrefixOf` term) ["screen", "tmux"])
+
+buildVtyConfig :: Bool -> Vty.VtyUserConfig
+buildVtyConfig directITerm =
+  Vty.defaultConfig { Vty.configInputMap = ctrlJ : [m | directITerm, m <- enhancedInput] }
+  where
+    ctrlJ = (Nothing, "\r", Vty.EvKey (Vty.KChar 'j') [Vty.MCtrl])
+
+setTtyAttrs :: TerminalAttributes -> IO ()
+setTtyAttrs attrs = setTerminalAttributes stdInput attrs Immediately
+
+-- Vty sets ICRNL on startup and again on resize/resume. Set INLCR
+-- before it snapshots the tty: Return becomes LF (Vty Enter), Ctrl+J CR.
+-- defaultSettings changes stdin buffering, so the RTS must snapshot the
+-- original tty before we set INLCR.
+initVtyWithInlcr :: Vty.VtyUserConfig -> TerminalAttributes -> IO Vty.Vty
+initVtyWithInlcr config original =
+  (do
     settings <- defaultSettings
-    set (withMode original MapLFtoCR)
-    VtyUnix.mkVtyWithSettings config settings) `onException` set original
+    setTtyAttrs (withMode original MapLFtoCR)
+    VtyUnix.mkVtyWithSettings config settings)
+    `onException` setTtyAttrs original
+
+configureOutputModes :: Bool -> Bool -> TerminalAttributes -> Vty.Vty -> IO Vty.Vty
+configureOutputModes mouseEnabled directITerm original vty = do
   let output = Vty.outputIface vty
       send = Vty.outputByteBuffer output
       -- Vty only advertises this mode for a few TERM prefixes. Modern terminals
       -- using its generic terminfo backend can understand the same sequences.
       managedPaste = Vty.supportsMode output Vty.BracketedPaste
-      enablePaste
-        | managedPaste = Vty.setMode output Vty.BracketedPaste True
-        | otherwise = send "\ESC[?2004h"
-      close = unless managedPaste (send "\ESC[?2004l")
-        `finally` (Vty.shutdown vty `finally` set original)
+      close =
+        unless managedPaste (send "\ESC[?2004l")
+          `finally` (Vty.shutdown vty `finally` setTtyAttrs original)
       shutdown = mask_ $ do
         closed <- Vty.isShutdown vty
         unless closed $ when directITerm (send "\ESC[<u") `finally` close
-  (do enablePaste
-      when mouseEnabled (Vty.setMode output Vty.Mouse True)
-      when directITerm (send "\ESC[>1u")) `onException` close
+  enableOutputModes output managedPaste mouseEnabled directITerm `onException` close
   pure vty { Vty.shutdown = shutdown }
+
+enableOutputModes :: Vty.Output -> Bool -> Bool -> Bool -> IO ()
+enableOutputModes output managedPaste mouseEnabled directITerm = do
+  if managedPaste
+    then Vty.setMode output Vty.BracketedPaste True
+    else Vty.outputByteBuffer output "\ESC[?2004h"
+  when mouseEnabled (Vty.setMode output Vty.Mouse True)
+  when directITerm (Vty.outputByteBuffer output "\ESC[>1u")
 
 -- Disambiguation leaves normal text and navigation in their legacy forms,
 -- but reports Escape and modified keys as CSI-u rather than raw control bytes.
