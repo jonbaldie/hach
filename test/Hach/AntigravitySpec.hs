@@ -698,20 +698,24 @@ runnerSpec = describe "Runner lifecycle, FIFO buffering, permissions, and cancel
               takeMVar finalEmitRelease
             _ -> pure ()
       turnTask <- async (runAntigravityTurn (alRuntime launch) ioEnv emit "Finish while approval waits")
-      takeMVar finalEmitEntered
+      mEntered <- timeout 5000000 (takeMVar finalEmitEntered)
+      mEntered `shouldBe` Just ()
       cancelAntigravityTurn (alRuntime launch)
       mPermResp <- timeout 2000000 (takeMVar permReplyReceived)
       putMVar finalEmitRelease ()
       putMVar askRelease ()
-      turnRes <- wait turnTask
-      wait server
+      mTurnRes <- timeout 5000000 (wait turnTask)
+      mServerDone <- timeout 5000000 (wait server)
+      mServerDone `shouldBe` Just ()
       case mPermResp of
         Nothing -> expectationFailure "Expected cancelled permission reply before releasing final event delivery"
         Just permResp -> do
           KM.lookup "id" permResp `shouldBe` Just (Aeson.String "pc-final")
           KM.lookup "result" permResp `shouldBe`
             Just (Aeson.object ["outcome" Aeson..= Aeson.object ["outcome" Aeson..= ("cancelled" :: Text)]])
-      atrResult turnRes `shouldBe` AgentCompleted ""
+      case mTurnRes of
+        Nothing -> expectationFailure "Timed out waiting for turnTask to finish"
+        Just turnRes -> atrResult turnRes `shouldBe` AgentCompleted ""
 
 cliAndTuiAcceptanceSpec :: Spec
 cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI integration" $ do

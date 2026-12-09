@@ -582,10 +582,12 @@ data TerminalToolStatus
 
 terminalToolStatus :: AcpToolStatus -> Maybe TerminalToolStatus
 terminalToolStatus = \case
-  AcpToolCompleted -> Just TerminalCompleted
-  AcpToolFailed    -> Just TerminalFailed
-  AcpToolCancelled -> Just TerminalCancelled
-  _                -> Nothing
+  AcpToolPending         -> Nothing
+  AcpToolInProgress      -> Nothing
+  AcpToolCompleted       -> Just TerminalCompleted
+  AcpToolFailed          -> Just TerminalFailed
+  AcpToolCancelled       -> Just TerminalCancelled
+  AcpToolUnknownStatus _ -> Nothing
 
 resolveCompletedTool
   :: AcpToolCallData

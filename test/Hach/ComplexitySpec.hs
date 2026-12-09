@@ -116,3 +116,82 @@ spec = describe "Production complexity ceilings" $ do
       (code, _, err) <- runChecker ["--max-cc", "10", "--max-npath", "200", "nonexistent-dir-xyz"]
       code `shouldNotBe` ExitSuccess
       err `shouldSatisfy` ("does not exist" `isInfixOf`)
+
+    it "scores ordinary two-argument when calls accurately (10x => CC 11, NPath 1024)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "import Control.Monad (when)"
+              , "tenWhens :: Bool -> IO ()"
+              , "tenWhens p = do"
+              , "  when p (pure ()); when p (pure ()); when p (pure ()); when p (pure ()); when p (pure ())"
+              , "  when p (pure ()); when p (pure ()); when p (pure ()); when p (pure ()); when p (pure ())"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        out `shouldSatisfy` ("CC= 11" `isInfixOf`)
+        out `shouldSatisfy` ("NPath=        1024" `isInfixOf`)
+
+    it "scores unless polarity accurately (unless (a && b) over 7 ifs => NPath 257)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "import Control.Monad (unless)"
+              , "unlessBody :: Bool -> Bool -> IO ()"
+              , "unlessBody a b = unless (a && b) $ do"
+              , "  _ <- pure (if a then 1 else 0); _ <- pure (if a then 1 else 0); _ <- pure (if a then 1 else 0)"
+              , "  _ <- pure (if a then 1 else 0); _ <- pure (if a then 1 else 0); _ <- pure (if a then 1 else 0)"
+              , "  _ <- pure (if a then 1 else 0)"
+              , "  pure ()"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        out `shouldSatisfy` ("NPath=         257" `isInfixOf`)
+
+    it "threads failed guard paths across subsequent equations (NPath 7)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "fallthrough :: Bool -> Bool -> Bool -> Bool -> Int"
+              , "fallthrough a b _ _ | a && b = 0"
+              , "fallthrough _ _ c d = if c || d then 1 else 2"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        out `shouldSatisfy` ("NPath=           7" `isInfixOf`)
+
+    it "scores if (and $ [a, b]) identically to if (and [a, b]) (NPath 3)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "withDollar :: Bool -> Bool -> Int"
+              , "withDollar a b = if and $ [a, b] then 1 else 0"
+              , "withoutDollar :: Bool -> Bool -> Int"
+              , "withoutDollar a b = if and [a, b] then 1 else 0"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        out `shouldSatisfy` ("NPath=           3" `isInfixOf`)
+        out `shouldSatisfy` (not . ("NPath=           6" `isInfixOf`))
+
+    it "detects CPP on continuation lines of multiline LANGUAGE pragmas" $ do
+      let src =
+            unlines
+              [ "{-# LANGUAGE"
+              , "    OverloadedStrings,"
+              , "    CPP"
+              , "#-}"
+              , "module Fixture where"
+              , "#if 1"
+              , "ok :: Int"
+              , "ok = 1"
+              , "#endif"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        out `shouldSatisfy` ("1 functions/methods" `isInfixOf`)
