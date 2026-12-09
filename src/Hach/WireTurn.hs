@@ -4,6 +4,7 @@
 -- the goal metadata needed when the same history is checkpointed.
 module Hach.WireTurn (WireTurn, wireTurns, sessionMessages, providerMessage, markAcpMessage, markAcpCall) where
 
+import Data.List (unfoldr)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Maybe (maybeToList)
 import Data.Text (Text)
@@ -16,30 +17,42 @@ data WireTurn = WireTurn
   }
 
 wireTurns :: [Message] -> [WireTurn]
-wireTurns [] = []
-wireTurns (first : rest) = case first of
-  GoalGuidanceMsg guidance -> case rest of
-    next@(UserMsg prompt) : more -> pair guidance next prompt more
-    _ -> alone (UserMsg guidance)
-  GoalNoticeMsg note -> case rest of
-    next@(UserMsg prompt) : more -> pair note next prompt more
-    next@(GoalGuidanceMsg guidance) : more -> pair note next guidance more
-    _ -> alone (UserMsg note)
+wireTurns = unfoldr stepWireTurn
+
+stepWireTurn :: [Message] -> Maybe (WireTurn, [Message])
+stepWireTurn [] = Nothing
+stepWireTurn (first : rest) = Just $ case first of
+  GoalGuidanceMsg guidance -> pairGoalTurn first guidance rest False
+  GoalNoticeMsg note -> pairGoalTurn first note rest True
   AssistantMsg content calls
-    | not (null calls), all (isAcpId . callId) calls ->
-        let (outcomes, more) = span acpOutcome rest
-            descriptions = map describe outcomes
-            historical = T.intercalate "\n" (maybeToList content ++ descriptions)
-        in WireTurn (first :| outcomes) (AssistantMsg (Just historical) []) : wireTurns more
-  ToolMsg cid name _ | isAcpId cid -> alone (AssistantMsg (Just (historicalTool name "success")) [])
+    | isAcpAssistantCalls calls -> acpAssistantTurn first content rest
+  _ -> (WireTurn (first :| []) (wireSingleMessage first), rest)
+
+pairGoalTurn :: Message -> Text -> [Message] -> Bool -> (WireTurn, [Message])
+pairGoalTurn first prefix rest allowGuidance = case rest of
+  next@(UserMsg prompt) : more ->
+    (WireTurn (first :| [next]) (UserMsg (prefix <> "\n\n" <> prompt)), more)
+  next@(GoalGuidanceMsg guidance) : more | allowGuidance ->
+    (WireTurn (first :| [next]) (UserMsg (prefix <> "\n\n" <> guidance)), more)
+  _ -> (WireTurn (first :| []) (UserMsg prefix), rest)
+
+isAcpAssistantCalls :: [ToolCall] -> Bool
+isAcpAssistantCalls calls = not (null calls) && all (isAcpId . callId) calls
+
+acpAssistantTurn :: Message -> Maybe Text -> [Message] -> (WireTurn, [Message])
+acpAssistantTurn first content rest =
+  let (outcomes, more) = span acpOutcome rest
+      historical = T.intercalate "\n" (maybeToList content ++ map describe outcomes)
+  in (WireTurn (first :| outcomes) (AssistantMsg (Just historical) []), more)
+
+wireSingleMessage :: Message -> Message
+wireSingleMessage msg = case msg of
+  ToolMsg cid name _ | isAcpId cid ->
+    AssistantMsg (Just (historicalTool name "success")) []
   ToolOutcomeMsg _ cid name content
-    | isAcpId cid -> alone (AssistantMsg (Just (describe first)) [])
-    | otherwise -> alone (ToolMsg cid name content)
-  _ -> alone first
-  where
-    alone wire = WireTurn (first :| []) wire : wireTurns rest
-    pair left next right more =
-      WireTurn (first :| [next]) (UserMsg (left <> "\n\n" <> right)) : wireTurns more
+    | isAcpId cid -> AssistantMsg (Just (describe msg)) []
+    | otherwise -> ToolMsg cid name content
+  _ -> msg
 
 
 -- ACP tool IDs are local to the runner. Keep the pairing in the session and

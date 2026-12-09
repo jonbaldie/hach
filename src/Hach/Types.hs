@@ -117,7 +117,7 @@ import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (FromJSONKeyFunction(..), Parser, parseMaybe, toJSONKeyText)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isAlphaNum, isDigit, isSpace)
-import Data.Foldable (toList)
+import Data.Foldable (find, toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
@@ -656,33 +656,94 @@ classifyCompletion content
 classifyError :: Text -> GoalErrorKind
 classifyError = maybe GoalErrTransient (const GoalErrUnrecoverable) . goalUnrecoverableReason
 
+data PromptFailureView = PromptFailureView
+  { pfvLower    :: !Text
+  , pfvStatuses :: ![Text]
+  , pfvWords    :: ![Text]
+  }
+
 -- | Pass a prompt failure, not assistant or tool output.
 goalUnrecoverableReason :: Text -> Maybe Text
 goalUnrecoverableReason err
-  | any transientStatus explicitStatuses || matches [] rateLimitPhrases = Nothing
-  | matches ["401", "403"] authPhrases = Just "authentication"
-  | matches ["402"] creditPhrases || any ("credit" `T.isPrefixOf`) wordsInError = Just "credits"
-  | matches [] contextPhrases = Just "context overflow"
-  | matches ["404"] modelPhrases || modelUnavailable = Just "model unavailable"
-  | otherwise = Nothing
+  | isTransientFailure view = Nothing
+  | otherwise = fst <$> find (\(_, rule) -> rule view) unrecoverableRules
+  where
+    view = parsePromptFailure err
+
+parsePromptFailure :: Text -> PromptFailureView
+parsePromptFailure err =
+  PromptFailureView
+    { pfvLower = lower
+    , pfvStatuses = extractExplicitHttpStatuses lower
+    , pfvWords = T.split (not . isIdentifierChar) lower
+    }
   where
     lower = T.toLower (T.stripStart err)
-    explicitStatuses =
-      [ code
-      | prefix <- ["openrouter api error (http ", "openai-compatible api error (http ", "chatgpt (http ", "http "
-                  , "openrouter api error:", "openai-compatible api error:"]
-      , Just rest <- [T.stripPrefix prefix lower]
-      , let (code, suffix) = T.span isDigit (T.stripStart rest)
-      , T.length code == 3
-      , maybe True (\(c, _) -> isSpace c || c == ':' || c == ')') (T.uncons suffix)
-      ]
-    transientStatus code = code `elem` ["408", "425", "429"]
-      || (T.length code == 3 && "5" `T.isPrefixOf` code)
-    wordsInError = T.split (\c -> not (isAlphaNum c || c == '_')) lower
-    matches codes phrases = any (`elem` explicitStatuses) codes || any (`T.isInfixOf` lower) phrases
-    afterModel = snd (T.breakOn "model" lower)
-    modelUnavailable = any (`T.isInfixOf` afterModel)
-      ["not found", "unavailable", "does not exist", "not available", "unsupported"]
+
+isIdentifierChar :: Char -> Bool
+isIdentifierChar c = isAlphaNum c || c == '_'
+
+httpErrorPrefixes :: [Text]
+httpErrorPrefixes =
+  [ "openrouter api error (http "
+  , "openai-compatible api error (http "
+  , "chatgpt (http "
+  , "http "
+  , "openrouter api error:"
+  , "openai-compatible api error:"
+  ]
+
+extractExplicitHttpStatuses :: Text -> [Text]
+extractExplicitHttpStatuses lower =
+  mapMaybe (`extractStatusAfterPrefix` lower) httpErrorPrefixes
+
+extractStatusAfterPrefix :: Text -> Text -> Maybe Text
+extractStatusAfterPrefix prefix lower = do
+  rest <- T.stripPrefix prefix lower
+  let (code, suffix) = T.span isDigit (T.stripStart rest)
+  if T.length code == 3 && hasStatusBoundary suffix
+    then Just code
+    else Nothing
+
+hasStatusBoundary :: Text -> Bool
+hasStatusBoundary suffix = case T.uncons suffix of
+  Nothing -> True
+  Just (c, _) -> isSpace c || c == ':' || c == ')'
+
+isTransientHttpStatus :: Text -> Bool
+isTransientHttpStatus code =
+  code `elem` ["408", "425", "429"]
+    || (T.length code == 3 && "5" `T.isPrefixOf` code)
+
+isTransientFailure :: PromptFailureView -> Bool
+isTransientFailure view =
+  any isTransientHttpStatus (pfvStatuses view)
+    || matchesErrorRule [] rateLimitPhrases view
+
+matchesErrorRule :: [Text] -> [Text] -> PromptFailureView -> Bool
+matchesErrorRule codes phrases view =
+  any (`elem` pfvStatuses view) codes || any (`T.isInfixOf` pfvLower view) phrases
+
+hasCreditWord :: PromptFailureView -> Bool
+hasCreditWord = any ("credit" `T.isPrefixOf`) . pfvWords
+
+hasModelUnavailablePhrase :: PromptFailureView -> Bool
+hasModelUnavailablePhrase view =
+  any (`T.isInfixOf` afterModel) modelUnavailablePhrases
+  where
+    afterModel = snd (T.breakOn "model" (pfvLower view))
+
+modelUnavailablePhrases :: [Text]
+modelUnavailablePhrases =
+  ["not found", "unavailable", "does not exist", "not available", "unsupported"]
+
+unrecoverableRules :: [(Text, PromptFailureView -> Bool)]
+unrecoverableRules =
+  [ ("authentication", matchesErrorRule ["401", "403"] authPhrases)
+  , ("credits", \v -> matchesErrorRule ["402"] creditPhrases v || hasCreditWord v)
+  , ("context overflow", matchesErrorRule [] contextPhrases)
+  , ("model unavailable", \v -> matchesErrorRule ["404"] modelPhrases v || hasModelUnavailablePhrase v)
+  ]
 
 unrecoverableKeywords :: [Text]
 unrecoverableKeywords = ["401", "403", "402", "404", "credit"]
