@@ -82,20 +82,27 @@ applyProjectInitializationResult result state =
               , tsFocus = FocusInput
               }
 
+formatDiffResult :: Either T.Text T.Text -> T.Text
+formatDiffResult = either
+  ("Diff unavailable: " <>)
+  (\diff -> if T.null (T.strip diff)
+    then "Diff: no changes to tracked files against HEAD."
+    else "Diff against HEAD:\n" <> T.stripEnd diff)
+
+formatClipboardResult :: Either T.Text Int -> T.Text
+formatClipboardResult = either
+  ("Copy failed: " <>)
+  (\chars -> "Copied last response to clipboard (" <> T.pack (show chars) <> " characters).")
+
 -- | Report the outcome of an IO-backed slash command in the transcript.
 applySlashCommandResult :: SlashCommandResult -> TuiState -> TuiState
 applySlashCommandResult result state = case result of
-  DiffResult (Right diff)
-    | T.null (T.strip diff) -> tell "Diff: no changes to tracked files against HEAD."
-    | otherwise             -> tell ("Diff against HEAD:\n" <> T.stripEnd diff)
-  DiffResult (Left err) ->
-    tell ("Diff unavailable: " <> err)
+  DiffResult outcome ->
+    tell (formatDiffResult outcome)
   TaskListResult tasks ->
     tell ("Tasks:\n" <> T.stripEnd tasks)
-  ClipboardResult (Right chars) ->
-    tell ("Copied last response to clipboard (" <> T.pack (show chars) <> " characters).")
-  ClipboardResult (Left err) ->
-    tell ("Copy failed: " <> err)
+  ClipboardResult outcome ->
+    tell (formatClipboardResult outcome)
   SkillsReloaded catalog ->
     (tell ("Skills reloaded: " <> T.pack (show (Map.size catalog)) <> " available"))
       { tsSkills = catalog }
@@ -278,41 +285,46 @@ isBusy = \case
   StatusAwaitingPermission _   -> True
   _                            -> False
 
+formatCapacityPart :: Int -> Maybe Int -> T.Text
+formatCapacityPart contextTokens = \case
+  Just limit | limit > 0 ->
+    let pct = contextSaturationPercent contextTokens limit
+    in " — " <> formatTokens contextTokens <> "/" <> formatTokens limit <> " capacity (" <> T.pack (show pct) <> "%)"
+  _ ->
+    " — " <> formatTokens contextTokens <> "/? capacity"
+
+formatContextCostLine :: Int -> Maybe Int -> Maybe TokenUsage -> T.Text
+formatContextCostLine contextTokens mLimit mUsage =
+  let capacityPart = formatCapacityPart contextTokens mLimit
+  in case mUsage of
+    Just TokenUsage{..} ->
+      let cachePart = if tuCachedTokens > 0 then ", " <> formatTokens tuCachedTokens <> " cached" else ""
+          costPart = maybe "" (\c -> ", $" <> T.pack (printf "%.4f" c)) tuCost
+      in "Tokens: " <> formatTokens contextTokens <> " in context window (" <>
+         formatTokens tuPromptTokens <> " prompt" <> cachePart <> ", " <>
+         formatTokens tuCompletionTokens <> " completion" <> costPart <> ")" <> capacityPart
+    Nothing ->
+      "Tokens: " <> formatTokens contextTokens <> " in context window" <> capacityPart
+
+formatSessionCostLine :: SessionTokenUsage -> T.Text
+formatSessionCostLine stu =
+  let cachePart = if stuCachedTokens stu > 0 then ", " <> formatTokens (stuCachedTokens stu) <> " cached" else ""
+      evalPart = if stuEvaluationTokens stu > 0 then ", " <> formatTokens (stuEvaluationTokens stu) <> " goal-eval" else ""
+  in "Session Cumulative: " <> formatTokens (stuTotalTokens stu) <> " tokens (" <>
+     formatTokens (stuPromptTokens stu) <> " prompt" <> cachePart <> ", " <>
+     formatTokens (stuCompletionTokens stu) <> " completion" <> evalPart <> ")"
+
+formatApiCostLine :: Maybe Double -> CostPolicy -> T.Text
+formatApiCostLine (Just c) _ = "\nReported API Cost: $" <> T.pack (printf "%.4f" c)
+formatApiCostLine Nothing CostReportedOnly =
+  "\nAPI Cost: not reported by the endpoint (no estimate is made)"
+
 -- | Format a comprehensive cost and token breakdown report.
 formatCostReport :: TuiState -> T.Text
 formatCostReport state@TuiState{..} =
-  let mLimit = tuiModelContextLimit state
-      capacityPart = case mLimit of
-        Just limit | limit > 0 ->
-          let pct = contextSaturationPercent tsContextTokens limit
-          in " — " <> formatTokens tsContextTokens <> "/" <> formatTokens limit <> " capacity (" <> T.pack (show pct) <> "%)"
-        _ ->
-          " — " <> formatTokens tsContextTokens <> "/? capacity"
-      contextLine = case tsTokenUsage of
-        Just TokenUsage{..} ->
-          let cachePart = if tuCachedTokens > 0 then ", " <> formatTokens tuCachedTokens <> " cached" else ""
-              costPart = case tuCost of
-                Just c  -> ", $" <> T.pack (printf "%.4f" c)
-                Nothing -> ""
-          in "Tokens: " <> formatTokens tsContextTokens <> " in context window (" <>
-             formatTokens tuPromptTokens <> " prompt" <> cachePart <> ", " <>
-             formatTokens tuCompletionTokens <> " completion" <> costPart <> ")" <> capacityPart
-        Nothing ->
-          "Tokens: " <> formatTokens tsContextTokens <> " in context window" <> capacityPart
-
-      stu = tsDisplayedSessionTokens
-      cacheSessionPart = if stuCachedTokens stu > 0 then ", " <> formatTokens (stuCachedTokens stu) <> " cached" else ""
-      evalSessionPart = if stuEvaluationTokens stu > 0 then ", " <> formatTokens (stuEvaluationTokens stu) <> " goal-eval" else ""
-      sessionLine =
-        "Session Cumulative: " <> formatTokens (stuTotalTokens stu) <> " tokens (" <>
-        formatTokens (stuPromptTokens stu) <> " prompt" <> cacheSessionPart <> ", " <>
-        formatTokens (stuCompletionTokens stu) <> " completion" <> evalSessionPart <> ")"
-
-      costLine = case (stuTotalCost stu, tsCostPolicy) of
-        (Just c, _) -> "\nReported API Cost: $" <> T.pack (printf "%.4f" c)
-        (Nothing, CostReportedOnly) ->
-          "\nAPI Cost: not reported by the endpoint (no estimate is made)"
-  in contextLine <> "\n" <> sessionLine <> costLine
+  formatContextCostLine tsContextTokens (tuiModelContextLimit state) tsTokenUsage
+    <> "\n" <> formatSessionCostLine tsDisplayedSessionTokens
+    <> formatApiCostLine (stuTotalCost tsDisplayedSessionTokens) tsCostPolicy
 
 appendNotice :: T.Text -> TuiState -> TuiState
 appendNotice notice state = state { tsTranscript = appendTranscript [TiNotice notice] (tsTranscript state) }
@@ -770,24 +782,25 @@ overlayScrollDelta = \case
   KeyScrollDown -> Just 3
   _             -> Nothing
 
+permissionDecisionKey :: UserKey -> Maybe Bool
+permissionDecisionKey key = lookup key
+  [ (KeyChar 'y', True)
+  , (KeyChar 'Y', True)
+  , (KeyEnter, True)
+  , (KeyChar 'n', False)
+  , (KeyChar 'N', False)
+  ]
+
 handlePermissionKey :: UserKey -> PermissionPrompt -> TuiState -> (TuiState, [TuiAction])
-handlePermissionKey key prompt state = case key of
-  _ | Just delta <- overlayScrollDelta key -> (state, [ActionScrollPermission (ppId prompt) delta])
-  KeyChar 'y' -> approve
-  KeyChar 'Y' -> approve
-  KeyEnter    -> approve
-  KeyChar 'n' -> deny
-  KeyChar 'N' -> deny
-  _           -> (state, [])
+handlePermissionKey key prompt state = case overlayScrollDelta key of
+  Just delta -> (state, [ActionScrollPermission (ppId prompt) delta])
+  Nothing -> maybe (state, []) respond (permissionDecisionKey key)
   where
-    approve =
-      ( state { tsPendingAsk = Nothing, tsStatus = StatusRunningTool (ppTool prompt) }
-      , [ActionRespondPermission (ppId prompt) True]
-      )
-    deny =
-      ( state { tsPendingAsk = Nothing, tsStatus = StatusThinking }
-      , [ActionRespondPermission (ppId prompt) False]
-      )
+    respond approved =
+      let nextStatus = if approved then StatusRunningTool (ppTool prompt) else StatusThinking
+      in ( state { tsPendingAsk = Nothing, tsStatus = nextStatus }
+         , [ActionRespondPermission (ppId prompt) approved]
+         )
 
 unaskedKeyBindings :: [(UserKey, TuiState -> (TuiState, [TuiAction]))]
 unaskedKeyBindings =

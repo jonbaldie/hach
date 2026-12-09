@@ -161,6 +161,7 @@ import Data.Foldable (find, toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
+import Data.Semigroup (Sum(..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -340,41 +341,50 @@ instance ToJSON TokenUsage where
     , "cached_tokens"     .= tuCachedTokens
     ] ++ maybe [] (\c -> ["cost" .= c]) tuCost
 
+firstJustM :: Monad m => [m (Maybe a)] -> m (Maybe a)
+firstJustM [] = pure Nothing
+firstJustM (act : rest) = act >>= maybe (firstJustM rest) (pure . Just)
+
+parseCachedTokens :: Aeson.Object -> Parser Int
+parseCachedTokens o = do
+  mDetails <- o .:? "prompt_tokens_details"
+  cachedFromDetails <- case mDetails of
+    Just (Aeson.Object d) -> d .:? "cached_tokens" .!= 0
+    _                     -> pure 0
+  cachedDirect <- o .:? "cached_tokens" .!= 0
+  cachedRead <- o .:? "cache_read_input_tokens" .!= 0
+  pure (max cachedFromDetails (max cachedDirect cachedRead))
+
+parseUpstreamCost :: Aeson.Object -> Parser (Maybe Double)
+parseUpstreamCost cd = firstJustM
+  [ cd .:? "upstream_inference_cost"
+  , do
+      mPromptCost <- cd .:? "upstream_inference_prompt_cost"
+      mCompCost   <- cd .:? "upstream_inference_completions_cost"
+      pure (getSum <$> (fmap Sum mPromptCost <> fmap Sum mCompCost))
+  ]
+
+parseCostDetails :: Aeson.Object -> Parser (Maybe Double)
+parseCostDetails o = do
+  mDetailsObj <- o .:? "cost_details"
+  case mDetailsObj of
+    Just (Aeson.Object cd) -> parseUpstreamCost cd
+    _                      -> pure Nothing
+
+parseTokenCost :: Aeson.Object -> Parser (Maybe Double)
+parseTokenCost o = firstJustM
+  [ o .:? "total_cost"
+  , o .:? "cost"
+  , parseCostDetails o
+  ]
+
 instance FromJSON TokenUsage where
   parseJSON = withObject "TokenUsage" $ \o -> do
     p <- o .:? "prompt_tokens"     .!= 0
     c <- o .:? "completion_tokens" .!= 0
     t <- o .:? "total_tokens"      .!= (p + c)
-    mDetails <- o .:? "prompt_tokens_details"
-    cachedFromDetails <- case mDetails of
-      Just (Aeson.Object d) -> d .:? "cached_tokens" .!= 0
-      _                     -> pure 0
-    cachedDirect <- o .:? "cached_tokens" .!= 0
-    cachedRead <- o .:? "cache_read_input_tokens" .!= 0
-    let cached = max cachedFromDetails (max cachedDirect cachedRead)
-    mTotalCost <- o .:? "total_cost"
-    costVal <- case mTotalCost of
-      Just cost -> pure (Just cost)
-      Nothing   -> do
-        mDirectCost <- o .:? "cost"
-        case mDirectCost of
-          Just cost -> pure (Just cost)
-          Nothing   -> do
-            mDetailsObj <- o .:? "cost_details"
-            case mDetailsObj of
-              Just (Aeson.Object cd) -> do
-                mUpstream <- cd .:? "upstream_inference_cost"
-                case mUpstream of
-                  Just cost -> pure (Just cost)
-                  Nothing   -> do
-                    mPromptCost <- cd .:? "upstream_inference_prompt_cost"
-                    mCompCost   <- cd .:? "upstream_inference_completions_cost"
-                    case (mPromptCost, mCompCost) of
-                      (Just pc, Just cc) -> pure (Just (pc + cc))
-                      (Just pc, Nothing) -> pure (Just pc)
-                      (Nothing, Just cc) -> pure (Just cc)
-                      (Nothing, Nothing) -> pure Nothing
-              _ -> pure Nothing
+    cached <- parseCachedTokens o
+    costVal <- parseTokenCost o
     pure TokenUsage
       { tuPromptTokens     = p
       , tuCompletionTokens = c

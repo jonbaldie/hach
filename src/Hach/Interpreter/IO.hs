@@ -295,12 +295,8 @@ renderGoalEvent = \case
     RenderNotice ("Goal set: " <> cond)
   GoalEvaluatedEv _ _ ->
     RenderSilent
-  GoalEvaluationUsageEv TokenUsage{..} ->
-    RenderVerboseLines
-      [ "\n[Goal Evaluator Usage] " <> showText tuPromptTokens <> " prompt, "
-          <> showText tuCompletionTokens <> " completion, "
-          <> showText tuTotalTokens <> " total tokens"
-      ]
+  GoalEvaluationUsageEv usage ->
+    RenderVerboseLines [formatGoalEvalUsageLine usage]
   GoalAchievedEv _ ->
     RenderSilent
   GoalFailedEv _ _ ->
@@ -315,6 +311,12 @@ renderGoalEvent = \case
     RenderSilent
   GoalMessageEv msg ->
     RenderNotice msg
+
+formatGoalEvalUsageLine :: TokenUsage -> Text
+formatGoalEvalUsageLine TokenUsage{..} =
+  "\n[Goal Evaluator Usage] " <> showText tuPromptTokens <> " prompt, "
+    <> showText tuCompletionTokens <> " completion, "
+    <> showText tuTotalTokens <> " total tokens"
 
 renderSessionPolicyEvent :: SessionPolicyEvent -> RenderedEvent
 renderSessionPolicyEvent = \case

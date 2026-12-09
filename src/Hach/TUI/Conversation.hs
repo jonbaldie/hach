@@ -27,21 +27,16 @@ import qualified Data.Text as T
 -- its call by ID, so each call has one card with its original args and result.
 messagesToTranscriptItems :: [Message] -> [TranscriptItem]
 messagesToTranscriptItems [] = []
-messagesToTranscriptItems (SystemMsg systemPrompt : rest) =
-  TiSystem systemPrompt : messagesToTranscriptItems rest
-messagesToTranscriptItems (GoalNoticeMsg notice : rest) =
-  TiNotice notice : messagesToTranscriptItems rest
-messagesToTranscriptItems (GoalGuidanceMsg guidance : rest) =
-  TiNotice guidance : messagesToTranscriptItems rest
-messagesToTranscriptItems (UserMsg userText : rest) =
-  TiUser userText : messagesToTranscriptItems rest
-messagesToTranscriptItems (AssistantMsg response calls : rest) =
-  let (toolResults, following) = span isToolMessage rest
-  in assistantTurnItems response calls toolResults ++ messagesToTranscriptItems following
-messagesToTranscriptItems (toolMessage@ToolMsg{} : rest) =
-  toolMessageToCard toolMessage : messagesToTranscriptItems rest
-messagesToTranscriptItems (toolMessage@ToolOutcomeMsg{} : rest) =
-  toolMessageToCard toolMessage : messagesToTranscriptItems rest
+messagesToTranscriptItems (msg : rest) = case msg of
+  SystemMsg systemPrompt -> TiSystem systemPrompt : messagesToTranscriptItems rest
+  GoalNoticeMsg notice -> TiNotice notice : messagesToTranscriptItems rest
+  GoalGuidanceMsg guidance -> TiNotice guidance : messagesToTranscriptItems rest
+  UserMsg userText -> TiUser userText : messagesToTranscriptItems rest
+  AssistantMsg response calls ->
+    let (toolResults, following) = span isToolMessage rest
+    in assistantTurnItems response calls toolResults ++ messagesToTranscriptItems following
+  ToolMsg{} -> toolMessageToCard msg : messagesToTranscriptItems rest
+  ToolOutcomeMsg{} -> toolMessageToCard msg : messagesToTranscriptItems rest
 
 assistantTurnItems :: Maybe Text -> [ToolCall] -> [Message] -> [TranscriptItem]
 assistantTurnItems response calls toolResults =
@@ -133,15 +128,16 @@ assistantCardsToMessages content cards =
 
 buildTurnMessages :: [TranscriptItem] -> [Message]
 buildTurnMessages [] = []
-buildTurnMessages (TiAssistant text : rest) =
-  let (cards, remaining) = takeToolCards rest
-  in assistantCardsToMessages (nonEmptyText text) cards ++ buildTurnMessages remaining
-buildTurnMessages (TiToolCard card : rest) =
-  let (cards, remaining) = takeToolCards rest
-  in assistantCardsToMessages Nothing (card : cards) ++ buildTurnMessages remaining
-buildTurnMessages (TiUser text : rest) = UserMsg text : buildTurnMessages rest
-buildTurnMessages (TiSystem text : rest) = SystemMsg text : buildTurnMessages rest
-buildTurnMessages (TiNotice _ : rest) = buildTurnMessages rest
+buildTurnMessages (item : rest) = case item of
+  TiAssistant text ->
+    let (cards, remaining) = takeToolCards rest
+    in assistantCardsToMessages (nonEmptyText text) cards ++ buildTurnMessages remaining
+  TiToolCard card ->
+    let (cards, remaining) = takeToolCards rest
+    in assistantCardsToMessages Nothing (card : cards) ++ buildTurnMessages remaining
+  TiUser text -> UserMsg text : buildTurnMessages rest
+  TiSystem text -> SystemMsg text : buildTurnMessages rest
+  TiNotice _ -> buildTurnMessages rest
 
 -- | Update both views from the very same card occurrences, even after Escape.
 compactVisibleConversation :: TuiState -> TuiState

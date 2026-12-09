@@ -55,11 +55,16 @@ data GlobTok
   deriving (Eq, Show)
 
 tokenizeGlob :: String -> [GlobTok]
-tokenizeGlob []               = []
-tokenizeGlob ('*':'*':'/':xs) = DStarSlash : tokenizeGlob xs
-tokenizeGlob ('*':'*':xs)     = DStar : tokenizeGlob xs
-tokenizeGlob ('*':xs)         = Star : tokenizeGlob xs
-tokenizeGlob (c:xs)           = Lit c : tokenizeGlob xs
+tokenizeGlob []           = []
+tokenizeGlob ('*' : rest) = let (tok, after) = tokenizeStar rest in tok : tokenizeGlob after
+tokenizeGlob (c : rest)   = Lit c : tokenizeGlob rest
+
+tokenizeStar :: String -> (GlobTok, String)
+tokenizeStar rest = case rest of
+  '*' : after -> case after of
+    '/' : xs -> (DStarSlash, xs)
+    _        -> (DStar, after)
+  _ -> (Star, rest)
 
 -- | Glob matcher supporting '*' and '**'.
 --
@@ -110,23 +115,29 @@ matchToks toks target = cell 0 0
     eval i j (tok : _) tgt =
       any (\(di, dj) -> cell (i + di) (j + dj)) (globStepDeltas tok tgt)
 
+ruleMatchesTool :: Maybe Text -> Text -> Bool
+ruleMatchesTool Nothing _ = True
+ruleMatchesTool (Just t) tool =
+  t == "*" || T.toLower t `elem` map T.toLower (toolNameSpellings tool)
+
+ruleMatchesPath :: Maybe Text -> Maybe FilePath -> Bool
+ruleMatchesPath Nothing _ = True
+ruleMatchesPath (Just glob) (Just p) =
+  matchGlob (T.toLower glob) (T.unpack (T.toLower (T.pack (collapseLogicalPath p))))
+ruleMatchesPath (Just _) Nothing = False
+
+ruleDecision :: RuleAction -> Text -> PermissionDecision
+ruleDecision action tool = case action of
+  RuleAllow -> PermAllow
+  RuleAsk   -> PermAsk ("Approval required by rule for " <> tool)
+  RuleDeny  -> PermDeny ("Denied by permission rule for " <> tool)
+
 -- | Check if a single rule matches the given tool and path.
 matchRule :: PermissionRule -> Text -> Maybe FilePath -> Maybe PermissionDecision
-matchRule PermissionRule{..} tool mPath =
-  let toolMatches = case prTool of
-        Nothing -> True
-        Just t  -> t == "*" || T.toLower t `elem` map T.toLower (toolNameSpellings tool)
-      pathMatches = case (prPathGlob, mPath) of
-        (Nothing, _)        -> True
-        (Just glob, Just p) ->
-          matchGlob (T.toLower glob) (T.unpack (T.toLower (T.pack (collapseLogicalPath p))))
-        (Just _, Nothing)   -> False
-  in if toolMatches && pathMatches
-       then case prAction of
-         RuleAllow -> Just PermAllow
-         RuleAsk   -> Just (PermAsk ("Approval required by rule for " <> tool))
-         RuleDeny  -> Just (PermDeny ("Denied by permission rule for " <> tool))
-       else Nothing
+matchRule PermissionRule{..} tool mPath
+  | ruleMatchesTool prTool tool && ruleMatchesPath prPathGlob mPath =
+      Just (ruleDecision prAction tool)
+  | otherwise = Nothing
 
 -- | Evaluate permission for a tool invocation given the current mode, rules, tool name, and arguments.
 evalPermission

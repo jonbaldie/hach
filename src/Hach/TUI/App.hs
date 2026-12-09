@@ -182,18 +182,24 @@ metaKeyMap = Map.fromList
   , (Vty.KChar 'f', KeyWordRight)
   ]
 
-lookupModifiedKey :: Vty.Key -> [Vty.Modifier] -> Maybe UserKey
-lookupModifiedKey key = \case
-  [] -> Map.lookup key plainKeyMap <|> case key of
-    Vty.KChar c -> Just (KeyChar c)
-    _ -> Nothing
-  [Vty.MCtrl] -> case key of
+lookupPlainKey :: Vty.Key -> Maybe UserKey
+lookupPlainKey key = Map.lookup key plainKeyMap <|> case key of
+  Vty.KChar c -> Just (KeyChar c)
+  _ -> Nothing
+
+lookupSingleModifierKey :: Vty.Modifier -> Vty.Key -> Maybe UserKey
+lookupSingleModifierKey modifier key = case modifier of
+  Vty.MCtrl -> case key of
     Vty.KChar c -> Map.lookup c ctrlCharMap
     _ -> Nothing
-  [Vty.MShift] -> case key of
-    Vty.KChar '\t' -> Just KeyBackTab
-    _ -> Nothing
-  [m] | m `elem` [Vty.MMeta, Vty.MAlt] -> Map.lookup key metaKeyMap
+  Vty.MShift -> if key == Vty.KChar '\t' then Just KeyBackTab else Nothing
+  Vty.MMeta -> Map.lookup key metaKeyMap
+  Vty.MAlt -> Map.lookup key metaKeyMap
+
+lookupModifiedKey :: Vty.Key -> [Vty.Modifier] -> Maybe UserKey
+lookupModifiedKey key = \case
+  [] -> lookupPlainKey key
+  [modifier] -> lookupSingleModifierKey modifier key
   _ -> Nothing
 
 vtyKeyToUserKey :: Vty.Key -> [Vty.Modifier] -> Maybe UserKey

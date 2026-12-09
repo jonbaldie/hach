@@ -1250,65 +1250,68 @@ executeReadWindow ws (ReadWindowArgs file window) =
               (newline, remaining) = T.splitAt 1 rest
           in (line <> newline) : linesKeepingEnds remaining
 
-executeWriteFile :: Workspace -> WriteFileArgs -> IO ToolResult
-executeWriteFile ws (WriteFileArgs path content) = do
+resolveWritablePath :: Workspace -> Text -> FilePath -> IO (Either Text FilePath)
+resolveWritablePath ws action path = do
   rawProtected <- isProtectedRawPath ws path
   if rawProtected
-    then pure $ ToolError ("Protected path: write denied to " <> T.pack path)
+    then pure (Left denied)
     else do
       pathRes <- resolveWorkspacePath ws path
       case pathRes of
-        Left err -> pure $ ToolError (T.pack err)
+        Left err -> pure (Left (T.pack err))
         Right fullPath -> do
           protected <- isProtectedResolvedPath ws fullPath
-          if protected
-            then pure $ ToolError ("Protected path: write denied to " <> T.pack path)
-            else do
-              res <- trySync $ do
-                createDirectoryIfMissing True (takeDirectory fullPath)
-                BS.writeFile fullPath (TE.encodeUtf8 content)
-              case res of
-                Left ex ->
-                  pure $ ToolError ("Write error: " <> T.pack (show ex))
-                Right () ->
-                  pure $ ToolSuccess ("Successfully wrote " <> T.pack (show (T.length content)) <> " characters to " <> T.pack path)
+          pure $ if protected then Left denied else Right fullPath
+  where
+    denied = "Protected path: " <> action <> " denied to " <> T.pack path
+
+executeWriteFile :: Workspace -> WriteFileArgs -> IO ToolResult
+executeWriteFile ws (WriteFileArgs path content) = do
+  pathRes <- resolveWritablePath ws "write" path
+  either (pure . ToolError) writeResolved pathRes
+  where
+    writeResolved fullPath = do
+      res <- trySync $ do
+        createDirectoryIfMissing True (takeDirectory fullPath)
+        BS.writeFile fullPath (TE.encodeUtf8 content)
+      pure $ either
+        (\ex -> ToolError ("Write error: " <> T.pack (show ex)))
+        (\() -> ToolSuccess ("Successfully wrote " <> T.pack (show (T.length content)) <> " characters to " <> T.pack path))
+        res
+
+applyUniqueReplacement :: FilePath -> Text -> Text -> Text -> Either Text Text
+applyUniqueReplacement path oldContent newContent txt =
+  case countOccurrencesUpToTwo oldContent txt of
+    0 -> Left ("Target content not found in '" <> T.pack path <> "'.")
+    1 -> Right (T.replace oldContent newContent txt)
+    matches -> Left ("Target content found multiple (" <> T.pack (show matches) <> ") times in '" <> T.pack path <> "'; replacement requires a unique match.")
+
+replaceInResolvedFile :: FilePath -> FilePath -> Text -> Text -> IO ToolResult
+replaceInResolvedFile path fullPath oldContent newContent = do
+  exists <- doesFileExist fullPath
+  if not exists
+    then pure $ ToolError ("File not found: " <> T.pack path)
+    else do
+      readRes <- trySync (readContextBytes fullPath)
+      case readRes of
+        Left ex -> pure $ ToolError ("Read error: " <> T.pack (show ex))
+        Right bytes ->
+          let txt = TE.decodeUtf8With TE.lenientDecode bytes
+          in case applyUniqueReplacement path oldContent newContent txt of
+            Left err -> pure (ToolError err)
+            Right updated -> do
+              writeRes <- trySync (BS.writeFile fullPath (TE.encodeUtf8 updated))
+              pure $ either
+                (\ex -> ToolError ("Write error: " <> T.pack (show ex)))
+                (\() -> ToolSuccess ("Successfully replaced content in " <> T.pack path <> "."))
+                writeRes
 
 executeReplaceFileContent :: Workspace -> ReplaceFileContentArgs -> IO ToolResult
 executeReplaceFileContent ws (ReplaceFileContentArgs path oldContent newContent)
   | T.null oldContent = pure $ ToolError "The 'old_content' parameter cannot be empty."
   | otherwise = do
-      rawProtected <- isProtectedRawPath ws path
-      if rawProtected
-        then pure $ ToolError ("Protected path: edit denied to " <> T.pack path)
-        else do
-          pathRes <- resolveWorkspacePath ws path
-          case pathRes of
-            Left err -> pure $ ToolError (T.pack err)
-            Right fullPath -> do
-              protected <- isProtectedResolvedPath ws fullPath
-              if protected
-                then pure $ ToolError ("Protected path: edit denied to " <> T.pack path)
-                else do
-                  exists <- doesFileExist fullPath
-                  if not exists
-                    then pure $ ToolError ("File not found: " <> T.pack path)
-                    else do
-                      readRes <- trySync (readContextBytes fullPath)
-                      case readRes of
-                        Left ex -> pure $ ToolError ("Read error: " <> T.pack (show ex))
-                        Right bytes -> do
-                          let txt = TE.decodeUtf8With TE.lenientDecode bytes
-                              matches = countOccurrencesUpToTwo oldContent txt
-                          if matches == 0
-                            then pure $ ToolError ("Target content not found in '" <> T.pack path <> "'.")
-                            else if matches > 1
-                              then pure $ ToolError ("Target content found multiple (" <> T.pack (show matches) <> ") times in '" <> T.pack path <> "'; replacement requires a unique match.")
-                              else do
-                                let updated = T.replace oldContent newContent txt
-                                writeRes <- trySync (BS.writeFile fullPath (TE.encodeUtf8 updated))
-                                case writeRes of
-                                  Left ex -> pure $ ToolError ("Write error: " <> T.pack (show ex))
-                                  Right () -> pure $ ToolSuccess ("Successfully replaced content in " <> T.pack path <> ".")
+      pathRes <- resolveWritablePath ws "edit" path
+      either (pure . ToolError) (\fullPath -> replaceInResolvedFile path fullPath oldContent newContent) pathRes
 
 shellReadChunkBytes :: Int
 shellReadChunkBytes = 8192

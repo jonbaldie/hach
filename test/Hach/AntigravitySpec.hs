@@ -40,7 +40,7 @@ import System.FilePath ((</>), takeDirectory)
 import System.IO (BufferMode(LineBuffering, NoBuffering), Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering)
 import System.IO.Error (isDoesNotExistError, isEOFError)
 import System.Posix.Files (fileMode, getFileStatus)
-import System.Posix.IO (fdToHandle)
+import System.Posix.IO (OpenMode(WriteOnly), cloexec, creat, defaultFileFlags, fdToHandle, openFd, trunc)
 import System.Posix.Signals (sigKILL, signalProcess)
 import System.Posix.Terminal (openPseudoTerminal)
 import System.Posix.Types (ProcessID)
@@ -677,7 +677,7 @@ runnerSpec = describe "Runner lifecycle, FIFO buffering, permissions, and cancel
         Just pReq <- readJsonObj serverIn
         rid <- requireField "id" pReq
         sendPermReq serverOut "pc-final" "sess-final-cancel" "tc-pc-final" "run_command" "execute"
-        _ <- timeout 5000000 (takeMVar askEntered)
+        Just () <- timeout 5000000 (takeMVar askEntered)
         sendJson serverOut $ Aeson.object
           [ "jsonrpc" Aeson..= ("2.0" :: Text)
           , "id" Aeson..= rid
@@ -1154,9 +1154,9 @@ stripAnsi = go
 installFakeAgy :: FilePath -> IO FilePath
 installFakeAgy homePath = do
   let scriptPath = homePath </> "fake-agy.py"
-  writeFile scriptPath fakeAgyPython
-  perms <- getPermissions scriptPath
-  setPermissions scriptPath (setOwnerExecutable True perms)
+      flags = defaultFileFlags { cloexec = True, creat = Just 0o700, trunc = True }
+  Ex.bracket (openFd scriptPath WriteOnly flags >>= fdToHandle) hClose $ \h ->
+    BS.hPut h (TE.encodeUtf8 (T.pack fakeAgyPython))
   pure scriptPath
 
 withStalledAgy :: String -> (FilePath -> [(String, String)] -> IO () -> IO ()) -> IO ()

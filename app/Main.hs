@@ -123,25 +123,40 @@ dispatchSubcommand ("auth" : rest) = dispatchAuthSubcommand rest
 dispatchSubcommand ("goal" : rest) = dispatchGoalSubcommand rest
 dispatchSubcommand _ = pure ()
 
+authUsageMessage :: T.Text
+authUsageMessage =
+  "Usage: hach auth login {openrouter|chatgpt|antigravity|xai}; hach auth logout {openrouter|chatgpt|antigravity|xai}; hach auth models {chatgpt|antigravity|xai}"
+
 dispatchAuthSubcommand :: [String] -> IO ()
-dispatchAuthSubcommand ["login", "openrouter"] =
+dispatchAuthSubcommand [action, provider] = case action of
+  "login"  -> dispatchAuthLogin provider
+  "logout" -> dispatchAuthLogout provider
+  "models" -> dispatchAuthModels provider
+  _        -> dieCommand authUsageMessage
+dispatchAuthSubcommand _ = dieCommand authUsageMessage
+
+dispatchAuthLogin :: String -> IO ()
+dispatchAuthLogin "openrouter" =
   runAuth loginOpenRouter (const (putStrLn "Saved OpenRouter key for this user."))
-dispatchAuthSubcommand ["login", "chatgpt"] =
+dispatchAuthLogin "chatgpt" =
   runAuth chatGPTLogin (const (putStrLn "Connected. Run hach auth models chatgpt to choose a model."))
-dispatchAuthSubcommand ["login", provider]
-  | Just agent <- authAgent provider =
-      runAuth (externalAgentLogin agent)
-        (const (putStrLn ("Connected. Run hach auth models " <> provider <> " to choose a model.")))
-dispatchAuthSubcommand ["logout", provider]
-  | Just selected <- parseLogoutProvider (T.pack provider) =
-      runAuth (logoutProvider selected) (mapM_ TIO.putStrLn)
-dispatchAuthSubcommand ["models", "chatgpt"] =
-  runAuth chatGPTModels (mapM_ TIO.putStrLn)
-dispatchAuthSubcommand ["models", provider]
-  | Just agent <- authAgent provider =
-      runAuth (requireCurrentDirectory dieCommand >>= externalAgentModels agent) (mapM_ TIO.putStrLn)
-dispatchAuthSubcommand _ =
-  dieCommand "Usage: hach auth login {openrouter|chatgpt|antigravity|xai}; hach auth logout {openrouter|chatgpt|antigravity|xai}; hach auth models {chatgpt|antigravity|xai}"
+dispatchAuthLogin provider = case authAgent provider of
+  Just agent ->
+    runAuth (externalAgentLogin agent)
+      (const (putStrLn ("Connected. Run hach auth models " <> provider <> " to choose a model.")))
+  Nothing -> dieCommand authUsageMessage
+
+dispatchAuthLogout :: String -> IO ()
+dispatchAuthLogout provider = case parseLogoutProvider (T.pack provider) of
+  Just selected -> runAuth (logoutProvider selected) (mapM_ TIO.putStrLn)
+  Nothing -> dieCommand authUsageMessage
+
+dispatchAuthModels :: String -> IO ()
+dispatchAuthModels "chatgpt" = runAuth chatGPTModels (mapM_ TIO.putStrLn)
+dispatchAuthModels provider = case authAgent provider of
+  Just agent ->
+    runAuth (requireCurrentDirectory dieCommand >>= externalAgentModels agent) (mapM_ TIO.putStrLn)
+  Nothing -> dieCommand authUsageMessage
 
 dispatchGoalSubcommand :: [String] -> IO ()
 dispatchGoalSubcommand ["trust"] =
@@ -690,19 +705,23 @@ prepareHeadlessTurn :: Bool -> CliOptions -> FilePath -> FilePath -> SessionDest
 prepareHeadlessTurn goalsAllowed opts startup workspace destination sid restored = do
   input <- acquireHeadlessInput opts
   case parseGoalCommand input of
-    Just GoalStatusQuery ->
-      reportHeadlessSessionCommand opts (AgentCompleted (goalStatusText (initialGoalState <$> restored)))
-    Just ClearGoal -> do
-      saveSessionGoal destination sid Nothing
-      reportHeadlessSessionCommand opts (AgentCompleted (maybe "No goal set" ("Goal cleared: " <>) restored))
-    Just (InvalidGoal err) ->
-      reportHeadlessSessionCommand opts (AgentFailed err)
-    Just (SetGoal condition) -> do
-      when goalsAllowed (enforceGoalGates opts startup workspace)
-      pure (NewGoal condition)
+    Just cmd -> handleHeadlessGoalCommand goalsAllowed opts startup workspace destination sid restored cmd
     Nothing -> do
       when (isJust restored && goalsAllowed) (enforceGoalGates opts startup workspace)
       pure (UserTurn (T.strip input) restored)
+
+handleHeadlessGoalCommand :: Bool -> CliOptions -> FilePath -> FilePath -> SessionDestination -> T.Text -> Maybe T.Text -> GoalCommand -> IO HeadlessTurn
+handleHeadlessGoalCommand goalsAllowed opts startup workspace destination sid restored = \case
+  GoalStatusQuery ->
+    reportHeadlessSessionCommand opts (AgentCompleted (goalStatusText (initialGoalState <$> restored)))
+  ClearGoal -> do
+    saveSessionGoal destination sid Nothing
+    reportHeadlessSessionCommand opts (AgentCompleted (maybe "No goal set" ("Goal cleared: " <>) restored))
+  InvalidGoal err ->
+    reportHeadlessSessionCommand opts (AgentFailed err)
+  SetGoal condition -> do
+    when goalsAllowed (enforceGoalGates opts startup workspace)
+    pure (NewGoal condition)
 
 -- | Print how a headless (non-'--print') run ended, from its classified
 -- outcome.

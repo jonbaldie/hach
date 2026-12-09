@@ -123,13 +123,15 @@ enhancedInput =
     upperFunctionKeys = zip [57376..57398] (map Vty.KFun [13..35])
     tildeNavigation = [(2, Vty.KIns), (3, Vty.KDel), (5, Vty.KPageUp), (6, Vty.KPageDown)]
     letterNavigation = zip "ABCDHF" [Vty.KUp, Vty.KDown, Vty.KRight, Vty.KLeft, Vty.KHome, Vty.KEnd]
+    legacyByteAliases =
+      [ ((Vty.KBS, [Vty.MShift]), Vty.KBS)
+      , ((Vty.KEnter, [Vty.MShift]), Vty.KEnter)
+      , ((Vty.KChar 'h', [Vty.MCtrl]), Vty.KBS)
+      , ((Vty.KChar 'i', [Vty.MCtrl]), Vty.KChar '\t')
+      , ((Vty.KChar 'm', [Vty.MCtrl]), Vty.KEnter)
+      , ((Vty.KChar '[', [Vty.MCtrl]), Vty.KEsc)
+      ]
     -- Preserve the legacy byte aliases now distinguished by CSI-u.
-    keyEvent key modifiers = case (key, modifiers) of
-      (Vty.KBS, [Vty.MShift]) -> plain Vty.KBS
-      (Vty.KEnter, [Vty.MShift]) -> plain Vty.KEnter
-      (Vty.KChar 'h', [Vty.MCtrl]) -> plain Vty.KBS
-      (Vty.KChar 'i', [Vty.MCtrl]) -> plain (Vty.KChar '\t')
-      (Vty.KChar 'm', [Vty.MCtrl]) -> plain Vty.KEnter
-      (Vty.KChar '[', [Vty.MCtrl]) -> plain Vty.KEsc
-      _ -> Vty.EvKey key modifiers
+    keyEvent key modifiers =
+      maybe (Vty.EvKey key modifiers) plain (lookup (key, modifiers) legacyByteAliases)
     plain key = Vty.EvKey key []

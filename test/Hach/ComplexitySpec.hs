@@ -258,3 +258,59 @@ spec = describe "Production complexity ceilings" $ do
         (code, _, err) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
         code `shouldNotBe` ExitSuccess
         err `shouldSatisfy` ("unsupported" `isInfixOf`)
+
+    it "detects otherwise shadowed in a where clause (CC 3, NPath 3)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "whereShadow :: Bool -> Int"
+              , "whereShadow p | otherwise = 0"
+              , "  where otherwise = p"
+              , "whereShadow p = if p then 1 else 2"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        out `shouldSatisfy` ("CC=  3" `isInfixOf`)
+        out `shouldSatisfy` ("NPath=           3" `isInfixOf`)
+
+    it "counts distinct failure paths inside tuple patterns (NPath 257)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "tupleBools :: (Bool, Bool) -> Int"
+              , "tupleBools (True, True) = 0"
+              , "tupleBools (a, b) ="
+              , "  (if a then 1 else 0) + (if a then 1 else 0) + (if a then 1 else 0)"
+              , "  + (if b then 1 else 0) + (if b then 1 else 0) + (if b then 1 else 0)"
+              , "  + (if a then 1 else 0)"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        out `shouldSatisfy` ("NPath=         257" `isInfixOf`)
+
+    it "rejects type-position splices visibly" $ do
+      let src =
+            unlines
+              [ "{-# LANGUAGE TemplateHaskell #-}"
+              , "module Fixture where"
+              , "f :: $([t| Int |])"
+              , "f = 1"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, _, err) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        err `shouldSatisfy` ("unsupported" `isInfixOf`)
+
+    it "discovers local helpers inside pattern synonym defining patterns" $ do
+      let src =
+            unlines
+              [ "{-# LANGUAGE PatternSynonyms, ViewPatterns #-}"
+              , "module Fixture where"
+              , "pattern P n <- ((let helper x = (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) in helper) -> n)"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        out `shouldSatisfy` ("pattern(P).helper" `isInfixOf`)

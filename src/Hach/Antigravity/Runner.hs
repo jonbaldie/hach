@@ -710,20 +710,25 @@ buildTurnMessages prompt TurnState{..} wasCancelled =
            then []
            else AssistantMsg mText calls : results
 
-    toToolMsg cid info = case ttiFinished info of
-      Just (CompletedToolResult _ (ToolSuccess out)) ->
-        ToolMsg cid (ttiName info) out
-      Just (CompletedToolResult _ (ToolError err)) ->
-        ToolOutcomeMsg ToolOutcomeError cid (ttiName info) ("Error: " <> err)
-      Just (CompletedToolDenied _ reason) ->
-        ToolOutcomeMsg ToolOutcomeDenied cid (ttiName info) reason
-      Just (CompletedToolCancelled _) ->
-        ToolOutcomeMsg ToolOutcomeCancelled cid (ttiName info) "Tool call was cancelled before completion."
-      Nothing -> case Map.lookup cid tsDenied of
-        Just (_, reason) ->
-          ToolOutcomeMsg ToolOutcomeDenied cid (ttiName info) reason
-        Nothing ->
-          ToolOutcomeMsg ToolOutcomeCancelled cid (ttiName info) "Tool call was cancelled before completion."
+    cancelledPlaceholder = "Tool call was cancelled before completion."
+
+    completedToToolMsg cid name = \case
+      CompletedToolResult _ res -> case res of
+        ToolSuccess out -> ToolMsg cid name out
+        ToolError err -> ToolOutcomeMsg ToolOutcomeError cid name ("Error: " <> err)
+      CompletedToolDenied _ reason ->
+        ToolOutcomeMsg ToolOutcomeDenied cid name reason
+      CompletedToolCancelled _ ->
+        ToolOutcomeMsg ToolOutcomeCancelled cid name cancelledPlaceholder
+
+    unfinishedToToolMsg cid name = case Map.lookup cid tsDenied of
+      Just (_, reason) -> ToolOutcomeMsg ToolOutcomeDenied cid name reason
+      Nothing -> ToolOutcomeMsg ToolOutcomeCancelled cid name cancelledPlaceholder
+
+    toToolMsg cid info =
+      maybe (unfinishedToToolMsg cid (ttiName info))
+            (completedToToolMsg cid (ttiName info))
+            (ttiFinished info)
 
 nonBlankText :: Maybe Text -> Maybe Text
 nonBlankText Nothing = Nothing

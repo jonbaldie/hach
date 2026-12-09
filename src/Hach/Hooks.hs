@@ -62,33 +62,42 @@ parseHookOutput _code err =
 -- | Execute a single hook handler synchronously.
 runHookHandler :: FilePath -> Aeson.Value -> HookHandler -> IO HookResult
 runHookHandler root payload HookHandler{..} = case hhType of
-  HookCommand cmd -> do
-    let inputStr = T.unpack (TE.decodeUtf8 (BSL.toStrict (Aeson.encode payload)))
-        procSpec = (shell (T.unpack cmd)) { cwd = Just root }
-    res <- trySync (readCreateProcessWithExitCode procSpec inputStr)
-    case res of
-      Left ex -> pure defaultHookResult { hrError = Just ("Hook execution failed: " <> T.pack (show ex)) }
-      Right (ExitSuccess, out, _) -> pure (parseHookOutput 0 (T.pack out))
-      Right (ExitFailure 2, out, err) ->
-        let combined = if null out then err else out
-        in pure (parseHookOutput 2 (T.pack combined))
-      Right (ExitFailure code, out, err) ->
-        let errMsg = if T.null (T.strip (T.pack err)) then out else err
-        in pure (parseHookOutput code (T.pack errMsg))
+  HookCommand cmd -> runCommandHook root payload cmd
+  HookHttp url -> runHttpHook payload url
 
-  -- The payload is POSTed as JSON. A 2xx body may carry the same JSON a
-  -- command hook prints on exit 2; any other status is a non-blocking error.
-  HookHttp url -> do
-    res <- trySync (postHookPayload url payload)
-    pure $ case res of
-      Left ex -> defaultHookResult { hrError = Just ("HTTP hook " <> url <> " failed: " <> T.pack (show ex)) }
-      Right resp
-        | statusIsSuccessful (responseStatus resp) ->
-            fromMaybe defaultHookResult (Aeson.decode (responseBody resp))
-        | otherwise ->
-            defaultHookResult
-              { hrError = Just ("HTTP hook " <> url <> " returned status "
-                                  <> T.pack (show (statusCode (responseStatus resp)))) }
+interpretCommandExit :: (ExitCode, String, String) -> HookResult
+interpretCommandExit (ExitSuccess, out, _) = parseHookOutput 0 (T.pack out)
+interpretCommandExit (ExitFailure code, out, err)
+  | code == 2 = parseHookOutput 2 (T.pack (if null out then err else out))
+  | otherwise = parseHookOutput code (T.pack (if T.null (T.strip (T.pack err)) then out else err))
+
+runCommandHook :: FilePath -> Aeson.Value -> Text -> IO HookResult
+runCommandHook root payload cmd = do
+  let inputStr = T.unpack (TE.decodeUtf8 (BSL.toStrict (Aeson.encode payload)))
+      procSpec = (shell (T.unpack cmd)) { cwd = Just root }
+  res <- trySync (readCreateProcessWithExitCode procSpec inputStr)
+  pure $ either
+    (\ex -> defaultHookResult { hrError = Just ("Hook execution failed: " <> T.pack (show ex)) })
+    interpretCommandExit
+    res
+
+-- The payload is POSTed as JSON. A 2xx body may carry the same JSON a
+-- command hook prints on exit 2; any other status is a non-blocking error.
+runHttpHook :: Aeson.Value -> Text -> IO HookResult
+runHttpHook payload url = do
+  res <- trySync (postHookPayload url payload)
+  pure $ either
+    (\ex -> defaultHookResult { hrError = Just ("HTTP hook " <> url <> " failed: " <> T.pack (show ex)) })
+    interpretHttpResponse
+    res
+  where
+    interpretHttpResponse resp
+      | statusIsSuccessful (responseStatus resp) =
+          fromMaybe defaultHookResult (Aeson.decode (responseBody resp))
+      | otherwise =
+          defaultHookResult
+            { hrError = Just ("HTTP hook " <> url <> " returned status "
+                                <> T.pack (show (statusCode (responseStatus resp)))) }
 
 postHookPayload :: Text -> Aeson.Value -> IO (Response BSL.ByteString)
 postHookPayload url payload = do

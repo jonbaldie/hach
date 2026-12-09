@@ -312,13 +312,15 @@ validateUrlPath = validatePathChars . T.unpack
 
 validatePathChars :: String -> Either String ()
 validatePathChars [] = Right ()
-validatePathChars ('%' : a : b : cs)
-  | isHexDigit a && isHexDigit b = validatePathChars cs
-validatePathChars ('%' : _) =
-  Left "the path contains a malformed percent escape."
+validatePathChars ('%' : rest) = validatePercentEscape rest >>= validatePathChars
 validatePathChars (c : cs)
   | isAllowedPathChar c = validatePathChars cs
   | otherwise = Left "the path contains characters that must be percent-encoded."
+
+validatePercentEscape :: String -> Either String String
+validatePercentEscape (a : b : cs)
+  | isHexDigit a && isHexDigit b = Right cs
+validatePercentEscape _ = Left "the path contains a malformed percent escape."
 
 isAllowedPathChar :: Char -> Bool
 isAllowedPathChar c = isAscii c && (isAlphaNum c || c `elem` ("/-._~!$&'()*+,;=:@" :: String))

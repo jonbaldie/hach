@@ -649,19 +649,27 @@ extractMaybeContentText v =
   let txt = extractContentText v
   in if T.null txt then Nothing else Just txt
 
+lookupStringField :: Key.Key -> KM.KeyMap Value -> Maybe Text
+lookupStringField key obj = case KM.lookup key obj of
+  Just (Aeson.String t) -> Just t
+  _ -> Nothing
+
+extractDiffPathText :: KM.KeyMap Value -> Maybe Text
+extractDiffPathText o
+  | lookupStringField "type" o == Just "diff" = ("Modified " <>) <$> lookupStringField "path" o
+  | otherwise = Nothing
+
+extractObjectContentText :: KM.KeyMap Value -> Text
+extractObjectContentText o = fromMaybe "" $
+  lookupStringField "text" o
+    <|> (extractContentText <$> KM.lookup "content" o)
+    <|> extractDiffPathText o
+
 extractContentText :: Value -> Text
 extractContentText = \case
   Aeson.String t -> t
   Aeson.Array arr -> T.concat (map extractContentText (Foldable.toList arr))
-  Aeson.Object o -> case KM.lookup "text" o of
-    Just (Aeson.String t) -> t
-    _ -> case KM.lookup "content" o of
-      Just inner -> extractContentText inner
-      Nothing -> case KM.lookup "type" o of
-        Just (Aeson.String "diff") -> case KM.lookup "path" o of
-          Just (Aeson.String p) -> "Modified " <> p
-          _ -> ""
-        _ -> ""
+  Aeson.Object o -> extractObjectContentText o
   _ -> ""
 
 valueText :: Value -> Text

@@ -86,29 +86,36 @@ sendChatGPTResponsesWithMaxTokens
 sendChatGPTResponsesWithMaxTokens onRetry maxTokens manager model messages tools choice effort =
   fmap fst <$> sendResponsesRequest onRetry maxTokens Nothing manager model messages tools choice effort
 
+resolveReplayInput :: Maybe ResponsesReplay -> Text -> [Message] -> [Value]
+resolveReplayInput (Just (ResponsesReplay priorModel priorMessages priorItems)) model messages
+  | model == priorModel
+  , Just suffix <- stripPrefix priorMessages messages = priorItems ++ historyItems suffix
+resolveReplayInput _ _ messages = historyItems messages
+
+validateBearerToken :: Either Text Text -> Either Text Text
+validateBearerToken (Left err) = Left (T.take 512 (T.map withoutControls err))
+  where withoutControls c = if isControl c then ' ' else c
+validateBearerToken (Right token)
+  | T.null token || not (T.all bearerCharacter token) =
+      Left "ChatGPT sign-in returned an invalid access token. Sign in again."
+  | otherwise = Right token
+  where bearerCharacter c = isAscii c && (isAlphaNum c || c `elem` ("-._~+/=" :: String))
+
 sendResponsesRequest
   :: [IO Bool] -> Maybe Int -> Maybe ResponsesReplay
   -> Manager -> Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel
   -> IO (Either (Text, Maybe TokenUsage) (AssistantResponse, ResponsesReplay))
 sendResponsesRequest onRetry maxTokens replay manager model messages tools choice effort = do
-  credential <- chatGPTToken
+  credential <- validateBearerToken <$> chatGPTToken
   case credential of
-    Left err -> pure (streamError (T.take 512 (T.map withoutControls err)))
-    Right token
-      | T.null token || not (T.all bearerCharacter token) ->
-          pure (streamError "ChatGPT sign-in returned an invalid access token. Sign in again.")
-      | otherwise -> do
-          result <- try (send token)
-          pure $ case result of
-            Left err -> streamError (responsesTransportError 0 err)
-            Right (Left (err, retries)) -> streamError (responsesTransportError retries err)
-            Right (Right reply) -> finalize <$> reply
+    Left err -> pure (streamError err)
+    Right token -> handleOutcome <$> try (send token)
   where
-    input = case replay of
-      Just (ResponsesReplay priorModel priorMessages priorItems)
-        | model == priorModel
-        , Just suffix <- stripPrefix priorMessages messages -> priorItems ++ historyItems suffix
-      _ -> historyItems messages
+    input = resolveReplayInput replay model messages
+
+    handleOutcome (Left err) = streamError (responsesTransportError 0 err)
+    handleOutcome (Right (Left (err, retries))) = streamError (responsesTransportError retries err)
+    handleOutcome (Right (Right reply)) = finalize <$> reply
 
     finalize (reply, output) =
       let assistant = AssistantMsg (respContent reply) (respToolCalls reply)
@@ -132,9 +139,6 @@ sendResponsesRequest onRetry maxTokens replay manager model messages tools choic
             }
       withInferenceResponseCounting onRetry (Just requestDeadline) request manager $
         readResponse (throwIO (HttpExceptionRequest request ConnectionClosed))
-
-    withoutControls c = if isControl c then ' ' else c
-    bearerCharacter c = isAscii c && (isAlphaNum c || c `elem` ("-._~+/=" :: String))
 
 requestDeadline :: Int
 requestDeadline = 180 * 1000000

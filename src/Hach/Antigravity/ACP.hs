@@ -249,6 +249,27 @@ entryExists path = (True <$ getSymbolicLinkStatus path) `catchIOError` \err ->
 runAcpLogin :: IO (Either Text ())
 runAcpLogin = runAcpLoginFor AntigravityAgent
 
+classifyAcpLoginResult :: ExternalAgent -> CmdSpec -> Either IOException ExitCode -> Either Text ()
+classifyAcpLoginResult agent spec = \case
+  Right ExitSuccess -> Right ()
+  Left ex -> Left (renderAcpLoginStartError agent spec ex)
+  Right (ExitFailure code) -> Left (renderAcpLoginExitError agent code)
+
+renderAcpLoginStartError :: ExternalAgent -> CmdSpec -> IOException -> Text
+renderAcpLoginStartError GrokAgent _ _ =
+  "Grok OAuth login failed. Run `hach auth login xai` to retry."
+renderAcpLoginStartError AntigravityAgent (RawCommand exe _) ex
+  | isDoesNotExistError ex = renderAcpError (AcpBinaryMissing exe)
+  | otherwise = "Failed to start Antigravity login (" <> T.pack exe <> "): " <> T.pack (displayException ex)
+renderAcpLoginStartError AntigravityAgent (ShellCommand _) _ =
+  "Failed to start Antigravity login."
+
+renderAcpLoginExitError :: ExternalAgent -> Int -> Text
+renderAcpLoginExitError GrokAgent _ =
+  "Grok OAuth login failed. Run `hach auth login xai` to retry."
+renderAcpLoginExitError AntigravityAgent code =
+  "Antigravity login exited with code " <> T.pack (show code) <> ". Run `agy acp --login` to retry."
+
 runAcpLoginFor :: ExternalAgent -> IO (Either Text ())
 runAcpLoginFor agent = prepareAcpProcess agent Login >>= \case
   Left err -> pure (Left (renderAcpErrorFor agent err))
@@ -257,17 +278,7 @@ runAcpLoginFor agent = prepareAcpProcess agent Login >>= \case
       (_, _, _, ph) <- createProcess command
         { std_in = Inherit, std_out = Inherit, std_err = Inherit }
       waitForProcess ph
-    pure $ case (agent, res) of
-      (_, Right ExitSuccess) -> Right ()
-      (GrokAgent, _) -> Left "Grok OAuth login failed. Run `hach auth login xai` to retry."
-      (AntigravityAgent, Left (ex :: IOException)) ->
-        case cmdspec command of
-          RawCommand exe _
-            | isDoesNotExistError ex -> Left (renderAcpError (AcpBinaryMissing exe))
-            | otherwise -> Left ("Failed to start Antigravity login (" <> T.pack exe <> "): " <> T.pack (displayException ex))
-          _ -> Left "Failed to start Antigravity login."
-      (AntigravityAgent, Right (ExitFailure code)) ->
-        Left ("Antigravity login exited with code " <> T.pack (show code) <> ". Run `agy acp --login` to retry.")
+    pure (classifyAcpLoginResult agent (cmdspec command) res)
 
 grokSignedIn :: IO (Either Text Bool)
 grokSignedIn = do
@@ -329,22 +340,30 @@ data AcpClient = AcpClient
 startAcpClient :: FilePath -> IO (Either AcpError AcpClient)
 startAcpClient = startAcpClientFor AntigravityAgent
 
+classifyAcpSpawnError :: ExternalAgent -> CmdSpec -> IOException -> AcpError
+classifyAcpSpawnError agent (RawCommand exe _) ex
+  | isDoesNotExistError ex = AcpBinaryMissing exe
+  | agent == AntigravityAgent =
+      AcpProtocolError ("Failed to start `" <> T.pack exe <> " acp --stdio`: " <> T.pack (displayException ex))
+classifyAcpSpawnError _ _ _ = AcpSetupError "Failed to start the ACP subprocess."
+
+initSpawnedAcpClient
+  :: ExternalAgent
+  -> (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)
+  -> IO (Either AcpError AcpClient)
+initSpawnedAcpClient agent (Just inH, Just outH, Just errH, ph) = do
+  mPid <- getPid ph
+  Right <$> initAcpClient agent inH outH (Just errH) (Just ph) mPid
+initSpawnedAcpClient _ _ =
+  pure (Left (AcpSetupError "Failed to create stdio pipes for the ACP subprocess."))
+
 startAcpClientFor :: ExternalAgent -> FilePath -> IO (Either AcpError AcpClient)
 startAcpClientFor agent workspaceDir = prepareAcpProcess agent (AgentStdio workspaceDir) >>= \case
   Left err -> pure (Left err)
   Right command -> do
-    res <- try $ createProcess command
+    res <- try @IOException $ createProcess command
       { std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe, create_group = True }
-    case res of
-      Left (ex :: IOException) -> pure $ Left $ case cmdspec command of
-        RawCommand exe _ | isDoesNotExistError ex -> AcpBinaryMissing exe
-        RawCommand exe _ | agent == AntigravityAgent ->
-          AcpProtocolError ("Failed to start `" <> T.pack exe <> " acp --stdio`: " <> T.pack (displayException ex))
-        _ -> AcpSetupError "Failed to start the ACP subprocess."
-      Right (Just inH, Just outH, Just errH, ph) -> do
-        mPid <- getPid ph
-        Right <$> initAcpClient agent inH outH (Just errH) (Just ph) mPid
-      Right _ -> pure (Left (AcpSetupError "Failed to create stdio pipes for the ACP subprocess."))
+    either (pure . Left . classifyAcpSpawnError agent (cmdspec command)) (initSpawnedAcpClient agent) res
 
 startAcpClientWithHandles :: Handle -> Handle -> IO AcpClient
 startAcpClientWithHandles inH outH = initAcpClient AntigravityAgent inH outH Nothing Nothing Nothing
