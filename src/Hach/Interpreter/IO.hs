@@ -52,7 +52,7 @@ import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isAlphaNum, isAscii)
 import Data.Either (fromRight)
-import Data.Foldable (asum, forM_)
+import Data.Foldable (forM_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find, nub)
 import Data.Map.Strict (Map)
@@ -211,15 +211,14 @@ data RenderedEvent
 -- With @verbose@ off (@--print@ / @-p@) nothing reaches stdout: the caller
 -- prints the formatted result there.
 renderEventIO :: Bool -> AgentEvent -> IO ()
-renderEventIO verbose ev =
-  emitRenderedEvent verbose (fromMaybe RenderSilent (asum (map ($ ev) eventRenderers)))
-  where
-    eventRenderers =
-      [ renderTurnEvent
-      , renderToolEvent
-      , renderGoalEvent
-      , renderSessionPolicyEvent
-      ]
+renderEventIO verbose = emitRenderedEvent verbose . renderAgentEvent
+
+renderAgentEvent :: AgentEvent -> RenderedEvent
+renderAgentEvent = \case
+  TurnEv e          -> renderTurnEvent e
+  ToolEv e          -> renderToolEvent e
+  GoalEv e          -> renderGoalEvent e
+  SessionPolicyEv e -> renderSessionPolicyEvent e
 
 emitRenderedEvent :: Bool -> RenderedEvent -> IO ()
 emitRenderedEvent verbose = \case
@@ -231,27 +230,28 @@ emitRenderedEvent verbose = \case
     -- so notices move to stderr instead of disappearing.
     (if verbose then TIO.putStrLn else TIO.hPutStrLn stderr) msg
 
-renderTurnEvent :: AgentEvent -> Maybe RenderedEvent
+renderTurnEvent :: TurnEvent -> RenderedEvent
 renderTurnEvent = \case
-  EvTurnStart n ->
-    Just (RenderVerboseLines ["\n=== Turn " <> showText n <> " ==="])
-  EvPromptingLLM msgCount ->
-    Just (RenderVerboseLines ["-> Prompting LLM with " <> showText msgCount <> " messages in context..."])
-  EvInferenceRetry msg ->
-    Just (RenderNotice msg)
-  EvLLMResponse mContent calls mUsage ->
-    Just (RenderVerboseLines (formatLLMResponseLines mContent calls mUsage))
-  EvPartialResponse delta ->
-    Just (RenderVerboseChunk delta)
-  EvTurnComplete n ->
-    Just (RenderVerboseLines ["--- Completed Turn " <> showText n <> " ---"])
-  EvDone ans ->
-    Just (RenderVerboseLines
+  TurnStart n ->
+    RenderVerboseLines ["\n=== Turn " <> showText n <> " ==="]
+  PromptingLLM msgCount ->
+    RenderVerboseLines ["-> Prompting LLM with " <> showText msgCount <> " messages in context..."]
+  InferenceRetry msg ->
+    RenderNotice msg
+  LLMResponse mContent calls mUsage ->
+    RenderVerboseLines (formatLLMResponseLines mContent calls mUsage)
+  PartialResponse delta ->
+    RenderVerboseChunk delta
+  ContextCompacted ->
+    RenderSilent
+  TurnComplete n ->
+    RenderVerboseLines ["--- Completed Turn " <> showText n <> " ---"]
+  TurnDone ans ->
+    RenderVerboseLines
       [ "\n==================== Final Answer ===================="
       , ans
       , "======================================================"
-      ])
-  _ -> Nothing
+      ]
 
 formatLLMResponseLines :: Maybe Text -> [ToolCall] -> Maybe TokenUsage -> [Text]
 formatLLMResponseLines mContent calls mUsage =
@@ -270,15 +270,16 @@ formatLLMResponseLines mContent calls mUsage =
     callLines =
       ["<- Assistant requested " <> showText (length calls) <> " tool call(s)" | not (null calls)]
 
-renderToolEvent :: AgentEvent -> Maybe RenderedEvent
+renderToolEvent :: ToolEvent -> RenderedEvent
 renderToolEvent = \case
-  EvToolCallDelta delta ->
-    Just (RenderVerboseChunk delta)
-  EvToolCall name args ->
-    Just (RenderVerboseLines ["\n[Tool Executing] " <> name, "  Arguments: " <> args])
-  EvToolResult name res ->
-    Just (RenderVerboseLines (formatToolResultLines name res))
-  _ -> Nothing
+  ToolCallDelta delta ->
+    RenderVerboseChunk delta
+  ToolCallStarted name args ->
+    RenderVerboseLines ["\n[Tool Executing] " <> name, "  Arguments: " <> args]
+  ToolCallResult name res ->
+    RenderVerboseLines (formatToolResultLines name res)
+  PostToolContext _ ->
+    RenderSilent
 
 formatToolResultLines :: Text -> ToolResult -> [Text]
 formatToolResultLines name (ToolSuccess out) =
@@ -288,37 +289,51 @@ formatToolResultLines name (ToolSuccess out) =
 formatToolResultLines name (ToolError err) =
   ["[Tool " <> name <> " Error]", "  " <> err]
 
-renderGoalEvent :: AgentEvent -> Maybe RenderedEvent
+renderGoalEvent :: GoalEvent -> RenderedEvent
 renderGoalEvent = \case
-  EvGoalSet cond ->
-    Just (RenderNotice ("Goal set: " <> cond))
-  EvGoalMessage msg ->
-    Just (RenderNotice msg)
-  EvGoalEvaluationUsage TokenUsage{..} ->
-    Just (RenderVerboseLines
+  GoalSetEv cond ->
+    RenderNotice ("Goal set: " <> cond)
+  GoalEvaluatedEv _ _ ->
+    RenderSilent
+  GoalEvaluationUsageEv TokenUsage{..} ->
+    RenderVerboseLines
       [ "\n[Goal Evaluator Usage] " <> showText tuPromptTokens <> " prompt, "
           <> showText tuCompletionTokens <> " completion, "
           <> showText tuTotalTokens <> " total tokens"
-      ])
-  _ -> Nothing
+      ]
+  GoalAchievedEv _ ->
+    RenderSilent
+  GoalFailedEv _ _ ->
+    RenderSilent
+  GoalClearedEv _ ->
+    RenderSilent
+  GoalBlockedEv _ ->
+    RenderSilent
+  GoalCheckpointEv _ _ _ ->
+    RenderSilent
+  GoalUpdatedEv _ ->
+    RenderSilent
+  GoalMessageEv msg ->
+    RenderNotice msg
 
-renderSessionPolicyEvent :: AgentEvent -> Maybe RenderedEvent
+renderSessionPolicyEvent :: SessionPolicyEvent -> RenderedEvent
 renderSessionPolicyEvent = \case
-  EvWarning msg ->
-    Just (RenderNotice ("Warning: " <> msg))
-  EvError err ->
-    Just (RenderNotice ("\n[Agent Error]: " <> err))
-  EvPermissionDenied tool reason ->
-    Just (RenderNotice ("\n[Permission Denied] " <> tool <> ": " <> reason))
-  EvPermissionAsk _ tool _ reason ->
-    Just (RenderNotice ("\n[Permission Ask] " <> tool <> ": " <> reason))
-  EvHookTriggered hook msg ->
-    Just (RenderVerboseLines ["\n[Hook " <> hook <> "] " <> msg])
-  EvSessionSaved sid ->
-    Just (RenderVerboseLines ["\n[Session Saved] " <> sid])
-  EvNotificationSent msg ->
-    Just (RenderNotice ("\n[Notification] " <> msg))
-  _ -> Nothing
+  PolicyWarning msg ->
+    RenderNotice ("Warning: " <> msg)
+  PolicyError err ->
+    RenderNotice ("\n[Agent Error]: " <> err)
+  PermissionDeniedEv tool reason ->
+    RenderNotice ("\n[Permission Denied] " <> tool <> ": " <> reason)
+  PermissionAskEv _ tool _ reason ->
+    RenderNotice ("\n[Permission Ask] " <> tool <> ": " <> reason)
+  PermissionModeChangedEv _ ->
+    RenderSilent
+  HookTriggeredEv hook msg ->
+    RenderVerboseLines ["\n[Hook " <> hook <> "] " <> msg]
+  SessionSavedEv sid ->
+    RenderVerboseLines ["\n[Session Saved] " <> sid]
+  NotificationSentEv msg ->
+    RenderNotice ("\n[Notification] " <> msg)
 
 showText :: Show a => a -> Text
 showText = T.pack . show

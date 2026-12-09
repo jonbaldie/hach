@@ -2,10 +2,45 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 
 module Hach.Core
   ( -- * The Agent Instruction Functor & Free Monad
-    AgentF(..)
+    AgentF
+      ( CoreEff
+      , PolicySessionEff
+      , AgentMcpTaskEff
+      , WorkspaceMemoryEff
+      , PromptLLM
+      , ExecuteTool
+      , LogEvent
+      , EvaluateGoal
+      , GoalStillAttached
+      , MonotonicTime
+      , CheckPermission
+      , RunHook
+      , SaveSession
+      , LoadSession
+      , SpawnAgent
+      , SendMessageToAgent
+      , ListRunningAgents
+      , CallMcpTool
+      , ListMcpTools
+      , RunBackground
+      , GetTaskOutput
+      , StopTask
+      , SendNotification
+      , GitStatus
+      , CreateWorktree
+      , EnterWorktree
+      , ExitWorktree
+      , LoadMemory
+      , ResolveImport
+      )
+  , CoreF(..)
+  , PolicySessionF(..)
+  , AgentMcpTaskF(..)
+  , WorkspaceMemoryF(..)
   , AgentProgram(..)
   , AgentAlgebra(..)
   , foldAgentProgram
@@ -66,7 +101,7 @@ import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (Pair)
 import qualified Data.ByteString.Lazy as BSL
-import Data.Foldable (asum, traverse_)
+import Data.Foldable (traverse_)
 import Data.List (dropWhileEnd)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
@@ -75,6 +110,43 @@ import qualified Data.Text.Encoding as TE
 import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
 
+data CoreF next
+  = CorePromptLLM ![Message] ![ToolDef] (Either Text AssistantResponse -> next)
+  | CoreExecuteTool !ToolCall (ToolResult -> next)
+  | CoreLogEvent !AgentEvent next
+  | CoreEvaluateGoal !Text ![Message] (GoalEvaluation -> next)
+  | CoreGoalStillAttached (Bool -> next)
+  | CoreMonotonicTime (Double -> next)
+  deriving Functor
+
+data PolicySessionF next
+  = PolicyCheckPermission !Text !Text (Maybe PermissionDenial -> next)
+  | PolicyRunHook !HookEvent !Text (HookResult -> next)
+  | PolicySaveSession !SessionInfo (Text -> next)
+  | PolicyLoadSession !SessionId (Maybe SessionInfo -> next)
+  | PolicySendNotification !Text !Text (() -> next)
+  deriving Functor
+
+data AgentMcpTaskF next
+  = AgentSpawn !Text !Text (AgentId -> next)
+  | AgentSendMessage !AgentId !Text (Text -> next)
+  | AgentListRunning ([AgentInfo] -> next)
+  | McpCallTool !Text !Text !Text (ToolResult -> next)
+  | McpListTools ([ToolDef] -> next)
+  | TaskRunBackground !Text (TaskId -> next)
+  | TaskGetOutput !TaskId (TaskInfo -> next)
+  | TaskStop !TaskId (Bool -> next)
+  deriving Functor
+
+data WorkspaceMemoryF next
+  = WorkspaceGitStatus (GitStatusInfo -> next)
+  | WorkspaceCreateWorktree !Text (FilePath -> next)
+  | WorkspaceEnterWorktree !FilePath (() -> next)
+  | WorkspaceExitWorktree (() -> next)
+  | MemoryLoad !FilePath (Text -> next)
+  | MemoryResolveImport !FilePath (Text -> next)
+  deriving Functor
+
 -- | The core signature of interaction steps for an autonomous agent.
 --
 -- The interactions of an agent with its
@@ -82,32 +154,94 @@ import Text.Read (readMaybe)
 -- are modeled as a signature functor, separating the pure orchestration
 -- strategy from operational interpreters.
 data AgentF next
-  = PromptLLM ![Message] ![ToolDef] (Either Text AssistantResponse -> next)
-  | ExecuteTool !ToolCall (ToolResult -> next)
-  | LogEvent !AgentEvent next
-  | EvaluateGoal !Text ![Message] (GoalEvaluation -> next)
-  | GoalStillAttached (Bool -> next)
-  | MonotonicTime (Double -> next)
-  | CheckPermission !Text !Text (Maybe PermissionDenial -> next)
-  | RunHook !HookEvent !Text (HookResult -> next)
-  | SaveSession !SessionInfo (Text -> next)
-  | LoadSession !SessionId (Maybe SessionInfo -> next)
-  | SpawnAgent !Text !Text (AgentId -> next)
-  | SendMessageToAgent !AgentId !Text (Text -> next)
-  | ListRunningAgents ([AgentInfo] -> next)
-  | CallMcpTool !Text !Text !Text (ToolResult -> next)
-  | ListMcpTools ([ToolDef] -> next)
-  | RunBackground !Text (TaskId -> next)
-  | GetTaskOutput !TaskId (TaskInfo -> next)
-  | StopTask !TaskId (Bool -> next)
-  | SendNotification !Text !Text (() -> next)
-  | GitStatus (GitStatusInfo -> next)
-  | CreateWorktree !Text (FilePath -> next)
-  | EnterWorktree !FilePath (() -> next)
-  | ExitWorktree (() -> next)
-  | LoadMemory !FilePath (Text -> next)
-  | ResolveImport !FilePath (Text -> next)
+  = CoreEff (CoreF next)
+  | PolicySessionEff (PolicySessionF next)
+  | AgentMcpTaskEff (AgentMcpTaskF next)
+  | WorkspaceMemoryEff (WorkspaceMemoryF next)
   deriving Functor
+
+pattern PromptLLM :: [Message] -> [ToolDef] -> (Either Text AssistantResponse -> next) -> AgentF next
+pattern PromptLLM msgs tools k = CoreEff (CorePromptLLM msgs tools k)
+
+pattern ExecuteTool :: ToolCall -> (ToolResult -> next) -> AgentF next
+pattern ExecuteTool call k = CoreEff (CoreExecuteTool call k)
+
+pattern LogEvent :: AgentEvent -> next -> AgentF next
+pattern LogEvent ev next = CoreEff (CoreLogEvent ev next)
+
+pattern EvaluateGoal :: Text -> [Message] -> (GoalEvaluation -> next) -> AgentF next
+pattern EvaluateGoal cond msgs k = CoreEff (CoreEvaluateGoal cond msgs k)
+
+pattern GoalStillAttached :: (Bool -> next) -> AgentF next
+pattern GoalStillAttached k = CoreEff (CoreGoalStillAttached k)
+
+pattern MonotonicTime :: (Double -> next) -> AgentF next
+pattern MonotonicTime k = CoreEff (CoreMonotonicTime k)
+
+pattern CheckPermission :: Text -> Text -> (Maybe PermissionDenial -> next) -> AgentF next
+pattern CheckPermission tool args k = PolicySessionEff (PolicyCheckPermission tool args k)
+
+pattern RunHook :: HookEvent -> Text -> (HookResult -> next) -> AgentF next
+pattern RunHook ev payload k = PolicySessionEff (PolicyRunHook ev payload k)
+
+pattern SaveSession :: SessionInfo -> (Text -> next) -> AgentF next
+pattern SaveSession sinfo k = PolicySessionEff (PolicySaveSession sinfo k)
+
+pattern LoadSession :: SessionId -> (Maybe SessionInfo -> next) -> AgentF next
+pattern LoadSession sid k = PolicySessionEff (PolicyLoadSession sid k)
+
+pattern SpawnAgent :: Text -> Text -> (AgentId -> next) -> AgentF next
+pattern SpawnAgent role desc k = AgentMcpTaskEff (AgentSpawn role desc k)
+
+pattern SendMessageToAgent :: AgentId -> Text -> (Text -> next) -> AgentF next
+pattern SendMessageToAgent aid msg k = AgentMcpTaskEff (AgentSendMessage aid msg k)
+
+pattern ListRunningAgents :: ([AgentInfo] -> next) -> AgentF next
+pattern ListRunningAgents k = AgentMcpTaskEff (AgentListRunning k)
+
+pattern CallMcpTool :: Text -> Text -> Text -> (ToolResult -> next) -> AgentF next
+pattern CallMcpTool srv tool args k = AgentMcpTaskEff (McpCallTool srv tool args k)
+
+pattern ListMcpTools :: ([ToolDef] -> next) -> AgentF next
+pattern ListMcpTools k = AgentMcpTaskEff (McpListTools k)
+
+pattern RunBackground :: Text -> (TaskId -> next) -> AgentF next
+pattern RunBackground cmd k = AgentMcpTaskEff (TaskRunBackground cmd k)
+
+pattern GetTaskOutput :: TaskId -> (TaskInfo -> next) -> AgentF next
+pattern GetTaskOutput tid k = AgentMcpTaskEff (TaskGetOutput tid k)
+
+pattern StopTask :: TaskId -> (Bool -> next) -> AgentF next
+pattern StopTask tid k = AgentMcpTaskEff (TaskStop tid k)
+
+pattern SendNotification :: Text -> Text -> (() -> next) -> AgentF next
+pattern SendNotification title body k = PolicySessionEff (PolicySendNotification title body k)
+
+pattern GitStatus :: (GitStatusInfo -> next) -> AgentF next
+pattern GitStatus k = WorkspaceMemoryEff (WorkspaceGitStatus k)
+
+pattern CreateWorktree :: Text -> (FilePath -> next) -> AgentF next
+pattern CreateWorktree name k = WorkspaceMemoryEff (WorkspaceCreateWorktree name k)
+
+pattern EnterWorktree :: FilePath -> (() -> next) -> AgentF next
+pattern EnterWorktree path k = WorkspaceMemoryEff (WorkspaceEnterWorktree path k)
+
+pattern ExitWorktree :: (() -> next) -> AgentF next
+pattern ExitWorktree k = WorkspaceMemoryEff (WorkspaceExitWorktree k)
+
+pattern LoadMemory :: FilePath -> (Text -> next) -> AgentF next
+pattern LoadMemory path k = WorkspaceMemoryEff (MemoryLoad path k)
+
+pattern ResolveImport :: FilePath -> (Text -> next) -> AgentF next
+pattern ResolveImport path k = WorkspaceMemoryEff (MemoryResolveImport path k)
+
+{-# COMPLETE
+  PromptLLM, ExecuteTool, LogEvent, EvaluateGoal, GoalStillAttached, MonotonicTime,
+  CheckPermission, RunHook, SaveSession, LoadSession, SendNotification,
+  SpawnAgent, SendMessageToAgent, ListRunningAgents, CallMcpTool, ListMcpTools,
+  RunBackground, GetTaskOutput, StopTask,
+  GitStatus, CreateWorktree, EnterWorktree, ExitWorktree, LoadMemory, ResolveImport
+  #-}
 
 -- | The free monad over 'AgentF', describing an interactive agent script.
 data AgentProgram a
@@ -302,59 +436,48 @@ foldAgentProgram alg = \case
   Free step -> interpretStep alg step >>= foldAgentProgram alg
 
 interpretStep :: Functor m => AgentAlgebra m -> AgentF next -> m next
-interpretStep alg step =
-  case asum (map (\dispatch -> dispatch alg step) effectDispatchers) of
-    Just action -> action
-    Nothing -> error "Hach.Core.interpretStep: unhandled AgentF constructor"
+interpretStep alg = \case
+  CoreEff step -> stepCoreF alg step
+  PolicySessionEff step -> stepPolicySessionF alg step
+  AgentMcpTaskEff step -> stepAgentMcpTaskF alg step
+  WorkspaceMemoryEff step -> stepWorkspaceMemoryF alg step
 
-effectDispatchers :: Functor m => [AgentAlgebra m -> AgentF next -> Maybe (m next)]
-effectDispatchers =
-  [ stepCoreEffect
-  , stepPolicySessionEffect
-  , stepAgentMcpTaskEffect
-  , stepWorkspaceMemoryEffect
-  ]
+stepCoreF :: Functor m => AgentAlgebra m -> CoreF next -> m next
+stepCoreF alg = \case
+  CorePromptLLM msgs tools k -> k <$> interpPrompt alg msgs tools
+  CoreExecuteTool call k -> k <$> interpTool alg call
+  CoreLogEvent ev next -> next <$ interpLog alg ev
+  CoreEvaluateGoal cond msgs k -> k <$> interpEvaluate alg cond msgs
+  CoreGoalStillAttached k -> k <$> interpGoalAttached alg
+  CoreMonotonicTime k -> k <$> interpMonotonicTime alg
 
-stepCoreEffect :: Functor m => AgentAlgebra m -> AgentF next -> Maybe (m next)
-stepCoreEffect alg = \case
-  PromptLLM msgs tools k -> Just (k <$> interpPrompt alg msgs tools)
-  ExecuteTool call k -> Just (k <$> interpTool alg call)
-  LogEvent ev next -> Just (next <$ interpLog alg ev)
-  EvaluateGoal cond msgs k -> Just (k <$> interpEvaluate alg cond msgs)
-  GoalStillAttached k -> Just (k <$> interpGoalAttached alg)
-  MonotonicTime k -> Just (k <$> interpMonotonicTime alg)
-  _ -> Nothing
+stepPolicySessionF :: Functor m => AgentAlgebra m -> PolicySessionF next -> m next
+stepPolicySessionF alg = \case
+  PolicyCheckPermission tool args k -> k <$> interpCheckPermission alg tool args
+  PolicyRunHook ev payload k -> k <$> interpRunHook alg ev payload
+  PolicySaveSession sinfo k -> k <$> interpSaveSession alg sinfo
+  PolicyLoadSession sid k -> k <$> interpLoadSession alg sid
+  PolicySendNotification title body k -> k () <$ interpSendNotification alg title body
 
-stepPolicySessionEffect :: Functor m => AgentAlgebra m -> AgentF next -> Maybe (m next)
-stepPolicySessionEffect alg = \case
-  CheckPermission tool args k -> Just (k <$> interpCheckPermission alg tool args)
-  RunHook ev payload k -> Just (k <$> interpRunHook alg ev payload)
-  SaveSession sinfo k -> Just (k <$> interpSaveSession alg sinfo)
-  LoadSession sid k -> Just (k <$> interpLoadSession alg sid)
-  SendNotification title body k -> Just (k () <$ interpSendNotification alg title body)
-  _ -> Nothing
+stepAgentMcpTaskF :: Functor m => AgentAlgebra m -> AgentMcpTaskF next -> m next
+stepAgentMcpTaskF alg = \case
+  AgentSpawn role desc k -> k <$> interpSpawnAgent alg role desc
+  AgentSendMessage aid msg k -> k <$> interpSendMessage alg aid msg
+  AgentListRunning k -> k <$> interpListAgents alg
+  McpCallTool srv tool args k -> k <$> interpCallMcpTool alg srv tool args
+  McpListTools k -> k <$> interpListMcpTools alg
+  TaskRunBackground cmd k -> k <$> interpRunBackground alg cmd
+  TaskGetOutput tid k -> k <$> interpGetTaskOutput alg tid
+  TaskStop tid k -> k <$> interpStopTask alg tid
 
-stepAgentMcpTaskEffect :: Functor m => AgentAlgebra m -> AgentF next -> Maybe (m next)
-stepAgentMcpTaskEffect alg = \case
-  SpawnAgent role desc k -> Just (k <$> interpSpawnAgent alg role desc)
-  SendMessageToAgent aid msg k -> Just (k <$> interpSendMessage alg aid msg)
-  ListRunningAgents k -> Just (k <$> interpListAgents alg)
-  CallMcpTool srv tool args k -> Just (k <$> interpCallMcpTool alg srv tool args)
-  ListMcpTools k -> Just (k <$> interpListMcpTools alg)
-  RunBackground cmd k -> Just (k <$> interpRunBackground alg cmd)
-  GetTaskOutput tid k -> Just (k <$> interpGetTaskOutput alg tid)
-  StopTask tid k -> Just (k <$> interpStopTask alg tid)
-  _ -> Nothing
-
-stepWorkspaceMemoryEffect :: Functor m => AgentAlgebra m -> AgentF next -> Maybe (m next)
-stepWorkspaceMemoryEffect alg = \case
-  GitStatus k -> Just (k <$> interpGitStatus alg)
-  CreateWorktree name k -> Just (k <$> interpCreateWorktree alg name)
-  EnterWorktree path k -> Just (k () <$ interpEnterWorktree alg path)
-  ExitWorktree k -> Just (k () <$ interpExitWorktree alg)
-  LoadMemory path k -> Just (k <$> interpLoadMemory alg path)
-  ResolveImport path k -> Just (k <$> interpResolveImport alg path)
-  _ -> Nothing
+stepWorkspaceMemoryF :: Functor m => AgentAlgebra m -> WorkspaceMemoryF next -> m next
+stepWorkspaceMemoryF alg = \case
+  WorkspaceGitStatus k -> k <$> interpGitStatus alg
+  WorkspaceCreateWorktree name k -> k <$> interpCreateWorktree alg name
+  WorkspaceEnterWorktree path k -> k () <$ interpEnterWorktree alg path
+  WorkspaceExitWorktree k -> k () <$ interpExitWorktree alg
+  MemoryLoad path k -> k <$> interpLoadMemory alg path
+  MemoryResolveImport path k -> k <$> interpResolveImport alg path
 
 -- | Execute a single turn of the agent harness.
 -- Returns either 'Left (finalResult, updatedHistory, spent)' if the interaction

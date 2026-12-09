@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE DeriveGeneric #-}
 
@@ -58,7 +59,46 @@ module Hach.Types
   , ToolExecutionOwner(..)
   , AgentConfig(..)
   , AgentResult(..)
-  , AgentEvent(..)
+  , TurnEvent(..)
+  , ToolEvent(..)
+  , GoalEvent(..)
+  , SessionPolicyEvent(..)
+  , AgentEvent
+      ( TurnEv
+      , ToolEv
+      , GoalEv
+      , SessionPolicyEv
+      , EvTurnStart
+      , EvPromptingLLM
+      , EvInferenceRetry
+      , EvLLMResponse
+      , EvPartialResponse
+      , EvToolCallDelta
+      , EvToolCall
+      , EvToolResult
+      , EvPostToolContext
+      , EvContextCompacted
+      , EvTurnComplete
+      , EvDone
+      , EvWarning
+      , EvError
+      , EvGoalSet
+      , EvGoalEvaluated
+      , EvGoalEvaluationUsage
+      , EvGoalAchieved
+      , EvGoalFailed
+      , EvGoalCleared
+      , EvGoalBlocked
+      , EvGoalCheckpoint
+      , EvGoalUpdated
+      , EvGoalMessage
+      , EvPermissionDenied
+      , EvPermissionAsk
+      , EvPermissionModeChanged
+      , EvHookTriggered
+      , EvSessionSaved
+      , EvNotificationSent
+      )
 
     -- * Permissions
   , PermissionMode(..)
@@ -849,40 +889,224 @@ data AgentResult
   | AgentFailed !Text
   deriving (Show, Eq)
 
+data TurnEvent
+  = TurnStart !Int
+  | PromptingLLM !Int
+  | InferenceRetry !Text
+  | LLMResponse !(Maybe Text) ![ToolCall] !(Maybe TokenUsage)
+  | PartialResponse !Text
+  | ContextCompacted
+  | TurnComplete !Int
+  | TurnDone !Text
+  deriving (Show, Eq)
+
+data ToolEvent
+  = ToolCallDelta !Text
+  | ToolCallStarted !Text !Text
+  | ToolCallResult !Text !ToolResult
+  | PostToolContext !Text
+  deriving (Show, Eq)
+
+data GoalEvent
+  = GoalSetEv !Text
+  | GoalEvaluatedEv !GoalVerdict !Text
+  | GoalEvaluationUsageEv !TokenUsage
+  | GoalAchievedEv !Text
+  | GoalFailedEv !Text !Text
+  | GoalClearedEv !Text
+  | GoalBlockedEv !Text
+  | GoalCheckpointEv !GoalState ![Message] !Double
+  | GoalUpdatedEv !GoalState
+  | GoalMessageEv !Text
+  deriving (Show, Eq)
+
+data SessionPolicyEvent
+  = PolicyWarning !Text
+  | PolicyError !Text
+  | PermissionDeniedEv !Text !Text
+  | PermissionAskEv !Int !Text !Text !Text
+  | PermissionModeChangedEv !PermissionMode
+  | HookTriggeredEv !Text !Text
+  | SessionSavedEv !Text
+  | NotificationSentEv !Text
+  deriving (Show, Eq)
+
 -- | Events emitted during harness execution for telemetry / UI rendering.
 data AgentEvent
-  = EvTurnStart !Int
-  | EvPromptingLLM !Int
-  | EvInferenceRetry !Text
-  | EvLLMResponse !(Maybe Text) ![ToolCall] !(Maybe TokenUsage)
-  | EvPartialResponse !Text
-  | EvToolCallDelta !Text
-  | EvToolCall !Text !Text
-  | EvToolResult !Text !ToolResult
-  -- | Complete model payload for the tool result just emitted, including its hook context.
-  | EvPostToolContext !Text
-  | EvContextCompacted
-  | EvTurnComplete !Int
-  | EvDone !Text
-  | EvWarning !Text
-  | EvError !Text
-  | EvGoalSet !Text
-  | EvGoalEvaluated !GoalVerdict !Text
-  | EvGoalEvaluationUsage !TokenUsage
-  | EvGoalAchieved !Text
-  | EvGoalFailed !Text !Text
-  | EvGoalCleared !Text
-  | EvGoalBlocked !Text
-  | EvGoalCheckpoint !GoalState ![Message] !Double -- ^ Canonical history and cumulative spend for this run.
-  | EvGoalUpdated !GoalState
-  | EvGoalMessage !Text
-  | EvPermissionDenied !Text !Text
-  | EvPermissionAsk !Int !Text !Text !Text
-  | EvPermissionModeChanged !PermissionMode
-  | EvHookTriggered !Text !Text
-  | EvSessionSaved !Text
-  | EvNotificationSent !Text
-  deriving (Show, Eq)
+  = TurnEv !TurnEvent
+  | ToolEv !ToolEvent
+  | GoalEv !GoalEvent
+  | SessionPolicyEv !SessionPolicyEvent
+  deriving Eq
+
+showCon1 :: Show a => String -> a -> Int -> ShowS
+showCon1 name a p = showParen (p > 10) (showString name . showChar ' ' . showsPrec 11 a)
+
+showCon2 :: (Show a, Show b) => String -> a -> b -> Int -> ShowS
+showCon2 name a b p =
+  showParen (p > 10) (showString name . showChar ' ' . showsPrec 11 a . showChar ' ' . showsPrec 11 b)
+
+showCon3 :: (Show a, Show b, Show c) => String -> a -> b -> c -> Int -> ShowS
+showCon3 name a b c p =
+  showParen (p > 10)
+    (showString name . showChar ' ' . showsPrec 11 a . showChar ' ' . showsPrec 11 b . showChar ' ' . showsPrec 11 c)
+
+showCon4 :: (Show a, Show b, Show c, Show d) => String -> a -> b -> c -> d -> Int -> ShowS
+showCon4 name a b c d p =
+  showParen (p > 10)
+    ( showString name . showChar ' ' . showsPrec 11 a . showChar ' ' . showsPrec 11 b
+        . showChar ' ' . showsPrec 11 c . showChar ' ' . showsPrec 11 d
+    )
+
+showsPrecTurnEvent :: Int -> TurnEvent -> ShowS
+showsPrecTurnEvent p = \case
+  TurnStart n             -> showCon1 "EvTurnStart" n p
+  PromptingLLM n          -> showCon1 "EvPromptingLLM" n p
+  InferenceRetry msg      -> showCon1 "EvInferenceRetry" msg p
+  LLMResponse c t u       -> showCon3 "EvLLMResponse" c t u p
+  PartialResponse d       -> showCon1 "EvPartialResponse" d p
+  ContextCompacted        -> showString "EvContextCompacted"
+  TurnComplete n          -> showCon1 "EvTurnComplete" n p
+  TurnDone ans            -> showCon1 "EvDone" ans p
+
+showsPrecToolEvent :: Int -> ToolEvent -> ShowS
+showsPrecToolEvent p = \case
+  ToolCallDelta d         -> showCon1 "EvToolCallDelta" d p
+  ToolCallStarted n a     -> showCon2 "EvToolCall" n a p
+  ToolCallResult n r      -> showCon2 "EvToolResult" n r p
+  PostToolContext ctx     -> showCon1 "EvPostToolContext" ctx p
+
+showsPrecGoalEvent :: Int -> GoalEvent -> ShowS
+showsPrecGoalEvent p = \case
+  GoalSetEv c             -> showCon1 "EvGoalSet" c p
+  GoalEvaluatedEv v r     -> showCon2 "EvGoalEvaluated" v r p
+  GoalEvaluationUsageEv u -> showCon1 "EvGoalEvaluationUsage" u p
+  GoalAchievedEv c        -> showCon1 "EvGoalAchieved" c p
+  GoalFailedEv c r        -> showCon2 "EvGoalFailed" c r p
+  GoalClearedEv c         -> showCon1 "EvGoalCleared" c p
+  GoalBlockedEv c         -> showCon1 "EvGoalBlocked" c p
+  GoalCheckpointEv g h s  -> showCon3 "EvGoalCheckpoint" g h s p
+  GoalUpdatedEv g         -> showCon1 "EvGoalUpdated" g p
+  GoalMessageEv m         -> showCon1 "EvGoalMessage" m p
+
+showsPrecSessionPolicyEvent :: Int -> SessionPolicyEvent -> ShowS
+showsPrecSessionPolicyEvent p = \case
+  PolicyWarning m         -> showCon1 "EvWarning" m p
+  PolicyError e           -> showCon1 "EvError" e p
+  PermissionDeniedEv t r  -> showCon2 "EvPermissionDenied" t r p
+  PermissionAskEv i t a r -> showCon4 "EvPermissionAsk" i t a r p
+  PermissionModeChangedEv m -> showCon1 "EvPermissionModeChanged" m p
+  HookTriggeredEv h m     -> showCon2 "EvHookTriggered" h m p
+  SessionSavedEv s        -> showCon1 "EvSessionSaved" s p
+  NotificationSentEv m    -> showCon1 "EvNotificationSent" m p
+
+instance Show AgentEvent where
+  showsPrec p = \case
+    TurnEv e          -> showsPrecTurnEvent p e
+    ToolEv e          -> showsPrecToolEvent p e
+    GoalEv e          -> showsPrecGoalEvent p e
+    SessionPolicyEv e -> showsPrecSessionPolicyEvent p e
+
+pattern EvTurnStart :: Int -> AgentEvent
+pattern EvTurnStart n = TurnEv (TurnStart n)
+
+pattern EvPromptingLLM :: Int -> AgentEvent
+pattern EvPromptingLLM n = TurnEv (PromptingLLM n)
+
+pattern EvInferenceRetry :: Text -> AgentEvent
+pattern EvInferenceRetry msg = TurnEv (InferenceRetry msg)
+
+pattern EvLLMResponse :: Maybe Text -> [ToolCall] -> Maybe TokenUsage -> AgentEvent
+pattern EvLLMResponse mContent calls mUsage = TurnEv (LLMResponse mContent calls mUsage)
+
+pattern EvPartialResponse :: Text -> AgentEvent
+pattern EvPartialResponse delta = TurnEv (PartialResponse delta)
+
+pattern EvToolCallDelta :: Text -> AgentEvent
+pattern EvToolCallDelta delta = ToolEv (ToolCallDelta delta)
+
+pattern EvToolCall :: Text -> Text -> AgentEvent
+pattern EvToolCall name args = ToolEv (ToolCallStarted name args)
+
+pattern EvToolResult :: Text -> ToolResult -> AgentEvent
+pattern EvToolResult name res = ToolEv (ToolCallResult name res)
+
+pattern EvPostToolContext :: Text -> AgentEvent
+pattern EvPostToolContext ctx = ToolEv (PostToolContext ctx)
+
+pattern EvContextCompacted :: AgentEvent
+pattern EvContextCompacted = TurnEv ContextCompacted
+
+pattern EvTurnComplete :: Int -> AgentEvent
+pattern EvTurnComplete n = TurnEv (TurnComplete n)
+
+pattern EvDone :: Text -> AgentEvent
+pattern EvDone ans = TurnEv (TurnDone ans)
+
+pattern EvWarning :: Text -> AgentEvent
+pattern EvWarning msg = SessionPolicyEv (PolicyWarning msg)
+
+pattern EvError :: Text -> AgentEvent
+pattern EvError err = SessionPolicyEv (PolicyError err)
+
+pattern EvGoalSet :: Text -> AgentEvent
+pattern EvGoalSet cond = GoalEv (GoalSetEv cond)
+
+pattern EvGoalEvaluated :: GoalVerdict -> Text -> AgentEvent
+pattern EvGoalEvaluated verdict reason = GoalEv (GoalEvaluatedEv verdict reason)
+
+pattern EvGoalEvaluationUsage :: TokenUsage -> AgentEvent
+pattern EvGoalEvaluationUsage usage = GoalEv (GoalEvaluationUsageEv usage)
+
+pattern EvGoalAchieved :: Text -> AgentEvent
+pattern EvGoalAchieved cond = GoalEv (GoalAchievedEv cond)
+
+pattern EvGoalFailed :: Text -> Text -> AgentEvent
+pattern EvGoalFailed cond reason = GoalEv (GoalFailedEv cond reason)
+
+pattern EvGoalCleared :: Text -> AgentEvent
+pattern EvGoalCleared cond = GoalEv (GoalClearedEv cond)
+
+pattern EvGoalBlocked :: Text -> AgentEvent
+pattern EvGoalBlocked cond = GoalEv (GoalBlockedEv cond)
+
+pattern EvGoalCheckpoint :: GoalState -> [Message] -> Double -> AgentEvent
+pattern EvGoalCheckpoint gs hist spent = GoalEv (GoalCheckpointEv gs hist spent)
+
+pattern EvGoalUpdated :: GoalState -> AgentEvent
+pattern EvGoalUpdated gs = GoalEv (GoalUpdatedEv gs)
+
+pattern EvGoalMessage :: Text -> AgentEvent
+pattern EvGoalMessage msg = GoalEv (GoalMessageEv msg)
+
+pattern EvPermissionDenied :: Text -> Text -> AgentEvent
+pattern EvPermissionDenied tool reason = SessionPolicyEv (PermissionDeniedEv tool reason)
+
+pattern EvPermissionAsk :: Int -> Text -> Text -> Text -> AgentEvent
+pattern EvPermissionAsk askId tool args reason = SessionPolicyEv (PermissionAskEv askId tool args reason)
+
+pattern EvPermissionModeChanged :: PermissionMode -> AgentEvent
+pattern EvPermissionModeChanged mode = SessionPolicyEv (PermissionModeChangedEv mode)
+
+pattern EvHookTriggered :: Text -> Text -> AgentEvent
+pattern EvHookTriggered hook msg = SessionPolicyEv (HookTriggeredEv hook msg)
+
+pattern EvSessionSaved :: Text -> AgentEvent
+pattern EvSessionSaved sid = SessionPolicyEv (SessionSavedEv sid)
+
+pattern EvNotificationSent :: Text -> AgentEvent
+pattern EvNotificationSent msg = SessionPolicyEv (NotificationSentEv msg)
+
+{-# COMPLETE
+  EvTurnStart, EvPromptingLLM, EvInferenceRetry, EvLLMResponse, EvPartialResponse,
+  EvToolCallDelta, EvToolCall, EvToolResult, EvPostToolContext,
+  EvContextCompacted, EvTurnComplete, EvDone,
+  EvWarning, EvError,
+  EvGoalSet, EvGoalEvaluated, EvGoalEvaluationUsage, EvGoalAchieved, EvGoalFailed,
+  EvGoalCleared, EvGoalBlocked, EvGoalCheckpoint, EvGoalUpdated, EvGoalMessage,
+  EvPermissionDenied, EvPermissionAsk, EvPermissionModeChanged,
+  EvHookTriggered, EvSessionSaved, EvNotificationSent
+  #-}
 
 --------------------------------------------------------------------------------
 -- Permissions

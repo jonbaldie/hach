@@ -129,7 +129,6 @@ import System.Timeout (timeout)
 import Control.Monad.IO.Class (liftIO)
 import Data.Char (isControl)
 import Data.Either (fromRight)
-import Data.Foldable (asum)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (findIndex)
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -412,40 +411,35 @@ checkGoalAvailability env = do
 
 -- | Execute one side-effecting action requested by the pure reducer.
 runTuiAction :: TuiRuntime -> TranscriptScrollMode -> TuiAction -> EventM Name TuiState ()
-runTuiAction runtime prevMode action =
-  fromMaybe (pure ()) $
-    asum
-      [ runWorkspaceAction (rtEnv runtime) action
-      , runAgentAction runtime prevMode action
-      , runModelEffortAction runtime action
-      , runAccessSessionAction runtime action
-      , runViewportAction prevMode action
-      ]
+runTuiAction runtime prevMode = \case
+  WorkspaceAct action   -> runWorkspaceAction (rtEnv runtime) action
+  AgentAct action       -> runAgentAction runtime prevMode action
+  ModelEffortAct action -> runModelEffortAction runtime action
+  SessionAct action     -> runSessionAction runtime action
+  ViewportAct action    -> runViewportAction prevMode action
 
-runWorkspaceAction :: IOEnv -> TuiAction -> Maybe (EventM Name TuiState ())
+runWorkspaceAction :: IOEnv -> WorkspaceAction -> EventM Name TuiState ()
 runWorkspaceAction ioEnv = \case
-  ActionInitializeProject -> Just $
+  WsInitializeProject ->
     liftIO (initializeProjectWorkspace ioEnv) >>= modify . applyProjectInitializationResult
-  ActionShowDiff -> Just $
+  WsShowDiff ->
     liftIO (currentIOWorkspace ioEnv >>= getGitDiff) >>= modify . applySlashCommandResult . DiffResult
-  ActionListTasks -> Just $
+  WsListTasks ->
     liftIO (currentIOWorkspace ioEnv >>= executeTaskList)
       >>= modify . applySlashCommandResult . TaskListResult . toolResultToText
-  ActionCopyToClipboard text -> Just $
+  WsCopyToClipboard text ->
     liftIO (copyToClipboard text)
       >>= modify . applySlashCommandResult . ClipboardResult . (T.length text <$)
-  ActionReloadSkills -> Just $
+  WsReloadSkills ->
     liftIO (reloadSkills ioEnv) >>= modify . applySlashCommandResult
-  _ -> Nothing
 
-runAgentAction :: TuiRuntime -> TranscriptScrollMode -> TuiAction -> Maybe (EventM Name TuiState ())
+runAgentAction :: TuiRuntime -> TranscriptScrollMode -> AgentAction -> EventM Name TuiState ()
 runAgentAction runtime prevMode = \case
-  ActionDetachGoal -> Just $ liftIO (detachWorkerGoal runtime)
-  ActionCancelAgent -> Just $ liftIO (cancelActiveAgent runtime)
-  ActionRunAgent prompt -> Just $ startAgentWorker runtime True prompt
-  ActionKickoffGoal prompt -> Just $ startAgentWorker runtime False prompt
-  ActionSetGoal condition -> Just $ runSetGoalAction runtime prevMode condition
-  _ -> Nothing
+  AgDetachGoal -> liftIO (detachWorkerGoal runtime)
+  AgCancelAgent -> liftIO (cancelActiveAgent runtime)
+  AgRunAgent prompt -> startAgentWorker runtime True prompt
+  AgKickoffGoal prompt -> startAgentWorker runtime False prompt
+  AgSetGoal condition -> runSetGoalAction runtime prevMode condition
 
 startAgentWorker :: TuiRuntime -> Bool -> Text -> EventM Name TuiState ()
 startAgentWorker runtime expand prompt = do
@@ -467,15 +461,14 @@ runSetGoalAction runtime prevMode condition = do
       put newState
       forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime prevMode)
 
-runModelEffortAction :: TuiRuntime -> TuiAction -> Maybe (EventM Name TuiState ())
+runModelEffortAction :: TuiRuntime -> ModelEffortAction -> EventM Name TuiState ()
 runModelEffortAction runtime = \case
-  ActionDiscoverModels -> Just $ runDiscoverModelsAction runtime
-  ActionSelectModel target -> Just $
+  MeDiscoverModels -> runDiscoverModelsAction runtime
+  MeSelectModel target ->
     get >>= liftIO . flip (switchModel runtime) target >>= put
-  ActionToggleFavorite target -> Just $ runToggleFavoriteAction target
-  ActionEffort requested -> Just $
+  MeToggleFavorite target -> runToggleFavoriteAction target
+  MeEffort requested ->
     get >>= liftIO . flip (changeEffort runtime) requested >>= put
-  _ -> Nothing
 
 runDiscoverModelsAction :: TuiRuntime -> EventM Name TuiState ()
 runDiscoverModelsAction runtime = do
@@ -505,16 +498,15 @@ applyFavoriteToggle target favorites state =
     isTarget (ListedModel candidate _) = candidate == target
     isTarget ManualModel{} = False
 
-runAccessSessionAction :: TuiRuntime -> TuiAction -> Maybe (EventM Name TuiState ())
-runAccessSessionAction runtime = \case
-  ActionQuit -> Just halt
-  ActionSetPermissionMode mode -> Just $ liftIO (setIOPermissionMode (rtEnv runtime) mode)
-  ActionRespondPermission askId approved -> Just $ liftIO $ do
+runSessionAction :: TuiRuntime -> SessionAction -> EventM Name TuiState ()
+runSessionAction runtime = \case
+  SessQuit -> halt
+  SessSetPermissionMode mode -> liftIO (setIOPermissionMode (rtEnv runtime) mode)
+  SessRespondPermission askId approved -> liftIO $ do
     worker <- readTVarIO (rtWorker runtime)
     forM_ worker $ \w -> void (respondPermission (workerPermission w) askId approved)
-  ActionListLogouts -> Just runListLogoutsAction
-  ActionLogout provider -> Just $ runLogoutAction runtime provider
-  _ -> Nothing
+  SessListLogouts -> runListLogoutsAction
+  SessLogout provider -> runLogoutAction runtime provider
 
 runListLogoutsAction :: EventM Name TuiState ()
 runListLogoutsAction = do
@@ -545,12 +537,11 @@ applyLogoutOutcome iface outcome state =
   where
     updated = state { tsCatalogGeneration = tsCatalogGeneration state + 1, tsDiscoveringModels = False }
 
-runViewportAction :: TranscriptScrollMode -> TuiAction -> Maybe (EventM Name TuiState ())
+runViewportAction :: TranscriptScrollMode -> ViewportAction -> EventM Name TuiState ()
 runViewportAction prevMode = \case
-  ActionScrollTranscript delta -> Just $ runScrollTranscriptAction prevMode delta
-  ActionScrollPermission askId delta -> Just $ vScrollBy (viewportScroll (VpApproval askId)) delta
-  ActionScrollHelp delta -> Just $ vScrollBy (viewportScroll VpHelp) delta
-  _ -> Nothing
+  VpScrollTranscript delta -> runScrollTranscriptAction prevMode delta
+  VpScrollPermission askId delta -> vScrollBy (viewportScroll (VpApproval askId)) delta
+  VpScrollHelp delta -> vScrollBy (viewportScroll VpHelp) delta
 
 runScrollTranscriptAction :: TranscriptScrollMode -> Int -> EventM Name TuiState ()
 runScrollTranscriptAction prevMode delta = do
