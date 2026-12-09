@@ -398,3 +398,54 @@ spec = describe "Production complexity ceilings" $ do
         (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
         code `shouldNotBe` ExitSuccess
         out `shouldSatisfy` ("NPath=         257" `isInfixOf`)
+
+    it "tracks forward-bound otherwise in recursive mdo blocks (NPath 257)" $ do
+      let src =
+            unlines
+              [ "{-# LANGUAGE RecursiveDo #-}"
+              , "module Fixture where"
+              , "inMdo :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Maybe Int"
+              , "inMdo p a b c d e f g h = mdo"
+              , "  let r = case () of"
+              , "            _ | otherwise -> 0"
+              , "            _ -> (if a then 1 else 0) + (if b then 1 else 0) + (if c then 1 else 0) + (if d then 1 else 0)"
+              , "               + (if e then 1 else 0) + (if f then 1 else 0) + (if g then 1 else 0) + (if h then 1 else 0)"
+              , "  otherwise <- Just p"
+              , "  pure r"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        out `shouldSatisfy` ("NPath=         257" `isInfixOf`)
+
+    it "tracks as-pattern otherwise inside view patterns (NPath 257)" $ do
+      let src =
+            unlines
+              [ "{-# LANGUAGE ViewPatterns #-}"
+              , "module Fixture where"
+              , "asView :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Int"
+              , "asView a b c d e f g h otherwise@((\\x -> case x of"
+              , "  _ | otherwise -> 0"
+              , "  _ -> (if a then 1 else 0) + (if b then 1 else 0) + (if c then 1 else 0) + (if d then 1 else 0)"
+              , "     + (if e then 1 else 0) + (if f then 1 else 0) + (if g then 1 else 0) + (if h then 1 else 0)) -> n) = n"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        out `shouldSatisfy` ("NPath=         257" `isInfixOf`)
+
+    it "treats Data.Bool (otherwise) re-export identically to Prelude.otherwise (CC 10, NPath 10)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "import Data.Bool (otherwise)"
+              , "nineGuards :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Int"
+              , "nineGuards a b c d e g h i j"
+              , "  | a, b, c, d, e, g, h, i, j = 1"
+              , "  | otherwise = 0"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        let ls = lines out
+        any (\l -> "nineGuards" `isInfixOf` l && "CC= 10" `isInfixOf` l && "NPath=          10" `isInfixOf` l) ls `shouldBe` True

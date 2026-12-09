@@ -401,6 +401,9 @@ importExplicitlyListsOtherwise imp = case ideclImportList imp of
   Just (Exactly, L _ ies) -> any ieMatchesOtherwise ies
   _ -> False
 
+fieldLabelIsOtherwise :: LFieldOcc GhcPs -> Bool
+fieldLabelIsOtherwise (L _ (FieldOcc _ (L _ r))) = rdrNameStr r == "otherwise"
+
 patBindsOtherwise :: LPat GhcPs -> Bool
 patBindsOtherwise (L _ pat) = case pat of
   VarPat _ (L _ r) -> rdrNameStr r == "otherwise"
@@ -423,8 +426,6 @@ patBindsOtherwise (L _ pat) = case pat of
     fieldBindsOtherwise (L _ fld) =
       (hfbPun fld && fieldLabelIsOtherwise (hfbLHS fld))
         || patBindsOtherwise (hfbRHS fld)
-    fieldLabelIsOtherwise (L _ (FieldOcc _ (L _ r))) = rdrNameStr r == "otherwise"
-    fieldLabelIsOtherwise _ = False
 
 bindDefinesOtherwise :: HsBind GhcPs -> Bool
 bindDefinesOtherwise = \case
@@ -482,23 +483,25 @@ moduleOtherwiseScope exts hsMod =
     imps = [imp | L _ imp@ImportDecl {} <- hsmodImports hsMod]
     srcMod imp = moduleNameString (unLoc (ideclName imp))
     qualAs imp = maybe (srcMod imp) (moduleNameString . unLoc) (ideclAs imp)
-    isRealPrelude imp = srcMod imp == "Prelude" && isBaseOrNoPkgQual (ideclPkgQual imp)
+    isBaseOtherwiseModule imp =
+      srcMod imp `elem` ["Prelude", "Data.Bool", "GHC.Base", "GHC.Internal.Base"]
+        && isBaseOrNoPkgQual (ideclPkgQual imp)
     hasExplicitPrelude = any (\imp -> srcMod imp == "Prelude") imps
     implicitPreludeActive = EnumSet.member Ext.ImplicitPrelude exts && not hasExplicitPrelude
 
     preludeUnqualImported =
       implicitPreludeActive
-        || any (\imp -> isRealPrelude imp && ideclQualified imp == NotQualified && importIncludesOtherwise imp) imps
+        || any (\imp -> isBaseOtherwiseModule imp && ideclQualified imp == NotQualified && importIncludesOtherwise imp) imps
     otherExplicitUnqual =
-      any (\imp -> not (isRealPrelude imp) && ideclQualified imp == NotQualified && importExplicitlyListsOtherwise imp) imps
+      any (\imp -> not (isBaseOtherwiseModule imp) && ideclQualified imp == NotQualified && importExplicitlyListsOtherwise imp) imps
     topBindsOtherwise = any declBindsOtherwise (hsmodDecls hsMod)
     unqualOk = preludeUnqualImported && not otherExplicitUnqual && not topBindsOtherwise
 
     preludeQuals =
       ["Prelude" | implicitPreludeActive]
-        ++ [qualAs imp | imp <- imps, isRealPrelude imp, importIncludesOtherwise imp]
+        ++ [qualAs imp | imp <- imps, isBaseOtherwiseModule imp, importIncludesOtherwise imp]
     pollutedQuals =
-      [qualAs imp | imp <- imps, not (isRealPrelude imp), importIncludesOtherwise imp]
+      [qualAs imp | imp <- imps, not (isBaseOtherwiseModule imp), importIncludesOtherwise imp]
     safeQuals = filter (`notElem` pollutedQuals) preludeQuals
 
 isUnqualifiedOtherwise :: LHsExpr GhcPs -> Bool
@@ -544,7 +547,7 @@ patOutcome os (L _ pat) = case pat of
      in (mDecisionPoints m, mNPath m, 0)
   BangPat _ p -> patOutcome os p
   ParPat _ p -> patOutcome os p
-  AsPat _ _ p -> patOutcome os p
+  AsPat _ (L _ r) p -> patOutcome (shadowIf (rdrNameStr r == "otherwise") os) p
   SigPat _ p _ -> patOutcome os p
   TuplePat _ ps _ ->
     let (dp, sp, fp, _) = matchPatsOutcome os ps
@@ -553,7 +556,7 @@ patOutcome os (L _ pat) = case pat of
     let (dp, sp, fp, _) = matchPatsOutcome os ps
      in (1 + dp, sp, 1 + fp)
   ConPat {pat_args = details} ->
-    let (dp, sp, fp, _) = matchPatsOutcome os (conPatSubPats details)
+    let (dp, sp, fp, _) = matchConPatDetailsOutcome os details
      in (1 + dp, sp, 1 + fp)
   ViewPat _ e p ->
     let em = exprMetrics os e
@@ -576,6 +579,24 @@ matchPatsOutcome os (p : ps) =
       (dp2, s2, f2, os2) = matchPatsOutcome os1 ps
    in (dp1 + dp2, s1 * s2, f1 + s1 * f2, os2)
 
+matchConPatDetailsOutcome :: OtherwiseScope -> HsConPatDetails GhcPs -> (Int, Integer, Integer, OtherwiseScope)
+matchConPatDetailsOutcome os = \case
+  PrefixCon _ ps -> matchPatsOutcome os ps
+  InfixCon p1 p2 -> matchPatsOutcome os [p1, p2]
+  RecCon (HsRecFields _ flds _) -> goFields os flds
+  where
+    goFields curOs [] = (0, 1, 0, curOs)
+    goFields curOs (L _ fld : rest)
+      | hfbPun fld =
+          let nextOs = shadowIf (fieldLabelIsOtherwise (hfbLHS fld)) curOs
+           in goFields nextOs rest
+      | otherwise =
+          let p = hfbRHS fld
+              (dp1, s1, f1) = patOutcome curOs p
+              nextOs = shadowIf (patBindsOtherwise p) curOs
+              (dp2, s2, f2, finalOs) = goFields nextOs rest
+           in (dp1 + dp2, s1 * s2, f1 + s1 * f2, finalOs)
+
 patExprOnlyMetrics :: OtherwiseScope -> LPat GhcPs -> Metrics
 patExprOnlyMetrics os p =
   let (dp, sp, fp) = patOutcome os p
@@ -586,20 +607,33 @@ lazyPatExprMetrics os (L _ pat) = case pat of
   LazyPat _ p -> lazyPatExprMetrics os p
   BangPat _ p -> lazyPatExprMetrics os p
   ParPat _ p -> lazyPatExprMetrics os p
-  AsPat _ _ p -> lazyPatExprMetrics os p
+  AsPat _ (L _ r) p -> lazyPatExprMetrics (shadowIf (rdrNameStr r == "otherwise") os) p
   SigPat _ p _ -> lazyPatExprMetrics os p
-  TuplePat _ ps _ -> seqAll (map (lazyPatExprMetrics os) ps)
-  ListPat _ ps -> seqAll (map (lazyPatExprMetrics os) ps)
-  ConPat {pat_args = details} -> seqAll (map (lazyPatExprMetrics os) (conPatSubPats details))
+  TuplePat _ ps _ -> fst (goLazyPats os ps)
+  ListPat _ ps -> fst (goLazyPats os ps)
+  ConPat {pat_args = details} -> case details of
+    PrefixCon _ ps -> fst (goLazyPats os ps)
+    InfixCon p1 p2 -> fst (goLazyPats os [p1, p2])
+    RecCon (HsRecFields _ flds _) -> fst (goLazyFields os flds)
   ViewPat _ e p -> seqM (exprMetrics os e) (lazyPatExprMetrics os p)
   SumPat _ p _ _ -> lazyPatExprMetrics os p
   _ -> unitM
-
-conPatSubPats :: HsConPatDetails GhcPs -> [LPat GhcPs]
-conPatSubPats = \case
-  PrefixCon _ ps -> ps
-  InfixCon p1 p2 -> [p1, p2]
-  RecCon (HsRecFields _ flds _) -> [hfbRHS fld | L _ fld <- flds, not (hfbPun fld)]
+  where
+    goLazyPats curOs [] = (unitM, curOs)
+    goLazyPats curOs (p : ps) =
+      let m1 = lazyPatExprMetrics curOs p
+          nextOs = shadowIf (patBindsOtherwise p) curOs
+          (m2, finalOs) = goLazyPats nextOs ps
+       in (seqM m1 m2, finalOs)
+    goLazyFields curOs [] = (unitM, curOs)
+    goLazyFields curOs (L _ fld : rest)
+      | hfbPun fld = goLazyFields (shadowIf (fieldLabelIsOtherwise (hfbLHS fld)) curOs) rest
+      | otherwise =
+          let p = hfbRHS fld
+              m1 = lazyPatExprMetrics curOs p
+              nextOs = shadowIf (patBindsOtherwise p) curOs
+              (m2, finalOs) = goLazyFields nextOs rest
+           in (seqM m1 m2, finalOs)
 
 -- Compute (decision points, true-outcome paths, false-outcome paths) for an
 -- expression used as a boolean condition. Tracks outcome-specific paths so
@@ -813,8 +847,11 @@ recUpdFieldsMetrics os = \case
 -- introduce a branch (match success vs failure) and comprehension BodyStmt
 -- filters introduce a guard decision.
 doStmtsMetrics :: OtherwiseScope -> HsDoFlavour -> [ExprLStmt GhcPs] -> Metrics
-doStmtsMetrics os0 flavour = go os0
+doStmtsMetrics os0 flavour stmts = go osStart stmts
   where
+    osStart = case flavour of
+      MDoExpr _ -> shadowIf (stmtsBindOtherwise stmts) os0
+      _ -> os0
     isComp = case flavour of
       ListComp -> True
       MonadComp -> True
@@ -1034,9 +1071,35 @@ collectLocalReports fp prefix = go
       | Just (HsLet _ lbs body) <- (cast x :: Maybe (HsExpr GhcPs)) =
           let os' = shadowIf (localBindsOtherwise lbs) os
            in go os' lbs ++ go os' body
-      | Just (HsDo _ _ (L _ stmts)) <- (cast x :: Maybe (HsExpr GhcPs)) =
-          snd (goStmts os stmts)
+      | Just (HsDo _ flavour (L _ stmts)) <- (cast x :: Maybe (HsExpr GhcPs)) =
+          let osStart = case flavour of
+                MDoExpr _ -> shadowIf (stmtsBindOtherwise stmts) os
+                _ -> os
+           in snd (goStmts osStart stmts)
+      | Just (AsPat _ (L _ r) p) <- (cast x :: Maybe (Pat GhcPs)) =
+          go (shadowIf (rdrNameStr r == "otherwise") os) p
+      | Just (TuplePat _ ps _) <- (cast x :: Maybe (Pat GhcPs)) =
+          snd (goPats os ps)
+      | Just (ListPat _ ps) <- (cast x :: Maybe (Pat GhcPs)) =
+          snd (goPats os ps)
+      | Just ConPat {pat_args = details} <- (cast x :: Maybe (Pat GhcPs)) =
+          goConPatDetails os details
       | otherwise = concat (gmapQ (go os) x)
+
+    goConPatDetails :: OtherwiseScope -> HsConPatDetails GhcPs -> [FnReport]
+    goConPatDetails curOs = \case
+      PrefixCon _ ps -> snd (goPats curOs ps)
+      InfixCon p1 p2 -> snd (goPats curOs [p1, p2])
+      RecCon (HsRecFields _ flds _) -> goFields curOs flds
+      where
+        goFields _ [] = []
+        goFields os' (L _ fld : rest)
+          | hfbPun fld = goFields (shadowIf (fieldLabelIsOtherwise (hfbLHS fld)) os') rest
+          | otherwise =
+              let p = hfbRHS fld
+                  r1 = go os' p
+                  nextOs = shadowIf (patBindsOtherwise p) os'
+               in r1 ++ goFields nextOs rest
 
     goPats :: OtherwiseScope -> [LPat GhcPs] -> (OtherwiseScope, [FnReport])
     goPats curOs [] = (curOs, [])
