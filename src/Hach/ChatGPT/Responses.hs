@@ -14,7 +14,7 @@ module Hach.ChatGPT.Responses
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (fromException, throwIO, try)
+import Control.Exception (SomeException, fromException, throwIO, try)
 import Control.Monad (unless)
 import Data.Aeson
   ( Object, Value, decode, decodeStrict', object, withObject
@@ -257,36 +257,62 @@ maxFrameBytes = 16 * 1024 * 1024
 readResponsesStream :: BodyReader -> IO ResponsesResult
 readResponsesStream = fmap (fmap fst) . readWireStream (pure interrupted)
 
+data StreamStep
+  = NeedChunk !Bool !Frame
+  | EmitTerminal !WireResult
+
 readWireStream :: IO WireResult -> BodyReader -> IO WireResult
-readWireStream onEOF next = readChunk False emptyFrame
+readWireStream onEOF next = go False emptyFrame
   where
-    readChunk afterCR frame = do
+    go afterCR frame = do
       chunk <- next
       if BS.null chunk
         then onEOF
-        else consume afterCR frame chunk
+        else case stepWireChunk afterCR frame chunk of
+          NeedChunk afterCR' frame' -> go afterCR' frame'
+          EmitTerminal result -> pure result
 
-    consume afterCR frame chunk
-      | BS.null chunk = readChunk afterCR frame
-      | afterCR && BS.head chunk == 10 = consume False frame (BS.tail chunk)
-      | size > maxFrameBytes =
-          pure (streamError "ChatGPT returned an event that exceeds the response size limit.")
-      | BS.null rest = readChunk False (frame { frameSize = size, lineChunks = pieces })
-      | BS.null line = case decodeFrame (dataLines frame) of
-          Nonterminal -> continue emptyFrame
-          Terminal result -> pure result
-      | otherwise = continue (Frame size [] fields)
-      where
-        (part, rest) = BS.break (\byte -> byte == 10 || byte == 13) chunk
-        continue nextFrame = consume (BS.head rest == 13) nextFrame (BS.tail rest)
-        size = frameSize frame + BS.length part + if BS.null rest then 0 else 1
-        pieces = part : lineChunks frame
-        line = BS.concat (reverse pieces)
-        fields = case BS.break (== 58) line of
-          ("data", field) ->
-            let value = BS.drop 1 field
-            in fromMaybe value (BS.stripPrefix " " value) : dataLines frame
-          _ -> dataLines frame
+stepWireChunk :: Bool -> Frame -> BS.ByteString -> StreamStep
+stepWireChunk afterCR frame chunk = case BS.uncons chunk of
+  Nothing -> NeedChunk afterCR frame
+  Just (10, tailChunk) | afterCR -> stepWireChunk False frame tailChunk
+  Just _ -> consumeLineSegment frame chunk
+
+consumeLineSegment :: Frame -> BS.ByteString -> StreamStep
+consumeLineSegment frame chunk = case BS.uncons rest of
+  Nothing
+    | partialSize > maxFrameBytes -> EmitTerminal frameTooLargeError
+    | otherwise -> NeedChunk False (frame { frameSize = partialSize, lineChunks = pieces })
+  Just (delim, remaining)
+    | lineSize > maxFrameBytes -> EmitTerminal frameTooLargeError
+    | otherwise -> case applyCompleteLine lineSize (BS.concat (reverse pieces)) frame of
+        Left result -> EmitTerminal result
+        Right nextFrame -> stepWireChunk (delim == 13) nextFrame remaining
+  where
+    (part, rest) = BS.break isLineBreak chunk
+    pieces = part : lineChunks frame
+    partialSize = frameSize frame + BS.length part
+    lineSize = partialSize + 1
+
+applyCompleteLine :: Int -> BS.ByteString -> Frame -> Either WireResult Frame
+applyCompleteLine size line frame
+  | BS.null line = case decodeFrame (dataLines frame) of
+      Nonterminal -> Right emptyFrame
+      Terminal result -> Left result
+  | otherwise = Right (Frame size [] (appendDataField line (dataLines frame)))
+
+appendDataField :: BS.ByteString -> [BS.ByteString] -> [BS.ByteString]
+appendDataField line existing = case BS.break (== 58) line of
+  ("data", field) ->
+    let value = BS.drop 1 field
+    in fromMaybe value (BS.stripPrefix " " value) : existing
+  _ -> existing
+
+isLineBreak :: Integral a => a -> Bool
+isLineBreak byte = byte == 10 || byte == 13
+
+frameTooLargeError :: WireResult
+frameTooLargeError = streamError "ChatGPT returned an event that exceeds the response size limit."
 
 decodeFrame :: [BS.ByteString] -> StreamEvent
 decodeFrame [] = Nonterminal
@@ -407,29 +433,54 @@ errorCode obj = asum
   , parseMaybe (\o -> o .: "detail" >>= (.: "error") >>= (.: "code")) obj
   ]
 
+authRejectedMessage :: Text
+authRejectedMessage = "ChatGPT sign-in was rejected. Sign in again."
+
+rateLimitedMessage :: Text
+rateLimitedMessage = "ChatGPT rate limited this request. Check your plan usage or try again later."
+
+highPriorityCodeDetails :: [(Text, Text)]
+highPriorityCodeDetails =
+  [ ("subscription_sharing_usage_limit_exceeded", "Your ChatGPT sharing quota has been reached. Check ChatGPT Settings → Usage.")
+  , ("subscription_sharing_usage_unavailable", "ChatGPT plan usage could not be checked. Try again later.")
+  , ("invalid_token", authRejectedMessage)
+  , ("token_expired", authRejectedMessage)
+  , ("invalid_api_key", authRejectedMessage)
+  ]
+
+standardCodeDetails :: [(Text, Text)]
+standardCodeDetails =
+  [ ("model_not_found", "The selected model is unavailable through your ChatGPT connection.")
+  , ("subscription_sharing_user_not_eligible", "This ChatGPT account or workspace is ineligible for plan sharing.")
+  , ("subscription_sharing_v2_user_not_eligible", "This ChatGPT account or workspace is ineligible for plan sharing.")
+  , ("chatpass_v2_scope_not_authorized", "The ChatGPT connection lacks permission for this request. Check the granted permissions.")
+  , ("chatpass_v2_invalid_authorization_context", "The ChatGPT connection lacks permission for this request. Check the granted permissions.")
+  , ("subscription_sharing_unsupported_capability", "ChatGPT plan sharing does not support this request.")
+  , ("subscription_sharing_route_not_supported", "ChatGPT plan sharing does not support this request.")
+  , ("rate_limit_exceeded", rateLimitedMessage)
+  ]
+
+redirectErrorDetail :: Int -> Maybe Text
+redirectErrorDetail http
+  | http >= 300 && http < 400 = Just "ChatGPT redirected the request."
+  | otherwise = Nothing
+
+statusErrorDetail :: Int -> Maybe Text
+statusErrorDetail http
+  | http == 429 = Just rateLimitedMessage
+  | http == 403 = Just "ChatGPT denied this request. Check your account and granted permissions."
+  | http == 400 || http == 422 = Just "ChatGPT rejected this request's format or capability."
+  | http >= 500 = Just "ChatGPT is temporarily unavailable. Try again later."
+  | otherwise = Nothing
+
 errorDetail :: Maybe Int -> Maybe Text -> Text
-errorDetail status code
-  | Just http <- status, http >= 300 && http < 400 = "ChatGPT redirected the request."
-  | Just "subscription_sharing_usage_limit_exceeded" <- code =
-      "Your ChatGPT sharing quota has been reached. Check ChatGPT Settings → Usage."
-  | Just "subscription_sharing_usage_unavailable" <- code =
-      "ChatGPT plan usage could not be checked. Try again later."
-  | code `elem` map Just ["invalid_token", "token_expired", "invalid_api_key"] ||
-    status == Just 401 = "ChatGPT sign-in was rejected. Sign in again."
-  | Just "model_not_found" <- code =
-      "The selected model is unavailable through your ChatGPT connection."
-  | code `elem` map Just ["subscription_sharing_user_not_eligible", "subscription_sharing_v2_user_not_eligible"] =
-      "This ChatGPT account or workspace is ineligible for plan sharing."
-  | code `elem` map Just ["chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context"] =
-      "The ChatGPT connection lacks permission for this request. Check the granted permissions."
-  | code `elem` map Just ["subscription_sharing_unsupported_capability", "subscription_sharing_route_not_supported"] =
-      "ChatGPT plan sharing does not support this request."
-  | status == Just 429 || code == Just "rate_limit_exceeded" =
-      "ChatGPT rate limited this request. Check your plan usage or try again later."
-  | status == Just 403 = "ChatGPT denied this request. Check your account and granted permissions."
-  | status `elem` [Just 400, Just 422] = "ChatGPT rejected this request's format or capability."
-  | Just http <- status, http >= 500 = "ChatGPT is temporarily unavailable. Try again later."
-  | otherwise = "ChatGPT could not complete the request."
+errorDetail status code = fromMaybe "ChatGPT could not complete the request." $ asum
+  [ status >>= redirectErrorDetail
+  , code >>= (`lookup` highPriorityCodeDetails)
+  , if status == Just 401 then Just authRejectedMessage else Nothing
+  , code >>= (`lookup` standardCodeDetails)
+  , status >>= statusErrorDetail
+  ]
 
 responsesTransportError :: Int -> HttpException -> Text
 responsesTransportError retries ex = case ex of
@@ -439,32 +490,47 @@ responsesTransportError retries ex = case ex of
     "ChatGPT's response stream ended before completion (" <> retryOutcome <> ")."
   HttpExceptionRequest _ content ->
     "Could not complete the connection to ChatGPT. "
-      <> transportCategory content <> " (" <> retryOutcome <> ")."
+      <> describeTransportFailure content <> " (" <> retryOutcome <> ")."
   InvalidUrlException _ _ ->
     "Could not complete the connection to ChatGPT. Invalid request URL (" <> retryOutcome <> ")."
   where
-    retryOutcome
-      | retries <= 0 = "not retried"
-      | retries == 1 = "after 1 retry"
-      | otherwise    = "after " <> T.pack (show retries) <> " retries"
+    retryOutcome = formatRetryOutcome retries
 
-    transportCategory = \case
-      ConnectionTimeout -> "Connection timed out"
-      ConnectionFailure{} -> "Connection failed"
-      NoResponseDataReceived -> "No response data received"
-      ResponseBodyTooShort{} -> "Incomplete response body"
-      IncompleteHeaders -> "Incomplete response headers"
-      InvalidChunkHeaders -> "Malformed or truncated chunked response"
-      ProxyConnectException{} -> "Proxy connection failed"
-      InvalidProxyEnvironmentVariable{} -> "Invalid proxy configuration"
-      InvalidDestinationHost{} -> "Invalid destination host"
-      TlsNotSupported -> "TLS is not supported"
-      InternalException cause
-        | Just (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)"))
-            <- fromException cause -> "TLS connection reset during handshake"
-        | Just (_ :: TLSException) <- fromException cause -> "TLS handshake or certificate error"
-        | otherwise -> "Internal transport error"
-      _ -> "Transport error"
+formatRetryOutcome :: Int -> Text
+formatRetryOutcome retries
+  | retries <= 0 = "not retried"
+  | retries == 1 = "after 1 retry"
+  | otherwise = "after " <> T.pack (show retries) <> " retries"
+
+describeTransportFailure :: HttpExceptionContent -> Text
+describeTransportFailure (InternalException cause) = describeInternalTransportError cause
+describeTransportFailure content =
+  fromMaybe "Transport error" (describeStreamFailure content <|> describeNetworkConfigFailure content)
+
+describeStreamFailure :: HttpExceptionContent -> Maybe Text
+describeStreamFailure = \case
+  ConnectionTimeout -> Just "Connection timed out"
+  ConnectionFailure{} -> Just "Connection failed"
+  NoResponseDataReceived -> Just "No response data received"
+  ResponseBodyTooShort{} -> Just "Incomplete response body"
+  IncompleteHeaders -> Just "Incomplete response headers"
+  InvalidChunkHeaders -> Just "Malformed or truncated chunked response"
+  _ -> Nothing
+
+describeNetworkConfigFailure :: HttpExceptionContent -> Maybe Text
+describeNetworkConfigFailure = \case
+  ProxyConnectException{} -> Just "Proxy connection failed"
+  InvalidProxyEnvironmentVariable{} -> Just "Invalid proxy configuration"
+  InvalidDestinationHost{} -> Just "Invalid destination host"
+  TlsNotSupported -> Just "TLS is not supported"
+  _ -> Nothing
+
+describeInternalTransportError :: SomeException -> Text
+describeInternalTransportError cause
+  | Just (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)"))
+      <- fromException cause = "TLS connection reset during handshake"
+  | Just (_ :: TLSException) <- fromException cause = "TLS handshake or certificate error"
+  | otherwise = "Internal transport error"
 
 streamError :: Text -> Either (Text, Maybe TokenUsage) a
 streamError message = Left (message, Nothing)

@@ -53,11 +53,12 @@ import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as LBS
+import Data.Either (fromRight)
 import Data.List (intercalate, isPrefixOf)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, isJust)
+import Data.Maybe (catMaybes, isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -106,7 +107,11 @@ acpArguments agent Login = externalAgentLoginArgs (externalAgentConfig agent)
 acpArguments agent (AgentStdio _) = externalAgentStdioArgs (externalAgentConfig agent)
 
 prepareAcpProcess :: ExternalAgent -> AcpCommand -> IO (Either AcpError CreateProcess)
-prepareAcpProcess AntigravityAgent command = do
+prepareAcpProcess AntigravityAgent = prepareAntigravityProcess
+prepareAcpProcess GrokAgent = prepareGrokProcess
+
+prepareAntigravityProcess :: AcpCommand -> IO (Either AcpError CreateProcess)
+prepareAntigravityProcess command = do
   exe <- resolveAcpExecutable
   let launch = proc exe (acpArguments AntigravityAgent command)
   case command of
@@ -118,46 +123,77 @@ prepareAcpProcess AntigravityAgent command = do
         { cwd = Just workspace
         , env = Just (filter (\(k, _) -> k `notElem` scrubbedBilledEnvVars) parentEnv)
         })
-prepareAcpProcess GrokAgent command = prepare `catchIOError` \_ ->
+
+prepareGrokProcess :: AcpCommand -> IO (Either AcpError CreateProcess)
+prepareGrokProcess command = prepareGrokProcessUnsafe command `catchIOError` \_ ->
   pure (Left (AcpSetupError "Cannot verify the Grok executable, private HOME, or configuration."))
+
+prepareGrokProcessUnsafe :: AcpCommand -> IO (Either AcpError CreateProcess)
+prepareGrokProcessUnsafe command = do
+  (uid, realHome, grokHome) <- resolveGrokHomes
+  workspace <- resolveGrokWorkspace grokHome command
+  (projectRoot, projectDirs) <- grokProjectDirectories workspace
+  hasPolicy <- hasGrokPolicyConflict grokHome command projectDirs
+  if hasPolicy
+    then pure (Left grokPolicyError)
+    else resolveTrustedGrokExecutable uid realHome projectRoot >>= \case
+      Left err -> pure (Left err)
+      Right (trustedPath, exe) -> do
+        childEnv <- buildGrokChildEnv trustedPath realHome grokHome
+        pure (Right (proc exe (acpArguments GrokAgent command)) { cwd = Just grokHome, env = Just childEnv })
+
+resolveGrokHomes :: IO (UserID, FilePath, FilePath)
+resolveGrokHomes = do
+  home <- lookupEnv "HOME" >>= maybe (fail "Missing HOME.") pure
+  uid <- getEffectiveUserID
+  realHome <- canonicalizePath home
+  safeHome <- trustedPathEntry uid isDirectory realHome
+  unless safeHome (fail "Unsafe HOME.")
+  grokHome <- privateHachDirectory home >>= (`privateChild` "xai")
+  pure (uid, realHome, grokHome)
+
+resolveGrokWorkspace :: FilePath -> AcpCommand -> IO FilePath
+resolveGrokWorkspace _ Login = getCurrentDirectory >>= canonicalizePath
+resolveGrokWorkspace grokHome Logout = pure grokHome
+resolveGrokWorkspace _ (AgentStdio dir) = canonicalizePath dir
+
+hasGrokPolicyConflict :: FilePath -> AcpCommand -> [FilePath] -> IO Bool
+hasGrokPolicyConflict grokHome command projectDirs =
+  or <$> traverse entryExists (projectFiles ++ policyFiles)
   where
-    prepare = do
-      home <- lookupEnv "HOME" >>= maybe (fail "Missing HOME.") pure
-      uid <- getEffectiveUserID
-      realHome <- canonicalizePath home
-      safeHome <- trustedPathEntry uid isDirectory realHome
-      unless safeHome (fail "Unsafe HOME.")
-      grokHome <- privateHachDirectory home >>= (`privateChild` "xai")
-      workspace <- case command of
-        Login -> getCurrentDirectory >>= canonicalizePath
-        Logout -> pure grokHome
-        AgentStdio dir -> canonicalizePath dir
-      (projectRoot, projectDirs) <- grokProjectDirectories workspace
-      let policyFiles = map (grokHome </>) ["config.toml", ".env", ".envrc", ".mcp.json", ".grok"] ++
-            [ dir </> name | dir <- [grokHome, "/etc/grok"], name <- ["managed_config.toml", "requirements.toml"] ]
-          projectFiles = case command of
-            Login -> []
-            Logout -> []
-            AgentStdio _ -> grokProjectFiles projectDirs
-      hasPolicy <- or <$> traverse entryExists (projectFiles ++ policyFiles)
-      if hasPolicy
-        then pure (Left grokPolicyError)
-        else do
-          let outsideProject path = projectRoot == realHome || takeDirectory projectRoot == projectRoot ||
-                not (splitDirectories projectRoot `isPrefixOf` splitDirectories path)
-              runner = T.unpack (externalAgentRunner (externalAgentConfig GrokAgent))
-          paths <- getSearchPath >>= traverse canonicalizePath . filter isAbsolute
-          trustedPath <- filterM (trustedPathEntry uid isDirectory) (filter outsideProject paths)
-          candidates <- findExecutablesInDirectories trustedPath runner >>= traverse canonicalizePath
-          trusted <- filterM (trustedPathEntry uid isRegularFile) (filter outsideProject candidates)
-          case trusted of
-            [] -> pure (Left (AcpBinaryMissing runner))
-            exe : _ -> do
-              inherited <- catMaybes <$> traverse (\k -> fmap (k,) <$> lookupEnv k) grokEnvironment
-              let childEnv = [ ("PATH", intercalate [searchPathSeparator] trustedPath), ("HOME", realHome)
-                             , ("GROK_HOME", grokHome), ("GROK_DISABLE_AUTOUPDATER", "1")
-                             ] ++ disabledScanners ++ inherited
-              pure (Right (proc exe (acpArguments GrokAgent command)) { cwd = Just grokHome, env = Just childEnv })
+    policyFiles =
+      map (grokHome </>) ["config.toml", ".env", ".envrc", ".mcp.json", ".grok"]
+        ++ [dir </> name | dir <- [grokHome, "/etc/grok"], name <- ["managed_config.toml", "requirements.toml"]]
+    projectFiles = case command of
+      Login -> []
+      Logout -> []
+      AgentStdio _ -> grokProjectFiles projectDirs
+
+resolveTrustedGrokExecutable
+  :: UserID -> FilePath -> FilePath -> IO (Either AcpError ([FilePath], FilePath))
+resolveTrustedGrokExecutable uid realHome projectRoot = do
+  let outsideProject path =
+        projectRoot == realHome
+          || takeDirectory projectRoot == projectRoot
+          || not (splitDirectories projectRoot `isPrefixOf` splitDirectories path)
+      runner = T.unpack (externalAgentRunner (externalAgentConfig GrokAgent))
+  paths <- getSearchPath >>= traverse canonicalizePath . filter isAbsolute
+  trustedPath <- filterM (trustedPathEntry uid isDirectory) (filter outsideProject paths)
+  candidates <- findExecutablesInDirectories trustedPath runner >>= traverse canonicalizePath
+  trusted <- filterM (trustedPathEntry uid isRegularFile) (filter outsideProject candidates)
+  pure $ case trusted of
+    [] -> Left (AcpBinaryMissing runner)
+    exe : _ -> Right (trustedPath, exe)
+
+buildGrokChildEnv :: [FilePath] -> FilePath -> FilePath -> IO [(String, String)]
+buildGrokChildEnv trustedPath realHome grokHome = do
+  inherited <- catMaybes <$> traverse (\k -> fmap (k,) <$> lookupEnv k) grokEnvironment
+  pure $
+    [ ("PATH", intercalate [searchPathSeparator] trustedPath)
+    , ("HOME", realHome)
+    , ("GROK_HOME", grokHome)
+    , ("GROK_DISABLE_AUTOUPDATER", "1")
+    ] ++ disabledScanners ++ inherited
 
 grokProjectDirectories :: FilePath -> IO (FilePath, [FilePath])
 grokProjectDirectories workspace = do
@@ -383,36 +419,46 @@ readerLoop client@AcpClient{..} mStderrAsync = go
       lineRes <- try (BC.hGetLine acStdout) :: IO (Either IOException BS.ByteString)
       case lineRes of
         Left ex
-          | isEOFError ex -> finish Nothing
-          | otherwise -> finish (Just (AcpProtocolError ("ACP stdout read failed: " <> T.pack (displayException ex))))
-        Right rawLine -> do
-          let line = stripCR rawLine
-          if BS.null line
-            then go
-            else case parseAcpMessageFor acAgent line of
-              Left err -> finish (Just (AcpProtocolError err))
-              Right incoming -> do
-                dispatchIncoming client incoming
-                go
+          | isEOFError ex -> finalizeAcpReader client mStderrAsync Nothing
+          | otherwise ->
+              finalizeAcpReader client mStderrAsync
+                (Just (AcpProtocolError ("ACP stdout read failed: " <> T.pack (displayException ex))))
+        Right rawLine -> handleReaderLine client mStderrAsync (stripTrailingCR rawLine) go
 
-    stripCR bs = if not (BS.null bs) && BS.last bs == 13 then BS.init bs else bs
+handleReaderLine :: AcpClient -> Maybe (Async ()) -> BS.ByteString -> IO () -> IO ()
+handleReaderLine client mStderrAsync line continue
+  | BS.null line = continue
+  | otherwise = case parseAcpMessageFor (acAgent client) line of
+      Left err -> finalizeAcpReader client mStderrAsync (Just (AcpProtocolError err))
+      Right incoming -> do
+        dispatchIncoming client incoming
+        continue
 
-    finish mReadErr = do
-      forM_ mStderrAsync (void . timeout 500000 . wait)
-      mCode <- case acProcess of
-        Nothing -> pure Nothing
-        Just ph -> do
-          code <- fmap (either (const Nothing) id) (trySync (timeout 500000 (waitForProcess ph)))
-          when (isJust code) $ atomically (writeTVar acGroupVar Nothing)
-          pure code
-      stderrBytes <- readTVarIO acStderrBuf
-      let stderrTxt = TE.decodeUtf8With TEE.lenientDecode stderrBytes
-          err = case classifyStderrError stderrTxt of
-            Just classified -> classified
-            Nothing -> case mReadErr of
-              Just readErr | T.null (T.strip stderrTxt) && mCode == Nothing -> readErr
-              _ -> AcpProcessExited mCode stderrTxt
-      atomically $ modifyTVar' acClosed (<|> Just err)
+stripTrailingCR :: BS.ByteString -> BS.ByteString
+stripTrailingCR bs = if not (BS.null bs) && BS.last bs == 13 then BS.init bs else bs
+
+finalizeAcpReader :: AcpClient -> Maybe (Async ()) -> Maybe AcpError -> IO ()
+finalizeAcpReader AcpClient{..} mStderrAsync mReadErr = do
+  forM_ mStderrAsync (timeout 500000 . wait)
+  mCode <- waitAcpProcessExit acProcess acGroupVar
+  stderrBytes <- readTVarIO acStderrBuf
+  let stderrTxt = TE.decodeUtf8With TEE.lenientDecode stderrBytes
+      err = classifyReaderFailure mCode stderrTxt mReadErr
+  atomically $ modifyTVar' acClosed (<|> Just err)
+
+waitAcpProcessExit :: Maybe ProcessHandle -> TVar (Maybe ProcessGroupID) -> IO (Maybe ExitCode)
+waitAcpProcessExit Nothing _ = pure Nothing
+waitAcpProcessExit (Just ph) groupVar = do
+  code <- fromRight Nothing <$> trySync (timeout 500000 (waitForProcess ph))
+  when (isJust code) $ atomically (writeTVar groupVar Nothing)
+  pure code
+
+classifyReaderFailure :: Maybe ExitCode -> Text -> Maybe AcpError -> AcpError
+classifyReaderFailure mCode stderrTxt mReadErr = case classifyStderrError stderrTxt of
+  Just classified -> classified
+  Nothing -> case mReadErr of
+    Just readErr | T.null (T.strip stderrTxt) && isNothing mCode -> readErr
+    _ -> AcpProcessExited mCode stderrTxt
 
 dispatchIncoming :: AcpClient -> AcpIncoming -> IO ()
 dispatchIncoming client@AcpClient{..} = \case
