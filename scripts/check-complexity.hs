@@ -870,7 +870,7 @@ doStmtsMetrics os0 flavour stmts = case flavour of
       LetStmt _ lbs -> seqM (localValueBindsMetrics osRec lbs) (goRec osOuter osRec rest)
       RecStmt {recS_stmts = L _ ss} ->
         let osInnerRec = shadowIf (stmtsBindOtherwise ss) osRec
-         in seqM (goRec osRec osInnerRec ss) (goRec osOuter osRec rest)
+         in seqM (goRec osOuter osInnerRec ss) (goRec osOuter osRec rest)
       ParStmt _ blocks _ _ ->
         let bm = seqAll [goSeq osRec ss | ParStmtBlock _ ss _ _ <- blocks]
          in seqM bm (goRec osOuter osRec rest)
@@ -1172,7 +1172,7 @@ collectLocalReports fp prefix = go
         go osRec lbs ++ goRecStmts osOuter osRec rest
       RecStmt {recS_stmts = L _ ss} ->
         let osInnerRec = shadowIf (stmtsBindOtherwise ss) osRec
-         in goRecStmts osRec osInnerRec ss ++ goRecStmts osOuter osRec rest
+         in goRecStmts osOuter osInnerRec ss ++ goRecStmts osOuter osRec rest
       other ->
         go osRec other ++ goRecStmts osOuter osRec rest
 

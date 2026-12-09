@@ -503,3 +503,23 @@ spec = describe "Production complexity ceilings" $ do
         code `shouldBe` ExitSuccess
         let ls = lines out
         any (\l -> "nineGuards" `isInfixOf` l && "CC= 10" `isInfixOf` l && "NPath=          10" `isInfixOf` l) ls `shouldBe` True
+
+    it "preserves outer Prelude.otherwise through nested rec inside mdo (CC 10, NPath 10)" $ do
+      let src =
+            unlines
+              [ "{-# LANGUAGE RecursiveDo, ViewPatterns #-}"
+              , "module Fixture where"
+              , "nestedRecView :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Maybe Int"
+              , "nestedRecView p a b c d e g h i j = mdo"
+              , "  rec"
+              , "    ((\\x -> case x of"
+              , "       _ | a, b, c, d, e, g, h, i, j -> (1 :: Int)"
+              , "       _ | otherwise -> 0) -> y) <- Just ()"
+              , "  otherwise <- Just p"
+              , "  pure y"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        let ls = lines out
+        any (\l -> "nestedRecView" `isInfixOf` l && "CC= 10" `isInfixOf` l && "NPath=          10" `isInfixOf` l) ls `shouldBe` True
