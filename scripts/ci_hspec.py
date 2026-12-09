@@ -110,4 +110,10 @@ def haskell_impact(paths: list[str]) -> tuple[list[str], bool]:
     if not changed <= covered:
         return fallback
     specs = [name for name in selected if name != 'exe:hach']
+    if (
+        "Hach.ComplexitySpec" in spec_names
+        and "Hach.ComplexitySpec" not in specs
+        and any(p.startswith(("src/", "app/")) for p in changed)
+    ):
+        specs = sorted(specs + ["Hach.ComplexitySpec"])
     return (["*"] if all_specs else specs, 'exe:hach' in selected)

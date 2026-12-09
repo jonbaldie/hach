@@ -16,6 +16,8 @@ extra-source-files:
     cbits/libgrapheme/grapheme.h
     cbits/libgrapheme/gen/*.h
     cbits/libgrapheme/src/*.h
+    scripts/check-complexity.hs
+    test/golden/*.golden
 
 common common-options
     default-language:   GHC2021
