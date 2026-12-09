@@ -349,28 +349,43 @@ isListBoolCombinator e = case exprName e of
   Just "or" -> Just "||"
   _ -> Nothing
 
-isOtherwiseGuard :: [String] -> [GuardLStmt GhcPs] -> Bool
-isOtherwiseGuard boundVars [L _ (BodyStmt _ e _ _)] =
-  case exprName e of
-    Just "True" -> True
-    Just "otherwise" -> "otherwise" `notElem` boundVars
-    _ -> False
-isOtherwiseGuard _ _ = False
+-- True if ANY binding or pattern anywhere in the module binds "otherwise"
+-- (or imports a hiding/conflicting definition), so we never treat unqualified
+-- "otherwise" as unconditional when it could be shadowed in any lexical scope.
+hasShadowedOtherwise :: forall a. Data a => a -> Bool
+hasShadowedOtherwise = go
+  where
+    go :: forall b. Data b => b -> Bool
+    go x =
+      let here =
+            case (cast x :: Maybe (Pat GhcPs)) of
+              Just (VarPat _ (L _ r)) -> rdrNameStr r == "otherwise"
+              Just (AsPat _ (L _ r) _) -> rdrNameStr r == "otherwise"
+              _ -> False
+            || case (cast x :: Maybe (HsBind GhcPs)) of
+              Just FunBind {fun_id = L _ r} -> rdrNameStr r == "otherwise"
+              Just VarBind {var_id = r} -> rdrNameStr r == "otherwise"
+              Just (PatSynBind _ (PSB {psb_id = L _ r})) -> rdrNameStr r == "otherwise"
+              _ -> False
+       in here || or (gmapQ go x)
 
-patBoundVars :: LPat GhcPs -> [String]
-patBoundVars (L _ pat) = case pat of
-  VarPat _ (L _ r) -> [rdrNameStr r]
-  LazyPat _ p -> patBoundVars p
-  BangPat _ p -> patBoundVars p
-  ParPat _ p -> patBoundVars p
-  AsPat _ (L _ r) p -> rdrNameStr r : patBoundVars p
-  SigPat _ p _ -> patBoundVars p
-  TuplePat _ ps _ -> concatMap patBoundVars ps
-  ListPat _ ps -> concatMap patBoundVars ps
-  ConPat {pat_args = details} -> concatMap patBoundVars (conPatSubPats details)
-  ViewPat _ _ p -> patBoundVars p
-  SumPat _ p _ _ -> patBoundVars p
-  _ -> []
+isUnqualifiedOtherwise :: LHsExpr GhcPs -> Bool
+isUnqualifiedOtherwise (L _ (HsVar _ (L _ (Unqual occ)))) = occNameString occ == "otherwise"
+isUnqualifiedOtherwise (L _ (HsPar _ e)) = isUnqualifiedOtherwise e
+isUnqualifiedOtherwise _ = False
+
+isQualifiedPreludeOtherwise :: LHsExpr GhcPs -> Bool
+isQualifiedPreludeOtherwise (L _ (HsVar _ (L _ (Qual modName occ)))) =
+  showSDocUnsafe (ppr modName) == "Prelude" && occNameString occ == "otherwise"
+isQualifiedPreludeOtherwise (L _ (HsPar _ e)) = isQualifiedPreludeOtherwise e
+isQualifiedPreludeOtherwise _ = False
+
+isOtherwiseGuard :: Bool -> [GuardLStmt GhcPs] -> Bool
+isOtherwiseGuard otherwiseShadowed [L _ (BodyStmt _ e _ _)] =
+  exprName e == Just "True"
+    || isQualifiedPreludeOtherwise e
+    || (not otherwiseShadowed && isUnqualifiedOtherwise e)
+isOtherwiseGuard _ _ = False
 
 collectApp :: LHsExpr GhcPs -> (LHsExpr GhcPs, [LHsExpr GhcPs])
 collectApp = go []
@@ -384,73 +399,66 @@ unwrapPar :: LHsExpr GhcPs -> LHsExpr GhcPs
 unwrapPar (L _ (HsPar _ e)) = unwrapPar e
 unwrapPar e = e
 
-localBindNames :: HsLocalBinds GhcPs -> [String]
-localBindNames = \case
-  HsValBinds _ (ValBinds _ binds _) -> concatMap (bindNames . unLoc) (toList binds)
-  _ -> []
-  where
-    bindNames = \case
-      FunBind {fun_id = L _ r} -> [rdrNameStr r]
-      PatBind {pat_lhs = p} -> patBoundVars p
-      VarBind {var_id = r} -> [rdrNameStr r]
-      PatSynBind _ (PSB {psb_id = L _ r}) -> [rdrNameStr r]
-      PatSynBind {} -> []
-
-moduleBindNames :: HsModule GhcPs -> [String]
-moduleBindNames hsMod = concatMap (declNames . unLoc) (hsmodDecls hsMod)
-  where
-    declNames = \case
-      ValD _ FunBind {fun_id = L _ r} -> [rdrNameStr r]
-      ValD _ PatBind {pat_lhs = p} -> patBoundVars p
-      ValD _ VarBind {var_id = r} -> [rdrNameStr r]
-      ValD _ (PatSynBind _ (PSB {psb_id = L _ r})) -> [rdrNameStr r]
-      _ -> []
-
 -- Compute (decision points, success paths, failure paths) for any pattern,
 -- recursing compositionally through tuples, constructors, lists, and view
--- patterns so `(True, True)` has 2 distinct failure paths.
-patOutcome :: LPat GhcPs -> (Int, Integer, Integer)
-patOutcome (L _ pat) = case pat of
+-- patterns so `(True, True)` has 2 distinct failure paths, while lazy `~pat`
+-- performs no match-time constructor tests.
+patOutcome :: Bool -> LPat GhcPs -> (Int, Integer, Integer)
+patOutcome ow (L _ pat) = case pat of
   WildPat _ -> (0, 1, 0)
   VarPat _ _ -> (0, 1, 0)
   LazyPat _ p ->
-    let (dp, sp, fp) = patOutcome p
-     in (dp, sp + fp, 0)
-  BangPat _ p -> patOutcome p
-  ParPat _ p -> patOutcome p
-  AsPat _ _ p -> patOutcome p
-  SigPat _ p _ -> patOutcome p
-  TuplePat _ ps _ -> matchPatsOutcome ps
+    let m = lazyPatExprMetrics ow p
+     in (mDecisionPoints m, mNPath m, 0)
+  BangPat _ p -> patOutcome ow p
+  ParPat _ p -> patOutcome ow p
+  AsPat _ _ p -> patOutcome ow p
+  SigPat _ p _ -> patOutcome ow p
+  TuplePat _ ps _ -> matchPatsOutcome ow ps
   ListPat _ ps ->
-    let (dp, sp, fp) = matchPatsOutcome ps
+    let (dp, sp, fp) = matchPatsOutcome ow ps
      in (1 + dp, sp, 1 + fp)
   ConPat {pat_args = details} ->
-    let (dp, sp, fp) = matchPatsOutcome (conPatSubPats details)
+    let (dp, sp, fp) = matchPatsOutcome ow (conPatSubPats details)
      in (1 + dp, sp, 1 + fp)
   ViewPat _ e p ->
-    let em = exprMetrics e
-        (dp, sp, fp) = patOutcome p
+    let em = exprMetrics ow e
+        (dp, sp, fp) = patOutcome ow p
      in (mDecisionPoints em + dp, mNPath em * sp, mNPath em * fp)
   LitPat {} -> (1, 1, 1)
   NPat {} -> (1, 1, 1)
   NPlusKPat {} -> (1, 1, 1)
   SumPat _ p _ _ ->
-    let (dp, sp, fp) = patOutcome p
+    let (dp, sp, fp) = patOutcome ow p
      in (1 + dp, sp, 1 + fp)
   SplicePat {} -> error "Unsupported SplicePat pattern splice in complexity checker"
   _ -> (0, 1, 0)
 
-matchPatsOutcome :: [LPat GhcPs] -> (Int, Integer, Integer)
-matchPatsOutcome [] = (0, 1, 0)
-matchPatsOutcome (p : ps) =
-  let (dp1, s1, f1) = patOutcome p
-      (dp2, s2, f2) = matchPatsOutcome ps
+matchPatsOutcome :: Bool -> [LPat GhcPs] -> (Int, Integer, Integer)
+matchPatsOutcome _ [] = (0, 1, 0)
+matchPatsOutcome ow (p : ps) =
+  let (dp1, s1, f1) = patOutcome ow p
+      (dp2, s2, f2) = matchPatsOutcome ow ps
    in (dp1 + dp2, s1 * s2, f1 + s1 * f2)
 
-patExprOnlyMetrics :: LPat GhcPs -> Metrics
-patExprOnlyMetrics p =
-  let (dp, sp, fp) = patOutcome p
+patExprOnlyMetrics :: Bool -> LPat GhcPs -> Metrics
+patExprOnlyMetrics ow p =
+  let (dp, sp, fp) = patOutcome ow p
    in Metrics dp (sp + fp)
+
+lazyPatExprMetrics :: Bool -> LPat GhcPs -> Metrics
+lazyPatExprMetrics ow (L _ pat) = case pat of
+  LazyPat _ p -> lazyPatExprMetrics ow p
+  BangPat _ p -> lazyPatExprMetrics ow p
+  ParPat _ p -> lazyPatExprMetrics ow p
+  AsPat _ _ p -> lazyPatExprMetrics ow p
+  SigPat _ p _ -> lazyPatExprMetrics ow p
+  TuplePat _ ps _ -> seqAll (map (lazyPatExprMetrics ow) ps)
+  ListPat _ ps -> seqAll (map (lazyPatExprMetrics ow) ps)
+  ConPat {pat_args = details} -> seqAll (map (lazyPatExprMetrics ow) (conPatSubPats details))
+  ViewPat _ e p -> seqM (exprMetrics ow e) (lazyPatExprMetrics ow p)
+  SumPat _ p _ _ -> lazyPatExprMetrics ow p
+  _ -> unitM
 
 conPatSubPats :: HsConPatDetails GhcPs -> [LPat GhcPs]
 conPatSubPats = \case
@@ -462,24 +470,24 @@ conPatSubPats = \case
 -- expression used as a boolean condition. Tracks outcome-specific paths so
 -- nested conditions like `if (if a then b else c) then 0 else 1` produce exact
 -- acyclic path counts (4 per instance, 4^4 = 256 for 4 sequential instances).
-condMetrics :: LHsExpr GhcPs -> (Int, Integer, Integer)
-condMetrics raw = case reassociateOps (unwrapPar raw) of
+condMetrics :: Bool -> LHsExpr GhcPs -> (Int, Integer, Integer)
+condMetrics ow raw = case reassociateOps (unwrapPar raw) of
   L _ (OpApp _ l op r)
     | exprName op == Just "&&" ->
-        let (dl, tl, fl) = condMetrics l
-            (dr, tr, fr) = condMetrics r
+        let (dl, tl, fl) = condMetrics ow l
+            (dr, tr, fr) = condMetrics ow r
          in (1 + dl + dr, tl * tr, fl + tl * fr)
     | exprName op == Just "||" ->
-        let (dl, tl, fl) = condMetrics l
-            (dr, tr, fr) = condMetrics r
+        let (dl, tl, fl) = condMetrics ow l
+            (dr, tr, fr) = condMetrics ow r
          in (1 + dl + dr, tl + fl * tr, fl * fr)
     | exprName op == Just "$" ->
         let (headFn, args) = collectApp l
          in condAppMetrics raw headFn (args ++ [r])
   L _ (HsIf _ c t e) ->
-    let (dc, tc, fc) = condMetrics c
-        (dt, tt, ft) = condMetrics t
-        (de, te, fe) = condMetrics e
+    let (dc, tc, fc) = condMetrics ow c
+        (dt, tt, ft) = condMetrics ow t
+        (de, te, fe) = condMetrics ow e
      in (1 + dc + dt + de, tc * tt + fc * te, tc * ft + fc * fe)
   L _ appExpr@(HsApp {}) ->
     let (headFn, args) = collectApp (noLocA appExpr)
@@ -488,15 +496,15 @@ condMetrics raw = case reassociateOps (unwrapPar raw) of
   where
     condAppMetrics orig headFn args = case (exprName headFn, args) of
       (Just "not", [inner]) ->
-        let (d, t, f) = condMetrics inner
+        let (d, t, f) = condMetrics ow inner
          in (d, f, t)
       (Just "&&", [l, r]) ->
-        let (dl, tl, fl) = condMetrics l
-            (dr, tr, fr) = condMetrics r
+        let (dl, tl, fl) = condMetrics ow l
+            (dr, tr, fr) = condMetrics ow r
          in (1 + dl + dr, tl * tr, fl + tl * fr)
       (Just "||", [l, r]) ->
-        let (dl, tl, fl) = condMetrics l
-            (dr, tr, fr) = condMetrics r
+        let (dl, tl, fl) = condMetrics ow l
+            (dr, tr, fr) = condMetrics ow r
          in (1 + dl + dr, tl + fl * tr, fl * fr)
       (Just "and", [arg]) ->
         case unwrapPar arg of
@@ -509,88 +517,88 @@ condMetrics raw = case reassociateOps (unwrapPar raw) of
       _ -> genericCond orig
 
     genericCond e =
-      let m = exprMetrics e
+      let m = exprMetrics ow e
        in (mDecisionPoints m, mNPath m, mNPath m)
 
     foldAndCond [] = (0, 1, 0)
-    foldAndCond [e] = condMetrics e
+    foldAndCond [e] = condMetrics ow e
     foldAndCond (e : es) =
-      let (d1, t1, f1) = condMetrics e
+      let (d1, t1, f1) = condMetrics ow e
           (d2, t2, f2) = foldAndCond es
        in (1 + d1 + d2, t1 * t2, f1 + t1 * f2)
 
     foldOrCond [] = (0, 0, 1)
-    foldOrCond [e] = condMetrics e
+    foldOrCond [e] = condMetrics ow e
     foldOrCond (e : es) =
-      let (d1, t1, f1) = condMetrics e
+      let (d1, t1, f1) = condMetrics ow e
           (d2, t2, f2) = foldOrCond es
        in (1 + d1 + d2, t1 + f1 * t2, f1 * f2)
 
-evalAndOrList :: String -> [LHsExpr GhcPs] -> Metrics
-evalAndOrList _ [] = unitM
-evalAndOrList _ [e] = exprMetrics e
-evalAndOrList opName es =
+evalAndOrList :: Bool -> String -> [LHsExpr GhcPs] -> Metrics
+evalAndOrList _ _ [] = unitM
+evalAndOrList ow _ [e] = exprMetrics ow e
+evalAndOrList ow opName es =
   let (d, t, f) = case opName of
         "&&" -> foldAnd es
         _ -> foldOr es
    in Metrics d (t + f)
   where
     foldAnd [] = (0, 1, 0)
-    foldAnd [x] = condMetrics x
+    foldAnd [x] = condMetrics ow x
     foldAnd (x : xs) =
-      let (d1, t1, f1) = condMetrics x
+      let (d1, t1, f1) = condMetrics ow x
           (d2, t2, f2) = foldAnd xs
        in (1 + d1 + d2, t1 * t2, f1 + t1 * f2)
     foldOr [] = (0, 0, 1)
-    foldOr [x] = condMetrics x
+    foldOr [x] = condMetrics ow x
     foldOr (x : xs) =
-      let (d1, t1, f1) = condMetrics x
+      let (d1, t1, f1) = condMetrics ow x
           (d2, t2, f2) = foldOr xs
        in (1 + d1 + d2, t1 + f1 * t2, f1 * f2)
 
-scoreWhen :: LHsExpr GhcPs -> LHsExpr GhcPs -> Metrics
-scoreWhen cond body =
-  let (dc, tc, fc) = condMetrics cond
-      mb = exprMetrics body
+scoreWhen :: Bool -> LHsExpr GhcPs -> LHsExpr GhcPs -> Metrics
+scoreWhen ow cond body =
+  let (dc, tc, fc) = condMetrics ow cond
+      mb = exprMetrics ow body
    in Metrics (1 + dc + mDecisionPoints mb) (tc * mNPath mb + fc)
 
-scoreUnless :: LHsExpr GhcPs -> LHsExpr GhcPs -> Metrics
-scoreUnless cond body =
-  let (dc, tc, fc) = condMetrics cond
-      mb = exprMetrics body
+scoreUnless :: Bool -> LHsExpr GhcPs -> LHsExpr GhcPs -> Metrics
+scoreUnless ow cond body =
+  let (dc, tc, fc) = condMetrics ow cond
+      mb = exprMetrics ow body
    in Metrics (1 + dc + mDecisionPoints mb) (fc * mNPath mb + tc)
 
-scoreThreeWayCombinator :: LHsExpr GhcPs -> LHsExpr GhcPs -> LHsExpr GhcPs -> Metrics
-scoreThreeWayCombinator b1 b2 scrut =
-  let m1 = exprMetrics b1
-      m2 = exprMetrics b2
-      ms = exprMetrics scrut
+scoreThreeWayCombinator :: Bool -> LHsExpr GhcPs -> LHsExpr GhcPs -> LHsExpr GhcPs -> Metrics
+scoreThreeWayCombinator ow b1 b2 scrut =
+  let m1 = exprMetrics ow b1
+      m2 = exprMetrics ow b2
+      ms = exprMetrics ow scrut
    in Metrics
         (1 + mDecisionPoints ms + mDecisionPoints m1 + mDecisionPoints m2)
         (mNPath ms * (mNPath m1 + mNPath m2))
 
-scoreCall :: LHsExpr GhcPs -> [LHsExpr GhcPs] -> Metrics
-scoreCall headFn args = case (exprName headFn, args) of
+scoreCall :: Bool -> LHsExpr GhcPs -> [LHsExpr GhcPs] -> Metrics
+scoreCall ow headFn args = case (exprName headFn, args) of
   (Just opName, [l, r])
     | isBoolOpName opName ->
-        let (dc, tc, fc) = condMetrics (noLocA (OpApp noExtField l headFn r))
+        let (dc, tc, fc) = condMetrics ow (noLocA (OpApp noExtField l headFn r))
          in Metrics dc (tc + fc)
   _ -> case (isListBoolCombinator headFn, args) of
     (Just opName, [arg]) ->
       case unwrapPar arg of
-        L _ (ExplicitList _ es) -> evalAndOrList opName es
-        _ -> seqAll [exprMetrics headFn, exprMetrics arg]
+        L _ (ExplicitList _ es) -> evalAndOrList ow opName es
+        _ -> seqAll [exprMetrics ow headFn, exprMetrics ow arg]
     _ -> case (isBranchCombinator headFn, args) of
       (Just CombWhen, cond : body : rest) ->
-        seqAll (scoreWhen cond body : map exprMetrics rest)
+        seqAll (scoreWhen ow cond body : map (exprMetrics ow) rest)
       (Just CombUnless, cond : body : rest) ->
-        seqAll (scoreUnless cond body : map exprMetrics rest)
+        seqAll (scoreUnless ow cond body : map (exprMetrics ow) rest)
       (Just CombThreeWay, b1 : b2 : scrut : rest) ->
-        seqAll (scoreThreeWayCombinator b1 b2 scrut : map exprMetrics rest)
-      _ -> seqAll (exprMetrics headFn : map exprMetrics args)
+        seqAll (scoreThreeWayCombinator ow b1 b2 scrut : map (exprMetrics ow) rest)
+      _ -> seqAll (exprMetrics ow headFn : map (exprMetrics ow) args)
 
-exprMetrics :: LHsExpr GhcPs -> Metrics
-exprMetrics raw = case reassociateOps raw of
+exprMetrics :: Bool -> LHsExpr GhcPs -> Metrics
+exprMetrics ow raw = case reassociateOps raw of
   L _ expr -> case expr of
     HsVar {} -> unitM
     HsUnboundVar {} -> unitM
@@ -598,77 +606,77 @@ exprMetrics raw = case reassociateOps raw of
     HsIPVar {} -> unitM
     HsOverLit {} -> unitM
     HsLit {} -> unitM
-    HsLam _ _ mg -> matchGroupMetrics mg
+    HsLam _ _ mg -> matchGroupMetrics ow mg
     HsApp {} ->
       let (headFn, args) = collectApp (noLocA expr)
-       in scoreCall headFn args
-    HsAppType _ e _ -> exprMetrics e
+       in scoreCall ow headFn args
+    HsAppType _ e _ -> exprMetrics ow e
     OpApp _ l op r
       | maybe False isBoolOpName (exprName op) ->
-          let (dc, tc, fc) = condMetrics (noLocA expr)
+          let (dc, tc, fc) = condMetrics ow (noLocA expr)
            in Metrics dc (tc + fc)
       | exprName op == Just "$" ->
           let (headFn, args) = collectApp l
-           in scoreCall headFn (args ++ [r])
-      | otherwise -> seqAll [exprMetrics l, exprMetrics op, exprMetrics r]
-    NegApp _ e _ -> exprMetrics e
-    HsPar _ e -> exprMetrics e
-    SectionL _ l op -> seqM (exprMetrics l) (exprMetrics op)
-    SectionR _ op r -> seqM (exprMetrics op) (exprMetrics r)
+           in scoreCall ow headFn (args ++ [r])
+      | otherwise -> seqAll [exprMetrics ow l, exprMetrics ow op, exprMetrics ow r]
+    NegApp _ e _ -> exprMetrics ow e
+    HsPar _ e -> exprMetrics ow e
+    SectionL _ l op -> seqM (exprMetrics ow l) (exprMetrics ow op)
+    SectionR _ op r -> seqM (exprMetrics ow op) (exprMetrics ow r)
     ExplicitTuple _ args _ ->
-      seqAll [exprMetrics e | Present _ e <- args]
-    ExplicitSum _ _ _ e -> exprMetrics e
+      seqAll [exprMetrics ow e | Present _ e <- args]
+    ExplicitSum _ _ _ e -> exprMetrics ow e
     HsCase _ scrut mg ->
-      seqM (exprMetrics scrut) (matchGroupMetrics mg)
+      seqM (exprMetrics ow scrut) (matchGroupMetrics ow mg)
     HsIf _ c t e ->
-      let (dc, tc, fc) = condMetrics c
-          mt = exprMetrics t
-          me = exprMetrics e
+      let (dc, tc, fc) = condMetrics ow c
+          mt = exprMetrics ow t
+          me = exprMetrics ow e
        in Metrics
             (1 + dc + mDecisionPoints mt + mDecisionPoints me)
             (tc * mNPath mt + fc * mNPath me)
-    HsMultiIf _ grhss -> grhsListMetrics [] grhss
-    HsLet _ lbs body -> seqM (localValueBindsMetrics lbs) (exprMetrics body)
-    HsDo _ flavour (L _ stmts) -> doStmtsMetrics flavour stmts
-    ExplicitList _ es -> seqAll (map exprMetrics es)
-    RecordCon _ _ flds -> recFieldsMetrics flds
-    RecordUpd _ e flds -> seqM (exprMetrics e) (recUpdFieldsMetrics flds)
-    HsGetField _ e _ -> exprMetrics e
+    HsMultiIf _ grhss -> grhsListMetrics ow grhss
+    HsLet _ lbs body -> seqM (localValueBindsMetrics ow lbs) (exprMetrics ow body)
+    HsDo _ flavour (L _ stmts) -> doStmtsMetrics ow flavour stmts
+    ExplicitList _ es -> seqAll (map (exprMetrics ow) es)
+    RecordCon _ _ flds -> recFieldsMetrics ow flds
+    RecordUpd _ e flds -> seqM (exprMetrics ow e) (recUpdFieldsMetrics ow flds)
+    HsGetField _ e _ -> exprMetrics ow e
     HsProjection {} -> unitM
-    ExprWithTySig _ e _ -> exprMetrics e
+    ExprWithTySig _ e _ -> exprMetrics ow e
     ArithSeq _ _ info -> case info of
-      From e -> exprMetrics e
-      FromThen e1 e2 -> seqM (exprMetrics e1) (exprMetrics e2)
-      FromTo e1 e2 -> seqM (exprMetrics e1) (exprMetrics e2)
-      FromThenTo e1 e2 e3 -> seqAll [exprMetrics e1, exprMetrics e2, exprMetrics e3]
-    HsTypedBracket _ e -> exprMetrics e
+      From e -> exprMetrics ow e
+      FromThen e1 e2 -> seqM (exprMetrics ow e1) (exprMetrics ow e2)
+      FromTo e1 e2 -> seqM (exprMetrics ow e1) (exprMetrics ow e2)
+      FromThenTo e1 e2 e3 -> seqAll [exprMetrics ow e1, exprMetrics ow e2, exprMetrics ow e3]
+    HsTypedBracket _ e -> exprMetrics ow e
     HsUntypedBracket {} -> unitM
     HsTypedSplice {} -> error "Unsupported HsTypedSplice in complexity checker"
     HsUntypedSplice {} -> error "Unsupported HsUntypedSplice in complexity checker"
     HsProc {} -> error "Unsupported HsProc arrow syntax in complexity checker"
-    HsStatic _ e -> exprMetrics e
-    HsPragE _ _ e -> exprMetrics e
+    HsStatic _ e -> exprMetrics ow e
+    HsPragE _ _ e -> exprMetrics ow e
     HsEmbTy {} -> unitM
     HsForAll {} -> unitM
     HsQual {} -> unitM
     HsFunArr {} -> unitM
 
-recFieldsMetrics :: HsRecordBinds GhcPs -> Metrics
-recFieldsMetrics (HsRecFields _ flds _) =
-  seqAll [exprMetrics (hfbRHS fld) | L _ fld <- flds, not (hfbPun fld)]
+recFieldsMetrics :: Bool -> HsRecordBinds GhcPs -> Metrics
+recFieldsMetrics ow (HsRecFields _ flds _) =
+  seqAll [exprMetrics ow (hfbRHS fld) | L _ fld <- flds, not (hfbPun fld)]
 
-recUpdFieldsMetrics :: LHsRecUpdFields GhcPs -> Metrics
-recUpdFieldsMetrics = \case
+recUpdFieldsMetrics :: Bool -> LHsRecUpdFields GhcPs -> Metrics
+recUpdFieldsMetrics ow = \case
   RegularRecUpdFields _ flds ->
-    seqAll [exprMetrics (hfbRHS fld) | L _ fld <- flds, not (hfbPun fld)]
+    seqAll [exprMetrics ow (hfbRHS fld) | L _ fld <- flds, not (hfbPun fld)]
   OverloadedRecUpdFields _ flds ->
-    seqAll [exprMetrics (hfbRHS fld) | L _ fld <- flds, not (hfbPun fld)]
+    seqAll [exprMetrics ow (hfbRHS fld) | L _ fld <- flds, not (hfbPun fld)]
 
 -- In a do-block or comprehension, refutable BindStmt patterns (`Just x <- act`)
 -- introduce a branch (match success vs failure) and comprehension BodyStmt
 -- filters introduce a guard decision.
-doStmtsMetrics :: HsDoFlavour -> [ExprLStmt GhcPs] -> Metrics
-doStmtsMetrics flavour = go
+doStmtsMetrics :: Bool -> HsDoFlavour -> [ExprLStmt GhcPs] -> Metrics
+doStmtsMetrics ow flavour = go
   where
     isComp = case flavour of
       ListComp -> True
@@ -677,78 +685,78 @@ doStmtsMetrics flavour = go
 
     go [] = unitM
     go (L _ stmt : rest) = case stmt of
-      LastStmt _ e _ _ -> seqM (exprMetrics e) (go rest)
+      LastStmt _ e _ _ -> seqM (exprMetrics ow e) (go rest)
       BindStmt _ pat e ->
-        let me = exprMetrics e
-            (pdp, psp, pfp) = patOutcome pat
+        let me = exprMetrics ow e
+            (pdp, psp, pfp) = patOutcome ow pat
             restM = go rest
          in Metrics
               (mDecisionPoints me + pdp + mDecisionPoints restM)
               (mNPath me * (psp * mNPath restM + pfp))
       BodyStmt _ e _ _
         | isComp ->
-            let (dc, tc, fc) = condMetrics e
+            let (dc, tc, fc) = condMetrics ow e
                 restM = go rest
              in Metrics
                   (1 + dc + mDecisionPoints restM)
                   (tc * mNPath restM + fc)
-        | otherwise -> seqM (exprMetrics e) (go rest)
-      LetStmt _ lbs -> seqM (localValueBindsMetrics lbs) (go rest)
+        | otherwise -> seqM (exprMetrics ow e) (go rest)
+      LetStmt _ lbs -> seqM (localValueBindsMetrics ow lbs) (go rest)
       ParStmt _ blocks _ _ ->
         let bm = seqAll [go ss | ParStmtBlock _ ss _ _ <- blocks]
          in seqM bm (go rest)
       TransStmt {trS_stmts = ss, trS_using = u, trS_by = mb} ->
-        let tm = seqAll ([go ss, exprMetrics u] ++ maybe [] ((: []) . exprMetrics) mb)
+        let tm = seqAll ([go ss, exprMetrics ow u] ++ maybe [] ((: []) . exprMetrics ow) mb)
          in seqM tm (go rest)
       RecStmt {recS_stmts = L _ ss} -> seqM (go ss) (go rest)
 
 -- Evaluate a comma-separated sequence of guard statements within one GRHS.
 -- Returns (decision points from tests, paths that pass all guards, paths that
 -- fail one of the guards and fall through to the next branch).
-guardSeqOutcome :: [String] -> [GuardLStmt GhcPs] -> (Int, Integer, Integer)
+guardSeqOutcome :: Bool -> [GuardLStmt GhcPs] -> (Int, Integer, Integer)
 guardSeqOutcome _ [] = (0, 1, 0)
-guardSeqOutcome boundVars guards = go boundVars guards
+guardSeqOutcome ow guards = go guards
   where
-    go _ [] = (0, 1, 0)
-    go bvs (s@(L _ stmt) : rest) = case stmt of
+    go [] = (0, 1, 0)
+    go (s@(L _ stmt) : rest) = case stmt of
       BodyStmt _ e _ _
-        | isOtherwiseGuard bvs [s] -> go bvs rest
+        | isOtherwiseGuard ow [s] -> go rest
         | otherwise ->
-            let (dc, tc, fc) = condMetrics e
-                (dr, tr, fr) = go bvs rest
+            let (dc, tc, fc) = condMetrics ow e
+                (dr, tr, fr) = go rest
              in (1 + dc + dr, tc * tr, fc + tc * fr)
       BindStmt _ pat e ->
-        let me = exprMetrics e
-            (pdp, psp, pfp) = patOutcome pat
-            (dr, tr, fr) = go (patBoundVars pat ++ bvs) rest
+        let me = exprMetrics ow e
+            (pdp, psp, pfp) = patOutcome ow pat
+            (dr, tr, fr) = go rest
          in ( mDecisionPoints me + pdp + dr
             , mNPath me * psp * tr
             , mNPath me * (pfp + psp * fr)
             )
       LetStmt _ lbs ->
-        let lm = localValueBindsMetrics lbs
-            (dr, tr, fr) = go (localBindNames lbs ++ bvs) rest
+        let lm = localValueBindsMetrics ow lbs
+            (dr, tr, fr) = go rest
          in (mDecisionPoints lm + dr, mNPath lm * tr, mNPath lm * fr)
       LastStmt _ e _ _
-        | isOtherwiseGuard bvs [s] -> go bvs rest
+        | isOtherwiseGuard ow [s] -> go rest
         | otherwise ->
-            let (dc, tc, fc) = condMetrics e
-                (dr, tr, fr) = go bvs rest
+            let (dc, tc, fc) = condMetrics ow e
+                (dr, tr, fr) = go rest
              in (1 + dc + dr, tc * tr, fc + tc * fr)
-      _ -> go bvs rest
+      _ -> go rest
 
 -- Evaluate a chain of guarded RHS branches sequentially, returning both the
 -- accepted-branch metrics and the number of guard-failure paths that fall
 -- through to a subsequent equation.
-grhsListOutcome :: [String] -> [LGRHS GhcPs (LHsExpr GhcPs)] -> (Metrics, Integer)
-grhsListOutcome boundVars = go
+grhsListOutcome :: Bool -> [LGRHS GhcPs (LHsExpr GhcPs)] -> (Metrics, Integer)
+grhsListOutcome ow = go
   where
     go [] = (Metrics 0 0, 1)
     go (L _ (GRHS _ guards body) : rest)
-      | null guards || isOtherwiseGuard boundVars guards = (exprMetrics body, 0)
+      | null guards || isOtherwiseGuard ow guards = (exprMetrics ow body, 0)
       | otherwise =
-          let (dg, tg, fg) = guardSeqOutcome boundVars guards
-              mb = exprMetrics body
+          let (dg, tg, fg) = guardSeqOutcome ow guards
+              mb = exprMetrics ow body
               (mr, fall) = go rest
            in ( Metrics
                   (dg + mDecisionPoints mb + mDecisionPoints mr)
@@ -756,37 +764,33 @@ grhsListOutcome boundVars = go
               , fg * fall
               )
 
-grhsListMetrics :: [String] -> [LGRHS GhcPs (LHsExpr GhcPs)] -> Metrics
-grhsListMetrics boundVars grhss =
-  let (m, fall) = grhsListOutcome boundVars grhss
+grhsListMetrics :: Bool -> [LGRHS GhcPs (LHsExpr GhcPs)] -> Metrics
+grhsListMetrics ow grhss =
+  let (m, fall) = grhsListOutcome ow grhss
    in m {mNPath = mNPath m + fall}
 
-grhssOutcome :: [String] -> GRHSs GhcPs (LHsExpr GhcPs) -> (Metrics, Integer)
-grhssOutcome boundVars (GRHSs _ grhss lbs) =
-  let bvs = localBindNames lbs ++ boundVars
-      (gm, fall) = grhsListOutcome bvs grhss
-      lm = localValueBindsMetrics lbs
+grhssOutcome :: Bool -> GRHSs GhcPs (LHsExpr GhcPs) -> (Metrics, Integer)
+grhssOutcome ow (GRHSs _ grhss lbs) =
+  let (gm, fall) = grhsListOutcome ow grhss
+      lm = localValueBindsMetrics ow lbs
    in (seqM gm lm, fall * mNPath lm)
 
-grhssMetrics :: [String] -> GRHSs GhcPs (LHsExpr GhcPs) -> Metrics
-grhssMetrics boundVars (GRHSs _ grhss lbs) =
-  let bvs = localBindNames lbs ++ boundVars
-   in seqM (grhsListMetrics bvs grhss) (localValueBindsMetrics lbs)
+grhssMetrics :: Bool -> GRHSs GhcPs (LHsExpr GhcPs) -> Metrics
+grhssMetrics ow (GRHSs _ grhss lbs) =
+  seqM (grhsListMetrics ow grhss) (localValueBindsMetrics ow lbs)
 
-matchGroupMetricsWith :: [String] -> MatchGroup GhcPs (LHsExpr GhcPs) -> Metrics
-matchGroupMetricsWith outerBvs (MG _ (L _ matches)) = go matches
+matchGroupMetrics :: Bool -> MatchGroup GhcPs (LHsExpr GhcPs) -> Metrics
+matchGroupMetrics ow (MG _ (L _ matches)) = go matches
   where
     go [] = unitM
     go [L _ m] =
       let pats = unLoc (m_pats m)
           pm = patExprOnlyMetricsList pats
-          bvs = concatMap patBoundVars pats ++ outerBvs
-       in seqM pm (grhssMetrics bvs (m_grhss m))
+       in seqM pm (grhssMetrics ow (m_grhss m))
     go (L _ m : rest) =
       let pats = unLoc (m_pats m)
-          (patDp, patSucc, patFail) = matchPatsOutcome pats
-          bvs = concatMap patBoundVars pats ++ outerBvs
-          (gm, guardFall) = grhssOutcome bvs (m_grhss m)
+          (patDp, patSucc, patFail) = matchPatsOutcome ow pats
+          (gm, guardFall) = grhssOutcome ow (m_grhss m)
           mr = go rest
           fallPaths = patFail + patSucc * guardFall
           successPaths = patSucc * mNPath gm
@@ -796,12 +800,9 @@ matchGroupMetricsWith outerBvs (MG _ (L _ matches)) = go matches
             then Metrics (patDp + mDecisionPoints gm) successPaths
             else Metrics dp np
     patExprOnlyMetricsList ps =
-      let (dp, sp, fp) = matchPatsOutcome ps
+      let (dp, sp, fp) = matchPatsOutcome ow ps
        in Metrics (if fp > 0 then max 0 (dp - countTopRefut ps) else dp) (max 1 sp)
-    countTopRefut = length . filter (\p -> let (_, _, f) = patOutcome p in f > 0)
-
-matchGroupMetrics :: MatchGroup GhcPs (LHsExpr GhcPs) -> Metrics
-matchGroupMetrics = matchGroupMetricsWith []
+    countTopRefut = length . filter (\p -> let (_, _, f) = patOutcome ow p in f > 0)
 
 -- Fold local 0-arg value bindings into their enclosing function, while local
 -- functions that take parameters are reported as their own functions so every
@@ -811,22 +812,22 @@ isParameterizedFunBind FunBind {fun_matches = MG _ (L _ (L _ m : _))} =
   not (null (unLoc (m_pats m)))
 isParameterizedFunBind _ = False
 
-localValueBindsMetrics :: HsLocalBinds GhcPs -> Metrics
-localValueBindsMetrics = \case
+localValueBindsMetrics :: Bool -> HsLocalBinds GhcPs -> Metrics
+localValueBindsMetrics ow = \case
   HsValBinds _ (ValBinds _ binds _) ->
-    seqAll [bindMetrics b | L _ b <- toList binds, not (isParameterizedFunBind b)]
+    seqAll [bindMetrics ow b | L _ b <- toList binds, not (isParameterizedFunBind b)]
   HsValBinds _ (XValBindsLR _) -> unitM
-  HsIPBinds _ (IPBinds _ bs) -> seqAll [exprMetrics e | L _ (IPBind _ _ e) <- bs]
+  HsIPBinds _ (IPBinds _ bs) -> seqAll [exprMetrics ow e | L _ (IPBind _ _ e) <- bs]
   EmptyLocalBinds _ -> unitM
 
-bindMetrics :: HsBind GhcPs -> Metrics
-bindMetrics = \case
-  FunBind {fun_matches = mg} -> matchGroupMetrics mg
-  PatBind {pat_lhs = p, pat_rhs = rhs} -> seqM (patExprOnlyMetrics p) (grhssMetrics (patBoundVars p) rhs)
-  VarBind {var_rhs = rhs} -> exprMetrics rhs
+bindMetrics :: Bool -> HsBind GhcPs -> Metrics
+bindMetrics ow = \case
+  FunBind {fun_matches = mg} -> matchGroupMetrics ow mg
+  PatBind {pat_lhs = p, pat_rhs = rhs} -> seqM (patExprOnlyMetrics ow p) (grhssMetrics ow rhs)
+  VarBind {var_rhs = rhs} -> exprMetrics ow rhs
   PatSynBind _ (PSB {psb_def = defPat, psb_dir = ExplicitBidirectional mg}) ->
-    seqM (patExprOnlyMetrics defPat) (matchGroupMetrics mg)
-  PatSynBind _ (PSB {psb_def = defPat}) -> patExprOnlyMetrics defPat
+    seqM (patExprOnlyMetrics ow defPat) (matchGroupMetrics ow mg)
+  PatSynBind _ (PSB {psb_def = defPat}) -> patExprOnlyMetrics ow defPat
 
 -- Generic reachability-independent check over the full parsed AST: any splice
 -- (declaration, pattern, expression, or type) or arrow proc anywhere in the
@@ -859,13 +860,13 @@ findUnsupportedSyntax fp = go
 -- Generic collector over the full AST subtree so parameterized local helpers
 -- inside expressions, do-binds, guards, local PatBinds, pattern synonyms, or
 -- view patterns can never escape reporting.
-collectLocalReports :: forall a. Data a => FilePath -> String -> [String] -> a -> [FnReport]
-collectLocalReports fp prefix outerBvs = go
+collectLocalReports :: forall a. Data a => FilePath -> String -> Bool -> a -> [FnReport]
+collectLocalReports fp prefix ow = go
   where
     go :: forall b. Data b => b -> [FnReport]
     go x = case (cast x :: Maybe (LHsBind GhcPs)) of
       Just lb@(L _ bind)
-        | isParameterizedFunBind bind -> extractBindReports fp prefix outerBvs lb
+        | isParameterizedFunBind bind -> extractBindReports fp prefix ow lb
       _ -> concat (gmapQ go x)
 
 patName :: LPat GhcPs -> String
@@ -875,39 +876,39 @@ patName p = trim (showSDocUnsafe (ppr p))
   where
     trim = unwords . words . map (\c -> if isSpace c then ' ' else c)
 
-extractBindReports :: FilePath -> String -> [String] -> LHsBind GhcPs -> [FnReport]
-extractBindReports fp prefix outerBvs (L loc bind) = case bind of
+extractBindReports :: FilePath -> String -> Bool -> LHsBind GhcPs -> [FnReport]
+extractBindReports fp prefix ow (L loc bind) = case bind of
   FunBind {fun_id = L _ r, fun_matches = mg} ->
-    let m = matchGroupMetricsWith outerBvs mg
+    let m = matchGroupMetrics ow mg
         nm = if null prefix then rdrNameStr r else prefix ++ "." ++ rdrNameStr r
      in FnReport fp (spanLine (locA loc)) nm (1 + mDecisionPoints m) (mNPath m)
-          : collectLocalReports fp nm outerBvs mg
+          : collectLocalReports fp nm ow mg
   PatBind {pat_lhs = pat, pat_rhs = rhs} ->
-    let m = seqM (patExprOnlyMetrics pat) (grhssMetrics (patBoundVars pat ++ outerBvs) rhs)
+    let m = seqM (patExprOnlyMetrics ow pat) (grhssMetrics ow rhs)
         nm = if null prefix then patName pat else prefix ++ "." ++ patName pat
      in FnReport fp (spanLine (locA loc)) nm (1 + mDecisionPoints m) (mNPath m)
-          : collectLocalReports fp nm outerBvs pat ++ collectLocalReports fp nm outerBvs rhs
+          : collectLocalReports fp nm ow pat ++ collectLocalReports fp nm ow rhs
   PatSynBind _ (PSB {psb_id = L _ r, psb_def = defPat, psb_dir = dir}) ->
     let nm = "pattern(" ++ rdrNameStr r ++ ")"
-        defLocals = collectLocalReports fp nm outerBvs defPat
+        defLocals = collectLocalReports fp nm ow defPat
         builderReports = case dir of
           ExplicitBidirectional mg ->
-            let m = matchGroupMetricsWith outerBvs mg
+            let m = matchGroupMetrics ow mg
              in FnReport fp (spanLine (locA loc)) nm (1 + mDecisionPoints m) (mNPath m)
-                  : collectLocalReports fp nm outerBvs mg
+                  : collectLocalReports fp nm ow mg
           _ -> []
      in builderReports ++ defLocals
   _ -> []
 
-extractDeclReports :: FilePath -> [String] -> LHsDecl GhcPs -> [FnReport]
-extractDeclReports fp modBvs (L loc decl) = case decl of
-  ValD _ b -> extractBindReports fp "" modBvs (L loc b)
+extractDeclReports :: FilePath -> Bool -> LHsDecl GhcPs -> [FnReport]
+extractDeclReports fp ow (L loc decl) = case decl of
+  ValD _ b -> extractBindReports fp "" ow (L loc b)
   TyClD _ ClassDecl {tcdLName = L _ clsName, tcdMeths = meths} ->
     let clsLabel = "class(" ++ rdrNameStr clsName ++ ")"
-     in concat [extractBindReports fp clsLabel modBvs b | b <- toList meths]
+     in concat [extractBindReports fp clsLabel ow b | b <- toList meths]
   InstD _ (ClsInstD _ ClsInstDecl {cid_poly_ty = ty, cid_binds = binds}) ->
     let instLabel = "instance(" ++ trim (showSDocUnsafe (ppr ty)) ++ ")"
-     in concat [extractBindReports fp instLabel modBvs b | b <- toList binds]
+     in concat [extractBindReports fp instLabel ow b | b <- toList binds]
   _ -> []
   where
     trim = take 40 . unwords . words
@@ -953,8 +954,8 @@ main = do
         case findUnsupportedSyntax fp hsMod of
           (unsupported : _) -> pure (Left unsupported)
           [] ->
-            let modBvs = moduleBindNames hsMod
-             in pure (Right (concatMap (extractDeclReports fp modBvs) (hsmodDecls hsMod)))
+            let ow = hasShadowedOtherwise hsMod
+             in pure (Right (concatMap (extractDeclReports fp ow) (hsmodDecls hsMod)))
   let parseErrors = [e | Left e <- results]
       reports = concat [rs | Right rs <- results]
   when (not (null parseErrors)) $ do

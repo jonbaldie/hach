@@ -314,3 +314,36 @@ spec = describe "Production complexity ceilings" $ do
         (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
         code `shouldNotBe` ExitSuccess
         out `shouldSatisfy` ("pattern(P).helper" `isInfixOf`)
+
+    it "tracks sibling where-shadowed otherwise in nested helpers (CC 3, NPath 3)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "outer :: Bool -> Bool -> Int"
+              , "outer p q = helper q"
+              , "  where"
+              , "    otherwise = p"
+              , "    helper x | otherwise = 0"
+              , "    helper x = if x then 1 else 2"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        let ls = lines out
+        any (\l -> "outer.helper" `isInfixOf` l && "CC=  3" `isInfixOf` l && "NPath=           3" `isInfixOf` l) ls `shouldBe` True
+
+    it "scores binder-free lazy patterns without false constructor tests (CC 1, NPath 1)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "lazyTuple :: (Bool, Bool) -> Int"
+              , "lazyTuple ~(True, True) = 0"
+              , "eightLazy :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Int"
+              , "eightLazy ~True ~True ~True ~True ~True ~True ~True ~True = 0"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        let ls = lines out
+        any (\l -> "lazyTuple" `isInfixOf` l && "CC=  1" `isInfixOf` l && "NPath=           1" `isInfixOf` l) ls `shouldBe` True
+        any (\l -> "eightLazy" `isInfixOf` l && "CC=  1" `isInfixOf` l && "NPath=           1" `isInfixOf` l) ls `shouldBe` True
