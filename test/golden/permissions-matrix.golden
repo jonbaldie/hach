@@ -1,0 +1,64 @@
+=== EVAL MATRIX ===
+ModeDefault | AuthorityRead | read_file | ["src/Main.hs"] => PermAllow
+ModeDefault | AuthorityWorkspaceWrite | write_file | ["src/Hach/Core.hs"] => PermAllow
+ModeDefault | AuthorityWorkspaceWrite | write_file | ["secrets/token.txt"] => PermDeny "Denied by permission rule for write_file"
+ModeDefault | AuthorityWorkspaceWrite | write_file | [".git/config"] => PermDeny "Protected path: access denied to .git/config"
+ModeDefault | AuthorityWorkspaceWrite | write_file | ["README.md"] => PermAsk "Tool execution requires approval: write_file"
+ModeDefault | AuthorityCommand | run_command | [] => PermAsk "Approval required by rule for run_command"
+ModeDefault | AuthorityInteraction | ask_user | [] => PermAllow
+ModeAcceptEdits | AuthorityRead | read_file | ["src/Main.hs"] => PermAllow
+ModeAcceptEdits | AuthorityWorkspaceWrite | write_file | ["src/Hach/Core.hs"] => PermAllow
+ModeAcceptEdits | AuthorityWorkspaceWrite | write_file | ["secrets/token.txt"] => PermDeny "Denied by permission rule for write_file"
+ModeAcceptEdits | AuthorityWorkspaceWrite | write_file | [".git/config"] => PermDeny "Protected path: access denied to .git/config"
+ModeAcceptEdits | AuthorityWorkspaceWrite | write_file | ["README.md"] => PermAllow
+ModeAcceptEdits | AuthorityCommand | run_command | [] => PermAsk "Approval required by rule for run_command"
+ModeAcceptEdits | AuthorityInteraction | ask_user | [] => PermAllow
+ModePlan | AuthorityRead | read_file | ["src/Main.hs"] => PermAllow
+ModePlan | AuthorityWorkspaceWrite | write_file | ["src/Hach/Core.hs"] => PermDeny "Plan mode is read-only. Tool execution denied."
+ModePlan | AuthorityWorkspaceWrite | write_file | ["secrets/token.txt"] => PermDeny "Plan mode is read-only. Tool execution denied."
+ModePlan | AuthorityWorkspaceWrite | write_file | [".git/config"] => PermDeny "Protected path: access denied to .git/config"
+ModePlan | AuthorityWorkspaceWrite | write_file | ["README.md"] => PermDeny "Plan mode is read-only. Tool execution denied."
+ModePlan | AuthorityCommand | run_command | [] => PermDeny "Plan mode is read-only. Tool execution denied."
+ModePlan | AuthorityInteraction | ask_user | [] => PermAllow
+ModeAuto | AuthorityRead | read_file | ["src/Main.hs"] => PermAllow
+ModeAuto | AuthorityWorkspaceWrite | write_file | ["src/Hach/Core.hs"] => PermAllow
+ModeAuto | AuthorityWorkspaceWrite | write_file | ["secrets/token.txt"] => PermDeny "Denied by permission rule for write_file"
+ModeAuto | AuthorityWorkspaceWrite | write_file | [".git/config"] => PermDeny "Protected path: access denied to .git/config"
+ModeAuto | AuthorityWorkspaceWrite | write_file | ["README.md"] => PermAllow
+ModeAuto | AuthorityCommand | run_command | [] => PermAsk "Approval required by rule for run_command"
+ModeAuto | AuthorityInteraction | ask_user | [] => PermAsk "Auto mode requires approval for: ask_user"
+ModeDontAsk | AuthorityRead | read_file | ["src/Main.hs"] => PermAllow
+ModeDontAsk | AuthorityWorkspaceWrite | write_file | ["src/Hach/Core.hs"] => PermAllow
+ModeDontAsk | AuthorityWorkspaceWrite | write_file | ["secrets/token.txt"] => PermDeny "Denied by permission rule for write_file"
+ModeDontAsk | AuthorityWorkspaceWrite | write_file | [".git/config"] => PermDeny "Protected path: access denied to .git/config"
+ModeDontAsk | AuthorityWorkspaceWrite | write_file | ["README.md"] => PermAllow
+ModeDontAsk | AuthorityCommand | run_command | [] => PermAsk "Approval required by rule for run_command"
+ModeDontAsk | AuthorityInteraction | ask_user | [] => PermAllow
+ModeBypassPermissions | AuthorityRead | read_file | ["src/Main.hs"] => PermAllow
+ModeBypassPermissions | AuthorityWorkspaceWrite | write_file | ["src/Hach/Core.hs"] => PermAllow
+ModeBypassPermissions | AuthorityWorkspaceWrite | write_file | ["secrets/token.txt"] => PermAllow
+ModeBypassPermissions | AuthorityWorkspaceWrite | write_file | [".git/config"] => PermAllow
+ModeBypassPermissions | AuthorityWorkspaceWrite | write_file | ["README.md"] => PermAllow
+ModeBypassPermissions | AuthorityCommand | run_command | [] => PermAllow
+ModeBypassPermissions | AuthorityInteraction | ask_user | [] => PermAllow
+=== RULE MATCHING ===
+PermissionRule {prAction = RuleDeny, prTool = Just "write_file", prPathGlob = Just "secrets/**"} vs (write_file, Just "secrets/a/b.key") => Just (PermDeny "Denied by permission rule for write_file")
+PermissionRule {prAction = RuleDeny, prTool = Just "write_file", prPathGlob = Just "secrets/**"} vs (write_file, Just "src/Hach/CLI.hs") => Nothing
+PermissionRule {prAction = RuleDeny, prTool = Just "write_file", prPathGlob = Just "secrets/**"} vs (write_file, Just "docs/notes.md") => Nothing
+PermissionRule {prAction = RuleDeny, prTool = Just "write_file", prPathGlob = Just "secrets/**"} vs (run_command, Nothing) => Nothing
+PermissionRule {prAction = RuleDeny, prTool = Just "write_file", prPathGlob = Just "secrets/**"} vs (read_file, Just "README.md") => Nothing
+PermissionRule {prAction = RuleAllow, prTool = Just "write_file", prPathGlob = Just "src/**/*.hs"} vs (write_file, Just "secrets/a/b.key") => Nothing
+PermissionRule {prAction = RuleAllow, prTool = Just "write_file", prPathGlob = Just "src/**/*.hs"} vs (write_file, Just "src/Hach/CLI.hs") => Just PermAllow
+PermissionRule {prAction = RuleAllow, prTool = Just "write_file", prPathGlob = Just "src/**/*.hs"} vs (write_file, Just "docs/notes.md") => Nothing
+PermissionRule {prAction = RuleAllow, prTool = Just "write_file", prPathGlob = Just "src/**/*.hs"} vs (run_command, Nothing) => Nothing
+PermissionRule {prAction = RuleAllow, prTool = Just "write_file", prPathGlob = Just "src/**/*.hs"} vs (read_file, Just "README.md") => Nothing
+PermissionRule {prAction = RuleAsk, prTool = Just "run_command", prPathGlob = Nothing} vs (write_file, Just "secrets/a/b.key") => Nothing
+PermissionRule {prAction = RuleAsk, prTool = Just "run_command", prPathGlob = Nothing} vs (write_file, Just "src/Hach/CLI.hs") => Nothing
+PermissionRule {prAction = RuleAsk, prTool = Just "run_command", prPathGlob = Nothing} vs (write_file, Just "docs/notes.md") => Nothing
+PermissionRule {prAction = RuleAsk, prTool = Just "run_command", prPathGlob = Nothing} vs (run_command, Nothing) => Just (PermAsk "Approval required by rule for run_command")
+PermissionRule {prAction = RuleAsk, prTool = Just "run_command", prPathGlob = Nothing} vs (read_file, Just "README.md") => Nothing
+PermissionRule {prAction = RuleAllow, prTool = Just "read_file", prPathGlob = Nothing} vs (write_file, Just "secrets/a/b.key") => Nothing
+PermissionRule {prAction = RuleAllow, prTool = Just "read_file", prPathGlob = Nothing} vs (write_file, Just "src/Hach/CLI.hs") => Nothing
+PermissionRule {prAction = RuleAllow, prTool = Just "read_file", prPathGlob = Nothing} vs (write_file, Just "docs/notes.md") => Nothing
+PermissionRule {prAction = RuleAllow, prTool = Just "read_file", prPathGlob = Nothing} vs (run_command, Nothing) => Nothing
+PermissionRule {prAction = RuleAllow, prTool = Just "read_file", prPathGlob = Nothing} vs (read_file, Just "README.md") => Just PermAllow

@@ -1,0 +1,28 @@
+=== ENDPOINTS ===
+Right "https://openrouter.ai/api/v1/chat/completions"
+Right "https://api.openai.com/v1/chat/completions"
+Left "Invalid base URL \"http://127.0.0.1:8080/v1/chat/completions\": give the API root (for example http://localhost:8080/v1), not the /chat/completions route; hach appends it."
+Left "Invalid base URL \"ftp://invalid.example.com\": it must be an absolute http:// or https:// URL."
+=== CHAT REQUEST ===
+{"messages":[{"content":"Be concise","role":"system"},{"content":"Inspect main","role":"user"},{"content":"Checking","role":"assistant","tool_calls":[{"function":{"arguments":"{\"path\":\"a.hs\"}","name":"read_file"},"id":"c1","type":"function"}]},{"content":"module Main where","name":"read_file","role":"tool","tool_call_id":"c1"}],"model":"openai/gpt-5","reasoning":{"effort":"medium"},"tool_choice":"auto","tools":[{"function":{"description":"Read a file","name":"read_file","parameters":{"type":"object"}},"type":"function"}]}
+=== CHAT COMPLETION PARSE ===
+Right (AssistantResponse {respContent = Just "Done.", respToolCalls = [ToolCall {callId = "tc_1", functionName = "read_file", callArgsRaw = "{\"path\":\"a.hs\"}"}], respUsage = Just (TokenUsage {tuPromptTokens = 10, tuCompletionTokens = 5, tuTotalTokens = 15, tuCachedTokens = 0, tuCost = Nothing})})
+=== CHATGPT RESPONSES REQUEST ===
+{"include":["reasoning.encrypted_content"],"input":[{"content":"System","role":"developer"},{"content":"Hello","role":"user"},{"content":"Hi","role":"assistant"}],"model":"gpt-5","reasoning":{"effort":"high"},"store":false,"stream":true,"tool_choice":"auto","tools":[{"description":"Tools executed by Hach.","name":"hach","tools":[{"description":"Read a file","name":"read_file","parameters":{"type":"object"},"strict":false,"type":"function"}],"type":"namespace"}]}
+=== CHATGPT HTTP ERRORS ===
+ChatGPT (HTTP 401). ChatGPT sign-in was rejected. Sign in again.
+ChatGPT (HTTP 429). ChatGPT rate limited this request. Check your plan usage or try again later.
+ChatGPT (HTTP 500). ChatGPT is temporarily unavailable. Try again later.
+=== ACP INCOMING ===
+Right (AcpIncomingResponse (RpcInt 1) (Right (Object (fromList [("protocolVersion",Number 1.0)]))))
+Right (AcpIncomingUpdate "s1" (AcpAgentMessageChunk "hello"))
+Right (AcpIncomingResponse (RpcInt 2) (Left (-32601,"Method not found",Nothing)))
+=== ACP ERRORS ===
+Antigravity CLI binary not found (`agy`). Install `agy` or set HACH_AGY_BIN, then run `hach auth login antigravity`.
+Antigravity authentication required: Please sign in. Run `hach auth login antigravity` or `agy acp --login`. Hach will not fall back to another provider or a billed API key.
+Antigravity (agy) process exited with code 1: Daily limit reached.
+Antigravity ACP error (-32603): Internal error
+Antigravity ACP protocol error: Unexpected EOF
+=== CONVERSATION ROUNDTRIP ===
+[TiUser "First question",TiAssistant "Calling tool",TiToolCard (ToolCardData {tcId = "tc1", tcName = "read_file", tcArgs = "{\"path\":\"x\"}", tcLifecycle = Finished (ToolSuccess "file body"), tcExpanded = False, tcContext = Nothing, tcPendingRun = Nothing}),TiAssistant "Final answer"]
+[SystemMsg "System",UserMsg "First question",AssistantMsg (Just "Calling tool") [ToolCall {callId = "tc1", functionName = "read_file", callArgsRaw = "{\"path\":\"x\"}"}],ToolMsg "tc1" "read_file" "file body",AssistantMsg (Just "Final answer") [],UserMsg "Follow-up"]

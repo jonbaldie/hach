@@ -1,0 +1,13 @@
+=== PORCELAIN ===
+GitStatusInfo {gsiBranch = "main", gsiClean = False, gsiModified = ["src/Hach/Core.hs","src/NewFile.hs","new/c\\d.txt","obsolete.txt"], gsiUntracked = ["docs/caf\233 notes.md"]}
+=== WORKTREE NAMES ===
+feature-1 => True
+fix/bug_2 => False
+ => False
+. => False
+.. => False
+../escape => False
+-leading-dash => False
+space name => False
+a//b => False
+ok.branch-9 => True
