@@ -214,6 +214,7 @@ test-suite hach-test
         Hach.UsageTelemetrySpec
         Hach.GoldenSpec
         Hach.DigitalTwinSpec
+        Hach.ComplexitySpec
     build-tool-depends:
         hach:hach
     build-depends:
