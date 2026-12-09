@@ -13,7 +13,7 @@ import Hach.Sessions (defaultSessionsDir, listSessions, loadSession, saveSession
 import Hach.TUI.State (handleAgentEvent)
 import Hach.TUI.Types (ToolCard(..), ToolLifecycle(..), Transcript(..), TranscriptItem(..), TuiState(tsTranscript), initialTuiState, transcriptItems)
 import Hach.Types
-import Control.Concurrent (MVar, newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Concurrent (MVar, newEmptyMVar, putMVar, takeMVar, threadDelay, tryPutMVar)
 import Control.Concurrent.Async (async, link, mapConcurrently_, wait, withAsync)
 import Control.Concurrent.STM (STM, TVar, atomically, newTVarIO, readTVar, readTVarIO, retry, writeTVar)
 import qualified Control.Exception as Ex
@@ -677,7 +677,7 @@ runnerSpec = describe "Runner lifecycle, FIFO buffering, permissions, and cancel
         Just pReq <- readJsonObj serverIn
         rid <- requireField "id" pReq
         sendPermReq serverOut "pc-final" "sess-final-cancel" "tc-pc-final" "run_command" "execute"
-        takeMVar askEntered
+        _ <- timeout 5000000 (takeMVar askEntered)
         sendJson serverOut $ Aeson.object
           [ "jsonrpc" Aeson..= ("2.0" :: Text)
           , "id" Aeson..= rid
@@ -690,22 +690,30 @@ runnerSpec = describe "Runner lifecycle, FIFO buffering, permissions, and cancel
       Right launch <- startAntigravityRuntimeWithClient client "/tmp" Nothing Nothing
       ioEnv <- dummyIOEnv ModeDefault $ \_ _ _ -> do
         putMVar askEntered ()
-        takeMVar askRelease
+        _ <- timeout 5000000 (takeMVar askRelease)
         pure Nothing
       let emit ev = case ev of
             EvDone _ -> do
               putMVar finalEmitEntered ()
-              takeMVar finalEmitRelease
+              _ <- timeout 5000000 (takeMVar finalEmitRelease)
+              pure ()
             _ -> pure ()
       turnTask <- async (runAntigravityTurn (alRuntime launch) ioEnv emit "Finish while approval waits")
-      mEntered <- timeout 5000000 (takeMVar finalEmitEntered)
-      mEntered `shouldBe` Just ()
-      cancelAntigravityTurn (alRuntime launch)
-      mPermResp <- timeout 2000000 (takeMVar permReplyReceived)
-      putMVar finalEmitRelease ()
-      putMVar askRelease ()
-      mTurnRes <- timeout 5000000 (wait turnTask)
-      mServerDone <- timeout 5000000 (wait server)
+      let releaseAll = do
+            _ <- tryPutMVar finalEmitRelease ()
+            _ <- tryPutMVar askRelease ()
+            pure ()
+      (mPermResp, mTurnRes, mServerDone) <- Ex.finally
+        (do
+          mEntered <- timeout 5000000 (takeMVar finalEmitEntered)
+          mEntered `shouldBe` Just ()
+          cancelAntigravityTurn (alRuntime launch)
+          permResp <- timeout 2000000 (takeMVar permReplyReceived)
+          releaseAll
+          turnRes <- timeout 5000000 (wait turnTask)
+          serverDone <- timeout 5000000 (wait server)
+          pure (permResp, turnRes, serverDone))
+        releaseAll
       mServerDone `shouldBe` Just ()
       case mPermResp of
         Nothing -> expectationFailure "Expected cancelled permission reply before releasing final event delivery"

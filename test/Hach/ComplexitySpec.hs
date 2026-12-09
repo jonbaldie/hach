@@ -163,7 +163,7 @@ spec = describe "Production complexity ceilings" $ do
         code `shouldBe` ExitSuccess
         out `shouldSatisfy` ("NPath=           7" `isInfixOf`)
 
-    it "scores if (and $ [a, b]) identically to if (and [a, b]) (NPath 3)" $ do
+    it "scores if (and $ [a, b]) identically to if (and [a, b]) (both NPath 3)" $ do
       let src =
             unlines
               [ "module Fixture where"
@@ -175,13 +175,17 @@ spec = describe "Production complexity ceilings" $ do
       withTempFixture src $ \fp -> do
         (code, out, _) <- runChecker ["--all", fp]
         code `shouldBe` ExitSuccess
-        out `shouldSatisfy` ("NPath=           3" `isInfixOf`)
-        out `shouldSatisfy` (not . ("NPath=           6" `isInfixOf`))
+        let ls = lines out
+        any (\l -> "withDollar" `isInfixOf` l && "NPath=           3" `isInfixOf` l) ls `shouldBe` True
+        any (\l -> "withoutDollar" `isInfixOf` l && "NPath=           3" `isInfixOf` l) ls `shouldBe` True
 
-    it "detects CPP on continuation lines of multiline LANGUAGE pragmas" $ do
+    it "detects CPP after leading block comments and on multiline LANGUAGE pragmas" $ do
       let src =
             unlines
-              [ "{-# LANGUAGE"
+              [ "{- leading block comment mentioning"
+              , "module Fake where"
+              , "-}"
+              , "{-# LANGUAGE"
               , "    OverloadedStrings,"
               , "    CPP"
               , "#-}"
@@ -195,3 +199,62 @@ spec = describe "Production complexity ceilings" $ do
         (code, out, _) <- runChecker ["--all", fp]
         code `shouldBe` ExitSuccess
         out `shouldSatisfy` ("1 functions/methods" `isInfixOf`)
+
+    it "does not treat a shadowed otherwise parameter as unconditional (CC 3, NPath 3)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "shadowed :: Bool -> Bool -> Int"
+              , "shadowed otherwise _ | otherwise = 0"
+              , "shadowed _ p = if p then 1 else 2"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        out `shouldSatisfy` ("CC=  3" `isInfixOf`)
+        out `shouldSatisfy` ("NPath=           3" `isInfixOf`)
+
+    it "counts distinct failure paths for multiple refutable patterns (NPath 257)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "twoBools :: Bool -> Bool -> Int"
+              , "twoBools True True = 0"
+              , "twoBools a b ="
+              , "  (if a then 1 else 0) + (if a then 1 else 0) + (if a then 1 else 0)"
+              , "  + (if b then 1 else 0) + (if b then 1 else 0) + (if b then 1 else 0)"
+              , "  + (if a then 1 else 0)"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        out `shouldSatisfy` ("NPath=         257" `isInfixOf`)
+
+    it "discovers parameterized local helpers inside view patterns in do-binds" $ do
+      let src =
+            unlines
+              [ "{-# LANGUAGE ViewPatterns #-}"
+              , "module Fixture where"
+              , "inDoView :: Maybe Bool -> Maybe Int"
+              , "inDoView m = do"
+              , "  (let helper x = (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) + (if x then 1 else 0) in helper -> n) <- m"
+              , "  pure n"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        out `shouldSatisfy` ("inDoView.helper" `isInfixOf`)
+
+    it "rejects splices even inside unreachable equations" $ do
+      let src =
+            unlines
+              [ "{-# LANGUAGE TemplateHaskell #-}"
+              , "module Fixture where"
+              , "unreachableSplice :: Int -> Int"
+              , "unreachableSplice _ = 1"
+              , "unreachableSplice _ = $$([|| 2 ||])"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, _, err) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        err `shouldSatisfy` ("unsupported" `isInfixOf`)

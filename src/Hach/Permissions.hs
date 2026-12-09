@@ -72,14 +72,20 @@ tokenizeGlob (c:xs)           = Lit c : tokenizeGlob xs
 matchGlob :: Text -> FilePath -> Bool
 matchGlob pat fp = matchToks (tokenizeGlob (T.unpack pat)) fp
 
+matchLitChar :: Char -> String -> [(Int, Int)]
+matchLitChar c (t : _) | t == c = [(1, 1)]
+matchLitChar _ _                = []
+
+consumeWhen :: (Char -> Bool) -> String -> [(Int, Int)]
+consumeWhen predicate (t : _) | predicate t = [(0, 1)]
+consumeWhen _ _                             = []
+
 globStepDeltas :: GlobTok -> String -> [(Int, Int)]
-globStepDeltas (Lit c) (t : _) | t == c = [(1, 1)]
-globStepDeltas (Lit _) _ = []
-globStepDeltas Star (c : _) | c /= '/' = [(1, 0), (0, 1)]
-globStepDeltas Star _ = [(1, 0)]
-globStepDeltas DStar (_ : _) = [(1, 0), (0, 1)]
-globStepDeltas DStar [] = [(1, 0)]
-globStepDeltas DStarSlash tgt = (1, 0) : nextDirSegment tgt
+globStepDeltas tok tgt = case tok of
+  Lit c      -> matchLitChar c tgt
+  Star       -> (1, 0) : consumeWhen (/= '/') tgt
+  DStar      -> (1, 0) : consumeWhen (const True) tgt
+  DStarSlash -> (1, 0) : nextDirSegment tgt
 
 nextDirSegment :: String -> [(Int, Int)]
 nextDirSegment tgt = case break (== '/') tgt of
