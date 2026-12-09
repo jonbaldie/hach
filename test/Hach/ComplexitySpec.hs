@@ -449,3 +449,57 @@ spec = describe "Production complexity ceilings" $ do
         code `shouldBe` ExitSuccess
         let ls = lines out
         any (\l -> "nineGuards" `isInfixOf` l && "CC= 10" `isInfixOf` l && "NPath=          10" `isInfixOf` l) ls `shouldBe` True
+
+    it "keeps outer Prelude.otherwise for mdo bind-pattern views (CC 10, NPath 10)" $ do
+      let src =
+            unlines
+              [ "{-# LANGUAGE RecursiveDo, ViewPatterns #-}"
+              , "module Fixture where"
+              , "mdoView :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Maybe Int"
+              , "mdoView p a b c d e g h i j = mdo"
+              , "  ((\\x -> case x of"
+              , "     _ | a, b, c, d, e, g, h, i, j -> (1 :: Int)"
+              , "     _ | otherwise -> 0) -> y) <- Just ()"
+              , "  otherwise <- Just p"
+              , "  pure y"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        let ls = lines out
+        any (\l -> "mdoView" `isInfixOf` l && "CC= 10" `isInfixOf` l && "NPath=          10" `isInfixOf` l) ls `shouldBe` True
+
+    it "does not trust un-package-qualified Data.Bool after hiding Prelude.otherwise (NPath 257)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "import Prelude hiding (otherwise)"
+              , "import Data.Bool (otherwise)"
+              , "localDataBool :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Int"
+              , "localDataBool _ _ _ _ _ _ _ _ | otherwise = 0"
+              , "localDataBool a b c d e f g h ="
+              , "  (if a then 1 else 0) + (if b then 1 else 0) + (if c then 1 else 0) + (if d then 1 else 0)"
+              , "  + (if e then 1 else 0) + (if f then 1 else 0) + (if g then 1 else 0) + (if h then 1 else 0)"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        out `shouldSatisfy` ("NPath=         257" `isInfixOf`)
+
+    it "recognizes package-qualified ghc-internal GHC.Internal.Base otherwise (CC 10, NPath 10)" $ do
+      let src =
+            unlines
+              [ "{-# LANGUAGE PackageImports #-}"
+              , "module Fixture where"
+              , "import Prelude hiding (otherwise)"
+              , "import \"ghc-internal\" GHC.Internal.Base (otherwise)"
+              , "nineGuards :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Int"
+              , "nineGuards a b c d e g h i j"
+              , "  | a, b, c, d, e, g, h, i, j = 1"
+              , "  | otherwise = 0"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        let ls = lines out
+        any (\l -> "nineGuards" `isInfixOf` l && "CC= 10" `isInfixOf` l && "NPath=          10" `isInfixOf` l) ls `shouldBe` True

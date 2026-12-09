@@ -376,9 +376,16 @@ shadowIf :: Bool -> OtherwiseScope -> OtherwiseScope
 shadowIf True = shadowUnqual
 shadowIf False = id
 
-isBaseOrNoPkgQual :: RawPkgQual -> Bool
-isBaseOrNoPkgQual NoRawPkgQual = True
-isBaseOrNoPkgQual (RawPkgQual sl) = unpackFS (sl_fs sl) == "base"
+isAuthenticOtherwiseImport :: ImportDecl GhcPs -> Bool
+isAuthenticOtherwiseImport imp =
+  let srcMod = moduleNameString (unLoc (ideclName imp))
+   in case (ideclPkgQual imp, srcMod) of
+        (NoRawPkgQual, "Prelude") -> True
+        (RawPkgQual sl, "Prelude") -> unpackFS (sl_fs sl) == "base"
+        (RawPkgQual sl, "Data.Bool") -> unpackFS (sl_fs sl) == "base"
+        (RawPkgQual sl, "GHC.Base") -> unpackFS (sl_fs sl) == "base"
+        (RawPkgQual sl, "GHC.Internal.Base") -> unpackFS (sl_fs sl) == "ghc-internal"
+        _ -> False
 
 ieMatchesOtherwise :: LIE GhcPs -> Bool
 ieMatchesOtherwise (L _ ie) = case ie of
@@ -395,11 +402,6 @@ importIncludesOtherwise imp = case ideclImportList imp of
   Nothing -> True
   Just (Exactly, L _ ies) -> any ieMatchesOtherwise ies
   Just (EverythingBut, L _ ies) -> not (any ieMatchesOtherwise ies)
-
-importExplicitlyListsOtherwise :: ImportDecl GhcPs -> Bool
-importExplicitlyListsOtherwise imp = case ideclImportList imp of
-  Just (Exactly, L _ ies) -> any ieMatchesOtherwise ies
-  _ -> False
 
 fieldLabelIsOtherwise :: LFieldOcc GhcPs -> Bool
 fieldLabelIsOtherwise (L _ (FieldOcc _ (L _ r))) = rdrNameStr r == "otherwise"
@@ -483,25 +485,20 @@ moduleOtherwiseScope exts hsMod =
     imps = [imp | L _ imp@ImportDecl {} <- hsmodImports hsMod]
     srcMod imp = moduleNameString (unLoc (ideclName imp))
     qualAs imp = maybe (srcMod imp) (moduleNameString . unLoc) (ideclAs imp)
-    isBaseOtherwiseModule imp =
-      srcMod imp `elem` ["Prelude", "Data.Bool", "GHC.Base", "GHC.Internal.Base"]
-        && isBaseOrNoPkgQual (ideclPkgQual imp)
     hasExplicitPrelude = any (\imp -> srcMod imp == "Prelude") imps
     implicitPreludeActive = EnumSet.member Ext.ImplicitPrelude exts && not hasExplicitPrelude
 
     preludeUnqualImported =
       implicitPreludeActive
-        || any (\imp -> isBaseOtherwiseModule imp && ideclQualified imp == NotQualified && importIncludesOtherwise imp) imps
-    otherExplicitUnqual =
-      any (\imp -> not (isBaseOtherwiseModule imp) && ideclQualified imp == NotQualified && importExplicitlyListsOtherwise imp) imps
+        || any (\imp -> isAuthenticOtherwiseImport imp && ideclQualified imp == NotQualified && importIncludesOtherwise imp) imps
     topBindsOtherwise = any declBindsOtherwise (hsmodDecls hsMod)
-    unqualOk = preludeUnqualImported && not otherExplicitUnqual && not topBindsOtherwise
+    unqualOk = preludeUnqualImported && not topBindsOtherwise
 
     preludeQuals =
       ["Prelude" | implicitPreludeActive]
-        ++ [qualAs imp | imp <- imps, isBaseOtherwiseModule imp, importIncludesOtherwise imp]
+        ++ [qualAs imp | imp <- imps, isAuthenticOtherwiseImport imp, importIncludesOtherwise imp]
     pollutedQuals =
-      [qualAs imp | imp <- imps, not (isBaseOtherwiseModule imp), importIncludesOtherwise imp]
+      [qualAs imp | imp <- imps, not (isAuthenticOtherwiseImport imp), importIncludesOtherwise imp]
     safeQuals = filter (`notElem` pollutedQuals) preludeQuals
 
 isUnqualifiedOtherwise :: LHsExpr GhcPs -> Bool
@@ -847,49 +844,73 @@ recUpdFieldsMetrics os = \case
 -- introduce a branch (match success vs failure) and comprehension BodyStmt
 -- filters introduce a guard decision.
 doStmtsMetrics :: OtherwiseScope -> HsDoFlavour -> [ExprLStmt GhcPs] -> Metrics
-doStmtsMetrics os0 flavour stmts = go osStart stmts
+doStmtsMetrics os0 flavour stmts = case flavour of
+  MDoExpr _ -> goRec os0 (shadowIf (stmtsBindOtherwise stmts) os0) stmts
+  _ -> goSeq os0 stmts
   where
-    osStart = case flavour of
-      MDoExpr _ -> shadowIf (stmtsBindOtherwise stmts) os0
-      _ -> os0
     isComp = case flavour of
       ListComp -> True
       MonadComp -> True
       _ -> False
 
-    go _ [] = unitM
-    go os (L _ stmt : rest) = case stmt of
-      LastStmt _ e _ _ -> seqM (exprMetrics os e) (go os rest)
+    -- In recursive mdo/rec blocks, GHC renames every BindStmt LHS pattern in
+    -- the outer scope (before block binders), while RHS expressions and all
+    -- other statements see the recursive block scope.
+    goRec _ _ [] = unitM
+    goRec osOuter osRec (L _ stmt : rest) = case stmt of
+      LastStmt _ e _ _ -> seqM (exprMetrics osRec e) (goRec osOuter osRec rest)
+      BindStmt _ pat e ->
+        let me = exprMetrics osRec e
+            (pdp, psp, pfp) = patOutcome osOuter pat
+            restM = goRec osOuter osRec rest
+         in Metrics
+              (mDecisionPoints me + pdp + mDecisionPoints restM)
+              (mNPath me * (psp * mNPath restM + pfp))
+      BodyStmt _ e _ _ -> seqM (exprMetrics osRec e) (goRec osOuter osRec rest)
+      LetStmt _ lbs -> seqM (localValueBindsMetrics osRec lbs) (goRec osOuter osRec rest)
+      RecStmt {recS_stmts = L _ ss} ->
+        let osInnerRec = shadowIf (stmtsBindOtherwise ss) osRec
+         in seqM (goRec osRec osInnerRec ss) (goRec osOuter osRec rest)
+      ParStmt _ blocks _ _ ->
+        let bm = seqAll [goSeq osRec ss | ParStmtBlock _ ss _ _ <- blocks]
+         in seqM bm (goRec osOuter osRec rest)
+      TransStmt {trS_stmts = ss, trS_using = u, trS_by = mb} ->
+        let tm = seqAll ([goSeq osRec ss, exprMetrics osRec u] ++ maybe [] ((: []) . exprMetrics osRec) mb)
+         in seqM tm (goRec osOuter osRec rest)
+
+    goSeq _ [] = unitM
+    goSeq os (L _ stmt : rest) = case stmt of
+      LastStmt _ e _ _ -> seqM (exprMetrics os e) (goSeq os rest)
       BindStmt _ pat e ->
         let me = exprMetrics os e
             (pdp, psp, pfp) = patOutcome os pat
             os' = shadowIf (patBindsOtherwise pat) os
-            restM = go os' rest
+            restM = goSeq os' rest
          in Metrics
               (mDecisionPoints me + pdp + mDecisionPoints restM)
               (mNPath me * (psp * mNPath restM + pfp))
       BodyStmt _ e _ _
         | isComp ->
             let (dc, tc, fc) = condMetrics os e
-                restM = go os rest
+                restM = goSeq os rest
              in Metrics
                   (1 + dc + mDecisionPoints restM)
                   (tc * mNPath restM + fc)
-        | otherwise -> seqM (exprMetrics os e) (go os rest)
+        | otherwise -> seqM (exprMetrics os e) (goSeq os rest)
       LetStmt _ lbs ->
         let os' = shadowIf (localBindsOtherwise lbs) os
-         in seqM (localValueBindsMetrics os' lbs) (go os' rest)
+         in seqM (localValueBindsMetrics os' lbs) (goSeq os' rest)
       ParStmt _ blocks _ _ ->
-        let bm = seqAll [go os ss | ParStmtBlock _ ss _ _ <- blocks]
+        let bm = seqAll [goSeq os ss | ParStmtBlock _ ss _ _ <- blocks]
             os' = shadowIf (any (\(ParStmtBlock _ ss _ _) -> stmtsBindOtherwise ss) blocks) os
-         in seqM bm (go os' rest)
+         in seqM bm (goSeq os' rest)
       TransStmt {trS_stmts = ss, trS_using = u, trS_by = mb} ->
         let os' = shadowIf (stmtsBindOtherwise ss) os
-            tm = seqAll ([go os ss, exprMetrics os u] ++ maybe [] ((: []) . exprMetrics os') mb)
-         in seqM tm (go os' rest)
+            tm = seqAll ([goSeq os ss, exprMetrics os u] ++ maybe [] ((: []) . exprMetrics os') mb)
+         in seqM tm (goSeq os' rest)
       RecStmt {recS_stmts = L _ ss} ->
         let os' = shadowIf (stmtsBindOtherwise ss) os
-         in seqM (go os' ss) (go os' rest)
+         in seqM (goRec os os' ss) (goSeq os' rest)
 
 -- Evaluate a comma-separated sequence of guard statements within one GRHS.
 -- Returns (decision points from tests, paths that pass all guards, paths that
@@ -1072,10 +1093,9 @@ collectLocalReports fp prefix = go
           let os' = shadowIf (localBindsOtherwise lbs) os
            in go os' lbs ++ go os' body
       | Just (HsDo _ flavour (L _ stmts)) <- (cast x :: Maybe (HsExpr GhcPs)) =
-          let osStart = case flavour of
-                MDoExpr _ -> shadowIf (stmtsBindOtherwise stmts) os
-                _ -> os
-           in snd (goStmts osStart stmts)
+          case flavour of
+            MDoExpr _ -> goRecStmts os (shadowIf (stmtsBindOtherwise stmts) os) stmts
+            _ -> snd (goStmts os stmts)
       | Just (AsPat _ (L _ r) p) <- (cast x :: Maybe (Pat GhcPs)) =
           go (shadowIf (rdrNameStr r == "otherwise") os) p
       | Just (TuplePat _ ps _) <- (cast x :: Maybe (Pat GhcPs)) =
@@ -1124,7 +1144,7 @@ collectLocalReports fp prefix = go
          in (finalOs, r1 ++ rs)
       RecStmt {recS_stmts = L _ ss} ->
         let nextOs = shadowIf (stmtsBindOtherwise ss) curOs
-            (_, r1) = goStmts nextOs ss
+            r1 = goRecStmts curOs nextOs ss
             (finalOs, rs) = goStmts nextOs rest
          in (finalOs, r1 ++ rs)
       ParStmt _ blocks _ _ ->
@@ -1142,6 +1162,19 @@ collectLocalReports fp prefix = go
         let r1 = go curOs other
             (finalOs, rs) = goStmts curOs rest
          in (finalOs, r1 ++ rs)
+
+    goRecStmts :: OtherwiseScope -> OtherwiseScope -> [LStmt GhcPs (LHsExpr GhcPs)] -> [FnReport]
+    goRecStmts _ _ [] = []
+    goRecStmts osOuter osRec (L _ stmt : rest) = case stmt of
+      BindStmt _ pat e ->
+        go osRec e ++ go osOuter pat ++ goRecStmts osOuter osRec rest
+      LetStmt _ lbs ->
+        go osRec lbs ++ goRecStmts osOuter osRec rest
+      RecStmt {recS_stmts = L _ ss} ->
+        let osInnerRec = shadowIf (stmtsBindOtherwise ss) osRec
+         in goRecStmts osRec osInnerRec ss ++ goRecStmts osOuter osRec rest
+      other ->
+        go osRec other ++ goRecStmts osOuter osRec rest
 
 patName :: LPat GhcPs -> String
 patName (L _ (VarPat _ (L _ r))) = rdrNameStr r
