@@ -50,6 +50,32 @@
 ┃ ↑/↓ scroll · Esc close                                                       ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
+=== AFTER /status ===
+ ✻ agent │ ● idle                   │ model: openai/gpt-5
+ turn: 0/∞      │ ctx: 0/?                      │ ses: 0
+───────────────────────────────── 💬 Transcript ────────────────────────────────
+  ! Status: idle | Model: openai/gpt-5 | Turn: 0/∞
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ [ ❯ Prompt (Active) ] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ❯ Type a task prompt…
+   Tab complete/focus • Enter send • Esc cancel • c clear • F1 help • ^Q quit
+
 === AFTER PERMISSION ASK ===
  ✻ agent │ ● approve write_file?    │ model: openai/gpt-5
  turn: 0/∞      │ ctx: 0/?                      │ ses: 0
@@ -76,5 +102,3 @@
  ❯ Type a task prompt…
    Tab complete/focus • Enter send • Esc cancel • c clear • F1 help • ^Q quit
 
-=== SLASH /status ACTIONS ===
-[]
