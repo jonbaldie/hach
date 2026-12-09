@@ -347,3 +347,54 @@ spec = describe "Production complexity ceilings" $ do
         let ls = lines out
         any (\l -> "lazyTuple" `isInfixOf` l && "CC=  1" `isInfixOf` l && "NPath=           1" `isInfixOf` l) ls `shouldBe` True
         any (\l -> "eightLazy" `isInfixOf` l && "CC=  1" `isInfixOf` l && "NPath=           1" `isInfixOf` l) ls `shouldBe` True
+
+    it "does not let an unrelated otherwise parameter poison Prelude.otherwise elsewhere (CC 10, NPath 10)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "identity :: a -> a"
+              , "identity otherwise = otherwise"
+              , "nineGuards :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Int"
+              , "nineGuards a b c d e g h i j"
+              , "  | a, b, c, d, e, g, h, i, j = 1"
+              , "  | otherwise = 0"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--all", fp]
+        code `shouldBe` ExitSuccess
+        let ls = lines out
+        any (\l -> "nineGuards" `isInfixOf` l && "CC= 10" `isInfixOf` l && "NPath=          10" `isInfixOf` l) ls `shouldBe` True
+
+    it "does not treat qualified alias Flags as Prelude (otherwise) as unconditional (NPath 257)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "import Prelude hiding (otherwise)"
+              , "import qualified Flags as Prelude (otherwise)"
+              , "aliased :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Int"
+              , "aliased otherwise _ _ _ _ _ _ _ | Prelude.otherwise = 0"
+              , "aliased a b c d e f g h ="
+              , "  (if a then 1 else 0) + (if b then 1 else 0) + (if c then 1 else 0) + (if d then 1 else 0)"
+              , "  + (if e then 1 else 0) + (if f then 1 else 0) + (if g then 1 else 0) + (if h then 1 else 0)"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        out `shouldSatisfy` ("NPath=         257" `isInfixOf`)
+
+    it "does not treat explicitly imported unqualified Flags.otherwise as unconditional (NPath 257)" $ do
+      let src =
+            unlines
+              [ "module Fixture where"
+              , "import Prelude hiding (otherwise)"
+              , "import Flags (otherwise)"
+              , "imported :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Int"
+              , "imported _ _ _ _ _ _ _ _ | otherwise = 0"
+              , "imported a b c d e f g h ="
+              , "  (if a then 1 else 0) + (if b then 1 else 0) + (if c then 1 else 0) + (if d then 1 else 0)"
+              , "  + (if e then 1 else 0) + (if f then 1 else 0) + (if g then 1 else 0) + (if h then 1 else 0)"
+              ]
+      withTempFixture src $ \fp -> do
+        (code, out, _) <- runChecker ["--max-cc", "10", "--max-npath", "200", fp]
+        code `shouldNotBe` ExitSuccess
+        out `shouldSatisfy` ("NPath=         257" `isInfixOf`)
