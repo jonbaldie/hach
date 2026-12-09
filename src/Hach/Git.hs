@@ -16,13 +16,19 @@ module Hach.Git
 
 import Hach.Types
 import Hach.Exception (trySync)
+import Control.Applicative ((<|>))
 import Control.Monad (unless, when)
 import qualified Data.ByteString as BS
 import Data.Char (digitToInt, isAlphaNum, isOctDigit, isSpace)
+import Data.Either (fromRight)
 import Data.List (find, isInfixOf)
+import qualified Data.List as List
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Word (Word8)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory)
 import System.Exit (ExitCode(..))
 import System.FilePath (isAbsolute, takeDirectory, (</>))
@@ -36,37 +42,63 @@ unquoteGitPath t
       in decodeGitEscapes inner
   | otherwise = t
 
+gitEscapeTable :: Map.Map Char Word8
+gitEscapeTable = Map.fromList
+  [ ('a', 7)
+  , ('b', 8)
+  , ('t', 9)
+  , ('n', 10)
+  , ('v', 11)
+  , ('f', 12)
+  , ('r', 13)
+  , ('"', 34)
+  , ('\\', 92)
+  ]
+
+encodeCharUtf8 :: Char -> [Word8]
+encodeCharUtf8 = BS.unpack . TE.encodeUtf8 . T.singleton
+
+decodeOctalEscape :: Char -> String -> (Word8, String)
+decodeOctalEscape first rest =
+  let more = takeWhile isOctDigit (take 2 rest)
+      val = List.foldl' (\acc d -> acc * 8 + fromIntegral (digitToInt d)) (fromIntegral (digitToInt first)) more
+  in (val, drop (length more) rest)
+
+decodeEscapeSeq :: Char -> String -> ([Word8], String)
+decodeEscapeSeq c cs
+  | Just b <- Map.lookup c gitEscapeTable = ([b], cs)
+  | isOctDigit c = let (b, rest) = decodeOctalEscape c cs in ([b], rest)
+  | otherwise = (encodeCharUtf8 c, cs)
+
 -- | Decode git C-style escape sequences (escaped quotes, slashes, whitespace, and octal UTF-8 bytes).
 decodeGitEscapes :: Text -> Text
 decodeGitEscapes txt =
-  let bytes = BS.pack (go (T.unpack txt))
-  in case TE.decodeUtf8' bytes of
-       Right decoded -> decoded
-       Left _        -> txt
+  fromRight txt (TE.decodeUtf8' (BS.pack (go (T.unpack txt))))
   where
     go [] = []
-    go ('\\':c:cs) = case c of
-      'a'  -> 7  : go cs
-      'b'  -> 8  : go cs
-      't'  -> 9  : go cs
-      'n'  -> 10 : go cs
-      'v'  -> 11 : go cs
-      'f'  -> 12 : go cs
-      'r'  -> 13 : go cs
-      '"'  -> 34 : go cs
-      '\\' -> 92 : go cs
-      o | isOctDigit o ->
-          let (octDigits, rest) = takeOct 2 cs
-              val = foldl (\acc d -> acc * 8 + fromIntegral (digitToInt d)) (fromIntegral (digitToInt o)) octDigits
-          in val : go rest
-      other -> BS.unpack (TE.encodeUtf8 (T.singleton other)) ++ go cs
-    go (c:cs) =
-      BS.unpack (TE.encodeUtf8 (T.singleton c)) ++ go cs
+    go ('\\' : c : cs) = let (bs, rest) = decodeEscapeSeq c cs in bs ++ go rest
+    go (c : cs) = encodeCharUtf8 c ++ go cs
 
-    takeOct :: Int -> String -> (String, String)
-    takeOct 0 cs = ([], cs)
-    takeOct n (d:cs) | isOctDigit d = let (ds, rest) = takeOct (n - 1) cs in (d:ds, rest)
-    takeOct _ cs = ([], cs)
+skipQuotedString :: String -> Maybe String
+skipQuotedString ('"' : cs) = scan cs
+  where
+    scan [] = Nothing
+    scan ('\\' : _ : rest) = scan rest
+    scan ('"' : rest) = Just rest
+    scan (_ : rest) = scan rest
+skipQuotedString _ = Nothing
+
+quotedRenameTarget :: Text -> Maybe Text
+quotedRenameTarget rawPath = do
+  afterOrig <- skipQuotedString (T.unpack rawPath)
+  dest <- T.stripPrefix "->" (T.strip (T.pack afterOrig))
+  pure (T.strip dest)
+
+unquotedRenameTarget :: Text -> Maybe Text
+unquotedRenameTarget rawPath =
+  case T.breakOn " -> " rawPath of
+    (_, rest) | not (T.null rest) -> Just (T.strip (T.drop 4 rest))
+    _ -> Nothing
 
 -- | Extract the destination path from a git porcelain status line.
 -- For rename/copy status codes (containing 'R' or 'C'), extracts the target path
@@ -74,38 +106,10 @@ decodeGitEscapes txt =
 -- For all other status codes, returns the single file path.
 extractPath :: Text -> Text -> Text
 extractPath st rawPath
-  | isRenameOrCopy st =
-      let target = case T.uncons rawPath of
-            Just ('"', _) ->
-              case findClosingQuote (T.unpack rawPath) of
-                Just afterOrig ->
-                  let rest = T.strip (T.pack afterOrig)
-                  in case T.stripPrefix "->" rest of
-                       Just dest -> T.strip dest
-                       Nothing   -> case T.breakOn " -> " rawPath of
-                         (_, d) | not (T.null d) -> T.strip (T.drop 4 d)
-                         _                       -> rawPath
-                Nothing ->
-                  case T.breakOn " -> " rawPath of
-                    (_, d) | not (T.null d) -> T.strip (T.drop 4 d)
-                    _                       -> rawPath
-            _ ->
-              case T.breakOn " -> " rawPath of
-                (_, d) | not (T.null d) -> T.strip (T.drop 4 d)
-                _                       -> rawPath
+  | T.any (`elem` ("RC" :: String)) st =
+      let target = fromMaybe rawPath (quotedRenameTarget rawPath <|> unquotedRenameTarget rawPath)
       in unquoteGitPath (T.strip target)
   | otherwise = unquoteGitPath (T.strip rawPath)
-  where
-    isRenameOrCopy s = T.any (\c -> c == 'R' || c == 'C') s
-
-    findClosingQuote :: String -> Maybe String
-    findClosingQuote ('"':cs) = scan cs
-      where
-        scan [] = Nothing
-        scan ('\\':_:rest) = scan rest
-        scan ('"':rest) = Just rest
-        scan (_:rest) = scan rest
-    findClosingQuote _ = Nothing
 
 -- | Append Co-Authored-By attribution trailer to commit message if not already present.
 appendCoAuthor :: Text -> Text -> Text
@@ -194,20 +198,22 @@ getGitDiff root = do
         else Left (shortDiagnostic err)
     shortDiagnostic = T.take 200 . T.stripEnd . T.takeWhile (/= '\n') . T.stripStart . T.pack
 
+isWorktreeNameChar :: Char -> Bool
+isWorktreeNameChar c = isAlphaNum c || c `elem` ("-_." :: String)
+
+worktreeNamePredicates :: [Text -> Bool]
+worktreeNamePredicates =
+  [ \t -> t == T.strip t
+  , not . T.null
+  , T.all isWorktreeNameChar
+  , \t -> not (any (`T.isPrefixOf` t) ["-", "."])
+  , \t -> not (any (`T.isSuffixOf` t) [".", ".lock"])
+  , not . (".." `T.isInfixOf`)
+  ]
+
 -- | Validate that a worktree name is safe (alphanumeric, no traversal, no leading dashes, no path separators, and no invalid Git ref patterns).
 isValidWorktreeName :: Text -> Bool
-isValidWorktreeName name =
-  let stripped = T.strip name
-      s = T.unpack stripped
-  in name == stripped
-     && not (null s)
-     && not ("-" `T.isPrefixOf` stripped)
-     && not (".." `T.isInfixOf` stripped)
-     && not ("." `T.isPrefixOf` stripped)
-     && not ("." `T.isSuffixOf` stripped)
-     && not (".lock" `T.isSuffixOf` stripped)
-     && not (any (\c -> c == '/' || c == '\\' || c == ':') s)
-     && all (\c -> isAlphaNum c || c `elem` ['-', '_', '.']) s
+isValidWorktreeName name = all ($ name) worktreeNamePredicates
 
 invalidWorktreeNameError :: Text
 invalidWorktreeNameError =
@@ -233,77 +239,94 @@ ensureWorktreesExcluded root = do
       let prefix = if null content || last content == '\n' then "" else "\n"
       appendFile excludePath (prefix <> worktreeExcludePattern <> "\n")
 
+findCaseCollision :: Text -> [Text] -> Maybe Text
+findCaseCollision name = find (\candidate -> T.toLower candidate == T.toLower name && candidate /= name)
+
+checkWorktreeDirCollision :: FilePath -> Text -> IO (Either Text ())
+checkWorktreeDirCollision root name = do
+  let wtBaseDir = root </> ".agents" </> "worktrees"
+  wtBaseExists <- doesDirectoryExist wtBaseDir
+  dirEntries <- if wtBaseExists then listDirectory wtBaseDir else pure []
+  pure $ case findCaseCollision name (map T.pack dirEntries) of
+    Just collidingEntry ->
+      Left ("Worktree case collision: existing worktree directory '"
+            <> collidingEntry
+            <> "' differs in casing from requested '"
+            <> name
+            <> "'.")
+    Nothing -> Right ()
+
+branchMismatchError :: FilePath -> Text -> Text -> Text
+branchMismatchError targetPath name currentBranch
+  | T.toLower currentBranch == T.toLower name =
+      "Worktree case collision: worktree at '"
+        <> T.pack targetPath
+        <> "' is on branch '"
+        <> currentBranch
+        <> "', which differs in casing from requested '"
+        <> name
+        <> "'."
+  | otherwise =
+      "Worktree branch mismatch: worktree at '"
+        <> T.pack targetPath
+        <> "' is on branch '"
+        <> currentBranch
+        <> "', expected '"
+        <> name
+        <> "'."
+
+validateWorktreeBranch :: FilePath -> Text -> ExitCode -> Text -> Either Text FilePath
+validateWorktreeBranch targetPath name ExitSuccess currentBranch
+  | not (T.null currentBranch) && currentBranch /= name =
+      Left (branchMismatchError targetPath name currentBranch)
+validateWorktreeBranch targetPath _ _ _ = Right targetPath
+
+reuseExistingWorktree :: FilePath -> Text -> IO (Either Text FilePath)
+reuseExistingWorktree targetPath name = do
+  isWorktree <- isWorktreeDirectory targetPath
+  if not isWorktree
+    then pure (Left ("Failed to create worktree: target path already exists and is not a git worktree: " <> T.pack targetPath))
+    else do
+      (bCode, bOut, _) <- runGit targetPath ["branch", "--show-current"]
+      pure (validateWorktreeBranch targetPath name bCode (T.strip (T.pack bOut)))
+
+worktreeAddArgs :: FilePath -> Text -> [Text] -> [String]
+worktreeAddArgs targetPath name localBranches
+  | name `elem` localBranches = ["worktree", "add", targetPath, T.unpack name]
+  | otherwise = ["worktree", "add", "-b", T.unpack name, targetPath]
+
+createNewWorktree :: FilePath -> FilePath -> Text -> IO (Either Text FilePath)
+createNewWorktree root targetPath name = do
+  (bCode, bOut, _) <- runGit root ["for-each-ref", "--format=%(refname:short)", "refs/heads/"]
+  let localBranches = if bCode == ExitSuccess then T.lines (T.pack bOut) else []
+  case findCaseCollision name localBranches of
+    Just collidingBranch ->
+      pure (Left ("Worktree case collision: git branch '"
+                  <> collidingBranch
+                  <> "' differs in casing from requested '"
+                  <> name
+                  <> "'."))
+    Nothing -> do
+      (code, out, err) <- runGit root (worktreeAddArgs targetPath name localBranches)
+      pure $ if code == ExitSuccess
+        then Right targetPath
+        else Left ("Failed to create worktree: " <> T.pack (if null err then out else err))
+
 -- | Create or reuse a git worktree for a branch or feature name.
 createWorktree :: FilePath -> Text -> IO (Either Text FilePath)
 createWorktree root name
-  | not (isValidWorktreeName name) =
-      pure (Left invalidWorktreeNameError)
+  | not (isValidWorktreeName name) = pure (Left invalidWorktreeNameError)
   | otherwise = do
       ensureWorktreesExcluded root
-      let wtBaseDir = root </> ".agents" </> "worktrees"
-          targetPath = worktreePath root name
-      wtBaseExists <- doesDirectoryExist wtBaseDir
-      dirEntries <- if wtBaseExists
-                      then listDirectory wtBaseDir
-                      else pure []
-      let mCollidingDir = find (\entry ->
-            let entryText = T.pack entry
-            in T.toLower entryText == T.toLower name && entryText /= name
-            ) dirEntries
-      case mCollidingDir of
-        Just collidingEntry ->
-          pure (Left ("Worktree case collision: existing worktree directory '"
-                      <> T.pack collidingEntry
-                      <> "' differs in casing from requested '"
-                      <> name
-                      <> "'."))
-        Nothing -> do
+      collision <- checkWorktreeDirCollision root name
+      case collision of
+        Left err -> pure (Left err)
+        Right () -> do
+          let targetPath = worktreePath root name
           targetExists <- doesDirectoryExist targetPath
           if targetExists
-            then do
-              isWorktree <- isWorktreeDirectory targetPath
-              if not isWorktree
-                then pure (Left ("Failed to create worktree: target path already exists and is not a git worktree: " <> T.pack targetPath))
-                else do
-                  (bCode, bOut, _) <- runGit targetPath ["branch", "--show-current"]
-                  let currentBranch = T.strip (T.pack bOut)
-                  if bCode == ExitSuccess && not (T.null currentBranch) && currentBranch /= name
-                    then if T.toLower currentBranch == T.toLower name
-                           then pure (Left ("Worktree case collision: worktree at '"
-                                            <> T.pack targetPath
-                                            <> "' is on branch '"
-                                            <> currentBranch
-                                            <> "', which differs in casing from requested '"
-                                            <> name
-                                            <> "'."))
-                           else pure (Left ("Worktree branch mismatch: worktree at '"
-                                            <> T.pack targetPath
-                                            <> "' is on branch '"
-                                            <> currentBranch
-                                            <> "', expected '"
-                                            <> name
-                                            <> "'."))
-                    else pure (Right targetPath)
-            else do
-              (bCode, bOut, _) <- runGit root ["for-each-ref", "--format=%(refname:short)", "refs/heads/"]
-              let localBranches = if bCode == ExitSuccess then T.lines (T.pack bOut) else []
-                  mCollidingBranch = find (\b -> T.toLower b == T.toLower name && b /= name) localBranches
-              case mCollidingBranch of
-                Just collidingBranch ->
-                  pure (Left ("Worktree case collision: git branch '"
-                              <> collidingBranch
-                              <> "' differs in casing from requested '"
-                              <> name
-                              <> "'."))
-                Nothing -> do
-                  let branchExists = name `elem` localBranches
-                      args = if branchExists
-                               then ["worktree", "add", targetPath, T.unpack name]
-                               else ["worktree", "add", "-b", T.unpack name, targetPath]
-                  (code, out, err) <- runGit root args
-                  if code == ExitSuccess
-                    then pure (Right targetPath)
-                    else pure (Left ("Failed to create worktree: " <> T.pack (if null err then out else err)))
+            then reuseExistingWorktree targetPath name
+            else createNewWorktree root targetPath name
 
 -- | Check if a directory is an active git worktree (has a .git file pointing to worktrees).
 isWorktreeDirectory :: FilePath -> IO Bool
@@ -320,32 +343,17 @@ isWorktreeDirectory dir = do
 -- | Remove an active git worktree.
 removeWorktree :: FilePath -> Text -> IO (Either Text ())
 removeWorktree root name
-  | not (isValidWorktreeName name) =
-      pure (Left invalidWorktreeNameError)
+  | not (isValidWorktreeName name) = pure (Left invalidWorktreeNameError)
   | otherwise = do
-      let wtBaseDir = root </> ".agents" </> "worktrees"
-          targetPath = worktreePath root name
-      wtBaseExists <- doesDirectoryExist wtBaseDir
-      dirEntries <- if wtBaseExists
-                      then listDirectory wtBaseDir
-                      else pure []
-      let mCollidingDir = find (\entry ->
-            let entryText = T.pack entry
-            in T.toLower entryText == T.toLower name && entryText /= name
-            ) dirEntries
-      case mCollidingDir of
-        Just collidingEntry ->
-          pure (Left ("Worktree case collision: existing worktree directory '"
-                      <> T.pack collidingEntry
-                      <> "' differs in casing from requested '"
-                      <> name
-                      <> "'."))
-        Nothing -> do
-          let args = ["worktree", "remove", "--force", targetPath]
-          (code, out, err) <- runGit root args
-          if code == ExitSuccess
-            then pure (Right ())
-            else pure (Left ("Failed to remove worktree: " <> T.pack (if null err then out else err)))
+      collision <- checkWorktreeDirCollision root name
+      case collision of
+        Left err -> pure (Left err)
+        Right () -> do
+          let targetPath = worktreePath root name
+          (code, out, err) <- runGit root ["worktree", "remove", "--force", targetPath]
+          pure $ if code == ExitSuccess
+            then Right ()
+            else Left ("Failed to remove worktree: " <> T.pack (if null err then out else err))
 
 -- | Create a PR via gh CLI using direct argument vector.
 createPullRequest :: FilePath -> Text -> Text -> IO (Either Text Text)

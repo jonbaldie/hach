@@ -21,7 +21,8 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as BSL
 import Data.List (tails)
 import qualified Data.Map.Lazy as Map
-import Data.Maybe (listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (fromMaybe, listToMaybe, maybeToList)
+import Data.Monoid (First(..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -71,45 +72,37 @@ tokenizeGlob (c:xs)           = Lit c : tokenizeGlob xs
 matchGlob :: Text -> FilePath -> Bool
 matchGlob pat fp = matchToks (tokenizeGlob (T.unpack pat)) fp
 
+globStepDeltas :: GlobTok -> String -> [(Int, Int)]
+globStepDeltas (Lit c) (t : _) | t == c = [(1, 1)]
+globStepDeltas (Lit _) _ = []
+globStepDeltas Star (c : _) | c /= '/' = [(1, 0), (0, 1)]
+globStepDeltas Star _ = [(1, 0)]
+globStepDeltas DStar (_ : _) = [(1, 0), (0, 1)]
+globStepDeltas DStar [] = [(1, 0)]
+globStepDeltas DStarSlash tgt = (1, 0) : nextDirSegment tgt
+
+nextDirSegment :: String -> [(Int, Int)]
+nextDirSegment tgt = case break (== '/') tgt of
+  (pre, '/' : _) -> [(0, length pre + 1)]
+  _              -> []
+
 -- | Lazy DP over remaining-token / remaining-path suffixes.
 -- Cells are addressed by the 'tails' offset, never by partial '!!'.
 matchToks :: [GlobTok] -> String -> Bool
 matchToks toks target = cell 0 0
   where
-    tokSufs = tails toks
-    tgtSufs = tails target
-
     table :: Map.Map (Int, Int) Bool
     table = Map.fromList
       [ ((i, j), eval i j ts tgt)
-      | (i, ts)  <- zip [0..] tokSufs
-      , (j, tgt) <- zip [0..] tgtSufs
+      | (i, ts)  <- zip [0..] (tails toks)
+      , (j, tgt) <- zip [0..] (tails target)
       ]
 
     cell i j = Map.findWithDefault False (i, j) table
 
-    eval i j ts tgt = case ts of
-      [] ->
-        null tgt
-      Lit c : _ ->
-        case tgt of
-          t : _ | t == c -> cell (i + 1) (j + 1)
-          _              -> False
-      Star : _ ->
-        cell (i + 1) j
-          || case tgt of
-               (c : _) | c /= '/' -> cell i (j + 1)
-               _                  -> False
-      DStar : _ ->
-        cell (i + 1) j
-          || case tgt of
-               (_ : _) -> cell i (j + 1)
-               []      -> False
-      DStarSlash : _ ->
-        cell (i + 1) j
-          || case break (== '/') tgt of
-               (pre, '/' : _) -> cell i (j + length pre + 1)
-               _              -> False
+    eval _ _ [] tgt = null tgt
+    eval i j (tok : _) tgt =
+      any (\(di, dj) -> cell (i + di) (j + dj)) (globStepDeltas tok tgt)
 
 -- | Check if a single rule matches the given tool and path.
 matchRule :: PermissionRule -> Text -> Maybe FilePath -> Maybe PermissionDecision
@@ -174,6 +167,41 @@ evalPermissionForAuthorityAs
 evalPermissionForAuthorityAs mode rules canonical displayName args authority =
   evalPermissionForAuthorityPaths mode rules canonical displayName authority (maybeToList (extractPathArg args))
 
+-- | Policy invariants that take precedence over user rules.
+hardPolicyOverride :: PermissionMode -> ToolAuthority -> [FilePath] -> Maybe PermissionDecision
+hardPolicyOverride ModeBypassPermissions _ _ = Just PermAllow
+hardPolicyOverride _ AuthorityWorkspaceWrite paths
+  | any isProtectedPath paths =
+      Just (PermDeny ("Protected path: access denied to " <> maybe "" T.pack (listToMaybe paths)))
+hardPolicyOverride ModePlan authority _
+  | authority `notElem` [AuthorityRead, AuthorityInteraction] =
+      Just (PermDeny "Plan mode is read-only. Tool execution denied.")
+hardPolicyOverride _ _ _ = Nothing
+
+matchRulesForPaths :: [PermissionRule] -> Text -> [FilePath] -> Maybe PermissionDecision
+matchRulesForPaths rules canonical paths =
+  getFirst (foldMap (First . matchOne) rules)
+  where
+    matchOne r = case paths of
+      [] -> matchRule r canonical Nothing
+      _  -> getFirst (foldMap (First . matchRule r canonical . Just) paths)
+
+modeDefaultDecision :: PermissionMode -> ToolAuthority -> Text -> PermissionDecision
+modeDefaultDecision mode authority displayName = case mode of
+  ModeBypassPermissions -> PermAllow
+  ModeDontAsk           -> PermAllow
+  ModePlan              -> PermAllow
+  ModeDefault ->
+    allowOrAsk (`elem` [AuthorityRead, AuthorityInteraction]) "Tool execution requires approval: "
+  ModeAcceptEdits ->
+    allowOrAsk (/= AuthorityCommand) "Command execution requires approval: "
+  ModeAuto ->
+    allowOrAsk (`elem` [AuthorityRead, AuthorityWorkspaceWrite]) "Auto mode requires approval for: "
+  where
+    allowOrAsk isAllowed prompt
+      | isAllowed authority = PermAllow
+      | otherwise           = PermAsk (prompt <> displayName)
+
 -- | Evaluate a capability against all candidate path spellings (for example
 -- both the caller's logical path and its workspace-relative canonical target).
 evalPermissionForAuthorityPaths
@@ -184,29 +212,8 @@ evalPermissionForAuthorityPaths
   -> ToolAuthority
   -> [FilePath]
   -> PermissionDecision
-evalPermissionForAuthorityPaths mode rules canonical displayName authority paths
-  | mode == ModeBypassPermissions = PermAllow
-  | authority == AuthorityWorkspaceWrite && any isProtectedPath paths =
-      PermDeny ("Protected path: access denied to " <> maybe "" T.pack (listToMaybe paths))
-  | mode == ModePlan && authority `notElem` [AuthorityRead, AuthorityInteraction] =
-      PermDeny "Plan mode is read-only. Tool execution denied."
-  | otherwise =
-      case listToMaybe (concatMap matchRuleForPaths rules) of
-        Just decision -> decision
-        Nothing -> case mode of
-          ModePlan -> PermAllow
-          ModeDefault | authority == AuthorityInteraction -> PermAllow
-          ModeDefault | authority /= AuthorityRead -> PermAsk ("Tool execution requires approval: " <> displayName)
-          ModeDefault -> PermAllow
-          ModeAcceptEdits | authority == AuthorityInteraction -> PermAllow
-          ModeAcceptEdits | authority `elem` [AuthorityRead, AuthorityWorkspaceWrite] -> PermAllow
-          ModeAcceptEdits | authority == AuthorityCommand -> PermAsk ("Command execution requires approval: " <> displayName)
-          ModeAcceptEdits -> PermAsk ("Tool execution requires approval: " <> displayName)
-          ModeAuto | authority `elem` [AuthorityRead, AuthorityWorkspaceWrite] -> PermAllow
-          ModeAuto -> PermAsk ("Auto mode requires approval for: " <> displayName)
-          ModeDontAsk -> PermAllow
-          ModeBypassPermissions -> PermAllow
-  where
-    matchRuleForPaths r = case paths of
-      [] -> maybe [] pure (matchRule r canonical Nothing)
-      _  -> maybe [] pure (listToMaybe (mapMaybe (\p -> matchRule r canonical (Just p)) paths))
+evalPermissionForAuthorityPaths mode rules canonical displayName authority paths =
+  fromMaybe (modeDefaultDecision mode authority displayName) $
+    getFirst $
+      First (hardPolicyOverride mode authority paths)
+        <> First (matchRulesForPaths rules canonical paths)

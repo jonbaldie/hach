@@ -174,25 +174,35 @@ getLatestSessionId dir = fmap siId . listToMaybe <$> listSessions dir
 
 -- | Format history into human-readable text suitable for LLM compaction prompt.
 formatHistoryForCompaction :: [Message] -> Text
-formatHistoryForCompaction = T.unlines . map msgText
+formatHistoryForCompaction = T.unlines . map formatMessageForCompaction
+
+formatMessageForCompaction :: Message -> Text
+formatMessageForCompaction = \case
+  SystemMsg c -> "[System Instructions]: " <> c
+  UserMsg c -> "[User]: " <> c
+  GoalGuidanceMsg c -> "[Goal evaluator]: " <> c
+  GoalNoticeMsg c -> "[Goal evaluator]: " <> c
+  AssistantMsg mc tc -> formatAssistantCompaction mc tc
+  ToolMsg cid name c -> formatToolCompaction "Tool Result" cid name c
+  ToolOutcomeMsg outcome cid name c -> formatToolCompaction (toolOutcomeTag outcome) cid name c
+
+formatAssistantCompaction :: Maybe Text -> [ToolCall] -> Text
+formatAssistantCompaction mContent toolCalls = mainTxt <> toolTxt
   where
-    msgText = \case
-      SystemMsg c        -> "[System Instructions]: " <> c
-      UserMsg c          -> "[User]: " <> c
-      GoalGuidanceMsg c  -> "[Goal evaluator]: " <> c
-      GoalNoticeMsg c    -> "[Goal evaluator]: " <> c
-      AssistantMsg mc tc ->
-        let mainTxt = case mc of
-              Just c  -> "[Assistant]: " <> c
-              Nothing -> "[Assistant]"
-            toolTxt = if null tc then "" else " [Called tools: " <> T.intercalate ", " (map functionName tc) <> "]"
-        in mainTxt <> toolTxt
-      ToolMsg cid name c -> "[Tool Result " <> name <> " (" <> cid <> ")]: " <> T.take 300 c
-      ToolOutcomeMsg outcome cid name c -> "[" <> outcomeTag outcome <> " " <> name <> " (" <> cid <> ")]: " <> T.take 300 c
-    outcomeTag = \case
-      ToolOutcomeError     -> "Tool Error"
-      ToolOutcomeDenied    -> "Tool Denied"
-      ToolOutcomeCancelled -> "Tool Cancelled"
+    mainTxt = maybe "[Assistant]" ("[Assistant]: " <>) mContent
+    toolTxt
+      | null toolCalls = ""
+      | otherwise = " [Called tools: " <> T.intercalate ", " (map functionName toolCalls) <> "]"
+
+formatToolCompaction :: Text -> Text -> Text -> Text -> Text
+formatToolCompaction tag cid name content =
+  "[" <> tag <> " " <> name <> " (" <> cid <> ")]: " <> T.take 300 content
+
+toolOutcomeTag :: ToolOutcome -> Text
+toolOutcomeTag = \case
+  ToolOutcomeError     -> "Tool Error"
+  ToolOutcomeDenied    -> "Tool Denied"
+  ToolOutcomeCancelled -> "Tool Cancelled"
 
 -- | System prompt for LLM-based context compaction.
 compactionSystemPrompt :: Text

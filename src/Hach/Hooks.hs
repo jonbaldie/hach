@@ -10,6 +10,7 @@ module Hach.Hooks
 
 import Hach.Types
 import Hach.Tools (toolNameSpellings)
+import Control.Applicative ((<|>))
 import Control.Concurrent.Async (async)
 import Control.Monad (when)
 import Hach.Exception (trySync)
@@ -17,7 +18,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.ByteString.Lazy as BSL
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -100,6 +101,31 @@ postHookPayload url payload = do
     , responseTimeout = responseTimeoutMicro (30 * 1000000)
     } manager
 
+mergeSeparated :: Text -> Maybe Text -> Maybe Text -> Maybe Text
+mergeSeparated sep a b = case catMaybes [a, b] of
+  [] -> Nothing
+  xs -> Just (T.intercalate sep xs)
+
+mergeHookResult :: HookResult -> HookResult -> HookResult
+mergeHookResult r1 r2 = HookResult
+  { hrDecision          = hrDecision r2 <|> hrDecision r1
+  , hrAdditionalContext = mergeSeparated "\n" (hrAdditionalContext r1) (hrAdditionalContext r2)
+  , hrModifiedInput     = hrModifiedInput r2 <|> hrModifiedInput r1
+  , hrError             = mergeSeparated "; " (hrError r1) (hrError r2)
+  }
+
+isDeniedHookResult :: HookResult -> Bool
+isDeniedHookResult res = case hrDecision res of
+  Just (PermDeny _) -> True
+  _                 -> False
+
+spawnAsyncHook :: IO () -> FilePath -> Aeson.Value -> HookHandler -> IO ()
+spawnAsyncHook onAsyncFailure root payload handler = do
+  _ <- async $ do
+    res <- runHookHandler root payload handler
+    when (isJust (hrError res)) onAsyncFailure
+  pure ()
+
 -- | Execute all configured handlers for an event sequentially, merging results.
 -- Async handlers report failure in the background and never merge results.
 executeHooks
@@ -110,37 +136,19 @@ executeHooks
   -> Maybe Text
   -> Aeson.Value
   -> IO HookResult
-executeHooks onAsyncFailure root allHooks event mTool payload = do
-  let handlers = fromMaybe [] (Map.lookup event allHooks)
-      matching = filterMatchingHandlers mTool handlers
+executeHooks onAsyncFailure root allHooks event mTool payload =
   foldHandlers defaultHookResult matching
   where
+    matching = filterMatchingHandlers mTool (Map.findWithDefault [] event allHooks)
+
     foldHandlers acc [] = pure acc
     foldHandlers acc (h : hs)
       | hhAsync h = do
-          _ <- async $ do
-            res <- runHookHandler root payload h
-            when (isJust (hrError res)) onAsyncFailure
+          spawnAsyncHook onAsyncFailure root payload h
           foldHandlers acc hs
       | otherwise = do
           res <- runHookHandler root payload h
           let merged = mergeHookResult acc res
-          case hrDecision merged of
-            Just (PermDeny _) -> pure merged -- Early stop on block
-            _                 -> foldHandlers merged hs
-
-    mergeHookResult r1 r2 = HookResult
-      { hrDecision          = hrDecision r2 <|> hrDecision r1
-      , hrAdditionalContext = case (hrAdditionalContext r1, hrAdditionalContext r2) of
-          (Just c1, Just c2) -> Just (c1 <> "\n" <> c2)
-          (Just c1, Nothing) -> Just c1
-          (Nothing, Just c2) -> Just c2
-          (Nothing, Nothing) -> Nothing
-      , hrModifiedInput     = hrModifiedInput r2 <|> hrModifiedInput r1
-      , hrError             = case (hrError r1, hrError r2) of
-          (Just e1, Just e2) -> Just (e1 <> "; " <> e2)
-          (Just e1, Nothing) -> Just e1
-          (Nothing, Just e2) -> Just e2
-          (Nothing, Nothing) -> Nothing
-      }
-    (<|>) ma mb = case ma of Just a -> Just a; Nothing -> mb
+          if isDeniedHookResult merged
+            then pure merged
+            else foldHandlers merged hs

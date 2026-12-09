@@ -194,6 +194,7 @@ import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BSL
+import Data.Either (fromRight)
 import qualified Data.Map.Strict as Map
 import Data.List (find)
 import Data.Maybe (isNothing)
@@ -1512,75 +1513,99 @@ matchPattern p fp =
        then matchStarGlob p name || matchStarGlob p full
        else p `T.isInfixOf` name || p `T.isInfixOf` full
 
+grepMatchLimit :: Int
+grepMatchLimit = 100
+
+mkGrepLineMatcher :: Bool -> Text -> Text -> Bool
+mkGrepLineMatcher True query = (query `T.isInfixOf`)
+mkGrepLineMatcher False query =
+  let needle = T.toLower query
+  in (needle `T.isInfixOf`) . T.toLower
+
+formatGrepMatch :: FilePath -> Int -> Text -> Text
+formatGrepMatch rel lineNum line =
+  T.pack rel <> ":" <> T.pack (show lineNum) <> ": " <> line
+
+formatGrepResults :: [Text] -> Text
+formatGrepResults [] = "No matches found."
+formatGrepResults matches = T.unlines matches
+
+hasBinaryPrefix :: BS.ByteString -> Bool
+hasBinaryPrefix = BS.any (== 0) . BS.take 1024
+
+grepFileBytes :: (Text -> Bool) -> FilePath -> BS.ByteString -> [Text]
+grepFileBytes matchesLine rel bytes
+  | hasBinaryPrefix bytes = []
+  | otherwise =
+      [ formatGrepMatch rel lineNum line
+      | (lineNum, line) <- zip [1 :: Int ..] (T.lines txt)
+      , matchesLine line
+      ]
+  where
+    txt = TE.decodeUtf8With (\_ _ -> Just ' ') bytes
+
+grepSingleFile :: (Text -> Bool) -> FilePath -> FilePath -> IO [Text]
+grepSingleFile matchesLine rel full = do
+  res <- trySync (readContextBytes full)
+  pure $ case res of
+    Left _ -> []
+    Right bytes -> grepFileBytes matchesLine rel bytes
+
+grepHandleLimited :: (Text -> Bool) -> FilePath -> Int -> Handle -> IO [Text]
+grepHandleLimited matchesLine rel limit handle = go 1 limit []
+  where
+    go _ remaining acc | remaining <= 0 = pure (reverse acc)
+    go lineNum remaining acc = do
+      eof <- hIsEOF handle
+      if eof
+        then pure (reverse acc)
+        else do
+          bytes <- BSC.hGetLine handle
+          let line = TE.decodeUtf8With (\_ _ -> Just ' ') bytes
+          if matchesLine line
+            then go (lineNum + 1) (remaining - 1) (formatGrepMatch rel lineNum line : acc)
+            else go (lineNum + 1) remaining acc
+
+-- Check the same binary prefix as the direct-file path before reading
+-- lines. The handle is bracketed even when the limit ends a search early.
+grepFileLimited :: (Text -> Bool) -> Int -> FilePath -> FilePath -> IO [Text]
+grepFileLimited matchesLine limit rel full = do
+  result <- trySync $ withBinaryFile full ReadMode $ \handle -> do
+    prefix <- BS.hGet handle 1024
+    if BS.any (== 0) prefix
+      then pure []
+      else do
+        hSeek handle AbsoluteSeek 0
+        grepHandleLimited matchesLine rel limit handle
+  pure (fromRight [] result)
+
+grepDirectory :: Workspace -> (Text -> Bool) -> FilePath -> IO [Text]
+grepDirectory ws matchesLine startPath =
+  reverse <$> workspaceFiles ws startPath collect (lengthAtLeast grepMatchLimit) []
+  where
+    collect matches (rel, full) = do
+      found <- grepFileLimited matchesLine (grepMatchLimit - length matches) rel full
+      pure (reverse found ++ matches)
+
+grepResolvedPath :: Workspace -> (Text -> Bool) -> FilePath -> FilePath -> IO ToolResult
+grepResolvedPath ws matchesLine searchPath startPath = do
+  isFile <- doesFileExist startPath
+  isDir <- doesDirectoryExist startPath
+  if isFile
+    then do
+      rel <- relativeToWorkspace ws startPath
+      ToolSuccess . formatGrepResults <$> grepSingleFile matchesLine rel startPath
+    else if isDir
+      then ToolSuccess . formatGrepResults <$> grepDirectory ws matchesLine startPath
+      else pure $ ToolError ("Path does not exist: " <> T.pack searchPath)
+
 executeGrepSearch :: Workspace -> GrepSearchArgs -> IO ToolResult
 executeGrepSearch ws (GrepSearchArgs query searchPath caseSensitive) = do
   pathRes <- resolveWorkspacePath ws searchPath
   case pathRes of
     Left err -> pure $ ToolError (T.pack err)
-    Right startPath -> do
-      isDir <- doesDirectoryExist startPath
-      isFile <- doesFileExist startPath
-      if isFile
-        then do
-          rel <- relativeToWorkspace ws startPath
-          matches <- grepInFile rel startPath
-          pure $ ToolSuccess (if null matches then "No matches found." else T.unlines matches)
-        else if isDir
-          then do
-            matches <- workspaceFiles ws startPath collect (lengthAtLeast 100) []
-            let limited = reverse matches
-            pure $ ToolSuccess (if null limited then "No matches found." else T.unlines limited)
-          else
-            pure $ ToolError ("Path does not exist: " <> T.pack searchPath)
-  where
-    collect matches (rel, full) = do
-      found <- grepInFileLimited (100 - length matches) rel full
-      pure (reverse found ++ matches)
-
-    -- Check the same binary prefix as the direct-file path before reading
-    -- lines. The handle is bracketed even when the limit ends a search early.
-    grepInFileLimited limit rel full = do
-      result <- trySync (withBinaryFile full ReadMode $ \handle -> do
-        prefix <- BS.hGet handle 1024
-        if BS.any (== 0) prefix
-          then pure []
-          else do
-            hSeek handle AbsoluteSeek 0
-            let loop lineNum remaining acc
-                  | remaining == 0 = pure (reverse acc)
-                  | otherwise = do
-                      eof <- hIsEOF handle
-                      if eof
-                        then pure (reverse acc)
-                        else do
-                          bytes <- BSC.hGetLine handle
-                          let line = TE.decodeUtf8With (\_ _ -> Just ' ') bytes
-                              matches = if caseSensitive
-                                then query `T.isInfixOf` line
-                                else T.toLower query `T.isInfixOf` T.toLower line
-                              formatted = T.pack rel <> ":" <> T.pack (show lineNum) <> ": " <> line
-                          if matches
-                            then loop (lineNum + 1) (remaining - 1) (formatted : acc)
-                            else loop (lineNum + 1) remaining acc
-            loop (1 :: Int) limit [])
-      pure (either (const []) id result)
-
-    grepInFile rel full = do
-      res <- trySync (readContextBytes full)
-      case res of
-        Left _ -> pure []
-        Right bytes ->
-          if BS.any (== 0) (BS.take 1024 bytes)
-            then pure []
-            else do
-              let txt = TE.decodeUtf8With (\_ _ -> Just ' ') bytes
-                  ls = zip [1 :: Int ..] (T.lines txt)
-                  checkLine (_, line) =
-                    if caseSensitive
-                      then query `T.isInfixOf` line
-                      else T.toLower query `T.isInfixOf` T.toLower line
-                  matching = filter checkLine ls
-              pure [ T.pack rel <> ":" <> T.pack (show lineNum) <> ": " <> line | (lineNum, line) <- matching ]
+    Right startPath ->
+      grepResolvedPath ws (mkGrepLineMatcher caseSensitive query) searchPath startPath
 
 executeWebFetch :: WebFetchArgs -> IO ToolResult
 executeWebFetch (WebFetchArgs url) = do
