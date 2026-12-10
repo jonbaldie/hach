@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-module Hach.GoldenSpec (spec) where
+module Hach.GoldenSpec (spec, assertGolden) where
 
 import Brick.AttrMap (AttrMap)
 import qualified Brick.Main as M

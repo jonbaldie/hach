@@ -735,7 +735,7 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
 
       loginOk <- runHach (hachRun ws ["auth", "login", "antigravity"]) { hrEnv = baseEnv }
       hrExit loginOk `shouldBe` ExitSuccess
-      hrStdout loginOk `shouldContain` "hach auth models antigravity"
+      hrStdout loginOk `shouldContain` "hach --provider antigravity"
 
       loginFail <- runHach (hachRun ws ["auth", "login", "antigravity"]) { hrEnv = ("FAKE_AGY_MODE", "login-fail") : baseEnv }
       hrExit loginFail `shouldBe` ExitFailure 1

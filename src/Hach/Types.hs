@@ -16,6 +16,7 @@ module Hach.Types
   , SessionTokenUsage(..)
   , initialSessionTokenUsage
   , addUsageToSession
+  , validModelId
   , modelContextLimit
   , contextSaturationPercent
 
@@ -156,7 +157,7 @@ import Data.Aeson
 import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (FromJSONKeyFunction(..), Parser, parseMaybe, toJSONKeyText)
 import qualified Data.ByteString.Lazy as LBS
-import Data.Char (isAlphaNum, isDigit, isSpace)
+import Data.Char (GeneralCategory(Format), generalCategory, isAlphaNum, isControl, isDigit, isSpace)
 import Data.Foldable (find, toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -447,6 +448,10 @@ addUsageToSession u isEval s =
        , stuEvaluationTokens = stuEvaluationTokens s + evalInc
        , stuTotalCost        = costInc
        }
+
+validModelId :: Text -> Bool
+validModelId model = not (T.null model) && T.length model <= 200
+  && not (T.any (\c -> isSpace c || isControl c || generalCategory c == Format) model)
 
 -- | Resolve a model's context limit from metadata, supporting exact IDs and aliases.
 -- Returns 'Nothing' when metadata is missing or the model is not found.

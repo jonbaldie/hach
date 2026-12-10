@@ -4,6 +4,7 @@
 
 module Hach.Env
   ( EnvConfig(..)
+  , StartupConfig
   , EnvError(..)
   , renderEnvError
   , parseEnvContent
@@ -80,9 +81,11 @@ import System.Environment (lookupEnv)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, tryIOError)
 
 -- | Parsed environment configuration for running the agent harness.
-data EnvConfig = EnvConfig
+type StartupConfig = EnvConfig (Maybe Text)
+
+data EnvConfig model = EnvConfig
   { envConnection :: !InferenceConnection
-  , envModel    :: !Text
+  , envModel    :: !model
   , envSettings :: !Settings
   } deriving (Show, Eq)
 
@@ -223,11 +226,11 @@ resolveInferenceConfig
   -> Map Text Text   -- ^ Process environment (see 'inferenceEnvNames')
   -> Maybe Text      -- ^ .env file content
   -> Settings        -- ^ Layered settings
-  -> Either String EnvConfig
+  -> Either String StartupConfig
 resolveInferenceConfig flags env content settings = runIdentity $ runExceptT $
   resolveWithSaved (pure Nothing) flags env content settings
 
-resolveStoredInferenceConfig :: InferenceFlags -> Map Text Text -> Maybe Text -> Settings -> IO (Either String EnvConfig)
+resolveStoredInferenceConfig :: InferenceFlags -> Map Text Text -> Maybe Text -> Settings -> IO (Either String StartupConfig)
 resolveStoredInferenceConfig flags env content settings = runExceptT $
   resolveWithSaved (ExceptT (first T.unpack <$> savedOpenRouterKey)) flags env content settings
 
@@ -266,24 +269,20 @@ mkKeyedConnection keyName iface baseUrl mKey =
       | "Invalid base URL" `isPrefixOf` err = err
       | otherwise = keyName <> " is invalid: " <> err
 
-resolveChatGPTConfig :: InferenceContext -> Either String EnvConfig
+resolveChatGPTConfig :: InferenceContext -> Either String StartupConfig
 resolveChatGPTConfig ctx@InferenceContext{..} = do
   rejectBaseUrlFor "the ChatGPT plan" ctxFlags
-  model <- maybe (Left chatGPTModelMissing) Right (selectedModelOrSettings ctx)
   conn <- mkInferenceConnection InterfaceChatGPT openAIBaseUrl Nothing
-  pure (EnvConfig conn model ctxSettings)
-  where
-    chatGPTModelMissing =
-      "Choose a ChatGPT plan model with --model. Run hach auth models chatgpt to list available models."
+  pure (EnvConfig conn (selectedModelOrSettings ctx) ctxSettings)
 
-resolveExternalAgentConfig :: InferenceInterface -> String -> Text -> InferenceContext -> Either String EnvConfig
+resolveExternalAgentConfig :: InferenceInterface -> String -> Text -> InferenceContext -> Either String StartupConfig
 resolveExternalAgentConfig iface label endpoint ctx@InferenceContext{..} = do
   rejectBaseUrlFor label ctxFlags
-  let model = fromMaybe "" (selectedModelOrSettings ctx)
+  let model = selectedModelOrSettings ctx
   conn <- mkInferenceConnection iface endpoint Nothing
   pure (EnvConfig conn model ctxSettings)
 
-resolveOpenAICompatibleConfig :: InferenceContext -> Either String EnvConfig
+resolveOpenAICompatibleConfig :: InferenceContext -> Either String StartupConfig
 resolveOpenAICompatibleConfig ctx@InferenceContext{..} = do
   let baseUrl = fromMaybe openAIBaseUrl
         (flagBaseUrl ctxFlags
@@ -294,9 +293,9 @@ resolveOpenAICompatibleConfig ctx@InferenceContext{..} = do
       mModel = (flagModel ctxFlags >>= nonBlankText)
         <|> lookupNonBlank "OPENAI_MODEL" ctx
         <|> (setModel ctxSettings >>= nonBlankText)
-  model <- maybe (Left compatibleModelMissing) Right mModel
+  if mKey == Nothing && mModel == Nothing then Left compatibleModelMissing else pure ()
   conn <- mkKeyedConnection "OPENAI_API_KEY" InterfaceOpenAICompatible baseUrl mKey
-  pure (EnvConfig conn model ctxSettings)
+  pure (EnvConfig conn mModel ctxSettings)
   where
     compatibleModelMissing =
       "openai-compatible model not specified (use --model CLI flag, OPENAI_MODEL env var or .env entry, or settings.json)"
@@ -308,7 +307,7 @@ resolveOpenRouterKey saved baseUrl ctx = case lookupNonBlank "OPENROUTER_API_KEY
     | baseUrl == openRouterBaseUrl -> saved >>= except . maybe (Left openRouterKeyMissing) Right
     | otherwise -> except (Left openRouterKeyMissing)
 
-resolveOpenRouterConfig :: Monad m => ExceptT String m (Maybe Text) -> InferenceContext -> ExceptT String m EnvConfig
+resolveOpenRouterConfig :: Monad m => ExceptT String m (Maybe Text) -> InferenceContext -> ExceptT String m StartupConfig
 resolveOpenRouterConfig saved ctx@InferenceContext{..} = do
   let baseUrl = fromMaybe openRouterBaseUrl (flagBaseUrl ctxFlags)
       mModel = (flagModel ctxFlags >>= nonBlankText)
@@ -317,14 +316,10 @@ resolveOpenRouterConfig saved ctx@InferenceContext{..} = do
         <|> (Map.lookup "OPENROUTER_MODEL" ctxDotEnv >>= nonBlankText)
         <|> (setModel ctxSettings >>= nonBlankText)
   key <- resolveOpenRouterKey saved baseUrl ctx
-  model <- except $ maybe (Left openRouterModelMissing) Right mModel
   conn <- except $ mkKeyedConnection "OPENROUTER_API_KEY" InterfaceOpenRouter baseUrl (Just key)
-  pure (EnvConfig conn model ctxSettings)
-  where
-    openRouterModelMissing =
-      "OpenRouter model not specified (use --model CLI flag, OPENROUTER_MODEL env var, line 2 of .env, or settings.json)"
+  pure (EnvConfig conn mModel ctxSettings)
 
-resolveWithSaved :: Monad m => ExceptT String m (Maybe Text) -> InferenceFlags -> Map Text Text -> Maybe Text -> Settings -> ExceptT String m EnvConfig
+resolveWithSaved :: Monad m => ExceptT String m (Maybe Text) -> InferenceFlags -> Map Text Text -> Maybe Text -> Settings -> ExceptT String m StartupConfig
 resolveWithSaved saved flags processEnv mDotEnvContent settings = do
   let dotEnv = maybe Map.empty parseEnvContent mDotEnvContent
       ctx = InferenceContext flags processEnv dotEnv mDotEnvContent settings
@@ -353,7 +348,7 @@ resolveConfigWithSettings
   -> Maybe Text      -- ^ OS process environment OPENROUTER_MODEL
   -> Maybe Text      -- ^ .env file content
   -> Settings        -- ^ Layered settings
-  -> Either String EnvConfig
+  -> Either String StartupConfig
 resolveConfigWithSettings mCliModel mOsApiKey mOsModel =
   resolveInferenceConfig
     noInferenceFlags { flagProvider = Just "openrouter", flagModel = mCliModel }
@@ -370,7 +365,7 @@ resolveConfigWith
   -> Maybe Text      -- ^ OS process environment OPENROUTER_API_KEY
   -> Maybe Text      -- ^ OS process environment OPENROUTER_MODEL
   -> Maybe Text      -- ^ .env file content
-  -> Either String EnvConfig
+  -> Either String StartupConfig
 resolveConfigWith mCliModel mOsApiKey mOsModel mDotEnvContent =
   resolveConfigWithSettings mCliModel mOsApiKey mOsModel mDotEnvContent defaultSettings
 
@@ -397,17 +392,17 @@ renderEnvError (EnvConfigUnresolved err) =
 resolveEnvConfig
   :: InferenceFlags   -- ^ Command-line inference choices
   -> Maybe FilePath   -- ^ Optional path to .env file
-  -> IO (Either EnvError EnvConfig)
+  -> IO (Either EnvError StartupConfig)
 resolveEnvConfig flags mDotEnvPath =
   resolveEnvConfigWith flags mDotEnvPath (loadLayeredSettings ".")
 
 -- | Resolve configuration using settings already loaded for startup.
-resolveEnvConfigWithSettings :: InferenceFlags -> Maybe FilePath -> Settings -> IO (Either EnvError EnvConfig)
+resolveEnvConfigWithSettings :: InferenceFlags -> Maybe FilePath -> Settings -> IO (Either EnvError StartupConfig)
 resolveEnvConfigWithSettings flags mDotEnvPath settings =
   resolveEnvConfigWith flags mDotEnvPath (pure (Right settings))
 
 resolveEnvConfigWith
-  :: InferenceFlags -> Maybe FilePath -> IO (Either SettingsError Settings) -> IO (Either EnvError EnvConfig)
+  :: InferenceFlags -> Maybe FilePath -> IO (Either SettingsError Settings) -> IO (Either EnvError StartupConfig)
 resolveEnvConfigWith flags mDotEnvPath loadSettings = runExceptT $ do
   content <- case mDotEnvPath of
     Nothing -> pure Nothing
@@ -419,7 +414,7 @@ resolveEnvConfigWith flags mDotEnvPath loadSettings = runExceptT $ do
 
 -- An alternate catalog must not send process or saved credentials to an
 -- endpoint supplied by the workspace. The startup connection is reused as-is.
-resolveTuiModelConfig :: InferenceInterface -> Text -> IO (Either EnvError EnvConfig)
+resolveTuiModelConfig :: InferenceInterface -> Text -> IO (Either EnvError StartupConfig)
 resolveTuiModelConfig iface model = do
   env <- readInferenceEnv
   loadUserSettings >>= \case
@@ -449,7 +444,7 @@ readDotEnv path = do
 
 -- | Load configuration from the environment and a .env file, as the live
 -- integration executable does.
-loadEnvConfig :: FilePath -> IO (Either EnvError EnvConfig)
+loadEnvConfig :: FilePath -> IO (Either EnvError StartupConfig)
 loadEnvConfig path = resolveEnvConfig noInferenceFlags (Just path)
 
 -- Project instruction discovery is owned by Hach.Memory; these exports remain

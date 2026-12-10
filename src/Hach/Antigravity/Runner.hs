@@ -55,6 +55,7 @@ import Control.Concurrent.STM
   , readTVarIO
   , writeTVar
   )
+import Control.Applicative ((<|>))
 import Control.Exception (bracket_, finally, onException)
 import Control.Monad (void, when)
 import Data.Map.Strict (Map)
@@ -102,7 +103,7 @@ antigravityModels = externalAgentModels AntigravityAgent
 
 externalAgentModels :: ExternalAgent -> FilePath -> IO (Either Text [Text])
 externalAgentModels agent workspace = do
-  launchRes <- startExternalRuntime agent workspace Nothing Nothing
+  launchRes <- launchExternalRuntime agent workspace Nothing (const Nothing)
   case launchRes of
     Left err -> pure (Left err)
     Right launch -> pure (Right (alAvailableModels launch))
@@ -112,12 +113,18 @@ startAntigravityRuntime :: FilePath -> Maybe Text -> Maybe Text -> IO (Either Te
 startAntigravityRuntime = startExternalRuntime AntigravityAgent
 
 startExternalRuntime :: ExternalAgent -> FilePath -> Maybe Text -> Maybe Text -> IO (Either Text AntigravityLaunch)
-startExternalRuntime agent workspace mExistingSid mRequestedModel = do
+startExternalRuntime agent workspace sid model = launchExternalRuntime agent workspace sid (chooseModel sid model)
+
+chooseModel :: Maybe Text -> Maybe Text -> [Text] -> Maybe Text
+chooseModel sid model available = nonBlankText model <|> if isJust sid then Nothing else listToMaybe available
+
+launchExternalRuntime :: ExternalAgent -> FilePath -> Maybe Text -> ([Text] -> Maybe Text) -> IO (Either Text AntigravityLaunch)
+launchExternalRuntime agent workspace mExistingSid selectModel = do
   clientRes <- startAcpClientFor agent workspace
   case clientRes of
     Left err -> pure (Left (renderAcpErrorFor agent err))
     Right client -> do
-      res <- startAntigravityRuntimeWithClient client workspace mExistingSid mRequestedModel
+      res <- launchWithClient client workspace mExistingSid selectModel
         `onException` stopAcpClient client
       case res of
         Left err -> stopAcpClient client >> pure (Left err)
@@ -129,7 +136,10 @@ startAntigravityRuntimeWithClient
   -> Maybe Text
   -> Maybe Text
   -> IO (Either Text AntigravityLaunch)
-startAntigravityRuntimeWithClient client workspace mExistingSid mRequestedModel = do
+startAntigravityRuntimeWithClient client workspace sid model = launchWithClient client workspace sid (chooseModel sid model)
+
+launchWithClient :: AcpClient -> FilePath -> Maybe Text -> ([Text] -> Maybe Text) -> IO (Either Text AntigravityLaunch)
+launchWithClient client workspace mExistingSid selectModel = do
   -- Keep update notifications suppressed across handshake and session/load replay.
   atomically $ do
     writeTVar (acOnUpdate client) (\_ _ -> pure ())
@@ -150,7 +160,7 @@ startAntigravityRuntimeWithClient client workspace mExistingSid mRequestedModel 
         Right sess -> do
           let avail = map amiModelId (asrAvailableModels sess)
               sid = asrSessionId sess
-          modelRes <- resolveAndSetModel client sid avail (asrCurrentModelId sess) mRequestedModel
+          modelRes <- resolveAndSetModel client sid avail (asrCurrentModelId sess) (selectModel avail)
           case modelRes of
             Left err -> pure (Left err)
             Right resolvedModel -> do
