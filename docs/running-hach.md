@@ -87,8 +87,8 @@ These options apply when Hach runs tools. Grok Build and Antigravity reject them
 
 - `hach --autocompact 150k` shortens conversation history after a response reports at least 150,000 tokens. Later requests and resumed sessions use the shortened history. This is not an upper bound on request size. Automatic compaction is off unless configured.
 - `hach --max-budget-usd AMOUNT` checks reported cost before each request, including `/goal` checks. A single request can exceed the remaining budget. A positive limit cannot bound spending when the provider omits cost.
-- Without a configured model, Hach selects the first model listed by the selected authenticated provider. An explicit model from flags, the environment, or settings takes precedence. Keyless OpenAI-compatible endpoints still require a configured model. For automatic discovery at a custom compatible endpoint, set its URL in your shell, user settings, or `--base-url`. A project cannot redirect that credentialed lookup.
-- `hach --effort auto` uses the provider's default reasoning effort. Without an override, a new session uses `medium` unless the discovered model advertises only other levels. In that case Hach leaves effort to the provider. Use `/effort` to change the level on models that offer a choice.
+- Without a configured model, OpenCode Go uses `muse-ember-1.1-free`. Other authenticated providers use the first model in their catalog. An explicit model takes precedence. Keyless OpenAI-compatible endpoints still require a configured model. For automatic discovery at a custom compatible endpoint, set its URL in your shell, user settings, or `--base-url`. A project cannot redirect that credentialed lookup.
+- `hach --effort auto` uses the provider's default reasoning effort. Without an override, Hach leaves effort to OpenCode Go. Other new sessions use `medium` unless the discovered model advertises only other levels. Use `/effort` to change the level on models that offer a choice.
 
 ## Update Hach
 

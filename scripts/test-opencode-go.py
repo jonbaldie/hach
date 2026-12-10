@@ -56,6 +56,7 @@ class Api(QuietHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        assert 'reasoning' not in request, 'Chat Completions request used OpenRouter reasoning format'
         messages = [m for m in request['messages'] if m['role'] != 'system']
         prompt = next(m['content'] for m in reversed(messages) if m['role'] == 'user')
         self.server.calls.append({
