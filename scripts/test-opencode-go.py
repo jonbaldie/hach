@@ -65,6 +65,8 @@ class Api(QuietHandler):
             'model': request['model'], 'effort': request.get('reasoning_effort', 'omitted'),
             'roles': [m['role'] for m in messages],
         })
+        if '<transcript>' in prompt:
+            return self.reply({'choices': [{'message': {'role': 'assistant', 'content': 'Yes.'}}]})
         if prompt == 'reject':
             return self.reply({'error': {'message': f'bad credential {KEY}'}}, 401)
         if prompt == 'redirect':
@@ -167,6 +169,13 @@ def cli_contract(binary, workspace, env, server):
     errors['redirect'] = failure('redirect', *go)
     success('compatible', '--provider', 'openai-compatible', '--base-url', 'https://compatible.test/v1',
             '--model', 'other-model', OPENAI_API_KEY='other-key')
+    compatible = ('--provider', 'openai-compatible', '--base-url', 'https://compatible.test/v1',
+                  '--model', 'other-model', '--permission-mode', 'plan')
+    judge_env = {'OPENAI_API_KEY': 'other-key', 'CLAUDE_CODE_GOAL_PROVIDER': 'opencode-go',
+                 'CLAUDE_CODE_STOP_HOOK_BLOCK_CAP': '1', 'HACH_GOAL_TRUST': json.dumps({str(workspace): True})}
+    result = run(*compatible, '/goal finish', **judge_env, ANTHROPIC_DEFAULT_HAIKU_MODEL='judge-model')
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    errors['missing_judge_key'] = failure('/goal finish', *compatible, **judge_env, OPENCODE_API_KEY=' ')
     assert set(server.targets) == {GO, 'compatible.test:443'}, server.targets
     return errors
 

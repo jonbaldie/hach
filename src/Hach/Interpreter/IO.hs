@@ -27,7 +27,7 @@ module Hach.Interpreter.IO
 
 import Hach.Core
 import Hach.ChatGPT.Responses (ResponsesReplay, sendChatGPTResponsesWithRetry)
-import Hach.Env (EnvConfig(envConnection), InferenceFlags(..), inferenceEnvNames, noInferenceFlags, readDotEnv, resolveStoredInferenceConfig)
+import Hach.Env (EnvConfig(envConnection, envModel), InferenceFlags(..), inferenceEnvNames, noInferenceFlags, readDotEnv, resolveStoredInferenceConfig)
 import qualified Hach.Git as Git
 import Hach.Hooks (executeHooks)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile, loadHierarchicalMemory, resolveMemoryImports)
@@ -462,14 +462,16 @@ evaluateGoalIO env condition transcript = do
       modelOverride <- nonBlankEnv "ANTHROPIC_DEFAULT_HAIKU_MODEL"
       provider <- fmap T.toLower <$> nonBlankEnv "CLAUDE_CODE_GOAL_PROVIDER"
       effort <- nonBlankEnv "CLAUDE_CODE_GOAL_REASONING_EFFORT"
-      target@(conn, model, _) <- evaluatorTarget env modelOverride provider
-      result <- ask effort target
-      case result of
-        GoalEvaluatorError err _
-          | icInterface conn == InterfaceOpenAICompatible
-          , conn /= ioConnection env || model /= ioModel env
-          , missingCompatibleModel model err -> evaluatorTarget env Nothing Nothing >>= ask effort
-        _ -> pure result
+      evaluatorTarget env modelOverride provider >>= \case
+        Left err -> pure (GoalEvaluatorError err Nothing)
+        Right target@(conn, model, _) -> do
+          result <- ask effort target
+          case result of
+            GoalEvaluatorError err _
+              | icInterface conn == InterfaceOpenAICompatible
+              , conn /= ioConnection env || model /= ioModel env
+              , missingCompatibleModel model err -> selectEvaluatorTarget env (ioConnection env) Nothing >>= ask effort
+            _ -> pure result
 
     ask effort (conn, model, contextWindow) =
       if T.null (T.strip model)
@@ -516,18 +518,18 @@ nonBlankEnv name = fmap nonBlank (lookupEnv name)
       text <- T.strip . T.pack <$> raw
       if T.null text then Nothing else Just text
 
-evaluatorTarget :: IOEnv -> Maybe Text -> Maybe Text -> IO (InferenceConnection, Text, Int)
+evaluatorTarget :: IOEnv -> Maybe Text -> Maybe Text -> IO (Either Text (InferenceConnection, Text, Int))
 evaluatorTarget env _ _ | icInterface (ioConnection env) == InterfaceChatGPT =
-  pure (ioConnection env, ioModel env, 200000)
+  pure (Right (ioConnection env, ioModel env, 200000))
 evaluatorTarget env modelOverride provider =
   case traverse (parseInferenceInterface . normalizeProviderAlias) provider of
-    Left _ -> selectEvaluatorTarget env session Nothing
-    Right (Just iface) | iface /= icInterface session -> do
-      mConn <- resolveEvaluatorProviderConnection env modelOverride iface
-      case mConn of
-        Nothing -> selectEvaluatorTarget env session Nothing
-        Just conn -> selectEvaluatorTarget env conn (modelOverride <|> Just (ioModel env))
-    _ -> selectEvaluatorTarget env session modelOverride
+    Left _ -> Right <$> selectEvaluatorTarget env session Nothing
+    Right (Just iface) | iface /= icInterface session ->
+      resolveEvaluatorProviderConfig env modelOverride iface >>= \case
+        Left err | iface == InterfaceOpenCodeGo -> pure (Left (T.pack err))
+        Left _ -> Right <$> selectEvaluatorTarget env session Nothing
+        Right cfg -> Right <$> selectEvaluatorTarget env (envConnection cfg) (Just (envModel cfg))
+    _ -> Right <$> selectEvaluatorTarget env session modelOverride
   where
     session = ioConnection env
 
@@ -535,18 +537,16 @@ normalizeProviderAlias :: Text -> Text
 normalizeProviderAlias "openai" = "openai-compatible"
 normalizeProviderAlias name = name
 
-resolveEvaluatorProviderConnection
-  :: IOEnv -> Maybe Text -> InferenceInterface -> IO (Maybe InferenceConnection)
-resolveEvaluatorProviderConnection env modelOverride iface = do
+resolveEvaluatorProviderConfig
+  :: IOEnv -> Maybe Text -> InferenceInterface -> IO (Either String EnvConfig)
+resolveEvaluatorProviderConfig env modelOverride iface = do
   vars <- mapM (\name -> fmap (name,) <$> nonBlankEnv (T.unpack name)) inferenceEnvNames
   dotEnv <- try (readDotEnv (ioWorkspace env </> ".env")) :: IO (Either IOException (Maybe Text))
   let flags = noInferenceFlags
         { flagProvider = Just (interfaceName iface)
-        , flagModel = modelOverride <|> Just (ioModel env)
+        , flagModel = if iface == InterfaceOpenCodeGo then modelOverride else modelOverride <|> Just (ioModel env)
         }
-  result <- resolveStoredInferenceConfig flags (Map.fromList (catMaybes vars))
-    (fromRight Nothing dotEnv) defaultSettings
-  pure (either (const Nothing) (Just . envConnection) result)
+  resolveStoredInferenceConfig flags (Map.fromList (catMaybes vars)) (fromRight Nothing dotEnv) defaultSettings
 
 loadEvaluatorModelLimits
   :: IOEnv -> InferenceConnection -> Maybe Text -> IO (Maybe (Map Text Int))
@@ -572,7 +572,7 @@ selectEvaluatorTarget env conn requested = do
   let target model = (conn, model, evaluatorContextWindow limits model)
   case requested of
     Nothing -> pure (target (ioModel env))
-    Just name | icInterface conn `elem` [InterfaceOpenAICompatible, InterfaceChatGPT] ->
+    Just name | icInterface conn `elem` [InterfaceOpenAICompatible, InterfaceOpenCodeGo, InterfaceChatGPT] ->
       pure (target name)
     Just name -> case limits >>= findCachedModel name . Map.keys of
       Just model -> pure (target model)

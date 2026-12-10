@@ -14,6 +14,7 @@
   "errors": {
     "custom_url": "Configuration error: --base-url cannot be used with OpenCode Go.\nRun hach --help for the inference configuration options.",
     "invalid_key": "Configuration error: OPENCODE_API_KEY is invalid: the API key contains a line break.\nRun hach --help for the inference configuration options.",
+    "missing_judge_key": "Goal not met: condition not satisfied",
     "missing_key": "Configuration error: OPENCODE_API_KEY is required for OpenCode Go.\nRun hach --help for the inference configuration options.",
     "redirect": "OpenCode Go API error (HTTP 307): redirect refused; inference requests are never redirected. Check the base URL.",
     "remote_401": "OpenCode Go API error (HTTP 401): bad credential [REDACTED]"
@@ -146,16 +147,40 @@
       "user_agent": null
     },
     {
+      "authorization": "Bearer other-key",
+      "effort": "medium",
+      "host": "compatible.test",
+      "model": "other-model",
+      "path": "/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": null,
+      "user_agent": null
+    },
+    {
       "authorization": "Bearer fixture-go-token",
       "effort": "omitted",
       "host": "opencode.ai",
-      "model": "muse-ember-1.1-free",
+      "model": "judge-model",
       "path": "/inference/go/openai/v1/chat/completions",
       "roles": [
         "user"
       ],
       "session": "session-8",
       "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer other-key",
+      "effort": "medium",
+      "host": "compatible.test",
+      "model": "other-model",
+      "path": "/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": null,
+      "user_agent": null
     },
     {
       "authorization": "Bearer fixture-go-token",
@@ -166,7 +191,7 @@
       "roles": [
         "user"
       ],
-      "session": "session-8",
+      "session": "session-9",
       "user_agent": "hach/<version>"
     },
     {
@@ -179,6 +204,18 @@
         "user"
       ],
       "session": "session-9",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "muse-ember-1.1-free",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": "session-10",
       "user_agent": "hach/<version>"
     },
     {
@@ -208,7 +245,7 @@
         "assistant",
         "user"
       ],
-      "session": "session-9",
+      "session": "session-10",
       "user_agent": "hach/<version>"
     }
   ]
