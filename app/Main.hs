@@ -31,7 +31,10 @@ import Hach.Inference
   , InferenceInterface(..)
   , ProviderCapabilities(..)
   , ModelInfo(miId, miEfforts)
+  , discoverOpenCodeGoModel
   , fetchHttpModels
+  , freeGoModelId
+  , openCodeGoPreferredModel
   , openAIBaseUrl
   , chatCompletionsEndpoint
   , newInferenceManager
@@ -374,24 +377,39 @@ resolveStartupModel opts EnvConfig{..} = case icInterface envConnection of
     chatGPTModel = do
       available <- chatGPTModelOptions >>= checked
       selected <- case envModel of
-        Nothing -> firstAvailable available
+        Nothing -> firstStartupModel opts available
         Just requested -> case lookup requested available of
           Just efforts -> pure (requested, efforts)
           Nothing -> failConfigurationFor opts "Model not available for this ChatGPT plan. Run hach auth models chatgpt."
       pure (StartupModel (fst selected) (snd selected) (Just available))
     httpModel = case envModel of
       Just model -> pure (StartupModel model Nothing Nothing)
-      Nothing -> do
-        verifyCatalogEndpoint opts envConnection
-        manager <- trySync newInferenceManager >>= either (const (failConfigurationFor opts (T.unpack httpClientInitializationError))) pure
-        entries <- fetchHttpModels manager envConnection >>= checked
-        entry <- firstAvailable (fromMaybe [] entries)
-        pure (StartupModel (miId entry) (miEfforts entry) Nothing)
+      Nothing -> discoverStartupHttpModel opts envConnection
     checked :: Either T.Text a -> IO a
     checked = either (failConfigurationFor opts . T.unpack) pure
-    firstAvailable :: [a] -> IO a
-    firstAvailable (first : _) = pure first
-    firstAvailable [] = failConfigurationFor opts "No usable model in the provider catalog. Check provider access or specify --model."
+
+discoverStartupHttpModel :: CliOptions -> InferenceConnection -> IO StartupModel
+discoverStartupHttpModel opts conn = do
+  verifyCatalogEndpoint opts conn
+  manager <- trySync newInferenceManager >>= either (const (failConfigurationFor opts (T.unpack httpClientInitializationError))) pure
+  if icInterface conn == InterfaceOpenCodeGo
+    then do
+      model <- freeGoModelId <$> (discoverOpenCodeGoModel manager conn >>= checked)
+      when (model /= openCodeGoPreferredModel) $
+        TIO.hPutStrLn stderr ("OpenCode Go selected another free model: " <> model)
+      pure (StartupModel model Nothing Nothing)
+    else do
+      entries <- fetchHttpModels manager conn >>= checked
+      entry <- firstStartupModel opts (fromMaybe [] entries)
+      pure (StartupModel (miId entry) (miEfforts entry) Nothing)
+  where
+    checked :: Either T.Text a -> IO a
+    checked = either (failConfigurationFor opts . T.unpack) pure
+
+firstStartupModel :: CliOptions -> [a] -> IO a
+firstStartupModel _ (first : _) = pure first
+firstStartupModel opts [] = failConfigurationFor opts
+  "No usable model in the provider catalog. Check provider access or specify --model."
 
 resolveStartupEffort :: CliOptions -> InferenceInterface -> Settings -> IO (Maybe EffortLevel)
 resolveStartupEffort opts iface settings = case optEffort opts of

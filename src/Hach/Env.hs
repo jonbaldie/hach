@@ -308,7 +308,7 @@ resolveOpenCodeGoConfig ctx@InferenceContext{..} = do
   rejectBaseUrlFor "OpenCode Go" ctxFlags
   key <- maybe (Left "OPENCODE_API_KEY is required for OpenCode Go.") Right (lookupNonBlank "OPENCODE_API_KEY" ctx)
   conn <- mkKeyedConnection "OPENCODE_API_KEY" InterfaceOpenCodeGo openCodeGoBaseUrl (Just key)
-  pure (EnvConfig conn (Just (fromMaybe "muse-ember-1.1-free" (selectedModelOrSettings ctx))) ctxSettings)
+  pure (EnvConfig conn (selectedModelOrSettings ctx) ctxSettings)
 
 resolveOpenRouterKey :: Monad m => ExceptT String m (Maybe Text) -> Text -> InferenceContext -> ExceptT String m Text
 resolveOpenRouterKey saved baseUrl ctx = case lookupNonBlank "OPENROUTER_API_KEY" ctx of

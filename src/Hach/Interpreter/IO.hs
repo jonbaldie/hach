@@ -528,10 +528,19 @@ evaluatorTarget env modelOverride provider =
       resolveEvaluatorProviderConfig env modelOverride iface >>= \case
         Left err | iface == InterfaceOpenCodeGo -> pure (Left (T.pack err))
         Left _ -> Right <$> selectEvaluatorTarget env session Nothing
-        Right cfg -> Right <$> selectEvaluatorTarget env (envConnection cfg) (envModel cfg)
+        Right cfg -> configuredEvaluatorTarget env cfg
     _ -> Right <$> selectEvaluatorTarget env session modelOverride
   where
     session = ioConnection env
+
+configuredEvaluatorTarget :: IOEnv -> StartupConfig -> IO (Either Text (InferenceConnection, Text, Int))
+configuredEvaluatorTarget env config = case (icInterface conn, envModel config) of
+  (InterfaceOpenCodeGo, Nothing) -> do
+    model <- discoverOpenCodeGoModel (ioManager env) conn
+    traverse (selectEvaluatorTarget env conn . Just . freeGoModelId) model
+  (_, model) -> Right <$> selectEvaluatorTarget env conn model
+  where
+    conn = envConnection config
 
 normalizeProviderAlias :: Text -> Text
 normalizeProviderAlias "openai" = "openai-compatible"
