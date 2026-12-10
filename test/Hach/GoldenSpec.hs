@@ -57,6 +57,13 @@ import Hach.Permissions (evalPermissionForAuthorityPaths, matchRule)
 import Hach.Settings (defaultSettings)
 import Hach.TUI.App (messagesToTranscriptItems, transcriptToMessages)
 import Hach.TUI.State (updateTui)
+import Hach.TUI.Theme
+  ( Rgb (..)
+  , ThemePolarity (..)
+  , contrastRatio
+  , themeAttrMap
+  , vtyColorToRgb
+  )
 import Hach.TUI.Types
   ( FocusArea (..)
   , ToolCard (..)
@@ -664,6 +671,58 @@ renderStyledTuiGolden am =
       (\(label, region, st) -> ["=== " <> label <> " ===", renderStyledTuiFrame am st region])
       styledTuiScenes
 
+collectNonWhitespaceSpans :: AttrMap -> TuiState -> (Int, Int) -> [(Vty.Attr, T.Text)]
+collectNonWhitespaceSpans am st region =
+  let pic = M.renderWidget (Just am) (drawUI st) region
+      rows = V.toList (PTS.displayOpsForPic pic region)
+      keep = \case
+        Span.TextSpan attr _ _ lazyTxt ->
+          let txt = TL.toStrict lazyTxt
+           in if T.null (T.strip txt) then Nothing else Just (attr, txt)
+        Span.Skip _ -> Nothing
+        Span.RowEnd _ -> Nothing
+   in concatMap (mapMaybe keep . V.toList) rows
+
+resolveSpanColor :: Rgb -> Vty.MaybeDefault Vty.Color -> Either String Rgb
+resolveSpanColor fallback = \case
+  Vty.SetTo c -> maybe (Left ("Unsupported Vty color: " <> show c)) Right (vtyColorToRgb c)
+  Vty.Default -> Right fallback
+  Vty.KeepCurrent -> Right fallback
+
+assertSceneContrast :: String -> Rgb -> Rgb -> Double -> AttrMap -> (T.Text, (Int, Int), TuiState) -> Expectation
+assertSceneContrast bgName defaultFg defaultBg minRatio am (label, region, st) =
+  mapM_ checkSpan (collectNonWhitespaceSpans am st region)
+  where
+    checkSpan (attr, txt) =
+      case (resolveSpanColor defaultFg (Vty.attrForeColor attr), resolveSpanColor defaultBg (Vty.attrBackColor attr)) of
+        (Left err, _) -> expectationFailure err
+        (_, Left err) -> expectationFailure err
+        (Right fgRgb, Right bgRgb) -> do
+          let ratio = contrastRatio fgRgb bgRgb
+          if ratio >= minRatio
+            then pure ()
+            else
+              expectationFailure $
+                "Insufficient contrast (" <> show ratio <> " < " <> show minRatio <> ") on "
+                  <> bgName <> " in " <> T.unpack label <> " for span " <> show txt
+                  <> " fg=" <> show fgRgb <> " bg=" <> show bgRgb
+
+assertSceneDistinctFgBg :: Rgb -> Rgb -> AttrMap -> (T.Text, (Int, Int), TuiState) -> Expectation
+assertSceneDistinctFgBg defaultFg defaultBg am (label, region, st) =
+  mapM_ checkSpan (collectNonWhitespaceSpans am st region)
+  where
+    checkSpan (attr, txt) =
+      case (resolveSpanColor defaultFg (Vty.attrForeColor attr), resolveSpanColor defaultBg (Vty.attrBackColor attr)) of
+        (Left err, _) -> expectationFailure err
+        (_, Left err) -> expectationFailure err
+        (Right fgRgb, Right bgRgb) ->
+          if fgRgb /= bgRgb
+            then pure ()
+            else
+              expectationFailure $
+                "Invisible same-color span in " <> T.unpack label <> " for span " <> show txt
+                  <> " color=" <> show fgRgb
+
 renderGoalUnrecoverableGolden :: T.Text
 renderGoalUnrecoverableGolden =
   T.unlines
@@ -703,6 +762,18 @@ spec = describe "Golden behavior pins" $ do
   it "pins dark-mode styled TUI frames (colors, backgrounds, styles)" $ do
     installWideGlyphWidths
     assertGolden "tui-styled-dark" (renderStyledTuiGolden tuiAttrMap)
+
+  it "pins light-mode styled TUI frames (colors, backgrounds, styles)" $ do
+    installWideGlyphWidths
+    assertGolden "tui-styled-light" (renderStyledTuiGolden (themeAttrMap LightTheme))
+
+  it "enforces WCAG AA contrast on every rendered light-mode span" $ do
+    installWideGlyphWidths
+    let lightMap = themeAttrMap LightTheme
+        darkMap = themeAttrMap DarkTheme
+    mapM_ (assertSceneContrast "Terminal.app white" (Rgb 0 0 0) (Rgb 255 255 255) 4.5 lightMap) styledTuiScenes
+    mapM_ (assertSceneContrast "Solarized Light" (Rgb 0 0 0) (Rgb 253 246 227) 4.0 lightMap) styledTuiScenes
+    mapM_ (assertSceneDistinctFgBg (Rgb 255 255 255) (Rgb 0 0 0) darkMap) styledTuiScenes
 
   it "pins goal unrecoverable error classification" $
     assertGolden "goal-unrecoverable" renderGoalUnrecoverableGolden

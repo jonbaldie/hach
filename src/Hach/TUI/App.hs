@@ -89,7 +89,8 @@ import Hach.Tools
 import Hach.TUI.Models
 import Hach.TUI.Prompt (resizePrompt)
 import Hach.TUI.State
-import Hach.TUI.Terminal (buildTuiVty)
+import Hach.TUI.Terminal (buildTuiVty, buildTuiVtyWithTheme)
+import Hach.TUI.Theme (themeAttrMap)
 import Hach.TUI.Types
 import Hach.TUI.UI
 import Hach.Types
@@ -940,12 +941,19 @@ mkTuiApp runtime restoredState startingState initialActions = App
       (cols, _) <- liftIO $ Vty.displayBounds output
       applyTransition runtime False restoredState
         (resizeInput cols startingState { tsMouseReporting = reporting }) initialActions
-  , appAttrMap      = const tuiAttrMap
+  , appAttrMap      = themeAttrMap . tsActiveTheme
   }
 
 openTuiVty :: Bool -> IO Vty.Vty
 openTuiVty mouseEnabled = trySync (buildTuiVty mouseEnabled) >>= \case
   Right vty -> pure vty
+  Left _ -> do
+    TIO.hPutStrLn stderr "The Hach TUI requires a usable terminal. Check TERM and retry or use --no-tui."
+    exitFailure
+
+openTuiSession :: Bool -> Maybe Text -> IO (Vty.Vty, ThemeResolution)
+openTuiSession mouseEnabled mTheme = trySync (buildTuiVtyWithTheme mouseEnabled mTheme) >>= \case
+  Right session -> pure session
   Left _ -> do
     TIO.hPutStrLn stderr "The Hach TUI requires a usable terminal. Check TERM and retry or use --no-tui."
     exitFailure
@@ -1009,7 +1017,6 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
         , tsProviderCaps = caps
         }
       (restoredState, readyState) = applyStartupNotices now mRestoredCondition caps baseState
-      (startingState, initialActions) = initialTuiLaunch initialPrompt readyState
       runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv routeRef catalogProbe modelPolicy mAppendPrompt
         mMaxBudgetUsd mAutoCompactLimit
         (saveTuiGoalSlot destination sessionSlotRef)
@@ -1018,8 +1025,13 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
         (rotateTuiSession destination sessionSlotRef routeRef)
         (commitTuiSessionRoute routeRef sessionSlotRef)
         logoutOnExit
-      app = mkTuiApp runtime restoredState startingState initialActions
       buildVty = openTuiVty mouseEnabled
+      runWithSession (initialVty, resolvedTheme) =
+        let resolvedRestored = applyThemeResolution resolvedTheme restoredState
+            resolvedReady = applyThemeResolution resolvedTheme readyState
+            (resolvedStarting, initialActions) = initialTuiLaunch initialPrompt resolvedReady
+            app = mkTuiApp runtime resolvedRestored resolvedStarting initialActions
+        in customMain initialVty buildVty (Just eventChan) app resolvedStarting
 
   -- Vty's built-in width table under-measures the UI's double-width glyphs,
   -- which shifts everything drawn after them and breaks border alignment.
@@ -1027,7 +1039,7 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
 
   flip finally (stopTuiRuntime runtime) $ do
     finalState <- withAsync (forever (threadDelay 1000000 >> writeBChan eventChan EvGoalTick)) $ \_ ->
-      bracket buildVty Vty.shutdown (\initialVty -> customMain initialVty buildVty (Just eventChan) app startingState)
+      bracket (openTuiSession mouseEnabled mTheme) (Vty.shutdown . fst) runWithSession
     saveTuiSessionSlot destination sessionSlotRef saveRunSession finalState
   runLogoutOnExit logoutOnExit
 
@@ -1451,6 +1463,7 @@ transcriptCacheInvalidated prev final =
     , tsTranscriptScrollMode final /= tsTranscriptScrollMode prev
     , tsHistoryWindow final /= tsHistoryWindow prev
     , tsStatus final /= tsStatus prev
+    , tsActiveTheme final /= tsActiveTheme prev
     ]
 
 applyTransition :: TuiRuntime -> Bool -> TuiState -> TuiState -> [TuiAction] -> EventM Name TuiState ()

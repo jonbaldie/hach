@@ -20,6 +20,7 @@ import qualified Hach.InferenceTuiSpec as InferenceTuiSpec
 import qualified Hach.ToolsSpec as ToolsSpec
 import qualified Hach.TUISpec as TUISpec
 import qualified Hach.TUILayoutSpec as TUILayoutSpec
+import qualified Hach.ThemeSpec as ThemeSpec
 import qualified Hach.PropertySpec as PropertySpec
 import qualified Hach.RegressionSpec as RegressionSpec
 import qualified Hach.GoalFuzzSpec as GoalFuzzSpec
@@ -87,6 +88,7 @@ specs =
   , ("Hach.InferenceTuiSpec", describe "Hach.Inference (TUI acceptance)" InferenceTuiSpec.spec)
   , ("Hach.TUISpec", describe "Hach.TUI (Pure Reducer Seam)" TUISpec.spec)
   , ("Hach.TUILayoutSpec", describe "Hach.TUI (Layout / Border Alignment)" TUILayoutSpec.spec)
+  , ("Hach.ThemeSpec", describe "Hach.Theme" ThemeSpec.spec)
   , ("Hach.PropertySpec", describe "Hach.Property (CGPT & Fuzzing)" PropertySpec.spec)
   , ("Hach.RegressionSpec", describe "Hach.Regression (high-level laws)" RegressionSpec.spec)
   , ("Hach.GoalFuzzSpec", describe "Hach.GoalFuzz (CGPT /goal campaign)" GoalFuzzSpec.spec)

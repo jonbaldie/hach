@@ -46,6 +46,11 @@ module Hach.TUI.Types
 
     -- * State
   , TuiState(..)
+  , ThemePolarity(..)
+  , ThemeSource(..)
+  , ThemeDetectionSource(..)
+  , ThemeResolution(..)
+  , applyThemeResolution
   , RunState(..)
   , TranscriptScrollMode(..)
   , TranscriptViewport(..)
@@ -119,6 +124,7 @@ import Hach.Logout (LogoutProvider)
 import Hach.Skills (SkillCatalog, inputSlashCompletion)
 import Hach.TUI.Models
 import Hach.TUI.Prompt (PromptBuffer, promptBuffer, promptText, caretFromEnd, leftCharsReversed)
+import Hach.TUI.Theme (ThemeDetectionSource(..), ThemePolarity(..), ThemeResolution(..), ThemeSource(..))
 import Hach.Types (AgentEvent, EffortLevel, GoalState(..), GoalStatus(..), Message, PermissionMode (..), SessionTokenUsage, TokenUsage, ToolResult, initialSessionTokenUsage, modelContextLimit, toolResultToText)
 import Control.Applicative ((<|>))
 import Data.Foldable (toList)
@@ -560,7 +566,9 @@ data TuiState = TuiState
   , tsPermissionMode     :: !PermissionMode
   , tsPendingAsk         :: !(Maybe PermissionPrompt)
   , tsTheme              :: !(Maybe Text)
-    -- ^ Theme named in settings; reported by @/theme@, not yet applied.
+  , tsActiveTheme        :: !ThemePolarity
+  , tsThemeSource        :: !ThemeSource
+  , tsDetectedTheme      :: !(Maybe (ThemePolarity, ThemeDetectionSource))
   , tsProjectInstructions :: !(Maybe FilePath)
     -- ^ Instructions file loaded into the system prompt at launch.
   , tsCostPolicy         :: !CostPolicy
@@ -656,6 +664,9 @@ initialTuiState model maxTurns = TuiState
   , tsPermissionMode     = ModeDefault
   , tsPendingAsk         = Nothing
   , tsTheme              = Nothing
+  , tsActiveTheme        = DarkTheme
+  , tsThemeSource        = ThemeDefault
+  , tsDetectedTheme      = Nothing
   , tsProjectInstructions = Nothing
   , tsCostPolicy         = CostReportedOnly
   , tsModelLimits        = Map.empty
@@ -669,6 +680,13 @@ initialTuiState model maxTurns = TuiState
   , tsDiscoveringModels  = False
   , tsProviderCaps       = providerCapabilities InterfaceOpenRouter
   , tsStreamingReply     = Nothing
+  }
+
+applyThemeResolution :: ThemeResolution -> TuiState -> TuiState
+applyThemeResolution ThemeResolution{..} state = state
+  { tsActiveTheme = trPolarity
+  , tsThemeSource = trSource
+  , tsDetectedTheme = trDetected
   }
 
 tsInputCaretFromEnd :: TuiState -> Int

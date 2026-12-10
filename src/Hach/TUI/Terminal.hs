@@ -1,18 +1,41 @@
-module Hach.TUI.Terminal (buildTuiVty) where
+module Hach.TUI.Terminal
+  ( buildTuiVty
+  , buildTuiVtyWithTheme
+  ) where
 
-import Control.Exception (finally, mask_, onException)
+import Control.Concurrent (threadWaitRead)
+import Control.Exception (bracket_, finally, mask_, onException)
 import Control.Monad (unless, when)
 import Data.Bits (testBit)
+import qualified Data.ByteString as BS
 import Data.Char (ord)
+import Data.Either (fromRight)
 import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
+import Data.Text (Text)
+import qualified Data.Text as T
+import Foreign.Marshal.Alloc (allocaBytes)
+import Foreign.Ptr (castPtr)
+import GHC.Clock (getMonotonicTime)
 import qualified Graphics.Vty as Vty
 import qualified Graphics.Vty.Platform.Unix as VtyUnix
 import Graphics.Vty.Platform.Unix.Settings (defaultSettings)
+import Hach.Exception (trySync)
+import Hach.TUI.Theme
+  ( Rgb
+  , ThemeProbeInput(..)
+  , ThemeResolution
+  , hasDa1Response
+  , parseOsc11Response
+  , resolveTheme
+  , shouldProbeTerminalTheme
+  )
 import System.Console.Terminfo (getCapability, setupTerm, tiGetOutput)
 import System.Environment (lookupEnv)
-import System.Posix.IO (stdInput)
+import System.Posix.IO (fdReadBuf, fdWriteBuf, stdInput, stdOutput)
 import System.Posix.Terminal
+import System.Posix.Types (Fd)
+import System.Timeout (timeout)
 
 buildTuiVty :: Bool -> IO Vty.Vty
 buildTuiVty mouseEnabled = mask_ $ do
@@ -22,6 +45,88 @@ buildTuiVty mouseEnabled = mask_ $ do
   original <- getTerminalAttributes stdInput
   vty <- initVtyWithInlcr (buildVtyConfig directITerm) original
   configureOutputModes mouseEnabled directITerm original vty
+
+buildTuiVtyWithTheme :: Bool -> Maybe Text -> IO (Vty.Vty, ThemeResolution)
+buildTuiVtyWithTheme mouseEnabled mSetting = do
+  term <- resolveTermName
+  validateTerminalCapabilities term
+  directITerm <- isDirectITerm term
+  original <- getTerminalAttributes stdInput
+  resolved <- resolveStartupTheme mSetting term original
+  vty <- mask_ $ do
+    rawVty <- initVtyWithInlcr (buildVtyConfig directITerm) original
+    configureOutputModes mouseEnabled directITerm original rawVty
+  pure (vty, resolved)
+
+resolveStartupTheme :: Maybe Text -> String -> TerminalAttributes -> IO ThemeResolution
+resolveStartupTheme mSetting term original
+  | not (shouldProbeTerminalTheme mSetting) =
+      pure (resolveTheme (ThemeProbeInput mSetting Nothing Nothing))
+  | otherwise = do
+      inMux <- isInMultiplexer term
+      mOsc11 <- if inMux then pure Nothing else probeOsc11Background original
+      mColorFgBg <- fmap T.pack <$> lookupEnv "COLORFGBG"
+      pure (resolveTheme (ThemeProbeInput mSetting mOsc11 mColorFgBg))
+
+-- BEL terminates the OSC 11 query for broadest terminal compatibility and
+-- avoids hanging naive OSC strippers that only scan for BEL.
+osc11Query :: BS.ByteString
+osc11Query = "\ESC]11;?\BEL\ESC[c"
+
+osc11DeadlineSeconds :: Double
+osc11DeadlineSeconds = 0.08
+
+osc11MaxBytes :: Int
+osc11MaxBytes = 4096
+
+probeAttrs :: TerminalAttributes -> TerminalAttributes
+probeAttrs original =
+  let noCanon = withoutMode original ProcessInput
+      noEcho = withoutMode noCanon EnableEcho
+      minZero = withMinInput noEcho 0
+  in withTime minZero 0
+
+writeAllFd :: Fd -> BS.ByteString -> IO ()
+writeAllFd fd bs
+  | BS.null bs = pure ()
+  | otherwise = do
+      written <- BS.useAsCStringLen bs $ \(ptr, len) ->
+        fdWriteBuf fd (castPtr ptr) (fromIntegral len)
+      when (written > 0) $
+        writeAllFd fd (BS.drop (fromIntegral written) bs)
+
+readFdChunk :: Fd -> Int -> IO BS.ByteString
+readFdChunk fd maxBytes =
+  allocaBytes maxBytes $ \buf -> do
+    n <- fdReadBuf fd buf (fromIntegral maxBytes)
+    if n == 0
+      then pure BS.empty
+      else BS.packCStringLen (castPtr buf, fromIntegral n)
+
+readOsc11UntilDa1 :: Double -> BS.ByteString -> IO BS.ByteString
+readOsc11UntilDa1 deadline acc
+  | hasDa1Response acc || BS.length acc >= osc11MaxBytes = pure acc
+  | otherwise = do
+      now <- getMonotonicTime
+      let remainingUs = floor ((deadline - now) * 1000000)
+      if remainingUs <= 0
+        then pure acc
+        else timeout remainingUs (threadWaitRead stdInput) >>= \case
+          Nothing -> pure acc
+          Just () -> do
+            chunk <- readFdChunk stdInput 256
+            if BS.null chunk
+              then pure acc
+              else readOsc11UntilDa1 deadline (acc <> chunk)
+
+probeOsc11Background :: TerminalAttributes -> IO (Maybe Rgb)
+probeOsc11Background original =
+  fromRight Nothing <$> trySync (bracket_ (setTtyAttrs (probeAttrs original)) (setTtyAttrs original) runProbe)
+  where
+    runProbe = do
+      writeAllFd stdOutput osc11Query
+      deadline <- (+ osc11DeadlineSeconds) <$> getMonotonicTime
+      parseOsc11Response <$> readOsc11UntilDa1 deadline BS.empty
 
 resolveTermName :: IO String
 resolveTermName =
@@ -38,14 +143,18 @@ validateTerminalCapabilities term = do
   unless (all (isJust . getCapability outputInfo . tiGetOutput) ["cup", "sgr0", "clear", "el"]) $
     fail "TERM lacks display capabilities"
 
+isInMultiplexer :: String -> IO Bool
+isInMultiplexer term = do
+  multiplexers <- traverse lookupEnv ["TMUX", "STY"]
+  pure $
+    any (maybe False (not . null)) multiplexers
+      || any (`isPrefixOf` term) ["screen", "tmux"]
+
 isDirectITerm :: String -> IO Bool
 isDirectITerm term = do
   program <- lookupEnv "TERM_PROGRAM"
-  multiplexers <- traverse lookupEnv ["TMUX", "STY"]
-  pure $
-    program == Just "iTerm.app"
-      && all (maybe True null) multiplexers
-      && not (any (`isPrefixOf` term) ["screen", "tmux"])
+  inMux <- isInMultiplexer term
+  pure (program == Just "iTerm.app" && not inMux)
 
 buildVtyConfig :: Bool -> Vty.VtyUserConfig
 buildVtyConfig directITerm =
