@@ -67,7 +67,8 @@ import Control.Monad (forM_, unless, void, when)
 import Data.Char (isSpace)
 import Data.Either (fromRight)
 import Data.List ((\\))
-import Data.Maybe (catMaybes, fromMaybe, isJust)
+import Control.Applicative ((<|>))
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import System.Directory (doesDirectoryExist, getCurrentDirectory, makeAbsolute)
@@ -356,8 +357,8 @@ verifyCatalogEndpoint :: CliOptions -> InferenceConnection -> IO ()
 verifyCatalogEndpoint opts conn = when (icInterface conn == InterfaceOpenAICompatible && optBaseUrl opts == Nothing) $ do
   processUrl <- fmap T.pack <$> lookupEnv "OPENAI_BASE_URL"
   userUrl <- either (const Nothing) setLlmBaseUrl <$> loadUserSettings
-  let trusted = [openAIBaseUrl] <> catMaybes [processUrl, userUrl]
-  unless (Right (icEndpoint conn) `elem` map chatCompletionsEndpoint trusted) $
+  let trusted = fromMaybe openAIBaseUrl (processUrl <|> userUrl)
+  unless (Right (icEndpoint conn) == chatCompletionsEndpoint trusted) $
     failConfigurationFor opts "Automatic model discovery requires a trusted endpoint. Set --base-url, OPENAI_BASE_URL in your shell, or llm_base_url in user settings."
 
 resolveStartupModel :: CliOptions -> StartupConfig -> IO StartupModel

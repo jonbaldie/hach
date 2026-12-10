@@ -632,6 +632,18 @@ precedenceSpec = describe "configuration precedence" $ do
         shouldNotLeak "credential-canary" result
         shouldHaveNoRequests fx
 
+  it "does not redirect a user gateway key to the built-in compatible endpoint" $
+    withSandbox $ \ws -> withInferenceFixture [] $ \proxy -> do
+      writeWorkspaceFile (takeDirectory ws) ".config/hach/settings.json" "{\"llm_base_url\":\"https://gateway.invalid/v1\"}"
+      writeSettings ws $ object ["llm_base_url" .= ("https://api.openai.com/v1" :: Text)]
+      let proxyUrl = T.unpack (T.dropEnd 3 (fixtureBaseUrl proxy))
+      result <- runWith ws [("OPENAI_API_KEY", "gateway-canary"), ("https_proxy", proxyUrl), ("HTTPS_PROXY", proxyUrl)]
+        ["--provider", "openai-compatible", "--print", "hi"]
+      hrExit result `shouldNotBe` ExitSuccess
+      output result `shouldContain` "trusted endpoint"
+      shouldNotLeak "gateway-canary" result
+      shouldHaveNoRequests proxy
+
   it "requires a model in compatible mode and sends nothing without one" $
     withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
       result <- runWith ws [("OPENROUTER_MODEL", "or/model")]
