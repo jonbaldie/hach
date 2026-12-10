@@ -56,16 +56,18 @@ import Hach.Inference.Retry (withInferenceResponse)
 import Hach.WireTurn (providerMessage, wireTurns)
 import Control.Applicative ((<|>))
 import Control.Exception
-  ( IOException, SomeAsyncException, SomeException, bracketOnError, displayException, finally
-  , fromException, throwIO, toException, try
+  ( IOException, SomeException, bracketOnError, displayException, finally
+  , fromException, try
   )
 import Data.Aeson
-  ( FromJSON(..), ToJSON(..), Value, object, withObject, (.:), (.:?), (.=)
+  ( FromJSON(..), Key, ToJSON(..), Value, object, withObject, (.:), (.:?), (.=)
   )
 import qualified Data.Aeson as Aeson
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
-import Control.Monad (forM, forM_, guard, void)
+import Control.Monad (forM, forM_, guard, join, void)
+import Data.Either (rights)
+import Data.Foldable (traverse_)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, mapMaybe)
@@ -91,7 +93,7 @@ import Network.HTTP.Client
   , responseTimeoutMicro
   )
 import Network.HTTP.Client.TLS (tlsManagerSettings)
-import Network.HTTP.Types.Header (hAuthorization, hContentType)
+import Network.HTTP.Types.Header (HeaderName, hAuthorization, hContentType)
 import Network.HTTP.Types.Status (statusCode, statusMessage)
 import System.Directory
   ( createDirectoryIfMissing, doesFileExist, getHomeDirectory, getXdgDirectory
@@ -212,70 +214,116 @@ validateApiKey key
 -- gateway prefix is kept as given.
 chatCompletionsEndpoint :: Text -> Either String Text
 chatCompletionsEndpoint raw = do
-  let url = T.strip raw
-  when' (T.null url) "the base URL is blank."
-  when' (T.any (\c -> isSpace c || isControl c) url)
-    "the base URL contains whitespace or control characters."
-  (scheme, rest) <- splitScheme url
-  let (authority, path) = T.break (== '/') rest
-  when' (T.any (== '?') rest) "the base URL must not contain a query string."
-  when' (T.any (== '#') rest) "the base URL must not contain a fragment."
-  when' (T.any (== '@') authority) "the base URL must not contain user credentials."
-  validateAuthority authority
-  validatePath path
-  let root = T.dropWhileEnd (== '/') path
-  when' ("/chat/completions" `T.isSuffixOf` T.toLower root)
-    "give the API root (for example http://localhost:8080/v1), not the /chat/completions route; hach appends it."
-  let endpoint = scheme <> "://" <> authority <> root <> "/chat/completions"
+  endpoint <- first (formatBaseUrlError raw) (normalizeBaseUrl raw)
   case parseRequest (T.unpack endpoint) :: Maybe Request of
     Just _  -> Right endpoint
     Nothing -> Left "the base URL is not a valid URL."
-  where
-    when' cond msg = if cond then Left (baseUrlError msg) else Right ()
-    -- A URL carrying userinfo is not echoed: it may hold a password.
-    baseUrlError msg
-      | hasUserinfo = "Invalid base URL: " <> msg
-      | otherwise = "Invalid base URL " <> show (T.strip raw) <> ": " <> msg
-    hasUserinfo =
-      T.any (== '@') . T.takeWhile (`notElem` ("/?#" :: String)) . snd $ T.breakOnEnd "://" raw
 
-    splitScheme url =
-      case T.breakOn "://" url of
-        (s, r) | not (T.null r), T.toLower s `elem` ["http", "https"] ->
-          Right (T.toLower s, T.drop 3 r)
-        _ -> Left (baseUrlError "it must be an absolute http:// or https:// URL.")
+-- A URL carrying userinfo is not echoed: it may hold a password.
+formatBaseUrlError :: Text -> String -> String
+formatBaseUrlError raw msg
+  | urlHasUserinfo raw = "Invalid base URL: " <> msg
+  | otherwise = "Invalid base URL " <> show (T.strip raw) <> ": " <> msg
 
-    validateAuthority authority = do
-      (host, portPart) <- case T.uncons authority of
-        Just ('[', v6) -> case T.breakOn "]" v6 of
-          (addr, close)
-            | not (T.null close), not (T.null addr)
-            , T.all (\c -> isHexDigit c || c `elem` (":." :: String)) addr ->
-                Right (addr, T.drop 1 close)
-          _ -> Left (baseUrlError "the IPv6 host is malformed.")
-        _ -> do
-          let (h, p) = T.break (== ':') authority
-          when' (T.any (not . isHostChar) h) "the host contains invalid characters."
-          Right (h, p)
-      when' (T.null host) "the base URL has no host."
-      case T.uncons portPart of
-        Nothing -> Right ()
-        Just (':', port)
-          | not (T.null port), T.all isDigit port
-          , Just n <- readMaybe (T.unpack port) :: Maybe Int
-          , n >= 1, n <= 65535 -> Right ()
-        _ -> Left (baseUrlError "the port is malformed.")
+urlHasUserinfo :: Text -> Bool
+urlHasUserinfo =
+  T.any (== '@') . T.takeWhile (`notElem` ("/?#" :: String)) . snd . T.breakOnEnd "://"
 
-    isHostChar c = isAscii c && (isAlphaNum c || c `elem` ("-._~" :: String))
+rejectIf :: Bool -> String -> Either String ()
+rejectIf True msg = Left msg
+rejectIf False _ = Right ()
 
-    validatePath path = go (T.unpack path)
-      where
-        go [] = Right ()
-        go ('%' : a : b : cs) | isHexDigit a && isHexDigit b = go cs
-        go ('%' : _) = Left (baseUrlError "the path contains a malformed percent escape.")
-        go (c : cs)
-          | isAscii c && (isAlphaNum c || c `elem` ("/-._~!$&'()*+,;=:@" :: String)) = go cs
-          | otherwise = Left (baseUrlError "the path contains characters that must be percent-encoded.")
+checkRules :: [(Bool, String)] -> Either String ()
+checkRules = traverse_ (uncurry rejectIf)
+
+normalizeBaseUrl :: Text -> Either String Text
+normalizeBaseUrl raw = do
+  let url = T.strip raw
+  checkRules
+    [ (T.null url, "the base URL is blank.")
+    , (T.any (\c -> isSpace c || isControl c) url, "the base URL contains whitespace or control characters.")
+    ]
+  (scheme, rest) <- splitHttpScheme url
+  let (authority, path) = T.break (== '/') rest
+  checkRules
+    [ (T.any (== '?') rest, "the base URL must not contain a query string.")
+    , (T.any (== '#') rest, "the base URL must not contain a fragment.")
+    , (T.any (== '@') authority, "the base URL must not contain user credentials.")
+    ]
+  validateAuthority authority
+  validateUrlPath path
+  let root = T.dropWhileEnd (== '/') path
+  rejectIf
+    ("/chat/completions" `T.isSuffixOf` T.toLower root)
+    "give the API root (for example http://localhost:8080/v1), not the /chat/completions route; hach appends it."
+  pure (scheme <> "://" <> authority <> root <> "/chat/completions")
+
+splitHttpScheme :: Text -> Either String (Text, Text)
+splitHttpScheme url = case T.breakOn "://" url of
+  (s, r)
+    | not (T.null r) && T.toLower s `elem` ["http", "https"] ->
+        Right (T.toLower s, T.drop 3 r)
+  _ -> Left "it must be an absolute http:// or https:// URL."
+
+validateAuthority :: Text -> Either String ()
+validateAuthority authority = do
+  (host, portPart) <- splitAuthorityHostPort authority
+  rejectIf (T.null host) "the base URL has no host."
+  validatePortPart portPart
+
+splitAuthorityHostPort :: Text -> Either String (Text, Text)
+splitAuthorityHostPort authority = case T.uncons authority of
+  Just ('[', v6) -> parseIpv6Authority v6
+  _ -> do
+    let (host, portPart) = T.break (== ':') authority
+    rejectIf (T.any (not . isHostChar) host) "the host contains invalid characters."
+    Right (host, portPart)
+
+parseIpv6Authority :: Text -> Either String (Text, Text)
+parseIpv6Authority v6 = case T.breakOn "]" v6 of
+  (addr, close)
+    | not (T.null close) && not (T.null addr) && T.all isIpv6Char addr ->
+        Right (addr, T.drop 1 close)
+  _ -> Left "the IPv6 host is malformed."
+
+isIpv6Char :: Char -> Bool
+isIpv6Char c = isHexDigit c || c `elem` (":." :: String)
+
+isHostChar :: Char -> Bool
+isHostChar c = isAscii c && (isAlphaNum c || c `elem` ("-._~" :: String))
+
+validatePortPart :: Text -> Either String ()
+validatePortPart portPart = case T.uncons portPart of
+  Nothing -> Right ()
+  Just (':', port)
+    | isValidPortText port -> Right ()
+  _ -> Left "the port is malformed."
+
+isValidPortText :: Text -> Bool
+isValidPortText port =
+  not (T.null port)
+    && T.all isDigit port
+    && case readMaybe (T.unpack port) :: Maybe Int of
+         Just n -> n >= 1 && n <= 65535
+         Nothing -> False
+
+validateUrlPath :: Text -> Either String ()
+validateUrlPath = validatePathChars . T.unpack
+
+validatePathChars :: String -> Either String ()
+validatePathChars [] = Right ()
+validatePathChars ('%' : rest) = validatePercentEscape rest >>= validatePathChars
+validatePathChars (c : cs)
+  | isAllowedPathChar c = validatePathChars cs
+  | otherwise = Left "the path contains characters that must be percent-encoded."
+
+validatePercentEscape :: String -> Either String String
+validatePercentEscape (a : b : cs)
+  | isHexDigit a && isHexDigit b = Right cs
+validatePercentEscape _ = Left "the path contains a malformed percent escape."
+
+isAllowedPathChar :: Char -> Bool
+isAllowedPathChar c = isAscii c && (isAlphaNum c || c `elem` ("/-._~!$&'()*+,;=:@" :: String))
 
 -- | How the TUI accounts for cost the endpoint does not report. OpenRouter
 -- and compatible providers use reported cost only; missing cost stays unknown.
@@ -397,39 +445,75 @@ data ModelInfo = ModelInfo
   } deriving (Show, Eq)
 
 fetchHttpModels :: Manager -> InferenceConnection -> IO (Either Text (Maybe [ModelInfo]))
-fetchHttpModels manager conn = case T.stripSuffix "/chat/completions" (icEndpoint conn) of
-  Just base | icInterface conn `elem` [InterfaceOpenRouter, InterfaceOpenAICompatible] -> do
-    result <- trySync (requestModels manager conn (base <> "/models"))
-    pure $ case result of
-      Right (status, _) | status == 401 || status == 403 ->
-        Left "The provider rejected the model catalog credentials."
-      Right (_, body) -> Right (body >>= parseCatalog)
-      Left _ -> Right Nothing
-  _ -> pure (Right Nothing)
+fetchHttpModels manager conn = case httpModelsEndpoint conn of
+  Nothing -> pure (Right Nothing)
+  Just endpoint -> do
+    result <- trySync (requestModels manager conn endpoint)
+    pure (classifyModelsResponse (icApiKey conn) result)
+
+httpModelsEndpoint :: InferenceConnection -> Maybe Text
+httpModelsEndpoint conn
+  | icInterface conn `elem` [InterfaceOpenRouter, InterfaceOpenAICompatible] =
+      (<> "/models") <$> T.stripSuffix "/chat/completions" (icEndpoint conn)
+  | otherwise = Nothing
+
+classifyModelsResponse
+  :: Maybe Text
+  -> Either SomeException (Int, Maybe LBS.ByteString)
+  -> Either Text (Maybe [ModelInfo])
+classifyModelsResponse _ (Right (status, _))
+  | status == 401 || status == 403 =
+      Left "The provider rejected the model catalog credentials."
+classifyModelsResponse mKey (Right (_, body)) =
+  Right (body >>= parseModelCatalog mKey)
+classifyModelsResponse _ (Left _) = Right Nothing
+
+parseModelCatalog :: Maybe Text -> LBS.ByteString -> Maybe [ModelInfo]
+parseModelCatalog mKey bytes = do
+  value <- Aeson.decode bytes
+  AesonTypes.parseMaybe
+    (withObject "model catalog" (\o -> mapMaybe (AesonTypes.parseMaybe (parseModelEntry mKey)) <$> o .: "data"))
+    value
+
+parseModelEntry :: Maybe Text -> Value -> AesonTypes.Parser ModelInfo
+parseModelEntry mKey = withObject "model" $ \o -> do
+  model <- o .: "id"
+  guard (isValidModelId mKey model)
+  let label = sanitizeModelLabel . redactSecret mKey <$> optionalField o "name"
+      ctx = optionalField o "context_length"
+      efforts = parseModelEfforts o
+  pure (ModelInfo model label ctx efforts)
+
+isValidModelId :: Maybe Text -> Text -> Bool
+isValidModelId mKey model =
+  not (T.null model)
+    && T.length model <= 200
+    && not (T.any isInvalidModelIdChar model)
+    && redactSecret mKey model == model
+
+parseModelEfforts :: Aeson.Object -> [EffortLevel]
+parseModelEfforts o = case optionalField o "supported_reasoning_efforts" of
+  Just values -> rights (map parseEffortLevel values)
+  Nothing
+    | any (`elem` params) ["reasoning", "reasoning_effort"] ->
+        [EffortLow, EffortMedium, EffortHigh]
+    | otherwise -> []
   where
-    parseCatalog bytes = do
-      value <- Aeson.decode bytes
-      AesonTypes.parseMaybe (withObject "model catalog" (\o -> mapMaybe (AesonTypes.parseMaybe parseModel) <$> o .: "data")) value
-    parseModel = withObject "model" $ \o -> do
-      model <- o .: "id"
-      guard (not (T.null model) && T.length model <= 200 && not (T.any invalidIdChar model))
-      guard (redact model == model)
-      let label = sanitizeLabel . redact <$> optional o "name"
-          ctx = optional o "context_length"
-          params = fromMaybe [] (optional o "supported_parameters" :: Maybe [Text])
-          efforts = case optional o "supported_reasoning_efforts" of
-            Just values -> [level | Right level <- map parseEffortLevel values]
-            Nothing | any (`elem` params) ["reasoning", "reasoning_effort"] ->
-              [EffortLow, EffortMedium, EffortHigh]
-            Nothing -> []
-      pure (ModelInfo model label ctx efforts)
-    optional obj key = joinMaybe (AesonTypes.parseMaybe (.:? key) obj)
-    joinMaybe = fromMaybe Nothing
-    invalidIdChar ch = isSpace ch || isControl ch || generalCategory ch == Format
-    sanitizeLabel = T.take 200 . T.filter (\ch -> not (isControl ch || generalCategory ch `elem` [Format, LineSeparator, ParagraphSeparator]))
-    redact value = case icApiKey conn of
-      Just key | not (T.null key) -> T.replace key "[REDACTED]" value
-      _ -> value
+    params = fromMaybe [] (optionalField o "supported_parameters" :: Maybe [Text])
+
+optionalField :: FromJSON a => Aeson.Object -> Key -> Maybe a
+optionalField obj key = join (AesonTypes.parseMaybe (.:? key) obj)
+
+isInvalidModelIdChar :: Char -> Bool
+isInvalidModelIdChar ch = isSpace ch || isControl ch || generalCategory ch == Format
+
+sanitizeModelLabel :: Text -> Text
+sanitizeModelLabel =
+  T.take 200 . T.filter (\ch -> not (isControl ch || generalCategory ch `elem` [Format, LineSeparator, ParagraphSeparator]))
+
+redactSecret :: Maybe Text -> Text -> Text
+redactSecret (Just key) value | not (T.null key) = T.replace key "[REDACTED]" value
+redactSecret _ value = value
 
 requestModels :: Manager -> InferenceConnection -> Text -> IO (Int, Maybe LBS.ByteString)
 requestModels mgr conn endpoint = do
@@ -597,38 +681,47 @@ parseChatResponse = parseCompletion InterfaceOpenRouter
 -- tolerated standalone-message fallback; compatible mode requires the
 -- standard choices envelope and a first message that says something.
 parseCompletion :: InferenceInterface -> LBS.ByteString -> Either Text AssistantResponse
-parseCompletion iface body =
-  case Aeson.decode body :: Maybe Value of
-    Just (Aeson.Object o)
-      | Just errMsg <- errorPayloadMessage o ->
-          Left (apiErrorPrefix iface <> ": " <> errMsg)
-    _ -> case Aeson.eitherDecode body of
+parseCompletion iface body
+  | Just errMsg <- decodeErrorEnvelope iface body = Left errMsg
+  | otherwise = case Aeson.eitherDecode body of
       Right (CompletionEnvelope (ChoiceWire msg refusal finish : _) mUsage) ->
         let resp = msg { respUsage = mUsage }
         in case iface of
              InterfaceOpenRouter -> Right resp
-             _ -> usableCompletion resp refusal finish
+             _ -> validateUsableCompletion iface resp refusal finish
       Right (CompletionEnvelope [] _) ->
         Left (interfaceLabel iface <> " returned empty choices array.")
-      Left envelopeErr -> case iface of
-        InterfaceOpenRouter
-          | Right directMsg <- Aeson.eitherDecode body
-          , isNonEmptyResponse directMsg -> Right directMsg
-        _ -> Left (interfaceLabel iface <> " response JSON parse failure: " <> T.pack envelopeErr)
-  where
-    isNonEmptyResponse (AssistantResponse mContent calls mUsage) =
-      hasText mContent || not (null calls) || isJust mUsage
+      Left envelopeErr -> decodeFallbackCompletion iface body envelopeErr
 
-    hasText = maybe False (not . T.null . T.strip)
+decodeErrorEnvelope :: InferenceInterface -> LBS.ByteString -> Maybe Text
+decodeErrorEnvelope iface body = case Aeson.decode body :: Maybe Value of
+  Just (Aeson.Object o) -> ((apiErrorPrefix iface <> ": ") <>) <$> errorPayloadMessage o
+  _ -> Nothing
 
-    usableCompletion resp refusal finish
-      | hasText (respContent resp) || not (null (respToolCalls resp)) = Right resp
-      | Just r <- refusal, not (T.null (T.strip r)) =
-          Left (interfaceLabel iface <> " refused the request: " <> T.strip r)
-      | finish == Just "content_filter" =
-          Left (interfaceLabel iface <> " blocked the completion with a content filter.")
-      | otherwise =
-          Left (interfaceLabel iface <> " returned a completion with no text or tool calls.")
+decodeFallbackCompletion :: InferenceInterface -> LBS.ByteString -> String -> Either Text AssistantResponse
+decodeFallbackCompletion InterfaceOpenRouter body _
+  | Right directMsg <- Aeson.eitherDecode body
+  , isNonEmptyResponse directMsg = Right directMsg
+decodeFallbackCompletion iface _ envelopeErr =
+  Left (interfaceLabel iface <> " response JSON parse failure: " <> T.pack envelopeErr)
+
+isNonEmptyResponse :: AssistantResponse -> Bool
+isNonEmptyResponse (AssistantResponse mContent calls mUsage) =
+  hasNonBlankText mContent || not (null calls) || isJust mUsage
+
+hasNonBlankText :: Maybe Text -> Bool
+hasNonBlankText = maybe False (not . T.null . T.strip)
+
+validateUsableCompletion
+  :: InferenceInterface -> AssistantResponse -> Maybe Text -> Maybe Text -> Either Text AssistantResponse
+validateUsableCompletion iface resp refusal finish
+  | hasNonBlankText (respContent resp) || not (null (respToolCalls resp)) = Right resp
+  | Just r <- refusal, not (T.null (T.strip r)) =
+      Left (interfaceLabel iface <> " refused the request: " <> T.strip r)
+  | finish == Just "content_filter" =
+      Left (interfaceLabel iface <> " blocked the completion with a content filter.")
+  | otherwise =
+      Left (interfaceLabel iface <> " returned a completion with no text or tool calls.")
 
 apiErrorPrefix :: InferenceInterface -> Text
 apiErrorPrefix InterfaceChatGPT          = "ChatGPT plan error"
@@ -642,37 +735,41 @@ errorPayloadMessage :: Aeson.Object -> Maybe Text
 errorPayloadMessage o =
   case AesonTypes.parseMaybe (.: "error") o of
     Just (Aeson.String msg) -> Just msg
-    Just (Aeson.Object errObj) ->
-      let mMsg = AesonTypes.parseMaybe (.: "message") errObj
-          mDetail = AesonTypes.parseMaybe (.: "detail") errObj
-          mRaw = fmap innerErrorText $
-            AesonTypes.parseMaybe (\obj -> obj .: "metadata" >>= (.: "raw")) errObj
-          mCode = fmap (\c -> "Error code " <> T.pack (show (c :: Int)))
-            (AesonTypes.parseMaybe (.: "code") errObj)
-      in case (mMsg, mRaw) of
-           (Just msg, Just inner)
-             | not (T.null inner) && inner /= msg -> Just (msg <> ": " <> inner)
-           (Just msg, _) -> Just msg
-           (Nothing, Just inner) | not (T.null inner) -> Just inner
-           _ -> mDetail <|> mCode <|> Just (TE.decodeUtf8 (LBS.toStrict (Aeson.encode errObj)))
+    Just (Aeson.Object errObj) -> Just (formatErrorObject errObj)
     _ -> AesonTypes.parseMaybe (.: "message") o
-  where
-    innerErrorText raw =
-      case Aeson.decode (LBS.fromStrict (TE.encodeUtf8 raw)) :: Maybe Value of
-        Just (Aeson.Object innerObj) ->
-          case AesonTypes.parseMaybe nestedErrorMessage innerObj of
-            Just nested | not (T.null nested) -> nested
-            _ -> raw
-        _ -> raw
 
-    nestedErrorMessage obj =
-      (do
-          err <- obj .: "error"
-          case err of
-            Aeson.String m -> pure m
-            Aeson.Object e -> e .: "message"
-            _ -> fail "no nested error message")
-      <|> obj .: "message"
+formatErrorObject :: Aeson.Object -> Text
+formatErrorObject errObj = case (mMsg, mRaw) of
+  (Just msg, Just inner)
+    | not (T.null inner) && inner /= msg -> msg <> ": " <> inner
+  (Just msg, _) -> msg
+  (Nothing, Just inner) | not (T.null inner) -> inner
+  _ -> fromMaybe (TE.decodeUtf8 (LBS.toStrict (Aeson.encode errObj))) (mDetail <|> mCode)
+  where
+    mMsg = AesonTypes.parseMaybe (.: "message") errObj
+    mDetail = AesonTypes.parseMaybe (.: "detail") errObj
+    mRaw = extractInnerErrorText
+      <$> AesonTypes.parseMaybe (\obj -> obj .: "metadata" >>= (.: "raw")) errObj
+    mCode = (\c -> "Error code " <> T.pack (show (c :: Int)))
+      <$> AesonTypes.parseMaybe (.: "code") errObj
+
+extractInnerErrorText :: Text -> Text
+extractInnerErrorText raw =
+  case Aeson.decode (LBS.fromStrict (TE.encodeUtf8 raw)) :: Maybe Value of
+    Just (Aeson.Object innerObj) ->
+      case AesonTypes.parseMaybe parseNestedErrorMessage innerObj of
+        Just nested | not (T.null nested) -> nested
+        _ -> raw
+    _ -> raw
+
+parseNestedErrorMessage :: Aeson.Object -> AesonTypes.Parser Text
+parseNestedErrorMessage obj =
+  (obj .: "error" >>= parseNestedErrorValue) <|> obj .: "message"
+
+parseNestedErrorValue :: Value -> AesonTypes.Parser Text
+parseNestedErrorValue (Aeson.String m) = pure m
+parseNestedErrorValue (Aeson.Object e) = e .: "message"
+parseNestedErrorValue _ = fail "no nested error message"
 
 --------------------------------------------------------------------------------
 -- Transport
@@ -713,66 +810,78 @@ sendInferenceRequest _ _ _ InferenceConnection{icInterface = InterfaceXAI} _ =
   pure (Left ("Grok Build requires ACP through the Grok CLI.", Nothing))
 sendInferenceRequest onRetry maxTokens mgr InferenceConnection{icInterface = InterfaceChatGPT} ChatRequest{..} =
   sendChatGPTResponsesWithMaxTokens onRetry maxTokens mgr reqModel reqMessages reqTools reqToolChoice reqEffort
-sendInferenceRequest onRetry maxTokens mgr InferenceConnection{..} chatReq = do
-  initReq <- parseRequest (T.unpack icEndpoint)
-  let req = initReq
-        { method = "POST"
-        , requestHeaders = authHeader ++ (hContentType, "application/json") : attributionHeaders
-        , requestBody = RequestBodyLBS (Aeson.encode (encodeChatRequestWithMaxTokens icInterface maxTokens chatReq))
-        , redirectCount = 0
-        , checkResponse = \_ _ -> pure ()
-        }
-  res <- try $ withInferenceResponse onRetry Nothing req mgr $ \response -> do
+sendInferenceRequest onRetry maxTokens mgr conn chatReq = do
+  req <- buildInferenceHttpRequest conn maxTokens chatReq
+  res <- trySync $ withInferenceResponse onRetry Nothing req mgr $ \response -> do
     body <- LBS.fromChunks <$> brConsume (responseBody response)
     pure response {responseBody = body}
-  case res of
-    Left ex
-      | Just (_ :: SomeAsyncException) <- fromException ex -> throwIO ex
-      | otherwise -> pure (Left (safe (requestFailure ex), Nothing))
-    Right response -> pure (first (\err -> (safe err, responseUsage response)) (classify response))
+  pure $ case res of
+    Left ex -> Left (sanitizeWith (icApiKey conn) (formatRequestFailure conn ex), Nothing)
+    Right response ->
+      first (\err -> (sanitizeWith (icApiKey conn) err, extractResponseUsage response))
+        (classifyInferenceResponse conn response)
+
+buildInferenceHttpRequest :: InferenceConnection -> Maybe Int -> ChatRequest -> IO Request
+buildInferenceHttpRequest InferenceConnection{..} maxTokens chatReq = do
+  initReq <- parseRequest (T.unpack icEndpoint)
+  pure initReq
+    { method = "POST"
+    , requestHeaders = authHeader ++ (hContentType, "application/json") : attributionHeaders icInterface
+    , requestBody = RequestBodyLBS (Aeson.encode (encodeChatRequestWithMaxTokens icInterface maxTokens chatReq))
+    , redirectCount = 0
+    , checkResponse = \_ _ -> pure ()
+    }
   where
-    authHeader = [ (hAuthorization, "Bearer " <> TE.encodeUtf8 k) | Just k <- [icApiKey] ]
-    attributionHeaders = case icInterface of
-      InterfaceOpenRouter ->
-        [ ("HTTP-Referer", "https://github.com/jonbaldie/agent")
-        , ("X-Title", "Haskell Agentic Coding Harness")
-        ]
-      _ -> []
+    authHeader = [(hAuthorization, "Bearer " <> TE.encodeUtf8 k) | Just k <- [icApiKey]]
 
-    safe = sanitizeWith icApiKey
-    label = interfaceLabel icInterface
+attributionHeaders :: InferenceInterface -> [(HeaderName, BS.ByteString)]
+attributionHeaders InterfaceOpenRouter =
+  [ ("HTTP-Referer", "https://github.com/jonbaldie/agent")
+  , ("X-Title", "Haskell Agentic Coding Harness")
+  ]
+attributionHeaders _ = []
 
-    responseUsage response
-      | code >= 200 && code < 300 =
-          Aeson.decode (responseBody response) >>= AesonTypes.parseMaybe parseResponseUsage >>= id
-      | otherwise = Nothing
-      where code = statusCode (responseStatus response)
+extractResponseUsage :: Response LBS.ByteString -> Maybe TokenUsage
+extractResponseUsage response
+  | code >= 200 && code < 300 =
+      join (Aeson.decode (responseBody response) >>= AesonTypes.parseMaybe parseResponseUsage)
+  | otherwise = Nothing
+  where
+    code = statusCode (responseStatus response)
 
-    classify response
-      | code >= 200 && code < 300 = parseCompletion icInterface body
-      | code >= 300 && code < 400 =
-          Left (statusPrefix <> ": redirect refused; inference requests are never redirected. Check the base URL.")
-      | otherwise = Left (statusPrefix <> ": " <> errorDetail)
-      where
-        status = responseStatus response
-        code = statusCode status
-        body = responseBody response
-        statusPrefix = apiErrorPrefix icInterface <> " (HTTP " <> T.pack (show code) <> ")"
-        errorDetail = case Aeson.decode body of
-          Just (Aeson.Object o) | Just msg <- errorPayloadMessage o -> msg
-          _ | LBS.null body -> decodeLenient (LBS.fromStrict (statusMessage status))
-            | otherwise -> diagnosticExcerpt icApiKey (decodeLenient body)
+classifyInferenceResponse :: InferenceConnection -> Response LBS.ByteString -> Either Text AssistantResponse
+classifyInferenceResponse InferenceConnection{..} response
+  | code >= 200 && code < 300 = parseCompletion icInterface (responseBody response)
+  | code >= 300 && code < 400 =
+      Left (statusPrefix <> ": redirect refused; inference requests are never redirected. Check the base URL.")
+  | otherwise = Left (statusPrefix <> ": " <> formatHttpErrorDetail icApiKey response)
+  where
+    code = statusCode (responseStatus response)
+    statusPrefix = apiErrorPrefix icInterface <> " (HTTP " <> T.pack (show code) <> ")"
 
-    requestFailure :: SomeException -> Text
-    requestFailure ex = label <> " request failed: " <> case fromException ex of
-      Just (HttpExceptionRequest _ content) -> case content of
-        ConnectionFailure inner -> "could not connect to " <> icEndpoint <> " (" <> T.pack (displayException inner) <> ")"
-        ConnectionTimeout -> "timed out connecting to " <> icEndpoint
-        ResponseTimeout -> "timed out waiting for a response from " <> icEndpoint
-        TooManyRedirects _ -> "redirect refused; inference requests are never redirected. Check the base URL."
-        other -> T.pack (takeWhile (/= ' ') (show other)) <> " while contacting " <> icEndpoint
-      Just (InvalidUrlException _ reason) -> "invalid URL (" <> T.pack reason <> ")"
-      Nothing -> T.pack (displayException (toException ex))
+formatHttpErrorDetail :: Maybe Text -> Response LBS.ByteString -> Text
+formatHttpErrorDetail mKey response = case Aeson.decode body of
+  Just (Aeson.Object o) | Just msg <- errorPayloadMessage o -> msg
+  _
+    | LBS.null body -> decodeLenient (LBS.fromStrict (statusMessage (responseStatus response)))
+    | otherwise -> diagnosticExcerpt mKey (decodeLenient body)
+  where
+    body = responseBody response
+
+formatRequestFailure :: InferenceConnection -> SomeException -> Text
+formatRequestFailure InferenceConnection{..} ex =
+  interfaceLabel icInterface <> " request failed: " <> case fromException ex of
+    Just (HttpExceptionRequest _ content) -> describeHttpExceptionContent icEndpoint content
+    Just (InvalidUrlException _ reason) -> "invalid URL (" <> T.pack reason <> ")"
+    Nothing -> T.pack (displayException ex)
+
+describeHttpExceptionContent :: Text -> HttpExceptionContent -> Text
+describeHttpExceptionContent endpoint = \case
+  ConnectionFailure inner -> "could not connect to " <> endpoint <> " (" <> T.pack (displayException inner) <> ")"
+  ConnectionTimeout -> "timed out connecting to " <> endpoint
+  ResponseTimeout -> "timed out waiting for a response from " <> endpoint
+  TooManyRedirects _ -> "redirect refused; inference requests are never redirected. Check the base URL."
+  other -> T.pack (takeWhile (/= ' ') (show other)) <> " while contacting " <> endpoint
 
 -- | Longest transport-generated diagnostic.
 maxDiagnosticLength :: Int
@@ -785,11 +894,8 @@ diagnosticExcerpt :: Maybe Text -> Text -> Text
 diagnosticExcerpt = sanitizeWith
 
 sanitizeWith :: Maybe Text -> Text -> Text
-sanitizeWith mKey = bound . T.map neutralise . redact
+sanitizeWith mKey = bound . T.map neutralise . redactSecret mKey
   where
-    redact t = case mKey of
-      Just k | not (T.null k) -> T.replace k "[REDACTED]" t
-      _ -> t
     neutralise c = if isControl c then ' ' else c
     marker = " …[truncated]"
     bound t

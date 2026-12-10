@@ -93,6 +93,15 @@ data AcpError
   | AcpModelUnavailable !Text
   deriving (Show, Eq)
 
+formatRpcErrorDetail :: Text -> Maybe Value -> Text
+formatRpcErrorDetail msg mData = case mData of
+  Just v | v /= Aeson.Null ->
+    let extra = T.strip (valueText v)
+    in if T.null extra || extra == T.strip msg
+         then msg
+         else msg <> " (" <> extra <> ")"
+  _ -> msg
+
 classifyRpcError :: Int -> Text -> Maybe Value -> AcpError
 classifyRpcError code msg mData
   | matchesAny quotaPhrases = AcpQuotaError detail
@@ -101,12 +110,7 @@ classifyRpcError code msg mData
   | code == -32000 || matchesAny authPhrases = AcpAuthError detail
   | otherwise = AcpRpcError code msg mData
   where
-    extra = case mData of
-      Just v | v /= Aeson.Null -> T.strip (valueText v)
-      _ -> ""
-    detail
-      | T.null extra || extra == T.strip msg = msg
-      | otherwise = msg <> " (" <> extra <> ")"
+    detail = formatRpcErrorDetail msg mData
     lower = T.toLower detail
     matchesAny = any (`T.isInfixOf` lower)
 
@@ -173,31 +177,34 @@ renderAcpError = \case
     "Antigravity CLI binary not found (`" <> T.pack path
       <> "`). Install `agy` or set HACH_AGY_BIN, then run `hach auth login antigravity`."
   AcpProcessExited mCode stderrTxt ->
-    let statusTxt = case mCode of
-          Nothing -> "terminated"
-          Just ExitSuccess -> "exited (status 0)"
-          Just (ExitFailure c) -> "exited with code " <> T.pack (show c)
-    in "Antigravity (agy) process " <> statusTxt <> withDetail stderrTxt <> "."
+    "Antigravity (agy) process " <> formatExitStatus mCode <> formatDetailSuffix stderrTxt <> "."
   AcpProtocolError detail ->
     "Antigravity ACP protocol error: " <> detail
   AcpRpcError code msg mData ->
-    let dataSuffix = case mData of
-          Just v | v /= Aeson.Null -> " (" <> valueText v <> ")"
-          _ -> ""
-    in "Antigravity ACP error (" <> T.pack (show code) <> "): " <> msg <> dataSuffix
+    "Antigravity ACP error (" <> T.pack (show code) <> "): " <> msg <> formatRpcErrorData mData
   AcpAuthError detail ->
-    "Antigravity authentication required" <> withDetail detail
+    "Antigravity authentication required" <> formatDetailSuffix detail
       <> ". Run `hach auth login antigravity` or `agy acp --login`. Hach will not fall back to another provider or a billed API key."
   AcpQuotaError detail ->
-    "Antigravity Google AI subscription quota or rate limit reached" <> withDetail detail
+    "Antigravity Google AI subscription quota or rate limit reached" <> formatDetailSuffix detail
       <> ". Hach will not fall back to a billed API key."
   AcpModelUnavailable detail ->
-    "Antigravity model unavailable" <> withDetail detail
+    "Antigravity model unavailable" <> formatDetailSuffix detail
       <> ". Run `hach auth models antigravity` to list available models."
-  where
-    withDetail t =
-      let s = T.dropWhileEnd (== '.') (T.strip t)
-      in if T.null s then "" else ": " <> s
+
+formatExitStatus :: Maybe ExitCode -> Text
+formatExitStatus Nothing = "terminated"
+formatExitStatus (Just ExitSuccess) = "exited (status 0)"
+formatExitStatus (Just (ExitFailure c)) = "exited with code " <> T.pack (show c)
+
+formatRpcErrorData :: Maybe Value -> Text
+formatRpcErrorData (Just v) | v /= Aeson.Null = " (" <> valueText v <> ")"
+formatRpcErrorData _ = ""
+
+formatDetailSuffix :: Text -> Text
+formatDetailSuffix t =
+  let s = T.dropWhileEnd (== '.') (T.strip t)
+  in if T.null s then "" else ": " <> s
 
 renderAcpErrorFor :: ExternalAgent -> AcpError -> Text
 renderAcpErrorFor AntigravityAgent = renderAcpError
@@ -391,43 +398,58 @@ parseAcpMessageFor agent raw = do
 
 parseIncoming :: ExternalAgent -> Value -> Parser AcpIncoming
 parseIncoming agent = withObject "AcpIncoming" $ \o -> do
-  case agent of
-    GrokAgent | KM.lookup "jsonrpc" o /= Just (Aeson.String "2.0") ->
-      fail "Expected JSON-RPC version 2.0."
-    _ -> pure ()
+  validateJsonRpcVersion agent o
   mMethod <- o .:? "method" :: Parser (Maybe Text)
-  mId <- case KM.lookup "id" o of
-    Nothing         -> pure Nothing
-    Just Aeson.Null -> pure Nothing
-    Just v          -> Just <$> parseJSON v
+  mId <- parseOptionalRpcId o
   case (mMethod, mId) of
-    (Nothing, Just _) | agent == GrokAgent && KM.member "error" o && KM.member "result" o ->
+    (Nothing, Just rid) -> parseRpcResponse agent rid o
+    (Just method, Just rid) -> parseServerRequest method rid o
+    (Just method, Nothing) -> parseServerNotification method o
+    (Nothing, Nothing) -> fail "JSON-RPC message missing both method and id"
+
+validateJsonRpcVersion :: ExternalAgent -> Aeson.Object -> Parser ()
+validateJsonRpcVersion GrokAgent o
+  | KM.lookup "jsonrpc" o /= Just (Aeson.String "2.0") =
+      fail "Expected JSON-RPC version 2.0."
+validateJsonRpcVersion _ _ = pure ()
+
+parseOptionalRpcId :: Aeson.Object -> Parser (Maybe JsonRpcId)
+parseOptionalRpcId o = case KM.lookup "id" o of
+  Nothing -> pure Nothing
+  Just Aeson.Null -> pure Nothing
+  Just v -> Just <$> parseJSON v
+
+parseRpcResponse :: ExternalAgent -> JsonRpcId -> Aeson.Object -> Parser AcpIncoming
+parseRpcResponse agent rid o
+  | agent == GrokAgent && KM.member "error" o && KM.member "result" o =
       fail "JSON-RPC response includes both result and error."
-    (Nothing, Just rid) -> do
-      case KM.lookup "error" o of
-        Just errVal | errVal /= Aeson.Null -> do
-          errObj <- withObject "JsonRpcError" (\e -> (,,) <$> e .: "code" <*> e .: "message" <*> e .:? "data") errVal
-          pure (AcpIncomingResponse rid (Left errObj))
-        _ -> case KM.lookup "result" o of
-          Just resVal -> pure (AcpIncomingResponse rid (Right resVal))
-          Nothing     -> fail "JSON-RPC response missing result and error"
-    (Just "session/request_permission", Just rid) -> do
-      params <- o .: "params"
-      req <- parsePermissionRequest params
-      pure (AcpIncomingPermission rid req)
-    (Just method, Just _) ->
-      fail ("Unsupported ACP server request: " <> T.unpack method)
-    (Just "session/update", Nothing) -> do
-      params <- o .: "params"
-      withObject "SessionUpdateParams" (\p -> do
-        sid <- p .: "sessionId"
-        upd <- p .: "update" >>= parseSessionUpdate
-        pure (AcpIncomingUpdate sid upd)) params
-    (Just method, Nothing) -> do
-      mParams <- o .:? "params"
-      pure (AcpIncomingOtherNotification method (fromMaybe Aeson.Null mParams))
-    (Nothing, Nothing) ->
-      fail "JSON-RPC message missing both method and id"
+  | Just errVal <- KM.lookup "error" o
+  , errVal /= Aeson.Null =
+      AcpIncomingResponse rid . Left <$> parseRpcErrorTuple errVal
+  | Just resVal <- KM.lookup "result" o =
+      pure (AcpIncomingResponse rid (Right resVal))
+  | otherwise =
+      fail "JSON-RPC response missing result and error"
+
+parseRpcErrorTuple :: Value -> Parser (Int, Text, Maybe Value)
+parseRpcErrorTuple =
+  withObject "JsonRpcError" (\e -> (,,) <$> e .: "code" <*> e .: "message" <*> e .:? "data")
+
+parseServerRequest :: Text -> JsonRpcId -> Aeson.Object -> Parser AcpIncoming
+parseServerRequest "session/request_permission" rid o =
+  AcpIncomingPermission rid <$> (o .: "params" >>= parsePermissionRequest)
+parseServerRequest method _ _ =
+  fail ("Unsupported ACP server request: " <> T.unpack method)
+
+parseServerNotification :: Text -> Aeson.Object -> Parser AcpIncoming
+parseServerNotification "session/update" o =
+  o .: "params" >>= parseSessionUpdateParams
+parseServerNotification method o =
+  AcpIncomingOtherNotification method . fromMaybe Aeson.Null <$> o .:? "params"
+
+parseSessionUpdateParams :: Value -> Parser AcpIncoming
+parseSessionUpdateParams = withObject "SessionUpdateParams" $ \p ->
+  AcpIncomingUpdate <$> p .: "sessionId" <*> (p .: "update" >>= parseSessionUpdate)
 
 parsePermissionRequest :: Value -> Parser AcpPermissionRequest
 parsePermissionRequest = withObject "AcpPermissionRequest" $ \o -> do
@@ -627,19 +649,27 @@ extractMaybeContentText v =
   let txt = extractContentText v
   in if T.null txt then Nothing else Just txt
 
+lookupStringField :: Key.Key -> KM.KeyMap Value -> Maybe Text
+lookupStringField key obj = case KM.lookup key obj of
+  Just (Aeson.String t) -> Just t
+  _ -> Nothing
+
+extractDiffPathText :: KM.KeyMap Value -> Maybe Text
+extractDiffPathText o
+  | lookupStringField "type" o == Just "diff" = ("Modified " <>) <$> lookupStringField "path" o
+  | otherwise = Nothing
+
+extractObjectContentText :: KM.KeyMap Value -> Text
+extractObjectContentText o = fromMaybe "" $
+  lookupStringField "text" o
+    <|> (extractContentText <$> KM.lookup "content" o)
+    <|> extractDiffPathText o
+
 extractContentText :: Value -> Text
 extractContentText = \case
   Aeson.String t -> t
   Aeson.Array arr -> T.concat (map extractContentText (Foldable.toList arr))
-  Aeson.Object o -> case KM.lookup "text" o of
-    Just (Aeson.String t) -> t
-    _ -> case KM.lookup "content" o of
-      Just inner -> extractContentText inner
-      Nothing -> case KM.lookup "type" o of
-        Just (Aeson.String "diff") -> case KM.lookup "path" o of
-          Just (Aeson.String p) -> "Modified " <> p
-          _ -> ""
-        _ -> ""
+  Aeson.Object o -> extractObjectContentText o
   _ -> ""
 
 valueText :: Value -> Text

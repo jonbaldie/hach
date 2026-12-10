@@ -321,6 +321,42 @@ require message = maybe (throwE message) pure
 callbackPath :: ByteString
 callbackPath = "/auth/callback"
 
+sessionRequiresSignIn :: SessionState -> Bool
+sessionRequiresSignIn = \case
+  Authorized _ -> False
+  AwaitingIdentity _ -> False
+  SignInRequired -> True
+
+registrationNeedsConsent :: Maybe Registration -> Bool
+registrationNeedsConsent = maybe False (maybe True (sessionRequiresSignIn . sessionState) . session)
+
+authorizeUrl :: CredentialRecord -> ByteString -> ByteString -> ByteString -> ByteString -> ByteString
+authorizeUrl record redirect state nonce verifier =
+  let savedClient = clientId <$> registration record
+      params =
+        [ ("client_id", maybe "dynamic_agent_client" TE.encodeUtf8 savedClient)
+        , ("ext_agent_host_id", TE.encodeUtf8 (hostId record))
+        , ("redirect_uri", redirect), ("response_type", "code")
+        , ("scope", TE.encodeUtf8 (T.unwords (planScopes ++ ["profile", "email"])))
+        , ("resource", TE.encodeUtf8 resource), ("state", state), ("nonce", nonce)
+        , ("code_challenge_method", "S256"), ("code_challenge", pkceChallenge verifier)
+        ] ++ [("agent_name_hint", "Hach") | savedClient == Nothing]
+          ++ [("prompt", "consent") | registrationNeedsConsent (registration record)]
+  in TE.encodeUtf8 issuer <> "/api/accounts/authorize" <> renderQuery True
+       (map (\(name, value) -> (name, Just value)) params)
+
+awaitBrowserSignIn
+  :: Socket.Socket -> ByteString -> ByteString -> Maybe Text -> ByteString
+  -> IO (Either Text AuthorizationCode)
+awaitBrowserSignIn listener host state savedClient url = do
+  callback <- timeout 180000000 $
+    withAsync (awaitCallback listener host state savedClient) $ \received ->
+      withAsync (openBrowser url) $ \opener -> waitEither received opener >>= \case
+        Left result -> pure result
+        Right True -> wait received
+        Right False -> pure (Left "Hach could not open your browser for ChatGPT sign-in.")
+  pure (fromMaybe (Left "ChatGPT sign-in timed out. Start ChatGPT sign-in again.") callback)
+
 browserCallback :: CredentialRecord -> ByteString -> ByteString -> ByteString -> Auth (ByteString, AuthorizationCode)
 browserCallback record state nonce verifier = ExceptT $ do
   result <- try @IOException $ bracket (Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol)
@@ -331,28 +367,9 @@ browserCallback record state nonce verifier = ExceptT $ do
       let host = "127.0.0.1:" <> B8.pack (show port)
           redirect = "http://" <> host <> callbackPath
           savedClient = clientId <$> registration record
-          needsConsent = case registration record of
-            Just (Registration _ Nothing) -> True
-            Just (Registration _ (Just (Session _ SignInRequired))) -> True
-            _ -> False
-          url = TE.encodeUtf8 issuer <> "/api/accounts/authorize" <> renderQuery True
-            (map (\(name, value) -> (name, Just value))
-              ([ ("client_id", maybe "dynamic_agent_client" TE.encodeUtf8 savedClient)
-               , ("ext_agent_host_id", TE.encodeUtf8 (hostId record))
-               , ("redirect_uri", redirect), ("response_type", "code")
-               , ("scope", TE.encodeUtf8 (T.unwords (planScopes ++ ["profile", "email"])))
-               , ("resource", TE.encodeUtf8 resource), ("state", state), ("nonce", nonce)
-               , ("code_challenge_method", "S256"), ("code_challenge", pkceChallenge verifier)
-               ] ++ [("agent_name_hint", "Hach") | savedClient == Nothing]
-                 ++ [("prompt", "consent") | needsConsent]))
+          url = authorizeUrl record redirect state nonce verifier
       hPutStrLn stderr "Complete ChatGPT sign-in in your browser."
-      callback <- timeout 180000000 $
-        withAsync (awaitCallback listener host state savedClient) $ \received ->
-          withAsync (openBrowser url) $ \opener -> waitEither received opener >>= \case
-            Left result -> pure result
-            Right True -> wait received
-            Right False -> pure (Left "Hach could not open your browser for ChatGPT sign-in.")
-      pure (fmap (redirect,) (fromMaybe (Left "ChatGPT sign-in timed out. Start ChatGPT sign-in again.") callback))
+      fmap (redirect,) <$> awaitBrowserSignIn listener host state savedClient url
   pure (either (const (Left "Hach could not start or reach the local ChatGPT sign-in listener.")) id result)
 
 openBrowser :: ByteString -> IO Bool

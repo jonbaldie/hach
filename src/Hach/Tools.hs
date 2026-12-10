@@ -194,6 +194,7 @@ import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BSL
+import Data.Either (fromRight)
 import qualified Data.Map.Strict as Map
 import Data.List (find)
 import Data.Maybe (isNothing)
@@ -221,6 +222,7 @@ import System.FilePath
   )
 import System.IO (Handle, IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hFlush, hIsEOF, hSeek, withBinaryFile)
 import System.IO.Error (catchIOError, isResourceVanishedError)
+import qualified System.Posix.Files as Posix
 import System.Process (CreateProcess(..), StdStream(CreatePipe), proc, shell, waitForProcess)
 import System.Timeout (timeout)
 
@@ -1248,65 +1250,68 @@ executeReadWindow ws (ReadWindowArgs file window) =
               (newline, remaining) = T.splitAt 1 rest
           in (line <> newline) : linesKeepingEnds remaining
 
-executeWriteFile :: Workspace -> WriteFileArgs -> IO ToolResult
-executeWriteFile ws (WriteFileArgs path content) = do
+resolveWritablePath :: Workspace -> Text -> FilePath -> IO (Either Text FilePath)
+resolveWritablePath ws action path = do
   rawProtected <- isProtectedRawPath ws path
   if rawProtected
-    then pure $ ToolError ("Protected path: write denied to " <> T.pack path)
+    then pure (Left denied)
     else do
       pathRes <- resolveWorkspacePath ws path
       case pathRes of
-        Left err -> pure $ ToolError (T.pack err)
+        Left err -> pure (Left (T.pack err))
         Right fullPath -> do
           protected <- isProtectedResolvedPath ws fullPath
-          if protected
-            then pure $ ToolError ("Protected path: write denied to " <> T.pack path)
-            else do
-              res <- trySync $ do
-                createDirectoryIfMissing True (takeDirectory fullPath)
-                BS.writeFile fullPath (TE.encodeUtf8 content)
-              case res of
-                Left ex ->
-                  pure $ ToolError ("Write error: " <> T.pack (show ex))
-                Right () ->
-                  pure $ ToolSuccess ("Successfully wrote " <> T.pack (show (T.length content)) <> " characters to " <> T.pack path)
+          pure $ if protected then Left denied else Right fullPath
+  where
+    denied = "Protected path: " <> action <> " denied to " <> T.pack path
+
+executeWriteFile :: Workspace -> WriteFileArgs -> IO ToolResult
+executeWriteFile ws (WriteFileArgs path content) = do
+  pathRes <- resolveWritablePath ws "write" path
+  either (pure . ToolError) writeResolved pathRes
+  where
+    writeResolved fullPath = do
+      res <- trySync $ do
+        createDirectoryIfMissing True (takeDirectory fullPath)
+        BS.writeFile fullPath (TE.encodeUtf8 content)
+      pure $ either
+        (\ex -> ToolError ("Write error: " <> T.pack (show ex)))
+        (\() -> ToolSuccess ("Successfully wrote " <> T.pack (show (T.length content)) <> " characters to " <> T.pack path))
+        res
+
+applyUniqueReplacement :: FilePath -> Text -> Text -> Text -> Either Text Text
+applyUniqueReplacement path oldContent newContent txt =
+  case countOccurrencesUpToTwo oldContent txt of
+    0 -> Left ("Target content not found in '" <> T.pack path <> "'.")
+    1 -> Right (T.replace oldContent newContent txt)
+    matches -> Left ("Target content found multiple (" <> T.pack (show matches) <> ") times in '" <> T.pack path <> "'; replacement requires a unique match.")
+
+replaceInResolvedFile :: FilePath -> FilePath -> Text -> Text -> IO ToolResult
+replaceInResolvedFile path fullPath oldContent newContent = do
+  exists <- doesFileExist fullPath
+  if not exists
+    then pure $ ToolError ("File not found: " <> T.pack path)
+    else do
+      readRes <- trySync (readContextBytes fullPath)
+      case readRes of
+        Left ex -> pure $ ToolError ("Read error: " <> T.pack (show ex))
+        Right bytes ->
+          let txt = TE.decodeUtf8With TE.lenientDecode bytes
+          in case applyUniqueReplacement path oldContent newContent txt of
+            Left err -> pure (ToolError err)
+            Right updated -> do
+              writeRes <- trySync (BS.writeFile fullPath (TE.encodeUtf8 updated))
+              pure $ either
+                (\ex -> ToolError ("Write error: " <> T.pack (show ex)))
+                (\() -> ToolSuccess ("Successfully replaced content in " <> T.pack path <> "."))
+                writeRes
 
 executeReplaceFileContent :: Workspace -> ReplaceFileContentArgs -> IO ToolResult
 executeReplaceFileContent ws (ReplaceFileContentArgs path oldContent newContent)
   | T.null oldContent = pure $ ToolError "The 'old_content' parameter cannot be empty."
   | otherwise = do
-      rawProtected <- isProtectedRawPath ws path
-      if rawProtected
-        then pure $ ToolError ("Protected path: edit denied to " <> T.pack path)
-        else do
-          pathRes <- resolveWorkspacePath ws path
-          case pathRes of
-            Left err -> pure $ ToolError (T.pack err)
-            Right fullPath -> do
-              protected <- isProtectedResolvedPath ws fullPath
-              if protected
-                then pure $ ToolError ("Protected path: edit denied to " <> T.pack path)
-                else do
-                  exists <- doesFileExist fullPath
-                  if not exists
-                    then pure $ ToolError ("File not found: " <> T.pack path)
-                    else do
-                      readRes <- trySync (readContextBytes fullPath)
-                      case readRes of
-                        Left ex -> pure $ ToolError ("Read error: " <> T.pack (show ex))
-                        Right bytes -> do
-                          let txt = TE.decodeUtf8With TE.lenientDecode bytes
-                              matches = countOccurrencesUpToTwo oldContent txt
-                          if matches == 0
-                            then pure $ ToolError ("Target content not found in '" <> T.pack path <> "'.")
-                            else if matches > 1
-                              then pure $ ToolError ("Target content found multiple (" <> T.pack (show matches) <> ") times in '" <> T.pack path <> "'; replacement requires a unique match.")
-                              else do
-                                let updated = T.replace oldContent newContent txt
-                                writeRes <- trySync (BS.writeFile fullPath (TE.encodeUtf8 updated))
-                                case writeRes of
-                                  Left ex -> pure $ ToolError ("Write error: " <> T.pack (show ex))
-                                  Right () -> pure $ ToolSuccess ("Successfully replaced content in " <> T.pack path <> ".")
+      pathRes <- resolveWritablePath ws "edit" path
+      either (pure . ToolError) (\fullPath -> replaceInResolvedFile path fullPath oldContent newContent) pathRes
 
 shellReadChunkBytes :: Int
 shellReadChunkBytes = 8192
@@ -1512,75 +1517,106 @@ matchPattern p fp =
        then matchStarGlob p name || matchStarGlob p full
        else p `T.isInfixOf` name || p `T.isInfixOf` full
 
+grepMatchLimit :: Int
+grepMatchLimit = 100
+
+mkGrepLineMatcher :: Bool -> Text -> Text -> Bool
+mkGrepLineMatcher True query = (query `T.isInfixOf`)
+mkGrepLineMatcher False query =
+  let needle = T.toLower query
+  in (needle `T.isInfixOf`) . T.toLower
+
+formatGrepMatch :: FilePath -> Int -> Text -> Text
+formatGrepMatch rel lineNum line =
+  T.pack rel <> ":" <> T.pack (show lineNum) <> ": " <> line
+
+formatGrepResults :: [Text] -> Text
+formatGrepResults [] = "No matches found."
+formatGrepResults matches = T.unlines matches
+
+hasBinaryPrefix :: BS.ByteString -> Bool
+hasBinaryPrefix = BS.any (== 0) . BS.take 1024
+
+grepFileBytes :: (Text -> Bool) -> FilePath -> BS.ByteString -> [Text]
+grepFileBytes matchesLine rel bytes
+  | hasBinaryPrefix bytes = []
+  | otherwise =
+      [ formatGrepMatch rel lineNum line
+      | (lineNum, line) <- zip [1 :: Int ..] (T.lines txt)
+      , matchesLine line
+      ]
+  where
+    txt = TE.decodeUtf8With (\_ _ -> Just ' ') bytes
+
+grepSingleFile :: (Text -> Bool) -> FilePath -> FilePath -> IO [Text]
+grepSingleFile matchesLine rel full = do
+  res <- trySync (readContextBytes full)
+  pure $ case res of
+    Left _ -> []
+    Right bytes -> grepFileBytes matchesLine rel bytes
+
+grepHandleLimited :: (Text -> Bool) -> FilePath -> Int -> Handle -> IO [Text]
+grepHandleLimited matchesLine rel limit handle = go 1 limit []
+  where
+    go _ remaining acc | remaining <= 0 = pure (reverse acc)
+    go lineNum remaining acc = do
+      eof <- hIsEOF handle
+      if eof
+        then pure (reverse acc)
+        else do
+          bytes <- BSC.hGetLine handle
+          let line = TE.decodeUtf8With (\_ _ -> Just ' ') bytes
+          if matchesLine line
+            then go (lineNum + 1) (remaining - 1) (formatGrepMatch rel lineNum line : acc)
+            else go (lineNum + 1) remaining acc
+
+-- Check the same binary prefix as the direct-file path before reading
+-- lines. The handle is bracketed even when the limit ends a search early.
+grepFileLimited :: (Text -> Bool) -> Int -> FilePath -> FilePath -> IO [Text]
+grepFileLimited matchesLine limit rel full = do
+  result <- trySync $ withBinaryFile full ReadMode $ \handle -> do
+    prefix <- BS.hGet handle 1024
+    if BS.any (== 0) prefix
+      then pure []
+      else do
+        hSeek handle AbsoluteSeek 0
+        grepHandleLimited matchesLine rel limit handle
+  pure (fromRight [] result)
+
+grepDirectory :: Workspace -> (Text -> Bool) -> FilePath -> IO [Text]
+grepDirectory ws matchesLine startPath =
+  reverse <$> workspaceFiles ws startPath collect (lengthAtLeast grepMatchLimit) []
+  where
+    collect matches (rel, full) = do
+      found <- grepFileLimited matchesLine (grepMatchLimit - length matches) rel full
+      pure (reverse found ++ matches)
+
+data GrepTarget = GrepDirectory | GrepFile | GrepMissing
+
+classifyGrepTarget :: FilePath -> IO GrepTarget
+classifyGrepTarget path =
+  (classify <$> Posix.getFileStatus path) `catchIOError` const (pure GrepMissing)
+  where
+    classify st = if Posix.isDirectory st then GrepDirectory else GrepFile
+
+grepResolvedPath :: Workspace -> (Text -> Bool) -> FilePath -> FilePath -> IO ToolResult
+grepResolvedPath ws matchesLine searchPath startPath =
+  classifyGrepTarget startPath >>= \case
+    GrepFile -> do
+      rel <- relativeToWorkspace ws startPath
+      ToolSuccess . formatGrepResults <$> grepSingleFile matchesLine rel startPath
+    GrepDirectory ->
+      ToolSuccess . formatGrepResults <$> grepDirectory ws matchesLine startPath
+    GrepMissing ->
+      pure $ ToolError ("Path does not exist: " <> T.pack searchPath)
+
 executeGrepSearch :: Workspace -> GrepSearchArgs -> IO ToolResult
 executeGrepSearch ws (GrepSearchArgs query searchPath caseSensitive) = do
   pathRes <- resolveWorkspacePath ws searchPath
   case pathRes of
     Left err -> pure $ ToolError (T.pack err)
-    Right startPath -> do
-      isDir <- doesDirectoryExist startPath
-      isFile <- doesFileExist startPath
-      if isFile
-        then do
-          rel <- relativeToWorkspace ws startPath
-          matches <- grepInFile rel startPath
-          pure $ ToolSuccess (if null matches then "No matches found." else T.unlines matches)
-        else if isDir
-          then do
-            matches <- workspaceFiles ws startPath collect (lengthAtLeast 100) []
-            let limited = reverse matches
-            pure $ ToolSuccess (if null limited then "No matches found." else T.unlines limited)
-          else
-            pure $ ToolError ("Path does not exist: " <> T.pack searchPath)
-  where
-    collect matches (rel, full) = do
-      found <- grepInFileLimited (100 - length matches) rel full
-      pure (reverse found ++ matches)
-
-    -- Check the same binary prefix as the direct-file path before reading
-    -- lines. The handle is bracketed even when the limit ends a search early.
-    grepInFileLimited limit rel full = do
-      result <- trySync (withBinaryFile full ReadMode $ \handle -> do
-        prefix <- BS.hGet handle 1024
-        if BS.any (== 0) prefix
-          then pure []
-          else do
-            hSeek handle AbsoluteSeek 0
-            let loop lineNum remaining acc
-                  | remaining == 0 = pure (reverse acc)
-                  | otherwise = do
-                      eof <- hIsEOF handle
-                      if eof
-                        then pure (reverse acc)
-                        else do
-                          bytes <- BSC.hGetLine handle
-                          let line = TE.decodeUtf8With (\_ _ -> Just ' ') bytes
-                              matches = if caseSensitive
-                                then query `T.isInfixOf` line
-                                else T.toLower query `T.isInfixOf` T.toLower line
-                              formatted = T.pack rel <> ":" <> T.pack (show lineNum) <> ": " <> line
-                          if matches
-                            then loop (lineNum + 1) (remaining - 1) (formatted : acc)
-                            else loop (lineNum + 1) remaining acc
-            loop (1 :: Int) limit [])
-      pure (either (const []) id result)
-
-    grepInFile rel full = do
-      res <- trySync (readContextBytes full)
-      case res of
-        Left _ -> pure []
-        Right bytes ->
-          if BS.any (== 0) (BS.take 1024 bytes)
-            then pure []
-            else do
-              let txt = TE.decodeUtf8With (\_ _ -> Just ' ') bytes
-                  ls = zip [1 :: Int ..] (T.lines txt)
-                  checkLine (_, line) =
-                    if caseSensitive
-                      then query `T.isInfixOf` line
-                      else T.toLower query `T.isInfixOf` T.toLower line
-                  matching = filter checkLine ls
-              pure [ T.pack rel <> ":" <> T.pack (show lineNum) <> ": " <> line | (lineNum, line) <- matching ]
+    Right startPath ->
+      grepResolvedPath ws (mkGrepLineMatcher caseSensitive query) searchPath startPath
 
 executeWebFetch :: WebFetchArgs -> IO ToolResult
 executeWebFetch (WebFetchArgs url) = do

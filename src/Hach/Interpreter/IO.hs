@@ -51,11 +51,13 @@ import Data.Aeson ((.:), (.:?))
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isAlphaNum, isAscii)
+import Data.Either (fromRight)
+import Data.Foldable (forM_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find, nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, mapMaybe, maybeToList)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -64,7 +66,7 @@ import GHC.Clock (getMonotonicTime)
 import Network.HTTP.Client (Manager)
 import System.Environment (lookupEnv)
 import System.FilePath ((</>))
-import System.IO (hPutStrLn, stderr)
+import System.IO (stderr)
 
 -- | Create the active project's 'CLAUDE.md' without replacing an existing file.
 -- The active workspace is read at action time so worktree switches are honoured.
@@ -199,106 +201,144 @@ currentIOWorkspaceScope env =
 currentIOWorktree :: IOEnv -> IO (Maybe FilePath)
 currentIOWorktree = readIORef . ioCurrentWorktree
 
+data RenderedEvent
+  = RenderSilent
+  | RenderVerboseLines ![Text]
+  | RenderVerboseChunk !Text
+  | RenderNotice !Text
+
 -- | Format and print events to the console for CLI observability.
 -- With @verbose@ off (@--print@ / @-p@) nothing reaches stdout: the caller
 -- prints the formatted result there.
 renderEventIO :: Bool -> AgentEvent -> IO ()
-renderEventIO verbose = \case
-  EvTurnStart n ->
-    when verbose $ putStrLn ("\n=== Turn " <> show n <> " ===")
+renderEventIO verbose = emitRenderedEvent verbose . renderAgentEvent
 
-  EvPromptingLLM msgCount ->
-    when verbose $ putStrLn ("-> Prompting LLM with " <> show msgCount <> " messages in context...")
+renderAgentEvent :: AgentEvent -> RenderedEvent
+renderAgentEvent = \case
+  TurnEv e          -> renderTurnEvent e
+  ToolEv e          -> renderToolEvent e
+  GoalEv e          -> renderGoalEvent e
+  SessionPolicyEv e -> renderSessionPolicyEvent e
 
-  EvLLMResponse mContent calls mUsage ->
-    when verbose $ do
-      case mUsage of
-        Just TokenUsage{..} ->
-          putStrLn ("<- Context tokens: " <> show tuTotalTokens <> " (prompt: " <> show tuPromptTokens <> ", completion: " <> show tuCompletionTokens <> ")")
-        Nothing -> pure ()
-      case mContent of
-        Just c | not (T.null c) -> do
-          putStrLn "<- Assistant:"
-          TIO.putStrLn c
-        _ -> pure ()
-      when (not (null calls)) $
-        putStrLn ("<- Assistant requested " <> show (length calls) <> " tool call(s)")
-
-  EvToolCall name args ->
-    when verbose $ do
-      putStrLn ("\n[Tool Executing] " <> T.unpack name)
-      TIO.putStrLn ("  Arguments: " <> args)
-
-  EvToolResult name res ->
-    when verbose $ do
-      case res of
-        ToolSuccess out -> do
-          putStrLn ("[Tool " <> T.unpack name <> " Success]")
-          let preview = if T.length out > 200 then T.take 200 out <> "\n...(truncated)..." else out
-          TIO.putStrLn preview
-        ToolError err -> do
-          putStrLn ("[Tool " <> T.unpack name <> " Error]")
-          TIO.putStrLn ("  " <> err)
-
-  EvPostToolContext{} -> pure ()
-  EvContextCompacted -> pure ()
-
-  EvTurnComplete n ->
-    when verbose $ putStrLn ("--- Completed Turn " <> show n <> " ---")
-
-  EvDone ans ->
-    when verbose $ do
-      putStrLn "\n==================== Final Answer ===================="
-      TIO.putStrLn ans
-      putStrLn "======================================================"
-
-  EvWarning msg -> notice ("Warning: " <> T.unpack msg)
-  EvError err ->
-    notice ("\n[Agent Error]: " <> T.unpack err)
-
-  EvGoalSet cond -> notice ("Goal set: " <> T.unpack cond)
-  EvInferenceRetry msg -> notice (T.unpack msg)
-  EvGoalMessage msg -> notice (T.unpack msg)
-  EvGoalUpdated _ -> pure ()
-  EvGoalCheckpoint{} -> pure ()
-  EvGoalEvaluated _ _ -> pure ()
-  EvGoalAchieved _ -> pure ()
-  EvGoalFailed _ _ -> pure ()
-  EvGoalCleared _ -> pure ()
-  EvGoalBlocked _ -> pure ()
-
-  EvGoalEvaluationUsage TokenUsage{..} ->
-    when verbose $
-      putStrLn ("\n[Goal Evaluator Usage] " <> show tuPromptTokens <> " prompt, "
-                <> show tuCompletionTokens <> " completion, "
-                <> show tuTotalTokens <> " total tokens")
-
-  EvPartialResponse delta ->
-    when verbose $ TIO.putStr delta
-
-  EvToolCallDelta delta ->
-    when verbose $ TIO.putStr delta
-
-  EvPermissionDenied tool reason ->
-    notice ("\n[Permission Denied] " <> T.unpack tool <> ": " <> T.unpack reason)
-
-  EvPermissionAsk _ tool _ reason ->
-    notice ("\n[Permission Ask] " <> T.unpack tool <> ": " <> T.unpack reason)
-
-  EvHookTriggered hook msg ->
-    when verbose $ putStrLn ("\n[Hook " <> T.unpack hook <> "] " <> T.unpack msg)
-
-  EvSessionSaved sid ->
-    when verbose $ putStrLn ("\n[Session Saved] " <> T.unpack sid)
-
-  EvNotificationSent msg ->
-    notice ("\n[Notification] " <> T.unpack msg)
-
-  EvPermissionModeChanged _ -> pure ()
-  where
+emitRenderedEvent :: Bool -> RenderedEvent -> IO ()
+emitRenderedEvent verbose = \case
+  RenderSilent -> pure ()
+  RenderVerboseLines ls -> when verbose (mapM_ TIO.putStrLn ls)
+  RenderVerboseChunk chunk -> when verbose (TIO.putStr chunk)
+  RenderNotice msg ->
     -- Quiet runs ('--print' / '-p') reserve stdout for the final answer,
     -- so notices move to stderr instead of disappearing.
-    notice = if verbose then putStrLn else hPutStrLn stderr
+    (if verbose then TIO.putStrLn else TIO.hPutStrLn stderr) msg
+
+renderTurnEvent :: TurnEvent -> RenderedEvent
+renderTurnEvent = \case
+  TurnStart n ->
+    RenderVerboseLines ["\n=== Turn " <> showText n <> " ==="]
+  PromptingLLM msgCount ->
+    RenderVerboseLines ["-> Prompting LLM with " <> showText msgCount <> " messages in context..."]
+  InferenceRetry msg ->
+    RenderNotice msg
+  LLMResponse mContent calls mUsage ->
+    RenderVerboseLines (formatLLMResponseLines mContent calls mUsage)
+  PartialResponse delta ->
+    RenderVerboseChunk delta
+  ContextCompacted ->
+    RenderSilent
+  TurnComplete n ->
+    RenderVerboseLines ["--- Completed Turn " <> showText n <> " ---"]
+  TurnDone ans ->
+    RenderVerboseLines
+      [ "\n==================== Final Answer ===================="
+      , ans
+      , "======================================================"
+      ]
+
+formatLLMResponseLines :: Maybe Text -> [ToolCall] -> Maybe TokenUsage -> [Text]
+formatLLMResponseLines mContent calls mUsage =
+  usageLines <> contentLines <> callLines
+  where
+    usageLines = case mUsage of
+      Just TokenUsage{..} ->
+        [ "<- Context tokens: " <> showText tuTotalTokens
+            <> " (prompt: " <> showText tuPromptTokens
+            <> ", completion: " <> showText tuCompletionTokens <> ")"
+        ]
+      Nothing -> []
+    contentLines = case mContent of
+      Just c | not (T.null c) -> ["<- Assistant:", c]
+      _ -> []
+    callLines =
+      ["<- Assistant requested " <> showText (length calls) <> " tool call(s)" | not (null calls)]
+
+renderToolEvent :: ToolEvent -> RenderedEvent
+renderToolEvent = \case
+  ToolCallDelta delta ->
+    RenderVerboseChunk delta
+  ToolCallStarted name args ->
+    RenderVerboseLines ["\n[Tool Executing] " <> name, "  Arguments: " <> args]
+  ToolCallResult name res ->
+    RenderVerboseLines (formatToolResultLines name res)
+  PostToolContext _ ->
+    RenderSilent
+
+formatToolResultLines :: Text -> ToolResult -> [Text]
+formatToolResultLines name (ToolSuccess out) =
+  [ "[Tool " <> name <> " Success]"
+  , if T.length out > 200 then T.take 200 out <> "\n...(truncated)..." else out
+  ]
+formatToolResultLines name (ToolError err) =
+  ["[Tool " <> name <> " Error]", "  " <> err]
+
+renderGoalEvent :: GoalEvent -> RenderedEvent
+renderGoalEvent = \case
+  GoalSetEv cond ->
+    RenderNotice ("Goal set: " <> cond)
+  GoalEvaluatedEv _ _ ->
+    RenderSilent
+  GoalEvaluationUsageEv usage ->
+    RenderVerboseLines [formatGoalEvalUsageLine usage]
+  GoalAchievedEv _ ->
+    RenderSilent
+  GoalFailedEv _ _ ->
+    RenderSilent
+  GoalClearedEv _ ->
+    RenderSilent
+  GoalBlockedEv _ ->
+    RenderSilent
+  GoalCheckpointEv _ _ _ ->
+    RenderSilent
+  GoalUpdatedEv _ ->
+    RenderSilent
+  GoalMessageEv msg ->
+    RenderNotice msg
+
+formatGoalEvalUsageLine :: TokenUsage -> Text
+formatGoalEvalUsageLine TokenUsage{..} =
+  "\n[Goal Evaluator Usage] " <> showText tuPromptTokens <> " prompt, "
+    <> showText tuCompletionTokens <> " completion, "
+    <> showText tuTotalTokens <> " total tokens"
+
+renderSessionPolicyEvent :: SessionPolicyEvent -> RenderedEvent
+renderSessionPolicyEvent = \case
+  PolicyWarning msg ->
+    RenderNotice ("Warning: " <> msg)
+  PolicyError err ->
+    RenderNotice ("\n[Agent Error]: " <> err)
+  PermissionDeniedEv tool reason ->
+    RenderNotice ("\n[Permission Denied] " <> tool <> ": " <> reason)
+  PermissionAskEv _ tool _ reason ->
+    RenderNotice ("\n[Permission Ask] " <> tool <> ": " <> reason)
+  PermissionModeChangedEv _ ->
+    RenderSilent
+  HookTriggeredEv hook msg ->
+    RenderVerboseLines ["\n[Hook " <> hook <> "] " <> msg]
+  SessionSavedEv sid ->
+    RenderVerboseLines ["\n[Session Saved] " <> sid]
+  NotificationSentEv msg ->
+    RenderNotice ("\n[Notification] " <> msg)
+
+showText :: Show a => a -> Text
+showText = T.pack . show
 
 evaluatorSystemPrompt :: Text
 evaluatorSystemPrompt = T.intercalate "\n"
@@ -346,41 +386,51 @@ parseEvaluatorReply key usage content =
 
 renderGoalTranscript :: Int -> [Message] -> Text
 renderGoalTranscript budget messages =
-  case reverse (mapMaybe (fmap (truncateGoalText 6000) . renderMessage) messages) of
+  case reverse (mapMaybe (fmap (truncateGoalText 6000) . renderGoalMessage) messages) of
     [] -> ""
     newest : rest
       | goalLength newest > budget -> takeGoalChars budget newest
-      | otherwise -> T.intercalate "\n\n" (keep (budget - goalLength newest) [newest] rest)
+      | otherwise -> T.intercalate "\n\n" (keepGoalTranscriptBlocks (budget - goalLength newest) [newest] rest)
+
+keepGoalTranscriptBlocks :: Int -> [Text] -> [Text] -> [Text]
+keepGoalTranscriptBlocks _ kept [] = kept
+keepGoalTranscriptBlocks remaining kept (block : older)
+  | cost <= remaining = keepGoalTranscriptBlocks (remaining - cost) (block : kept) older
+  | otherwise = "[earlier transcript omitted]" : kept
   where
-    keep _ kept [] = kept
-    keep remaining kept (block : older)
-      | cost <= remaining = keep (remaining - cost) (block : kept) older
-      | otherwise = "[earlier transcript omitted]" : kept
-      where cost = goalLength block + 2
+    cost = goalLength block + 2
 
-    renderMessage = \case
-      SystemMsg _ -> Nothing
-      UserMsg text -> Just ("User: " <> text)
-      GoalGuidanceMsg guidance -> Just ("Goal evaluator: " <> guidance)
-      GoalNoticeMsg notice -> Just ("Goal evaluator: " <> notice)
-      AssistantMsg content calls -> Just
-        ("Assistant: " <> T.intercalate "\n" (maybe [] pure content ++ map renderCall calls))
-      ToolMsg _ name text -> Just
-        ("Tool result (" <> (if T.null name then "tool" else name) <> "): " <> text)
-      ToolOutcomeMsg outcome _ name text -> Just
-        (outcomeLabel outcome <> " (" <> (if T.null name then "tool" else name) <> "): " <> text)
-      where
-        outcomeLabel = \case
-          ToolOutcomeError -> "Tool error"
-          ToolOutcomeDenied -> "Tool denied"
-          ToolOutcomeCancelled -> "Tool cancelled"
+renderGoalMessage :: Message -> Maybe Text
+renderGoalMessage = \case
+  SystemMsg _ -> Nothing
+  UserMsg text -> Just ("User: " <> text)
+  GoalGuidanceMsg guidance -> Just ("Goal evaluator: " <> guidance)
+  GoalNoticeMsg notice -> Just ("Goal evaluator: " <> notice)
+  AssistantMsg content calls ->
+    Just ("Assistant: " <> T.intercalate "\n" (maybeToList content ++ map renderGoalToolCall calls))
+  ToolMsg _ name text ->
+    Just ("Tool result (" <> displayGoalToolName name <> "): " <> text)
+  ToolOutcomeMsg outcome _ name text ->
+    Just (goalToolOutcomeLabel outcome <> " (" <> displayGoalToolName name <> "): " <> text)
 
-    renderCall call =
-      let raw = callArgsRaw call
-          args = case parseCallArgs call of
-            Right value -> TE.decodeUtf8 (LBS.toStrict (Aeson.encode value))
-            Left _ -> raw
-      in "[tool call " <> functionName call <> "(" <> truncateGoalText 400 args <> ")]"
+displayGoalToolName :: Text -> Text
+displayGoalToolName name
+  | T.null name = "tool"
+  | otherwise = name
+
+goalToolOutcomeLabel :: ToolOutcome -> Text
+goalToolOutcomeLabel = \case
+  ToolOutcomeError -> "Tool error"
+  ToolOutcomeDenied -> "Tool denied"
+  ToolOutcomeCancelled -> "Tool cancelled"
+
+renderGoalToolCall :: ToolCall -> Text
+renderGoalToolCall call =
+  let raw = callArgsRaw call
+      args = case parseCallArgs call of
+        Right value -> TE.decodeUtf8 (LBS.toStrict (Aeson.encode value))
+        Left _ -> raw
+  in "[tool call " <> functionName call <> "(" <> truncateGoalText 400 args <> ")]"
 
 truncateGoalText :: Int -> Text -> Text
 truncateGoalText limit text
@@ -467,48 +517,73 @@ evaluatorTarget :: IOEnv -> Maybe Text -> Maybe Text -> IO (InferenceConnection,
 evaluatorTarget env _ _ | icInterface (ioConnection env) == InterfaceChatGPT =
   pure (ioConnection env, ioModel env, 200000)
 evaluatorTarget env modelOverride provider =
-  case traverse (parseInferenceInterface . providerName) provider of
-    Left _ -> select session Nothing
+  case traverse (parseInferenceInterface . normalizeProviderAlias) provider of
+    Left _ -> selectEvaluatorTarget env session Nothing
     Right (Just iface) | iface /= icInterface session -> do
-      vars <- mapM (\name -> fmap ((,) name) <$> nonBlankEnv (T.unpack name)) inferenceEnvNames
-      dotEnv <- try (readDotEnv (ioWorkspace env </> ".env")) :: IO (Either IOException (Maybe Text))
-      let flags = noInferenceFlags
-            { flagProvider = Just (interfaceName iface), flagModel = modelOverride <|> Just (ioModel env) }
-      result <- resolveStoredInferenceConfig flags (Map.fromList (catMaybes vars))
-             (either (const Nothing) id dotEnv) defaultSettings
-      case result of
-        Left _ -> select session Nothing
-        Right config -> select (envConnection config) (modelOverride <|> Just (ioModel env))
-    _ -> select session modelOverride
+      mConn <- resolveEvaluatorProviderConnection env modelOverride iface
+      case mConn of
+        Nothing -> selectEvaluatorTarget env session Nothing
+        Just conn -> selectEvaluatorTarget env conn (modelOverride <|> Just (ioModel env))
+    _ -> selectEvaluatorTarget env session modelOverride
   where
     session = ioConnection env
-    providerName "openai" = "openai-compatible"
-    providerName name = name
 
-    select conn requested = do
-      limits <- case icInterface conn of
-        InterfaceOpenRouter -> do
-          cached <- openRouterCacheFilePath >>= maybe (pure Nothing) loadOpenRouterModelsCache
-          case (cached, requested) of
-            -- Isolate the metadata helper's catch-all offline fallback so a
-            -- cancelled lookup never goes on to issue a completion request.
-            (Nothing, Just _) -> withAsync (fetchOpenRouterModels (ioManager env) conn) wait
-            _ -> pure cached
-        _ -> pure Nothing
-      let target model = (conn, model, case limits >>= Map.lookup model of
-            Just n | n > 0 -> min n (maxBound `div` 2)
-            _ -> 200000)
-      case requested of
-        Nothing -> pure (target (ioModel env))
-        Just name | icInterface conn `elem` [InterfaceOpenAICompatible, InterfaceChatGPT] -> pure (target name)
-        Just name -> case limits >>= findCachedModel name . Map.keys of
-          Just model -> pure (target model)
-          Nothing | conn == session -> pure (target (ioModel env))
-                  | otherwise -> select session Nothing
+normalizeProviderAlias :: Text -> Text
+normalizeProviderAlias "openai" = "openai-compatible"
+normalizeProviderAlias name = name
 
-    findCachedModel name ids = find (== name) ids <|> find ((== needle) . T.toLower) ids
-      <|> find (T.isInfixOf needle . T.toLower) ids
-      where needle = T.toLower name
+resolveEvaluatorProviderConnection
+  :: IOEnv -> Maybe Text -> InferenceInterface -> IO (Maybe InferenceConnection)
+resolveEvaluatorProviderConnection env modelOverride iface = do
+  vars <- mapM (\name -> fmap (name,) <$> nonBlankEnv (T.unpack name)) inferenceEnvNames
+  dotEnv <- try (readDotEnv (ioWorkspace env </> ".env")) :: IO (Either IOException (Maybe Text))
+  let flags = noInferenceFlags
+        { flagProvider = Just (interfaceName iface)
+        , flagModel = modelOverride <|> Just (ioModel env)
+        }
+  result <- resolveStoredInferenceConfig flags (Map.fromList (catMaybes vars))
+    (fromRight Nothing dotEnv) defaultSettings
+  pure (either (const Nothing) (Just . envConnection) result)
+
+loadEvaluatorModelLimits
+  :: IOEnv -> InferenceConnection -> Maybe Text -> IO (Maybe (Map Text Int))
+loadEvaluatorModelLimits env conn requested = case icInterface conn of
+  InterfaceOpenRouter -> do
+    cached <- openRouterCacheFilePath >>= maybe (pure Nothing) loadOpenRouterModelsCache
+    case (cached, requested) of
+      -- Isolate the metadata helper's catch-all offline fallback so a
+      -- cancelled lookup never goes on to issue a completion request.
+      (Nothing, Just _) -> withAsync (fetchOpenRouterModels (ioManager env) conn) wait
+      _ -> pure cached
+  _ -> pure Nothing
+
+evaluatorContextWindow :: Maybe (Map Text Int) -> Text -> Int
+evaluatorContextWindow limits model = case limits >>= Map.lookup model of
+  Just n | n > 0 -> min n (maxBound `div` 2)
+  _ -> 200000
+
+selectEvaluatorTarget
+  :: IOEnv -> InferenceConnection -> Maybe Text -> IO (InferenceConnection, Text, Int)
+selectEvaluatorTarget env conn requested = do
+  limits <- loadEvaluatorModelLimits env conn requested
+  let target model = (conn, model, evaluatorContextWindow limits model)
+  case requested of
+    Nothing -> pure (target (ioModel env))
+    Just name | icInterface conn `elem` [InterfaceOpenAICompatible, InterfaceChatGPT] ->
+      pure (target name)
+    Just name -> case limits >>= findCachedModel name . Map.keys of
+      Just model -> pure (target model)
+      Nothing
+        | conn == ioConnection env -> pure (target (ioModel env))
+        | otherwise -> selectEvaluatorTarget env (ioConnection env) Nothing
+
+findCachedModel :: Text -> [Text] -> Maybe Text
+findCachedModel name ids =
+  find (== name) ids
+    <|> find ((== needle) . T.toLower) ids
+    <|> find (T.isInfixOf needle . T.toLower) ids
+  where
+    needle = T.toLower name
 
 -- The goal evaluator has its own transcript and never replaces the tool loop's replay state.
 sessionInference :: [IO Bool] -> IOEnv -> ChatRequest -> IO (Either Text AssistantResponse)
@@ -543,166 +618,220 @@ ioAlgebraWithLog :: (AgentEvent -> IO ()) -> IOEnv -> AgentAlgebra IO
 ioAlgebraWithLog logger = ioAlgebraWithAsyncHookFailure logger (logger (EvWarning preToolHookFailureMessage))
 
 ioAlgebraWithAsyncHookFailure :: (AgentEvent -> IO ()) -> IO () -> IOEnv -> AgentAlgebra IO
-ioAlgebraWithAsyncHookFailure logger asyncHookFailure env@IOEnv{..} = AgentAlgebra
-  { interpPrompt = \msgs tools -> do
-      let req = chatRequestFor env msgs tools (Just "auto")
-      sessionInference [] env req
-
-  , interpTool = \call -> do
-      case resolveToolIdentity (functionName call) of
-        _ | ioToolProfile == Slimline -> do
-          scope <- currentIOWorkspaceScope env
-          executeProfileTool Slimline scope call
-        Just ("EnterWorktree", _) ->
-          case parseEnterWorktreeArgs call of
-            Left err   -> pure $ ToolError ("Failed to parse EnterWorktree args: " <> T.pack err)
-            Right (EnterWorktreeArgs wtName) -> do
-              res <- Git.createWorktree ioWorkspace wtName
-              case res of
-                Left err -> pure $ ToolError err
-                Right wtPath -> do
-                  writeIORef ioCurrentWorkspace wtPath
-                  writeIORef ioCurrentWorktree (Just wtPath)
-                  pure $ ToolSuccess ("Created and entered worktree: " <> T.pack wtPath)
-        Just ("ExitWorktree", _) -> do
-          mWt <- readIORef ioCurrentWorktree
-          case mWt of
-            Nothing -> pure $ ToolError "Not currently inside a worktree."
-            Just _  -> do
-              writeIORef ioCurrentWorkspace ioWorkspace
-              writeIORef ioCurrentWorktree Nothing
-              pure $ ToolSuccess "Exited worktree and restored workspace root."
-        _ -> case functionName call of
-          name | name `elem` ["EnterPlanMode", "enter_plan_mode"] -> do
-            setIOPermissionMode env ModePlan
-            logger (EvPermissionModeChanged ModePlan)
-            scope <- currentIOWorkspaceScope env
-            executeCodingTool scope call
-          name | name `elem` ["ExitPlanMode", "exit_plan_mode"] -> do
-            restored <- restoreIOPermissionMode env
-            logger (EvPermissionModeChanged restored)
-            scope <- currentIOWorkspaceScope env
-            result <- executeCodingTool scope call
-            pure $ case result of
-              ToolSuccess _ -> ToolSuccess
-                ("Exited plan mode. Restored " <> permissionModeName restored <> " permissions.")
-              ToolError _ -> result
-          _ -> do
-            scope <- currentIOWorkspaceScope env
-            executeCodingTool scope call
-
-  , interpLog = \ev -> do
-      case ioUsageTelemetry of
-        Nothing -> pure ()
-        Just sink -> do
-          (provider, model) <- case ev of
-            EvGoalEvaluationUsage _ -> do
-              mTarget <- atomicModifyIORef' ioLastGoalEvalTarget (\t -> (Nothing, t))
-              pure (fromMaybe (interfaceName (icInterface ioConnection), ioModel) mTarget)
-            _ -> pure (interfaceName (icInterface ioConnection), ioModel)
-          maybe (recordTelemetryEvent sink) (recordTelemetryEventForEpoch sink) ioTelemetryEpoch provider model ev
-      logger ev
-
-  , interpEvaluate = evaluateGoalIO env
-  , interpGoalAttached = pure True
-  , interpMonotonicTime = getMonotonicTime
-
-  , interpCheckPermission = \tool args -> do
-      mode <- readIORef prtMode
-      scope <- currentIOWorkspaceScope env
-      let argsVal = fromMaybe Aeson.Null (Aeson.decodeStrict (TE.encodeUtf8 args))
-          capability = resolveTool (ToolCall "" tool args)
-      paths <- case extractPathArg argsVal of
-        Nothing      -> pure []
-        Just rawPath -> resolvePermissionPaths scope rawPath
-      let decision = case capability of
-            Just (Right resolved) ->
-              let canonical = resolvedToolCanonicalName resolved
-              in evalPermissionForAuthorityPaths mode prtRules canonical canonical (resolvedToolAuthority resolved) paths
-            _ | Just (canonical, authority) <- resolveToolIdentity tool ->
-              evalPermissionForAuthorityPaths mode prtRules canonical tool authority paths
-            _ -> evalPermission mode prtRules tool argsVal
-      case decision of
-        PermAllow      -> pure Nothing
-        PermDeny reason -> pure (Just (PolicyDenied reason))
-        PermAsk reason -> ioResolveAsk tool args reason
-
-  , interpRunHook = \ev payload -> do
-      currentWs <- readIORef ioCurrentWorkspace
-      let (mTool, payloadVal)
-            | ev `elem` [HookPreToolUse, HookPostToolUse] = splitHookPayload payload
-            | otherwise = (Nothing, fromMaybe (Aeson.String payload) (Aeson.decodeStrict (TE.encodeUtf8 payload)))
-          onAsyncFailure = when (ev == HookPreToolUse) asyncHookFailure
-      executeHooks onAsyncFailure currentWs prtHooks ev mTool payloadVal
-  , interpSaveSession = \sinfo -> do
-      currentWs <- readIORef ioCurrentWorkspace
-      Sessions.saveWorkspaceSession currentWs sinfo []
-      pure (siId sinfo)
-  , interpLoadSession = \sid -> do
-      currentWs <- readIORef ioCurrentWorkspace
-      fmap fst <$> Sessions.loadWorkspaceSession currentWs sid
-  , interpSpawnAgent = \role _desc -> pure (AgentId ("agent_" <> role))
-  , interpSendMessage = \aid msg -> pure ("Sent to " <> unAgentId aid <> ": " <> msg)
-  , interpListAgents = pure
+ioAlgebraWithAsyncHookFailure logger asyncHookFailure env = AgentAlgebra
+  { interpPrompt           = ioPromptHandler env
+  , interpTool             = ioToolHandler logger env
+  , interpLog              = ioLogHandler logger env
+  , interpEvaluate         = evaluateGoalIO env
+  , interpGoalAttached     = pure True
+  , interpMonotonicTime    = getMonotonicTime
+  , interpCheckPermission  = ioPermissionHandler env
+  , interpRunHook          = ioHookHandler asyncHookFailure env
+  , interpSaveSession      = ioSaveSessionHandler env
+  , interpLoadSession      = ioLoadSessionHandler env
+  , interpSpawnAgent       = \role _desc -> pure (AgentId ("agent_" <> role))
+  , interpSendMessage      = \aid msg -> pure ("Sent to " <> unAgentId aid <> ": " <> msg)
+  , interpListAgents       = pure
       [ AgentInfo (AgentId "explore") "explore" "default" "idle"
       , AgentInfo (AgentId "plan") "plan" "default" "idle"
       ]
-  , interpCallMcpTool = \srv tool args ->
+  , interpCallMcpTool      = \srv tool args ->
       pure (ToolSuccess ("MCP " <> srv <> "/" <> tool <> " called with: " <> args))
-  , interpListMcpTools = pure []
-  , interpRunBackground = \_cmd -> pure (TaskId "bg-cmd")
-  , interpGetTaskOutput = \tid -> pure (TaskInfo tid "" "completed" "task done")
-  , interpStopTask = \_tid -> pure True
-  , interpSendNotification = \title body -> do
-      _ <- sendDesktopNotification title body
-      pure ()
-  , interpGitStatus = do
-      currentWs <- readIORef ioCurrentWorkspace
-      Git.getGitStatus currentWs
-  , interpCreateWorktree = \name -> do
-      res <- Git.createWorktree ioWorkspace name
-      case res of
-        Right p -> pure p
-        Left err -> pure (T.unpack err)
-  , interpEnterWorktree = \path -> do
-      writeIORef ioCurrentWorkspace path
-      writeIORef ioCurrentWorktree (Just path)
-  , interpExitWorktree = do
-      writeIORef ioCurrentWorkspace ioWorkspace
-      writeIORef ioCurrentWorktree Nothing
-  , interpLoadMemory = \path -> do
-      currentWs <- readIORef ioCurrentWorkspace
-      T.unlines <$> loadHierarchicalMemory currentWs path
-  , interpResolveImport = \path -> do
-      currentWs <- readIORef ioCurrentWorkspace
-      resolveMemoryImports currentWs 4 path
+  , interpListMcpTools     = pure []
+  , interpRunBackground    = \_cmd -> pure (TaskId "bg-cmd")
+  , interpGetTaskOutput    = \tid -> pure (TaskInfo tid "" "completed" "task done")
+  , interpStopTask         = \_tid -> pure True
+  , interpSendNotification = ioSendNotificationHandler
+  , interpGitStatus        = ioGitStatusHandler env
+  , interpCreateWorktree   = ioCreateWorktreeHandler env
+  , interpEnterWorktree    = ioEnterWorktreeHandler env
+  , interpExitWorktree     = ioExitWorktreeHandler env
+  , interpLoadMemory       = ioLoadMemoryHandler env
+  , interpResolveImport    = ioResolveImportHandler env
   }
+
+ioPromptHandler :: IOEnv -> [Message] -> [ToolDef] -> IO (Either Text AssistantResponse)
+ioPromptHandler env msgs tools =
+  sessionInference [] env (chatRequestFor env msgs tools (Just "auto"))
+
+ioToolHandler :: (AgentEvent -> IO ()) -> IOEnv -> ToolCall -> IO ToolResult
+ioToolHandler logger env call
+  | ioToolProfile env == Slimline = do
+      scope <- currentIOWorkspaceScope env
+      executeProfileTool Slimline scope call
+  | otherwise = case resolveToolIdentity (functionName call) of
+      Just ("EnterWorktree", _) -> ioEnterWorktreeTool env call
+      Just ("ExitWorktree", _) -> ioExitWorktreeTool env
+      _ -> ioStandardTool logger env call
+
+ioEnterWorktreeTool :: IOEnv -> ToolCall -> IO ToolResult
+ioEnterWorktreeTool env call = case parseEnterWorktreeArgs call of
+  Left err -> pure (ToolError ("Failed to parse EnterWorktree args: " <> T.pack err))
+  Right (EnterWorktreeArgs wtName) -> do
+    res <- Git.createWorktree (ioWorkspace env) wtName
+    case res of
+      Left err -> pure (ToolError err)
+      Right wtPath -> do
+        ioEnterWorktreeHandler env wtPath
+        pure (ToolSuccess ("Created and entered worktree: " <> T.pack wtPath))
+
+ioExitWorktreeTool :: IOEnv -> IO ToolResult
+ioExitWorktreeTool env = do
+  mWt <- readIORef (ioCurrentWorktree env)
+  case mWt of
+    Nothing -> pure (ToolError "Not currently inside a worktree.")
+    Just _ -> do
+      ioExitWorktreeHandler env
+      pure (ToolSuccess "Exited worktree and restored workspace root.")
+
+ioStandardTool :: (AgentEvent -> IO ()) -> IOEnv -> ToolCall -> IO ToolResult
+ioStandardTool logger env call
+  | name `elem` ["EnterPlanMode", "enter_plan_mode"] = ioEnterPlanModeTool logger env call
+  | name `elem` ["ExitPlanMode", "exit_plan_mode"] = ioExitPlanModeTool logger env call
+  | otherwise = do
+      scope <- currentIOWorkspaceScope env
+      executeCodingTool scope call
   where
-    PermissionRuntime{..} = ioPerms
+    name = functionName call
 
-    -- Core delivers hook payloads as "<tool> <json-or-text>"; split the tool
-    -- name off and pass the remainder as JSON when it parses as such.
-    splitHookPayload :: Text -> (Maybe Text, Aeson.Value)
-    splitHookPayload payload =
-      case T.breakOn " " payload of
-        (tool, rest) | not (T.null tool), not (T.null rest) ->
-          let restTxt = T.strip rest
-          in ( Just tool
-             , fromMaybe (Aeson.String restTxt)
-                 (Aeson.decodeStrict (TE.encodeUtf8 restTxt))
-             )
-        _ -> (Nothing, Aeson.String payload)
+ioEnterPlanModeTool :: (AgentEvent -> IO ()) -> IOEnv -> ToolCall -> IO ToolResult
+ioEnterPlanModeTool logger env call = do
+  setIOPermissionMode env ModePlan
+  logger (EvPermissionModeChanged ModePlan)
+  scope <- currentIOWorkspaceScope env
+  executeCodingTool scope call
 
-    resolvePermissionPaths :: Workspace -> FilePath -> IO [FilePath]
-    resolvePermissionPaths ws rawPath = do
-      res <- trySync (resolveWorkspacePath ws rawPath)
-      case res of
-        Right (Right fullPath) -> do
-          relRes <- trySync (relativeToWorkspace ws fullPath)
-          pure $ case relRes of
-            Right rel -> nub [rawPath, rel]
-            Left _    -> [rawPath]
-        _ -> pure [rawPath]
+ioExitPlanModeTool :: (AgentEvent -> IO ()) -> IOEnv -> ToolCall -> IO ToolResult
+ioExitPlanModeTool logger env call = do
+  restored <- restoreIOPermissionMode env
+  logger (EvPermissionModeChanged restored)
+  scope <- currentIOWorkspaceScope env
+  result <- executeCodingTool scope call
+  pure $ case result of
+    ToolSuccess _ ->
+      ToolSuccess ("Exited plan mode. Restored " <> permissionModeName restored <> " permissions.")
+    ToolError _ -> result
+
+ioLogHandler :: (AgentEvent -> IO ()) -> IOEnv -> AgentEvent -> IO ()
+ioLogHandler logger env ev = do
+  forM_ (ioUsageTelemetry env) (recordIOUsageTelemetry env ev)
+  logger ev
+
+recordIOUsageTelemetry :: IOEnv -> AgentEvent -> UsageTelemetrySink -> IO ()
+recordIOUsageTelemetry env ev sink = do
+  (provider, model) <- resolveTelemetryTarget env ev
+  maybe (recordTelemetryEvent sink) (recordTelemetryEventForEpoch sink)
+    (ioTelemetryEpoch env) provider model ev
+
+resolveTelemetryTarget :: IOEnv -> AgentEvent -> IO (Text, Text)
+resolveTelemetryTarget env (EvGoalEvaluationUsage _) = do
+  mTarget <- atomicModifyIORef' (ioLastGoalEvalTarget env) (Nothing,)
+  pure (fromMaybe (interfaceName (icInterface (ioConnection env)), ioModel env) mTarget)
+resolveTelemetryTarget env _ =
+  pure (interfaceName (icInterface (ioConnection env)), ioModel env)
+
+ioPermissionHandler :: IOEnv -> Text -> Text -> IO (Maybe PermissionDenial)
+ioPermissionHandler env tool args = do
+  let runtime = ioPerms env
+  mode <- readIORef (prtMode runtime)
+  scope <- currentIOWorkspaceScope env
+  let argsVal = fromMaybe Aeson.Null (Aeson.decodeStrict (TE.encodeUtf8 args))
+  paths <- maybe (pure []) (resolvePermissionPaths scope) (extractPathArg argsVal)
+  case decideIOPermission mode (prtRules runtime) tool args argsVal paths of
+    PermAllow -> pure Nothing
+    PermDeny reason -> pure (Just (PolicyDenied reason))
+    PermAsk reason -> ioResolveAsk env tool args reason
+
+decideIOPermission
+  :: PermissionMode -> [PermissionRule] -> Text -> Text -> Aeson.Value -> [FilePath]
+  -> PermissionDecision
+decideIOPermission mode rules tool args argsVal paths =
+  case resolveTool (ToolCall "" tool args) of
+    Just (Right resolved) ->
+      let canonical = resolvedToolCanonicalName resolved
+      in evalPermissionForAuthorityPaths mode rules canonical canonical (resolvedToolAuthority resolved) paths
+    _ | Just (canonical, authority) <- resolveToolIdentity tool ->
+      evalPermissionForAuthorityPaths mode rules canonical tool authority paths
+    _ -> evalPermission mode rules tool argsVal
+
+resolvePermissionPaths :: Workspace -> FilePath -> IO [FilePath]
+resolvePermissionPaths ws rawPath = do
+  res <- trySync (resolveWorkspacePath ws rawPath)
+  case res of
+    Right (Right fullPath) -> do
+      relRes <- trySync (relativeToWorkspace ws fullPath)
+      pure $ case relRes of
+        Right rel -> nub [rawPath, rel]
+        Left _ -> [rawPath]
+    _ -> pure [rawPath]
+
+ioHookHandler :: IO () -> IOEnv -> HookEvent -> Text -> IO HookResult
+ioHookHandler asyncHookFailure env ev payload = do
+  currentWs <- readIORef (ioCurrentWorkspace env)
+  let (mTool, payloadVal) = parseHookPayload ev payload
+      onAsyncFailure = when (ev == HookPreToolUse) asyncHookFailure
+  executeHooks onAsyncFailure currentWs (prtHooks (ioPerms env)) ev mTool payloadVal
+
+parseHookPayload :: HookEvent -> Text -> (Maybe Text, Aeson.Value)
+parseHookPayload ev payload
+  | ev `elem` [HookPreToolUse, HookPostToolUse] = splitHookPayload payload
+  | otherwise = (Nothing, fromMaybe (Aeson.String payload) (Aeson.decodeStrict (TE.encodeUtf8 payload)))
+
+-- Core delivers hook payloads as "<tool> <json-or-text>"; split the tool
+-- name off and pass the remainder as JSON when it parses as such.
+splitHookPayload :: Text -> (Maybe Text, Aeson.Value)
+splitHookPayload payload =
+  case T.breakOn " " payload of
+    (tool, rest) | not (T.null tool), not (T.null rest) ->
+      let restTxt = T.strip rest
+      in ( Just tool
+         , fromMaybe (Aeson.String restTxt) (Aeson.decodeStrict (TE.encodeUtf8 restTxt))
+         )
+    _ -> (Nothing, Aeson.String payload)
+
+ioSaveSessionHandler :: IOEnv -> SessionInfo -> IO Text
+ioSaveSessionHandler env sinfo = do
+  currentWs <- readIORef (ioCurrentWorkspace env)
+  Sessions.saveWorkspaceSession currentWs sinfo []
+  pure (siId sinfo)
+
+ioLoadSessionHandler :: IOEnv -> SessionId -> IO (Maybe SessionInfo)
+ioLoadSessionHandler env sid = do
+  currentWs <- readIORef (ioCurrentWorkspace env)
+  fmap fst <$> Sessions.loadWorkspaceSession currentWs sid
+
+ioSendNotificationHandler :: Text -> Text -> IO ()
+ioSendNotificationHandler title body = do
+  _ <- sendDesktopNotification title body
+  pure ()
+
+ioGitStatusHandler :: IOEnv -> IO GitStatusInfo
+ioGitStatusHandler env = readIORef (ioCurrentWorkspace env) >>= Git.getGitStatus
+
+ioCreateWorktreeHandler :: IOEnv -> Text -> IO FilePath
+ioCreateWorktreeHandler env name = do
+  res <- Git.createWorktree (ioWorkspace env) name
+  pure (either T.unpack id res)
+
+ioEnterWorktreeHandler :: IOEnv -> FilePath -> IO ()
+ioEnterWorktreeHandler env path = do
+  writeIORef (ioCurrentWorkspace env) path
+  writeIORef (ioCurrentWorktree env) (Just path)
+
+ioExitWorktreeHandler :: IOEnv -> IO ()
+ioExitWorktreeHandler env = do
+  writeIORef (ioCurrentWorkspace env) (ioWorkspace env)
+  writeIORef (ioCurrentWorktree env) Nothing
+
+ioLoadMemoryHandler :: IOEnv -> FilePath -> IO Text
+ioLoadMemoryHandler env path = do
+  currentWs <- readIORef (ioCurrentWorkspace env)
+  T.unlines <$> loadHierarchicalMemory currentWs path
+
+ioResolveImportHandler :: IOEnv -> FilePath -> IO Text
+ioResolveImportHandler env path = do
+  currentWs <- readIORef (ioCurrentWorkspace env)
+  resolveMemoryImports currentWs 4 path
 
 -- | Run an 'AgentProgram' using the configured inference endpoint and local filesystem.
 runIO :: IOEnv -> AgentProgram a -> IO a

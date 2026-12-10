@@ -80,39 +80,40 @@ canSpawnSubagent :: Int -> Int -> Int -> Bool
 canSpawnSubagent currentDepth maxDepth currentRunning =
   currentDepth < maxDepth && currentRunning < defaultMaxConcurrency
 
+splitFrontmatter :: Text -> Either String ([Text], [Text])
+splitFrontmatter raw = case T.lines raw of
+  (firstLine : rest) | T.strip firstLine == "---" ->
+    case break ((== "---") . T.strip) rest of
+      (fmLines, _ : bodyLines) -> Right (fmLines, bodyLines)
+      _ -> Left "Missing closing '---' frontmatter delimiter."
+  _ -> Left "Agent definition file must start with '---'."
+
+parseFrontmatterFields :: [Text] -> [(Text, Text)]
+parseFrontmatterFields fmLines =
+  [ (T.strip k, T.strip (T.drop 1 v))
+  | l <- fmLines
+  , not (T.null (T.strip l))
+  , let (k, v) = T.breakOn ":" l
+  , not (T.null v)
+  ]
+
+unquoteFrontmatter :: Text -> Text
+unquoteFrontmatter = T.dropAround (\c -> c == '"' || c == '\'' || isSpace c)
+
 -- | Parse a markdown agent definition with YAML frontmatter.
 parseAgentDefinition :: FilePath -> Text -> Either String AgentDefinition
-parseAgentDefinition _path raw =
-  let ls = T.lines raw
-  in case ls of
-    (firstLine : rest) | T.strip firstLine == "---" ->
-      case break (\l -> T.strip l == "---") rest of
-        (fmLines, _delim : bodyLines) ->
-          let fields = [ (T.strip k, T.strip (T.drop 1 v))
-                       | l <- fmLines
-                       , not (T.null (T.strip l))
-                       , let (k, v) = T.breakOn ":" l
-                       , not (T.null v)
-                       ]
-              mName = lookup "name" fields
-              mDesc = lookup "description" fields
-              mModel = lookup "model" fields
-              mToolsRaw = lookup "tools" fields
-              tools = case mToolsRaw of
-                Just t  -> map (T.strip . cleanQuote) (T.splitOn "," t)
-                Nothing -> []
-              cleanQuote = T.dropAround (\c -> c == '"' || c == '\'' || isSpace c)
-          in case mName of
-            Nothing -> Left "Missing 'name' in agent definition frontmatter."
-            Just nm -> Right AgentDefinition
-              { adName         = cleanQuote nm
-              , adDescription  = maybe "" cleanQuote mDesc
-              , adModel        = fmap cleanQuote mModel
-              , adTools        = tools
-              , adSystemPrompt = T.strip (T.unlines bodyLines)
-              }
-        _ -> Left "Missing closing '---' frontmatter delimiter."
-    _ -> Left "Agent definition file must start with '---'."
+parseAgentDefinition _path raw = do
+  (fmLines, bodyLines) <- splitFrontmatter raw
+  let fields = parseFrontmatterFields fmLines
+      tools = maybe [] (map (T.strip . unquoteFrontmatter) . T.splitOn ",") (lookup "tools" fields)
+  nm <- maybe (Left "Missing 'name' in agent definition frontmatter.") Right (lookup "name" fields)
+  Right AgentDefinition
+    { adName         = unquoteFrontmatter nm
+    , adDescription  = maybe "" unquoteFrontmatter (lookup "description" fields)
+    , adModel        = fmap unquoteFrontmatter (lookup "model" fields)
+    , adTools        = tools
+    , adSystemPrompt = T.strip (T.unlines bodyLines)
+    }
 
 -- | Discover agents from workspace (.claude/agents/*.md or .agents/agents/*.md).
 discoverAgents :: FilePath -> IO (Map Text AgentDefinition)

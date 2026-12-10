@@ -83,6 +83,20 @@ class HaskellImpact(unittest.TestCase):
         core.write_text('module Hach.Core where\n#include "imports.h"')
         self.assertEqual(plan(['src/Hach/Leaf.hs'])['specs'], ['*'])
 
+    def test_production_haskell_change_always_selects_complexity_spec(self):
+        runner = self.root / 'test/Spec.hs'
+        runner.write_text(
+            'module Main where\nimport CoreSpec\nimport PureSpec\nimport CliSpec\n'
+            'import Hach.ComplexitySpec\nimport Helper\n'
+            'specs = [("CoreSpec", ()), ("PureSpec", ()), ("CliSpec", ()), ("Hach.ComplexitySpec", ())]'
+        )
+        comp = self.root / 'test/Hach/ComplexitySpec.hs'
+        comp.parent.mkdir(parents=True, exist_ok=True)
+        comp.write_text('module Hach.ComplexitySpec where')
+        self.assertIn('Hach.ComplexitySpec', plan(['src/Hach/Pure.hs'])['specs'])
+        self.assertIn('Hach.ComplexitySpec', plan(['app/Main.hs'])['specs'])
+        self.assertNotIn('Hach.ComplexitySpec', plan(['test/PureSpec.hs'])['specs'])
+
 
 if __name__ == '__main__':
     unittest.main()

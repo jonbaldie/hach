@@ -1,0 +1,102 @@
+=== HELP ===
+Usage: hach [options] [task prompt...]
+       hach goal {trust|untrust}
+
+Options:
+  -h, --help                      Show this help and exit
+  -v, --version                   Print the version and exit
+  -m, --model MODEL               Model identifier to request, passed unchanged (overrides .env)
+  --provider PROVIDER             Inference provider: openrouter (default), openai-compatible, chatgpt, antigravity, or xai
+  --base-url URL                  Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)
+  --extended                      Use the full tool set and include project instructions (Hach-owned tools only)
+  --slimline                      Alias for the default Bash-only tool set; read project instructions on demand
+  --mouse                         Enable TUI mouse controls for wheel and click
+  --no-mouse                      Use native terminal text selection (default)
+  --no-tui                        Run the agent headless instead of the terminal UI
+  -p, --print                     Run headless and print only the final answer
+  --output-format text|json       Format of the --print answer (default: text)
+  -c, --continue                  Continue the most recent session in this workspace
+  -r, --resume                    Resume the most recent session in this workspace
+  --session-id ID                 Resume the session with this ID
+  --effort LEVEL                  Session reasoning effort (overrides effort_level; auto omits the field)
+  --max-turns N                   Stop the agent after N turns
+  --max-budget-usd USD            Stop the agent after spending this many US dollars
+  --autocompact TOKENS            Compact conversation history at this token threshold (e.g. 150k)
+  --usage-log PATH                Append per-request token and cache telemetry JSONL to PATH
+  --append-system-prompt TEXT     Append TEXT to the system prompt
+  --add-dir DIR                   Add a working directory tools may reach (repeatable)
+  -w, --worktree NAME             Work in the git worktree NAME, creating it if needed
+  --init                          Create a CLAUDE.md guidelines template and exit
+  --exec CMD                      Run the shell command CMD in the workspace and exit (stopped after --exec-timeout)
+  --exec-timeout SECONDS          Stop --exec CMD after SECONDS seconds (default 60, max 604800)
+  --permission-mode MODE          default, acceptEdits, plan, auto, dontAsk or bypassPermissions
+  --dangerously-skip-permissions  Skip all permission prompts
+  --                              Treat every remaining argument as prompt text
+
+Update: hach update
+Sign out: hach auth logout {openrouter|chatgpt|antigravity|xai}
+OpenRouter: hach auth login openrouter
+ChatGPT plan: hach auth login chatgpt; hach auth models chatgpt
+  Use --provider chatgpt --model SLUG. Manage usage: https://chatgpt.com/settings/usage
+Grok Build: hach auth login xai; hach auth models xai
+  Use --provider xai [--model ID]. Grok runs tools. Hach cannot enforce permission rules or hooks.
+Antigravity (Google AI subscription): hach auth login antigravity; hach auth models antigravity
+  Use --provider antigravity [--model ID]. Runs tools via Antigravity (agy).
+
+Workspace /goal approval:
+  hach goal trust    Save approval for the current directory after reviewing it.
+  hach goal untrust  Remove saved approval for the current directory.
+  Saved approval applies only to this directory. Restart with your usual launch command.
+
+Inference (each setting: flag > process environment > .env > settings.json):
+  Effort    --effort LEVEL overrides effort_level for this session; default medium.
+  Provider  --provider, HACH_PROVIDER, or llm_provider; openrouter by default.
+  openrouter         saved login or OPENROUTER_API_KEY, model OPENROUTER_MODEL;
+                     API root --base-url, else https://openrouter.ai/api/v1.
+  openai-compatible  key OPENAI_API_KEY (optional), model OPENAI_MODEL;
+                     API root --base-url, OPENAI_BASE_URL, or llm_base_url,
+                     else https://api.openai.com/v1.
+  The API root ends before /chat/completions, which Hach appends.
+  Keys and models never carry over from one provider to the other.
+
+=== VALID PARSE CASES ===
+ => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":null,"continue":false,"dangerouslySkipPerms":false,"effort":null,"exec":null,"execTimeout":null,"help":false,"init":false,"maxBudgetUsd":null,"maxTurns":null,"model":null,"mouse":false,"noTui":false,"outputFormat":"text","permissionMode":null,"print":false,"prompt":null,"provider":null,"resume":false,"sessionId":null,"toolProfile":null,"usageLog":null,"version":false,"worktree":null}
+--help => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":null,"continue":false,"dangerouslySkipPerms":false,"effort":null,"exec":null,"execTimeout":null,"help":true,"init":false,"maxBudgetUsd":null,"maxTurns":null,"model":null,"mouse":false,"noTui":false,"outputFormat":"text","permissionMode":null,"print":false,"prompt":null,"provider":null,"resume":false,"sessionId":null,"toolProfile":null,"usageLog":null,"version":false,"worktree":null}
+-h => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":null,"continue":false,"dangerouslySkipPerms":false,"effort":null,"exec":null,"execTimeout":null,"help":true,"init":false,"maxBudgetUsd":null,"maxTurns":null,"model":null,"mouse":false,"noTui":false,"outputFormat":"text","permissionMode":null,"print":false,"prompt":null,"provider":null,"resume":false,"sessionId":null,"toolProfile":null,"usageLog":null,"version":false,"worktree":null}
+--version => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":null,"continue":false,"dangerouslySkipPerms":false,"effort":null,"exec":null,"execTimeout":null,"help":false,"init":false,"maxBudgetUsd":null,"maxTurns":null,"model":null,"mouse":false,"noTui":false,"outputFormat":"text","permissionMode":null,"print":false,"prompt":null,"provider":null,"resume":false,"sessionId":null,"toolProfile":null,"usageLog":null,"version":true,"worktree":null}
+-v => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":null,"continue":false,"dangerouslySkipPerms":false,"effort":null,"exec":null,"execTimeout":null,"help":false,"init":false,"maxBudgetUsd":null,"maxTurns":null,"model":null,"mouse":false,"noTui":false,"outputFormat":"text","permissionMode":null,"print":false,"prompt":null,"provider":null,"resume":false,"sessionId":null,"toolProfile":null,"usageLog":null,"version":true,"worktree":null}
+-p --model openai/gpt-5 --effort high --output-format json Summarize repo => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":null,"continue":false,"dangerouslySkipPerms":false,"effort":"high","exec":null,"execTimeout":null,"help":false,"init":false,"maxBudgetUsd":null,"maxTurns":null,"model":"openai/gpt-5","mouse":false,"noTui":true,"outputFormat":"json","permissionMode":null,"print":true,"prompt":"Summarize repo","provider":null,"resume":false,"sessionId":null,"toolProfile":null,"usageLog":null,"version":false,"worktree":null}
+--print -m openai/gpt-5 -c -r -w short-wt --mouse --no-mouse Short aliases => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":null,"continue":true,"dangerouslySkipPerms":false,"effort":null,"exec":null,"execTimeout":null,"help":false,"init":false,"maxBudgetUsd":null,"maxTurns":null,"model":"openai/gpt-5","mouse":false,"noTui":true,"outputFormat":"text","permissionMode":null,"print":true,"prompt":"Short aliases","provider":null,"resume":true,"sessionId":null,"toolProfile":null,"usageLog":null,"version":false,"worktree":"short-wt"}
+--no-tui --permission-mode acceptEdits --max-turns 12 --max-budget-usd 2.5 --base-url https://api.example.com/v1 Fix bug => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":"https://api.example.com/v1","continue":false,"dangerouslySkipPerms":false,"effort":null,"exec":null,"execTimeout":null,"help":false,"init":false,"maxBudgetUsd":2.5,"maxTurns":12,"model":null,"mouse":false,"noTui":true,"outputFormat":"text","permissionMode":"acceptEdits","print":false,"prompt":"Fix bug","provider":null,"resume":false,"sessionId":null,"toolProfile":null,"usageLog":null,"version":false,"worktree":null}
+--autocompact=64k --usage-log=/tmp/u.jsonl --add-dir /tmp/a --add-dir=/tmp/b --append-system-prompt Stay focused Hi => OK {"addDir":["/tmp/a","/tmp/b"],"appendSystemPrompt":"Stay focused","autoCompactLimit":64000,"baseUrl":null,"continue":false,"dangerouslySkipPerms":false,"effort":null,"exec":null,"execTimeout":null,"help":false,"init":false,"maxBudgetUsd":null,"maxTurns":null,"model":null,"mouse":false,"noTui":false,"outputFormat":"text","permissionMode":null,"print":false,"prompt":"Hi","provider":null,"resume":false,"sessionId":null,"toolProfile":null,"usageLog":"/tmp/u.jsonl","version":false,"worktree":null}
+--provider chatgpt --slimline --worktree feature-1 --mouse Run => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":null,"continue":false,"dangerouslySkipPerms":false,"effort":null,"exec":null,"execTimeout":null,"help":false,"init":false,"maxBudgetUsd":null,"maxTurns":null,"model":null,"mouse":true,"noTui":false,"outputFormat":"text","permissionMode":null,"print":false,"prompt":"Run","provider":"chatgpt","resume":false,"sessionId":null,"toolProfile":"Slimline","usageLog":null,"version":false,"worktree":"feature-1"}
+--provider antigravity --session-id sess-1 --resume --continue --extended --no-mouse Next => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":null,"continue":true,"dangerouslySkipPerms":false,"effort":null,"exec":null,"execTimeout":null,"help":false,"init":false,"maxBudgetUsd":null,"maxTurns":null,"model":null,"mouse":false,"noTui":false,"outputFormat":"text","permissionMode":null,"print":false,"prompt":"Next","provider":"antigravity","resume":true,"sessionId":"sess-1","toolProfile":"StandardTools","usageLog":null,"version":false,"worktree":null}
+--exec cabal test --exec-timeout 90 => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":null,"continue":false,"dangerouslySkipPerms":false,"effort":null,"exec":"cabal test","execTimeout":90,"help":false,"init":false,"maxBudgetUsd":null,"maxTurns":null,"model":null,"mouse":false,"noTui":true,"outputFormat":"text","permissionMode":null,"print":false,"prompt":null,"provider":null,"resume":false,"sessionId":null,"toolProfile":null,"usageLog":null,"version":false,"worktree":null}
+--init --dangerously-skip-permissions -- --not-a-flag => OK {"addDir":[],"appendSystemPrompt":null,"autoCompactLimit":null,"baseUrl":null,"continue":false,"dangerouslySkipPerms":true,"effort":null,"exec":null,"execTimeout":null,"help":false,"init":true,"maxBudgetUsd":null,"maxTurns":null,"model":null,"mouse":false,"noTui":false,"outputFormat":"text","permissionMode":null,"print":false,"prompt":"--not-a-flag","provider":null,"resume":false,"sessionId":null,"toolProfile":null,"usageLog":null,"version":false,"worktree":null}
+=== INVALID PARSE CASES ===
+--unknown-flag => ERR Unknown flag: --unknown-flag
+--tool-profile slimline => ERR Unknown flag: --tool-profile
+--auto-compact-limit=64000 => ERR Unknown flag: --auto-compact-limit=64000
+--verbose => ERR Unknown flag: --verbose
+--bare => ERR Unknown flag: --bare
+--effort invalid => ERR --effort: Unsupported effort_level: invalid. Supported values: max, xhigh, high, medium, low, minimal, none
+--autocompact -5 => ERR --autocompact requires 1 to 9223372036854775807 tokens (optional k or m suffix)
+--max-budget-usd NaN => ERR --max-budget-usd requires a positive number
+--usage-log     => ERR --usage-log requires a non-empty argument
+--exec-timeout 90 => ERR --exec-timeout only applies to --exec
+=== PERM MODES ===
+default => Just ModeDefault
+acceptEdits => Just ModeAcceptEdits
+accept-edits => Just ModeAcceptEdits
+plan => Just ModePlan
+auto => Just ModeAuto
+dontAsk => Just ModeDontAsk
+dont-ask => Just ModeDontAsk
+bypassPermissions => Just ModeBypassPermissions
+bypass => Nothing
+unknown => Nothing
+=== PROVIDER VALIDATION ===
+openrouter-default => Right ()
+antigravity-usage-log => Left "--usage-log is not supported when Antigravity (agy) runs tools."
+antigravity-budget => Left "--max-budget-usd is not supported when Antigravity (agy) runs."
+chatgpt-default => Right ()

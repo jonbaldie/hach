@@ -16,6 +16,8 @@ extra-source-files:
     cbits/libgrapheme/grapheme.h
     cbits/libgrapheme/gen/*.h
     cbits/libgrapheme/src/*.h
+    scripts/check-complexity.hs
+    test/golden/*.golden
 
 common common-options
     default-language:   GHC2021
@@ -212,6 +214,9 @@ test-suite hach-test
         Hach.TypesSpec
         Hach.ShellOutputSpec
         Hach.UsageTelemetrySpec
+        Hach.GoldenSpec
+        Hach.DigitalTwinSpec
+        Hach.ComplexitySpec
     build-tool-depends:
         hach:hach
     build-depends:

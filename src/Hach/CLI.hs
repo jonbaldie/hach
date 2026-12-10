@@ -44,15 +44,17 @@ import Hach.Types
   , ToolProfile(..)
   , EffortLevel
   )
-import Control.Monad (when)
+import Control.Monad (guard, (>=>))
+import Data.Foldable (traverse_)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import System.Exit (ExitCode(..))
 import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
+import Data.Aeson.Types (Pair)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isDigit, isSpace, ord, toLower)
-import Data.List (intercalate, isPrefixOf, stripPrefix)
+import Data.List (intercalate, isPrefixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -151,26 +153,35 @@ parseMaxTurns val = case readMaybe val :: Maybe Integer of
   Just n | n > 0 && n <= toInteger (maxBound :: Int) -> Just (fromInteger n)
   _ -> Nothing
 
-parseAutoCompactLimit :: String -> Maybe Int
-parseAutoCompactLimit = digits 0
-  where
-    digits !n (c : rest)
-      | c >= '0' && c <= '9' =
-          let digit = ord c - ord '0'
-          in if n <= (maxBound - digit) `quot` 10
-               then digits (n * 10 + digit) rest
-               else Nothing
-    digits n suffix = case suffix of
-      ""  -> scale n 1
-      "k" -> scale n 1000
-      "K" -> scale n 1000
-      "m" -> scale n 1000000
-      "M" -> scale n 1000000
-      _   -> Nothing
+autoCompactMultipliers :: Map.Map String Int
+autoCompactMultipliers = Map.fromList
+  [ ("", 1)
+  , ("k", 1000)
+  , ("K", 1000)
+  , ("m", 1000000)
+  , ("M", 1000000)
+  ]
 
-    scale n factor
-      | n > 0 && n <= maxBound `quot` factor = Just (n * factor)
-      | otherwise = Nothing
+parseBoundedPositiveInt :: String -> Maybe (Int, String)
+parseBoundedPositiveInt = go 0
+  where
+    go !n (c : rest)
+      | isDigit c = do
+          let digit = ord c - ord '0'
+          guard (n <= (maxBound - digit) `quot` 10)
+          go (n * 10 + digit) rest
+    go !n suffix = (n, suffix) <$ guard (n > 0)
+
+scaleAutoCompactCount :: Int -> Int -> Maybe Int
+scaleAutoCompactCount count factor
+  | count <= maxBound `quot` factor = Just (count * factor)
+  | otherwise = Nothing
+
+parseAutoCompactLimit :: String -> Maybe Int
+parseAutoCompactLimit raw = do
+  (count, suffix) <- parseBoundedPositiveInt raw
+  factor <- Map.lookup suffix autoCompactMultipliers
+  scaleAutoCompactCount count factor
 
 -- | Parse output format string.
 parseOutputFormat :: String -> Maybe OutputFormat
@@ -179,22 +190,25 @@ parseOutputFormat s = case map toLower s of
   "text" -> Just OutputText
   _      -> Nothing
 
+permModeTable :: Map.Map String PermissionMode
+permModeTable = Map.fromList
+  [ ("default", ModeDefault)
+  , ("acceptedits", ModeAcceptEdits)
+  , ("accept_edits", ModeAcceptEdits)
+  , ("accept-edits", ModeAcceptEdits)
+  , ("plan", ModePlan)
+  , ("auto", ModeAuto)
+  , ("dontask", ModeDontAsk)
+  , ("dont_ask", ModeDontAsk)
+  , ("dont-ask", ModeDontAsk)
+  , ("bypasspermissions", ModeBypassPermissions)
+  , ("bypass_permissions", ModeBypassPermissions)
+  , ("bypass-permissions", ModeBypassPermissions)
+  ]
+
 -- | Parse permission mode from string.
 parsePermMode :: String -> Maybe PermissionMode
-parsePermMode s = case map toLower s of
-  "default"            -> Just ModeDefault
-  "acceptedits"        -> Just ModeAcceptEdits
-  "accept_edits"       -> Just ModeAcceptEdits
-  "accept-edits"       -> Just ModeAcceptEdits
-  "plan"               -> Just ModePlan
-  "auto"               -> Just ModeAuto
-  "dontask"            -> Just ModeDontAsk
-  "dont_ask"           -> Just ModeDontAsk
-  "dont-ask"           -> Just ModeDontAsk
-  "bypasspermissions"  -> Just ModeBypassPermissions
-  "bypass_permissions" -> Just ModeBypassPermissions
-  "bypass-permissions" -> Just ModeBypassPermissions
-  _                    -> Nothing
+parsePermMode = (`Map.lookup` permModeTable) . map toLower
 
 formatUsd :: Double -> Text
 formatUsd d = T.pack (printf "$%.2f" d)
@@ -233,27 +247,35 @@ headlessEmitsBanners CliOptions{..} = not optPrint
 headlessVerbose :: CliOptions -> Bool
 headlessVerbose CliOptions{..} = not optPrint
 
+encodeJsonText :: Aeson.Value -> Text
+encodeJsonText = TE.decodeUtf8 . LBS.toStrict . Aeson.encode
+
+agentResultJsonFields :: AgentResult -> [Pair]
+agentResultJsonFields = \case
+  AgentCompleted ans -> ["answer" .= ans]
+  AgentMaxTurnsReached turns ->
+    [ "error" .= ("max_turns" :: Text)
+    , "turns" .= turns
+    ]
+  AgentBudgetExceeded spent budget ->
+    [ "error" .= ("max_budget" :: Text)
+    , "spent" .= spent
+    , "budget" .= budget
+    ]
+  AgentFailed err -> ["error" .= err]
+
+goalUnmetExtraFields :: AgentResult -> [Pair]
+goalUnmetExtraFields = \case
+  AgentCompleted ans | not (T.null ans) -> ["answer" .= ans]
+  AgentMaxTurnsReached n -> ["turns" .= n]
+  AgentBudgetExceeded spent budget -> ["spent" .= spent, "budget" .= budget]
+  AgentFailed err -> ["failure_error" .= err]
+  _ -> []
+
 -- | Format the agent result for '--print' / '-p' stdout.
 formatPrintResult :: OutputFormat -> AgentResult -> Text
-formatPrintResult fmt result = case fmt of
-  OutputText -> renderRunOutcome (runOutcome result Nothing)
-  OutputJson ->
-    TE.decodeUtf8 . LBS.toStrict . Aeson.encode $ case result of
-      AgentCompleted ans ->
-        Aeson.object ["answer" .= ans]
-      AgentMaxTurnsReached turns ->
-        Aeson.object
-          [ "error" .= ("max_turns" :: Text)
-          , "turns" .= turns
-          ]
-      AgentBudgetExceeded spent budget ->
-        Aeson.object
-          [ "error" .= ("max_budget" :: Text)
-          , "spent" .= spent
-          , "budget" .= budget
-          ]
-      AgentFailed err ->
-        Aeson.object ["error" .= err]
+formatPrintResult OutputText result = renderRunOutcome (runOutcome result Nothing)
+formatPrintResult OutputJson result = encodeJsonText (Aeson.object (agentResultJsonFields result))
 
 -- | Plain-text description of a run outcome. Success renders the answer
 -- itself; every other outcome renders the reason the run did not succeed.
@@ -304,52 +326,22 @@ formatHeadlessGoalOutcome gs result =
 
 -- | Format the goal result for '--print' / '-p' stdout.
 formatPrintGoalResult :: OutputFormat -> GoalState -> AgentResult -> Text
-formatPrintGoalResult fmt gs result = case fmt of
-  OutputText -> renderRunOutcome (runOutcome result (Just gs))
-  OutputJson ->
-    TE.decodeUtf8 . LBS.toStrict . Aeson.encode $
-      let statusText = goalStatusName (gsStatus gs)
-          baseFields =
-            [ "status"      .= statusText
-            , "goal_status" .= statusText
-            ]
-      in case gsStatus gs of
-        GoalAchieved -> case result of
-          AgentCompleted ans ->
-            Aeson.object (("answer" .= ans) : baseFields)
-          AgentMaxTurnsReached turns ->
-            Aeson.object
-              ( [ "error" .= ("max_turns" :: Text)
-                , "turns" .= turns
-                ]
-                ++ baseFields
-              )
-          AgentBudgetExceeded spent budget ->
-            Aeson.object
-              ( [ "error" .= ("max_budget" :: Text)
-                , "spent" .= spent
-                , "budget" .= budget
-                ]
-                ++ baseFields
-              )
-          AgentFailed err ->
-            Aeson.object (("error" .= err) : baseFields)
-        _ ->
-          let outcome = formatHeadlessGoalOutcome gs result
-              errReason = goalShortfallReason gs result
-              extraFields = case result of
-                AgentCompleted ans | not (T.null ans) -> ["answer" .= ans]
-                AgentMaxTurnsReached n -> ["turns" .= n]
-                AgentBudgetExceeded spent budget -> ["spent" .= spent, "budget" .= budget]
-                AgentFailed err -> ["failure_error" .= err]
-                _ -> []
-          in Aeson.object
-            ( [ "error"   .= outcome
-              , "reason"  .= errReason
-              ]
-              ++ baseFields
-              ++ extraFields
-            )
+formatPrintGoalResult OutputText gs result = renderRunOutcome (runOutcome result (Just gs))
+formatPrintGoalResult OutputJson gs result = encodeJsonText . Aeson.object $
+  case gsStatus gs of
+    GoalAchieved -> agentResultJsonFields result ++ baseFields
+    _ ->
+      [ "error"  .= formatHeadlessGoalOutcome gs result
+      , "reason" .= goalShortfallReason gs result
+      ]
+      ++ baseFields
+      ++ goalUnmetExtraFields result
+  where
+    statusText = goalStatusName (gsStatus gs)
+    baseFields =
+      [ "status"      .= statusText
+      , "goal_status" .= statusText
+      ]
 
 -- | One documented command-line option. 'cliFlags' sits beside
 -- 'parseCliArgs' so the help text and the parser are kept in step; the test
@@ -362,43 +354,7 @@ data CliFlag = CliFlag
 
 -- | Every option 'parseCliArgs' accepts, in help-text order.
 cliFlags :: [CliFlag]
-cliFlags =
-  [ CliFlag ["-h", "--help"] Nothing "Show this help and exit"
-  , CliFlag ["-v", "--version"] Nothing "Print the version and exit"
-  , CliFlag ["-m", "--model"] (Just "MODEL") "Model identifier to request, passed unchanged (overrides .env)"
-  , CliFlag ["--provider"] (Just "PROVIDER")
-      "Inference provider: openrouter (default), openai-compatible, chatgpt, antigravity, or xai"
-  , CliFlag ["--base-url"] (Just "URL")
-      "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)"
-  , CliFlag ["--extended"] Nothing "Use the full tool set and include project instructions (Hach-owned tools only)"
-  , CliFlag ["--slimline"] Nothing "Alias for the default Bash-only tool set; read project instructions on demand"
-  , CliFlag ["--mouse"] Nothing "Enable TUI mouse controls for wheel and click"
-  , CliFlag ["--no-mouse"] Nothing "Use native terminal text selection (default)"
-  , CliFlag ["--no-tui"] Nothing "Run the agent headless instead of the terminal UI"
-  , CliFlag ["-p", "--print"] Nothing "Run headless and print only the final answer"
-  , CliFlag ["--output-format"] (Just "text|json") "Format of the --print answer (default: text)"
-  , CliFlag ["-c", "--continue"] Nothing "Continue the most recent session in this workspace"
-  , CliFlag ["-r", "--resume"] Nothing "Resume the most recent session in this workspace"
-  , CliFlag ["--session-id"] (Just "ID") "Resume the session with this ID"
-  , CliFlag ["--effort"] (Just "LEVEL") "Session reasoning effort (overrides effort_level; auto omits the field)"
-  , CliFlag ["--max-turns"] (Just "N") "Stop the agent after N turns"
-  , CliFlag ["--max-budget-usd"] (Just "USD") "Stop the agent after spending this many US dollars"
-  , CliFlag ["--autocompact"] (Just "TOKENS") "Compact conversation history at this token threshold (e.g. 150k)"
-  , CliFlag ["--usage-log"] (Just "PATH") "Append per-request token and cache telemetry JSONL to PATH"
-  , CliFlag ["--append-system-prompt"] (Just "TEXT") "Append TEXT to the system prompt"
-  , CliFlag ["--add-dir"] (Just "DIR") "Add a working directory tools may reach (repeatable)"
-  , CliFlag ["-w", "--worktree"] (Just "NAME") "Work in the git worktree NAME, creating it if needed"
-  , CliFlag ["--init"] Nothing "Create a CLAUDE.md guidelines template and exit"
-  , CliFlag ["--exec"] (Just "CMD")
-      "Run the shell command CMD in the workspace and exit (stopped after --exec-timeout)"
-  , CliFlag ["--exec-timeout"] (Just "SECONDS")
-      ( "Stop --exec CMD after SECONDS seconds (default "
-          ++ show defaultExecTimeoutSeconds ++ ", max " ++ show maxExecTimeoutSeconds ++ ")" )
-  , CliFlag ["--permission-mode"] (Just "MODE")
-      "default, acceptEdits, plan, auto, dontAsk or bypassPermissions"
-  , CliFlag ["--dangerously-skip-permissions"] Nothing "Skip all permission prompts"
-  , CliFlag ["--"] Nothing "Treat every remaining argument as prompt text"
-  ]
+cliFlags = map cfsFlag cliFlagSpecs
 
 -- | Full '--help' output: a usage line and one aligned row per 'CliFlag'.
 cliHelpText :: String
@@ -451,322 +407,285 @@ isFlagLike val = "--" `isPrefixOf` val || val `elem` concatMap cliFlagNames cliF
 cliUsageHint :: String
 cliUsageHint = "Usage: hach [options] [task prompt...]\nRun 'hach --help' to list every option."
 
+data CapabilityCheck = CapabilityCheck
+  { ccSupported :: !(ProviderCapabilities -> Bool)
+  , ccActive    :: !(CliOptions -> Settings -> Bool)
+  , ccMessage   :: !(String -> String)
+  }
+
+providerCapabilityChecks :: [CapabilityCheck]
+providerCapabilityChecks =
+  [ CapabilityCheck pcSupportsCustomBaseUrl (\o _ -> isJust (optBaseUrl o))
+      (\r -> "--base-url cannot be used with " <> r <> ".")
+  , CapabilityCheck pcSupportsMaxBudgetUsd (\o _ -> isJust (optMaxBudgetUsd o))
+      (\r -> "--max-budget-usd is not supported when " <> r <> " runs.")
+  , CapabilityCheck pcSupportsMaxBudgetUsd (\_ s -> isJust (setMaxBudgetUsd s))
+      (\r -> "settings max_budget_usd is not supported when " <> r <> " runs.")
+  , CapabilityCheck pcSupportsCompaction (\o _ -> isJust (optAutoCompactLimit o))
+      (\r -> "--autocompact is not supported; context compaction is managed by " <> r <> ".")
+  , CapabilityCheck pcSupportsCompaction (\_ s -> isJust (setAutoCompactLimit s))
+      (\r -> "settings auto_compact_limit is not supported; context compaction is managed by " <> r <> ".")
+  , CapabilityCheck ((== HachOwnedTools) . pcToolOwner) (\o _ -> isJust (optUsageLog o))
+      (\r -> "--usage-log is not supported when " <> r <> " runs tools.")
+  , CapabilityCheck ((== HachOwnedTools) . pcToolOwner) (\_ s -> isJust (setUsageLog s))
+      (\r -> "settings usage_log is not supported when " <> r <> " runs tools.")
+  , CapabilityCheck pcSupportsToolProfiles (\o _ -> isJust (optToolProfile o))
+      (\r -> "--extended and --slimline are not supported when " <> r <> " owns tools.")
+  , CapabilityCheck pcSupportsAppendSystemPrompt (\o _ -> isJust (optAppendSystemPrompt o))
+      (\r -> "--append-system-prompt is not supported when " <> r <> " owns the session prompt.")
+  , CapabilityCheck pcSupportsAddDir (\o _ -> not (null (optAddDir o)))
+      (\r -> "--add-dir is not supported when " <> r <> " runs tools.")
+  , CapabilityCheck pcSupportsAddDir (\_ s -> not (null (setWorkingDirs s)))
+      (\r -> "settings working_directories is not supported when " <> r <> " runs tools.")
+  , CapabilityCheck pcSupportsMaxTurns (\o _ -> isJust (optMaxTurns o))
+      (\r -> "--max-turns is not supported when " <> r <> " runs tools.")
+  , CapabilityCheck pcSupportsEffortLevel (\o _ -> isJust (optEffort o))
+      (\r -> "--effort is not supported when " <> r <> " runs.")
+  , CapabilityCheck pcSupportsEffortLevel (\_ s -> isJust (setEffortLevel s))
+      (\r -> "settings effort_level is not supported when " <> r <> " runs.")
+  , CapabilityCheck pcSupportsHachPermissions (\o _ -> optPermissionMode o == Just ModePlan)
+      (\r -> "--permission-mode plan is not supported when " <> r <> " runs tools.")
+  , CapabilityCheck pcSupportsHachPermissions (\_ s -> setPermissionMode s == Just ModePlan)
+      (\r -> "settings permission_mode=\"plan\" is not supported when " <> r <> " runs tools.")
+  , CapabilityCheck pcSupportsHachPermissions (\_ s -> not (null (setPermissionRules s)))
+      (\r -> "Configured permission_rules are not supported when " <> r <> " runs tools.")
+  , CapabilityCheck pcSupportsHachPermissions (\_ s -> not (all null (Map.elems (setHooks s))))
+      (\r -> "Configured hooks are not supported when " <> r <> " runs tools.")
+  ]
+
+capabilityRunnerLabel :: ProviderCapabilities -> String
+capabilityRunnerLabel caps = case pcToolOwner caps of
+  ExternalAgentTools agent -> T.unpack (externalAgentRunnerLabel agent)
+  HachOwnedTools -> "this provider"
+
+runCapabilityCheck :: ProviderCapabilities -> CliOptions -> Settings -> CapabilityCheck -> Either String ()
+runCapabilityCheck caps opts settings CapabilityCheck{..}
+  | not (ccSupported caps) && ccActive opts settings = Left (ccMessage (capabilityRunnerLabel caps))
+  | otherwise = Right ()
+
 -- | Reject CLI flags and settings that the active provider's capability model
 -- cannot enforce so unsupported Hach-owned features fail closed.
 validateProviderOptions :: ProviderCapabilities -> CliOptions -> Settings -> Either String ()
-validateProviderOptions ProviderCapabilities{..} CliOptions{..} Settings{..} = do
-  rejectIf (not pcSupportsCustomBaseUrl && isJust optBaseUrl) $
-    "--base-url cannot be used with " <> runnerLabel <> "."
-  rejectIf (not pcSupportsMaxBudgetUsd && isJust optMaxBudgetUsd) $
-    "--max-budget-usd is not supported when " <> runnerLabel <> " runs."
-  rejectIf (not pcSupportsMaxBudgetUsd && isJust setMaxBudgetUsd) $
-    "settings max_budget_usd is not supported when " <> runnerLabel <> " runs."
-  rejectIf (not pcSupportsCompaction && isJust optAutoCompactLimit) $
-    "--autocompact is not supported; context compaction is managed by " <> runnerLabel <> "."
-  rejectIf (not pcSupportsCompaction && isJust setAutoCompactLimit) $
-    "settings auto_compact_limit is not supported; context compaction is managed by " <> runnerLabel <> "."
-  rejectIf (pcToolOwner /= HachOwnedTools && isJust optUsageLog) $
-    "--usage-log is not supported when " <> runnerLabel <> " runs tools."
-  rejectIf (pcToolOwner /= HachOwnedTools && isJust setUsageLog) $
-    "settings usage_log is not supported when " <> runnerLabel <> " runs tools."
-  rejectIf (not pcSupportsToolProfiles && isJust optToolProfile) $
-    "--extended and --slimline are not supported when " <> runnerLabel <> " owns tools."
-  rejectIf (not pcSupportsAppendSystemPrompt && isJust optAppendSystemPrompt) $
-    "--append-system-prompt is not supported when " <> runnerLabel <> " owns the session prompt."
-  rejectIf (not pcSupportsAddDir && not (null optAddDir)) $
-    "--add-dir is not supported when " <> runnerLabel <> " runs tools."
-  rejectIf (not pcSupportsAddDir && not (null setWorkingDirs)) $
-    "settings working_directories is not supported when " <> runnerLabel <> " runs tools."
-  rejectIf (not pcSupportsMaxTurns && isJust optMaxTurns) $
-    "--max-turns is not supported when " <> runnerLabel <> " runs tools."
-  rejectIf (not pcSupportsEffortLevel && isJust optEffort) $
-    "--effort is not supported when " <> runnerLabel <> " runs."
-  rejectIf (not pcSupportsEffortLevel && isJust setEffortLevel) $
-    "settings effort_level is not supported when " <> runnerLabel <> " runs."
-  when (not pcSupportsHachPermissions) $ do
-    rejectIf (optPermissionMode == Just ModePlan) $
-      "--permission-mode plan is not supported when " <> runnerLabel <> " runs tools."
-    rejectIf (setPermissionMode == Just ModePlan) $
-      "settings permission_mode=\"plan\" is not supported when " <> runnerLabel <> " runs tools."
-    rejectIf (not (null setPermissionRules)) $
-      "Configured permission_rules are not supported when " <> runnerLabel <> " runs tools."
-    rejectIf (any (not . null) (Map.elems setHooks)) $
-      "Configured hooks are not supported when " <> runnerLabel <> " runs tools."
-  where
-    runnerLabel = case pcToolOwner of
-      ExternalAgentTools agent -> T.unpack (externalAgentRunnerLabel agent)
-      HachOwnedTools -> "this provider"
-    rejectIf cond msg = if cond then Left msg else Right ()
+validateProviderOptions caps opts settings =
+  traverse_ (runCapabilityCheck caps opts settings) providerCapabilityChecks
+
+data FlagValueForm = SeparateValue !String | EqualsValue !String
+
+flagSpelling :: FlagValueForm -> String
+flagSpelling (SeparateValue flag) = flag
+flagSpelling (EqualsValue flag) = flag ++ "="
+
+data FlagHandler
+  = ShortCircuitFlag !(CliOptions -> CliOptions)
+  | SwitchFlag !(CliOptions -> CliOptions)
+  | ValueFlag !(FlagValueForm -> String -> CliOptions -> Either String CliOptions)
+  | EndOfOptionsFlag
+
+data CliFlagSpec = CliFlagSpec
+  { cfsFlag    :: !CliFlag
+  , cfsHandler :: !FlagHandler
+  }
+
+data CliParseStep
+  = ParseContinue ![String] !CliOptions ![String]
+  | ParseDone !CliOptions
+
+isBlankString :: String -> Bool
+isBlankString = all isSpace
+
+nonEmptyTextFlag :: Bool -> (Text -> CliOptions -> CliOptions) -> FlagHandler
+nonEmptyTextFlag rejectFlagLike setter = ValueFlag $ \form val opts ->
+  if isBlankString val
+    then Left (flagSpelling form ++ " requires a non-empty argument")
+    else case form of
+      SeparateValue flag | rejectFlagLike && isFlagLike val ->
+        Left (flag ++ " requires a non-flag argument")
+      _ -> Right (setter (T.strip (T.pack val)) opts)
+
+rawValueFlag :: (String -> CliOptions -> CliOptions) -> FlagHandler
+rawValueFlag setter = ValueFlag $ \_ val opts -> Right (setter val opts)
+
+parsedValueFlag
+  :: (String -> Maybe a)
+  -> (FlagValueForm -> String -> String)
+  -> (a -> CliOptions -> CliOptions)
+  -> FlagHandler
+parsedValueFlag parseVal mkErr setter = ValueFlag $ \form val opts ->
+  case parseVal val of
+    Just parsed -> Right (setter parsed opts)
+    Nothing -> Left (mkErr form val)
+
+parseEffortFlag :: FlagValueForm -> String -> CliOptions -> Either String CliOptions
+parseEffortFlag (SeparateValue _) val _ | isFlagLike val =
+  Left "--effort requires a non-flag argument"
+parseEffortFlag _ val opts
+  | isBlankString val = Left "--effort requires a non-empty argument"
+  | otherwise = case parseSessionEffortLevel (T.pack val) of
+      Right effort -> Right opts { optEffort = Just effort }
+      Left err -> Left ("--effort: " ++ err)
+
+execTimeoutError :: String
+execTimeoutError =
+  "--exec-timeout requires a whole number of seconds from 1 to "
+    ++ show maxExecTimeoutSeconds
+
+autoCompactError :: String
+autoCompactError =
+  "--autocompact requires 1 to "
+    ++ show (maxBound :: Int)
+    ++ " tokens (optional k or m suffix)"
+
+cliFlagSpecs :: [CliFlagSpec]
+cliFlagSpecs =
+  [ CliFlagSpec
+      (CliFlag ["-h", "--help"] Nothing "Show this help and exit")
+      (ShortCircuitFlag (\o -> o { optHelp = True }))
+  , CliFlagSpec
+      (CliFlag ["-v", "--version"] Nothing "Print the version and exit")
+      (SwitchFlag (\o -> o { optVersion = True }))
+  , CliFlagSpec
+      (CliFlag ["-m", "--model"] (Just "MODEL") "Model identifier to request, passed unchanged (overrides .env)")
+      (nonEmptyTextFlag True (\v o -> o { optModel = Just v }))
+  , CliFlagSpec
+      (CliFlag ["--provider"] (Just "PROVIDER")
+        "Inference provider: openrouter (default), openai-compatible, chatgpt, antigravity, or xai")
+      (nonEmptyTextFlag True (\v o -> o { optProvider = Just v }))
+  , CliFlagSpec
+      (CliFlag ["--base-url"] (Just "URL")
+        "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)")
+      (nonEmptyTextFlag True (\v o -> o { optBaseUrl = Just v }))
+  , CliFlagSpec
+      (CliFlag ["--extended"] Nothing "Use the full tool set and include project instructions (Hach-owned tools only)")
+      (SwitchFlag (\o -> o { optToolProfile = Just StandardTools }))
+  , CliFlagSpec
+      (CliFlag ["--slimline"] Nothing "Alias for the default Bash-only tool set; read project instructions on demand")
+      (SwitchFlag (\o -> o { optToolProfile = Just Slimline }))
+  , CliFlagSpec
+      (CliFlag ["--mouse"] Nothing "Enable TUI mouse controls for wheel and click")
+      (SwitchFlag (\o -> o { optMouse = True }))
+  , CliFlagSpec
+      (CliFlag ["--no-mouse"] Nothing "Use native terminal text selection (default)")
+      (SwitchFlag (\o -> o { optMouse = False }))
+  , CliFlagSpec
+      (CliFlag ["--no-tui"] Nothing "Run the agent headless instead of the terminal UI")
+      (SwitchFlag (\o -> o { optNoTui = True }))
+  , CliFlagSpec
+      (CliFlag ["-p", "--print"] Nothing "Run headless and print only the final answer")
+      (SwitchFlag (\o -> o { optPrint = True, optNoTui = True }))
+  , CliFlagSpec
+      (CliFlag ["--output-format"] (Just "text|json") "Format of the --print answer (default: text)")
+      (parsedValueFlag parseOutputFormat (\_ v -> "Invalid output format: " ++ v) (\fmt o -> o { optOutputFormat = fmt }))
+  , CliFlagSpec
+      (CliFlag ["-c", "--continue"] Nothing "Continue the most recent session in this workspace")
+      (SwitchFlag (\o -> o { optContinue = True }))
+  , CliFlagSpec
+      (CliFlag ["-r", "--resume"] Nothing "Resume the most recent session in this workspace")
+      (SwitchFlag (\o -> o { optResume = True }))
+  , CliFlagSpec
+      (CliFlag ["--session-id"] (Just "ID") "Resume the session with this ID")
+      (nonEmptyTextFlag False (\v o -> o { optSessionId = Just v }))
+  , CliFlagSpec
+      (CliFlag ["--effort"] (Just "LEVEL") "Session reasoning effort (overrides effort_level; auto omits the field)")
+      (ValueFlag parseEffortFlag)
+  , CliFlagSpec
+      (CliFlag ["--max-turns"] (Just "N") "Stop the agent after N turns")
+      (parsedValueFlag parseMaxTurns (\f _ -> flagSpelling f ++ " requires a positive integer") (\n o -> o { optMaxTurns = Just n }))
+  , CliFlagSpec
+      (CliFlag ["--max-budget-usd"] (Just "USD") "Stop the agent after spending this many US dollars")
+      (parsedValueFlag (readMaybe >=> finiteNonNegativeUsd) (\f _ -> flagSpelling f ++ " requires a positive number") (\d o -> o { optMaxBudgetUsd = Just d }))
+  , CliFlagSpec
+      (CliFlag ["--autocompact"] (Just "TOKENS") "Compact conversation history at this token threshold (e.g. 150k)")
+      (parsedValueFlag parseAutoCompactLimit (\_ _ -> autoCompactError) (\n o -> o { optAutoCompactLimit = Just n }))
+  , CliFlagSpec
+      (CliFlag ["--usage-log"] (Just "PATH") "Append per-request token and cache telemetry JSONL to PATH")
+      (nonEmptyTextFlag True (\v o -> o { optUsageLog = Just (T.unpack v) }))
+  , CliFlagSpec
+      (CliFlag ["--append-system-prompt"] (Just "TEXT") "Append TEXT to the system prompt")
+      (rawValueFlag (\v o -> o { optAppendSystemPrompt = Just (T.pack v) }))
+  , CliFlagSpec
+      (CliFlag ["--add-dir"] (Just "DIR") "Add a working directory tools may reach (repeatable)")
+      (rawValueFlag (\v o -> o { optAddDir = optAddDir o ++ [v] }))
+  , CliFlagSpec
+      (CliFlag ["-w", "--worktree"] (Just "NAME") "Work in the git worktree NAME, creating it if needed")
+      (nonEmptyTextFlag False (\v o -> o { optWorktree = Just v }))
+  , CliFlagSpec
+      (CliFlag ["--init"] Nothing "Create a CLAUDE.md guidelines template and exit")
+      (SwitchFlag (\o -> o { optInit = True }))
+  , CliFlagSpec
+      (CliFlag ["--exec"] (Just "CMD")
+        "Run the shell command CMD in the workspace and exit (stopped after --exec-timeout)")
+      (rawValueFlag (\v o -> o { optExec = Just (T.pack v), optNoTui = True }))
+  , CliFlagSpec
+      (CliFlag ["--exec-timeout"] (Just "SECONDS")
+        ( "Stop --exec CMD after SECONDS seconds (default "
+            ++ show defaultExecTimeoutSeconds ++ ", max " ++ show maxExecTimeoutSeconds ++ ")" ))
+      (parsedValueFlag parseExecTimeout (\_ _ -> execTimeoutError) (\n o -> o { optExecTimeout = Just n }))
+  , CliFlagSpec
+      (CliFlag ["--permission-mode"] (Just "MODE")
+        "default, acceptEdits, plan, auto, dontAsk or bypassPermissions")
+      (parsedValueFlag parsePermMode (\_ v -> "Unknown permission mode: " ++ v) (\m o -> o { optPermissionMode = Just m }))
+  , CliFlagSpec
+      (CliFlag ["--dangerously-skip-permissions"] Nothing "Skip all permission prompts")
+      (SwitchFlag (\o -> o { optDangerouslySkipPerms = True }))
+  , CliFlagSpec
+      (CliFlag ["--"] Nothing "Treat every remaining argument as prompt text")
+      EndOfOptionsFlag
+  ]
+
+cliFlagHandlers :: Map.Map String FlagHandler
+cliFlagHandlers = Map.fromList
+  [ (name, cfsHandler spec)
+  | spec <- cliFlagSpecs
+  , name <- cliFlagNames (cfsFlag spec)
+  ]
+
+finalizeCliArgs :: CliOptions -> [String] -> Either String CliOptions
+finalizeCliArgs opts promptWords
+  | isJust (optExecTimeout opts), Nothing <- optExec opts, not (optVersion opts) =
+      Left "--exec-timeout only applies to --exec"
+  | otherwise = Right opts { optPrompt = nonEmptyPrompt promptWords }
+
+nonEmptyPrompt :: [String] -> Maybe Text
+nonEmptyPrompt ws =
+  let raw = T.strip (T.pack (unwords ws))
+  in if T.null raw then Nothing else Just raw
+
+applySeparateFlag
+  :: String
+  -> (FlagValueForm -> String -> CliOptions -> Either String CliOptions)
+  -> [String]
+  -> CliOptions
+  -> [String]
+  -> Either String CliParseStep
+applySeparateFlag flag _ [] _ _ = Left (flag ++ " requires an argument")
+applySeparateFlag flag parseVal (val : rest) opts promptWords =
+  (\nextOpts -> ParseContinue rest nextOpts promptWords) <$> parseVal (SeparateValue flag) val opts
+
+stepNonExactArg :: String -> [String] -> CliOptions -> [String] -> Either String CliParseStep
+stepNonExactArg arg rest opts promptWords =
+  case break (== '=') arg of
+    (flag, '=' : val)
+      | Just (ValueFlag parseVal) <- Map.lookup flag cliFlagHandlers ->
+          (\nextOpts -> ParseContinue rest nextOpts promptWords) <$> parseVal (EqualsValue flag) val opts
+    _
+      | "-" `isPrefixOf` arg && arg /= "-" -> Left ("Unknown flag: " ++ arg)
+      | otherwise -> Right (ParseContinue rest opts (promptWords ++ [arg]))
+
+stepCliArg :: String -> [String] -> CliOptions -> [String] -> Either String CliParseStep
+stepCliArg arg rest opts promptWords =
+  case Map.lookup arg cliFlagHandlers of
+    Just (ShortCircuitFlag f) -> Right (ParseDone (f opts))
+    Just (SwitchFlag f) -> Right (ParseContinue rest (f opts) promptWords)
+    Just (ValueFlag parseVal) -> applySeparateFlag arg parseVal rest opts promptWords
+    Just EndOfOptionsFlag -> ParseDone <$> finalizeCliArgs opts (promptWords ++ rest)
+    Nothing -> stepNonExactArg arg rest opts promptWords
 
 -- | Parse command line arguments into 'CliOptions'.
 parseCliArgs :: [String] -> Either String CliOptions
-parseCliArgs args = go args defaultCliOptions []
+parseCliArgs initialArgs = loop initialArgs defaultCliOptions []
   where
-    -- Flags that take one free-text value in either the separate or the
-    -- @--flag=value@ form. Their values are validated during configuration
-    -- resolution, so a local-only intent such as @--version@ still works.
-    textValueFlags =
-      [ ("--provider", \v o -> o { optProvider = Just v })
-      , ("--base-url", \v o -> o { optBaseUrl = Just v })
-      ]
-
-    execTimeoutError =
-      "--exec-timeout requires a whole number of seconds from 1 to "
-        ++ show maxExecTimeoutSeconds
-
-    setAutoCompact val rest opts promptWords =
-      case parseAutoCompactLimit val of
-        Just limit -> go rest opts { optAutoCompactLimit = Just limit } promptWords
-        Nothing -> Left ("--autocompact requires 1 to " ++ show (maxBound :: Int) ++ " tokens (optional k or m suffix)")
-
-    setEffort val rest opts promptWords =
-      if null (dropWhile isSpace val)
-        then Left "--effort requires a non-empty argument"
-        else case parseSessionEffortLevel (T.pack val) of
-          Right effort -> go rest opts { optEffort = Just effort } promptWords
-          Left err -> Left ("--effort: " ++ err)
-
-    -- '--version' is local-only, so a stray '--exec-timeout' does not block it.
-    go [] opts _
-      | Just _ <- optExecTimeout opts
-      , Nothing <- optExec opts
-      , not (optVersion opts) =
-          Left "--exec-timeout only applies to --exec"
-    go [] opts promptWords =
-      let mPrompt = case promptWords of
-            [] -> Nothing
-            ws ->
-              let raw = T.strip (T.pack (unwords ws))
-              in if T.null raw then Nothing else Just raw
-      in Right opts { optPrompt = mPrompt }
-
-    go ("--" : rest) opts promptWords =
-      go [] opts (promptWords ++ rest)
-
-    -- '--help' short-circuits: whatever follows cannot turn it into an error.
-    go (arg : _) opts _
-      | arg `elem` ["--help", "-h"] = Right opts { optHelp = True }
-
-    go ("--slimline" : rest) opts promptWords =
-      go rest opts { optToolProfile = Just Slimline } promptWords
-    go ("--extended" : rest) opts promptWords =
-      go rest opts { optToolProfile = Just StandardTools } promptWords
-    go ("--no-mouse" : rest) opts promptWords =
-      go rest opts { optMouse = False } promptWords
-    go ("--mouse" : rest) opts promptWords =
-      go rest opts { optMouse = True } promptWords
-    go ("--no-tui" : rest) opts promptWords =
-      go rest opts { optNoTui = True } promptWords
-
-    go ("--print" : rest) opts promptWords =
-      go rest opts { optPrint = True, optNoTui = True } promptWords
-    go ("-p" : rest) opts promptWords =
-      go rest opts { optPrint = True, optNoTui = True } promptWords
-
-    go ("--continue" : rest) opts promptWords =
-      go rest opts { optContinue = True } promptWords
-    go ("-c" : rest) opts promptWords =
-      go rest opts { optContinue = True } promptWords
-
-    go ("--resume" : rest) opts promptWords =
-      go rest opts { optResume = True } promptWords
-    go ("-r" : rest) opts promptWords =
-      go rest opts { optResume = True } promptWords
-
-    go ("--init" : rest) opts promptWords =
-      go rest opts { optInit = True } promptWords
-
-    go ("--dangerously-skip-permissions" : rest) opts promptWords =
-      go rest opts { optDangerouslySkipPerms = True } promptWords
-
-    go ("--version" : rest) opts promptWords =
-      go rest opts { optVersion = True } promptWords
-    go ("-v" : rest) opts promptWords =
-      go rest opts { optVersion = True } promptWords
-
-    go (arg : rest) opts promptWords
-      | Just setter <- lookup arg textValueFlags =
-          case rest of
-            (val : rest')
-              | null (dropWhile isSpace val) -> Left (arg ++ " requires a non-empty argument")
-              | isFlagLike val -> Left (arg ++ " requires a non-flag argument")
-              | otherwise -> go rest' (setter (T.strip (T.pack val)) opts) promptWords
-            [] -> Left (arg ++ " requires an argument")
-
-      | (flag, '=' : val) <- break (== '=') arg
-      , Just setter <- lookup flag textValueFlags =
-          if null (dropWhile isSpace val)
-            then Left (flag ++ "= requires a non-empty argument")
-            else go rest (setter (T.strip (T.pack val)) opts) promptWords
-
-      | arg `elem` ["--model", "-m"] =
-          case rest of
-            (val : rest')
-              | null (dropWhile isSpace val) -> Left (arg ++ " requires a non-empty argument")
-              | isFlagLike val -> Left (arg ++ " requires a non-flag argument")
-              | otherwise ->
-                  go rest' opts { optModel = Just (T.strip (T.pack val)) } promptWords
-            [] -> Left (arg ++ " requires an argument")
-
-      | Just val <- stripPrefix "--model=" arg =
-          if null (dropWhile isSpace val)
-            then Left "--model= requires a non-empty argument"
-            else go rest opts { optModel = Just (T.strip (T.pack val)) } promptWords
-
-      | Just val <- stripPrefix "-m=" arg =
-          if null (dropWhile isSpace val)
-            then Left "-m= requires a non-empty argument"
-            else go rest opts { optModel = Just (T.strip (T.pack val)) } promptWords
-
-      | arg == "--output-format" =
-          case rest of
-            (val : rest') -> case parseOutputFormat val of
-              Just fmt -> go rest' opts { optOutputFormat = fmt } promptWords
-              Nothing  -> Left ("Invalid output format: " ++ val)
-            [] -> Left "--output-format requires an argument"
-
-      | Just val <- stripPrefix "--output-format=" arg =
-          case parseOutputFormat val of
-            Just fmt -> go rest opts { optOutputFormat = fmt } promptWords
-            Nothing  -> Left ("Invalid output format: " ++ val)
-
-      | arg == "--effort" =
-          case rest of
-            [] -> Left "--effort requires an argument"
-            (val : rest')
-              | isFlagLike val -> Left "--effort requires a non-flag argument"
-              | otherwise -> setEffort val rest' opts promptWords
-
-      | Just val <- stripPrefix "--effort=" arg =
-          setEffort val rest opts promptWords
-
-      | arg == "--session-id" =
-          case rest of
-            (val : rest')
-              | not (null (dropWhile isSpace val)) ->
-                  go rest' opts { optSessionId = Just (T.strip (T.pack val)) } promptWords
-              | otherwise -> Left "--session-id requires a non-empty argument"
-            [] -> Left "--session-id requires an argument"
-
-      | Just val <- stripPrefix "--session-id=" arg =
-          if null (dropWhile isSpace val)
-            then Left "--session-id= requires a non-empty argument"
-            else go rest opts { optSessionId = Just (T.strip (T.pack val)) } promptWords
-
-      | arg == "--max-turns" =
-          case rest of
-            (val : rest') -> case parseMaxTurns val of
-              Just n  -> go rest' opts { optMaxTurns = Just n } promptWords
-              Nothing -> Left "--max-turns requires a positive integer"
-            [] -> Left "--max-turns requires an argument"
-
-      | Just val <- stripPrefix "--max-turns=" arg =
-          case parseMaxTurns val of
-            Just n  -> go rest opts { optMaxTurns = Just n } promptWords
-            Nothing -> Left "--max-turns= requires a positive integer"
-
-      | arg == "--autocompact" =
-          case rest of
-            (val : rest') -> setAutoCompact val rest' opts promptWords
-            [] -> Left "--autocompact requires an argument"
-
-      | Just val <- stripPrefix "--autocompact=" arg =
-          setAutoCompact val rest opts promptWords
-
-      | arg == "--usage-log" =
-          case rest of
-            (val : rest')
-              | null (dropWhile isSpace val) -> Left "--usage-log requires a non-empty argument"
-              | isFlagLike val -> Left "--usage-log requires a non-flag argument"
-              | otherwise ->
-                  go rest' opts { optUsageLog = Just (T.unpack (T.strip (T.pack val))) } promptWords
-            [] -> Left "--usage-log requires an argument"
-
-      | Just val <- stripPrefix "--usage-log=" arg =
-          if null (dropWhile isSpace val)
-            then Left "--usage-log= requires a non-empty argument"
-            else go rest opts { optUsageLog = Just (T.unpack (T.strip (T.pack val))) } promptWords
-
-      | arg == "--max-budget-usd" =
-          case rest of
-            (val : rest') -> case readMaybe val >>= finiteNonNegativeUsd of
-              Just d  -> go rest' opts { optMaxBudgetUsd = Just d } promptWords
-              Nothing -> Left "--max-budget-usd requires a positive number"
-            [] -> Left "--max-budget-usd requires an argument"
-
-      | Just val <- stripPrefix "--max-budget-usd=" arg =
-          case readMaybe val >>= finiteNonNegativeUsd of
-            Just d  -> go rest opts { optMaxBudgetUsd = Just d } promptWords
-            Nothing -> Left "--max-budget-usd= requires a positive number"
-
-      | arg == "--append-system-prompt" =
-          case rest of
-            (val : rest') -> go rest' opts { optAppendSystemPrompt = Just (T.pack val) } promptWords
-            []            -> Left "--append-system-prompt requires an argument"
-
-      | Just val <- stripPrefix "--append-system-prompt=" arg =
-          go rest opts { optAppendSystemPrompt = Just (T.pack val) } promptWords
-
-      | arg == "--add-dir" =
-          case rest of
-            (val : rest') -> go rest' opts { optAddDir = optAddDir opts ++ [val] } promptWords
-            []            -> Left "--add-dir requires an argument"
-
-      | Just val <- stripPrefix "--add-dir=" arg =
-          go rest opts { optAddDir = optAddDir opts ++ [val] } promptWords
-
-      | arg `elem` ["--worktree", "-w"] =
-          case rest of
-            (val : rest')
-              | not (null (dropWhile isSpace val)) ->
-                  go rest' opts { optWorktree = Just (T.strip (T.pack val)) } promptWords
-              | otherwise -> Left (arg ++ " requires a non-empty argument")
-            [] -> Left (arg ++ " requires an argument")
-
-      | Just val <- stripPrefix "--worktree=" arg =
-          if null (dropWhile isSpace val)
-            then Left "--worktree= requires a non-empty argument"
-            else go rest opts { optWorktree = Just (T.strip (T.pack val)) } promptWords
-
-      | Just val <- stripPrefix "-w=" arg =
-          if null (dropWhile isSpace val)
-            then Left "-w= requires a non-empty argument"
-            else go rest opts { optWorktree = Just (T.strip (T.pack val)) } promptWords
-
-      | arg == "--exec" =
-          case rest of
-            (val : rest') -> go rest' opts { optExec = Just (T.pack val), optNoTui = True } promptWords
-            []            -> Left "--exec requires an argument"
-
-      | Just val <- stripPrefix "--exec=" arg =
-          go rest opts { optExec = Just (T.pack val), optNoTui = True } promptWords
-
-      | arg == "--exec-timeout" =
-          case rest of
-            (val : rest') -> case parseExecTimeout val of
-              Just n  -> go rest' opts { optExecTimeout = Just n } promptWords
-              Nothing -> Left execTimeoutError
-            [] -> Left "--exec-timeout requires an argument"
-
-      | Just val <- stripPrefix "--exec-timeout=" arg =
-          case parseExecTimeout val of
-            Just n  -> go rest opts { optExecTimeout = Just n } promptWords
-            Nothing -> Left execTimeoutError
-
-      | arg == "--permission-mode" =
-          case rest of
-            (val : rest') -> case parsePermMode val of
-              Just m  -> go rest' opts { optPermissionMode = Just m } promptWords
-              Nothing -> Left ("Unknown permission mode: " ++ val)
-            [] -> Left "--permission-mode requires an argument"
-
-      | Just val <- stripPrefix "--permission-mode=" arg =
-          case parsePermMode val of
-            Just m  -> go rest opts { optPermissionMode = Just m } promptWords
-            Nothing -> Left ("Unknown permission mode: " ++ val)
-
-      | "-" `isPrefixOf` arg && arg /= "-" =
-          Left ("Unknown flag: " ++ arg)
-
-      | otherwise =
-          go rest opts (promptWords ++ [arg])
+    loop [] opts promptWords = finalizeCliArgs opts promptWords
+    loop (arg : rest) opts promptWords =
+      stepCliArg arg rest opts promptWords >>= \case
+        ParseDone finalOpts -> Right finalOpts
+        ParseContinue nextArgs nextOpts nextPrompt -> loop nextArgs nextOpts nextPrompt

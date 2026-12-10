@@ -35,7 +35,7 @@ import Brick.Widgets.Center
 import Control.Exception (handle)
 import Data.Char (ord)
 import Data.List (find, intersperse)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Graphics.Vty as Vty
@@ -176,40 +176,71 @@ drawUI state@TuiState{..} =
     Nothing | tsShowHelp -> [helpOverlay, baseLayout state]
     Nothing -> [baseLayout state]
 
+data PickerView = PickerView
+  { pvTitle  :: !Text
+  , pvHeader :: !Text
+  , pvInput  :: !(Widget Name)
+  , pvRows   :: ![Text]
+  , pvIndex  :: !Int
+  , pvHelp   :: !Text
+  }
+
+pickerCurrentSummary :: TuiState -> Text
+pickerCurrentSummary state =
+  "Current " <> targetLabel (tuiModelTarget state) <> "  •  " <> maybe "default effort" effortLevelName (tsEffort state)
+
+formatModelChoiceRow :: ModelTarget -> [ModelTarget] -> ModelChoice -> Text
+formatModelChoiceRow _ _ (ManualModel iface) =
+  "  " <> interfaceName iface <> "  Enter model ID"
+formatModelChoiceRow active favorites (ListedModel target label) =
+  favorite <> targetLabel target <> maybe "" ("  " <>) label <> suffix
+  where
+    favorite = if target `elem` favorites then "* " else "  "
+    suffix = if target == active then "  (current)" else ""
+
+buildPickerView :: Int -> TuiState -> SessionPicker -> PickerView
+buildPickerView width state = \case
+  PickModel query selected ->
+    let value = "Search " <> T.takeEnd (max 0 (width - 8)) query
+        search = showCursor ModelSearch (Location (min (width - 1) (displayWidth value), 0)) (txt value)
+        hints = if tsDiscoveringModels state then "Discovering models…  " else ""
+        rows = map (formatModelChoiceRow (tuiModelTarget state) (tsModelFavorites state)) (tuiModelChoices state query)
+    in PickerView "Models" (pickerCurrentSummary state) search rows selected
+         (hints <> "Enter select  •  Tab favorite  •  Esc close")
+  PickEffort selected ->
+    PickerView "Reasoning effort" (pickerCurrentSummary state) emptyWidget
+      (map (maybe "Provider default" effortLevelName) (tuiEffortChoices state))
+      selected "Enter apply  •  Esc close"
+  PickLogout providers selected ->
+    PickerView "Sign out" "Choose a provider" emptyWidget
+      (map logoutLabel (NonEmpty.toList providers))
+      selected "↑/↓ choose  •  Enter sign out  •  Esc close"
+
+renderPickerRows :: Int -> Int -> Int -> [Text] -> [Widget Name]
+renderPickerRows width rowLimit index rows
+  | null rows = [withAttr dimAttr (txt "No matching models")]
+  | otherwise = map (renderPickerRow width index) (take rowLimit (drop start (zip [0..] rows)))
+  where
+    start = max 0 (index - rowLimit + 1)
+
+renderPickerRow :: Int -> Int -> (Int, Text) -> Widget Name
+renderPickerRow width selectedIdx (i, label) =
+  let isSelected = i == selectedIdx
+      attr = if isSelected then activeBorderAttr else dimAttr
+      prefix = if isSelected then "> " else "  "
+  in withAttr attr (txt (elideDisplay width (prefix <> label)))
+
 pickerOverlay :: TuiState -> SessionPicker -> Widget Name
 pickerOverlay state picker = Widget Greedy Greedy $ do
   ctx <- getContext
   let width = max 1 (min 86 (ctx ^. availWidthL - 4))
       rowLimit = max 1 (min 12 (ctx ^. availHeightL - 10))
-      active = tuiModelTarget state
-      current = "Current " <> targetLabel active <> "  •  " <> maybe "default effort" effortLevelName (tsEffort state)
-      favorite target = if target `elem` tsModelFavorites state then "* " else "  "
-      modelRow (ManualModel iface) = "  " <> interfaceName iface <> "  Enter model ID"
-      modelRow (ListedModel target label) =
-        favorite target <> targetLabel target <> maybe "" ("  " <>) label
-          <> if target == active then "  (current)" else ""
-      effortRow = maybe "Provider default" effortLevelName
-      (title, header, input, rows, index, help) = case picker of
-        PickModel query selected ->
-          let value = "Search " <> T.takeEnd (max 0 (width - 8)) query
-              search = showCursor ModelSearch (Location (min (width - 1) (displayWidth value), 0)) (txt value)
-              hints = if tsDiscoveringModels state then "Discovering models…  " else ""
-          in ("Models", current, search, map modelRow (tuiModelChoices state query), selected,
-                hints <> "Enter select  •  Tab favorite  •  Esc close")
-        PickEffort selected ->
-          ("Reasoning effort", current, emptyWidget, map effortRow (tuiEffortChoices state), selected, "Enter apply  •  Esc close")
-        PickLogout providers selected ->
-          ("Sign out", "Choose a provider", emptyWidget, map logoutLabel (NonEmpty.toList providers),
-            selected, "↑/↓ choose  •  Enter sign out  •  Esc close")
-      start = max 0 (index - rowLimit + 1)
-      renderRow (i, label) = withAttr (if i == index then activeBorderAttr else dimAttr) $
-        txt (elideDisplay width ((if i == index then "> " else "  ") <> label))
-      visibleModels = take rowLimit (drop start (zip [0..] rows))
-      results = if null rows then [withAttr dimAttr (txt "No matching models")] else map renderRow visibleModels
+      PickerView{..} = buildPickerView width state picker
+      results = renderPickerRows width rowLimit pvIndex pvRows
   render $ centerLayer $ withBorderStyle unicodeBold $ withAttr activeBorderAttr $
-    borderWithLabel (withAttr brandAttr (txt title)) $ padLeftRight 1 $ hLimit width $
-      vBox ([withAttr dimAttr (txt (elideDisplay width header)), input] ++ results
-        ++ [withAttr dimAttr (txt (elideDisplay width help))])
+    borderWithLabel (withAttr brandAttr (txt pvTitle)) $ padLeftRight 1 $ hLimit width $
+      vBox ([withAttr dimAttr (txt (elideDisplay width pvHeader)), pvInput] ++ results
+        ++ [withAttr dimAttr (txt (elideDisplay width pvHelp))])
 
 -- | The core dashboard layout with Claude Code / AGY CLI proportions.
 --
@@ -352,62 +383,90 @@ renderStatus = \case
 -- | Full-width panel showing conversation dialogue and tool cards interleaved in chronological order.
 renderTranscriptPanel :: TuiState -> Widget Name
 renderTranscriptPanel state@TuiState{..} =
-  let isFocused = tsFocus == FocusTranscript
+  transcriptPanelHeader tsFocus <=> Widget Greedy Greedy (renderTranscriptViewport state)
+
+transcriptPanelHeader :: FocusArea -> Widget Name
+transcriptPanelHeader focus =
+  let isFocused = focus == FocusTranscript
       borderMod = if isFocused then withAttr activeBorderAttr else withAttr inactiveBorderAttr
       borderGlyph = if isFocused then unicodeBold else unicodeRounded
       headerText = if isFocused
                      then " [ 💬 Transcript (Active) ] "
                      else " 💬 Transcript "
-  in borderMod (withBorderStyle borderGlyph (hBorderWithLabel (txt headerText))) <=>
-     (Widget Greedy Greedy $ do
-       ctx <- getContext
-       let viewH = ctx ^. availHeightL
-           TranscriptWindow start size = transcriptWindow (ctx ^. windowHeightL) state
-           end = min (start + size) (transcriptLength tsTranscript)
-           selected = selectedTranscriptItem state
-           streamingBlock = case tsStreamingReply of
-             Just streamText | not (T.null (T.strip streamText)) -> Just (renderAssistant streamText)
-             _ -> Nothing
-           atTail = end == transcriptLength tsTranscript
-           tailWidgets = case streamingBlock of
-             Just w | atTail ->
-               [withAttr inactiveBorderAttr hBorder | not (transcriptNull tsTranscript)] ++ [w]
-             _ -> [renderThinkingLine | tsStatus == StatusThinking && atTail]
-           items
-             | transcriptNull tsTranscript && tsStatus /= StatusThinking && not (isJust streamingBlock) =
-                 [padAll 1 (withAttr dimAttr (txtWrap "No dialogue yet. Type a prompt below and press Enter to start."))]
-             | otherwise =
-                 renderTranscriptItems state selected start end ++ tailWidgets
-           -- Brick redraws at the new dimensions before dispatching EvResize.
-           content
-             | tsTranscriptScrollMode /= FollowTail && size > twCapacity tsHistoryWindow = vBox items
-             | otherwise = cached VpTranscriptCache (vBox items)
-       previous <- unsafeLookupViewport VpTranscript
-       render $ viewport VpTranscript Vertical $ Widget Greedy Fixed $ do
-         result <- render content
-         let imageHeight = Vty.imageHeight (result ^. imageL)
-             top = maybe 0 (^. vpTop) previous
-             lastTop = max 0 (imageHeight - viewH)
-             pin row
-               | imageHeight <= 0 || viewH <= 0 = result
-               | otherwise = result & visibilityRequestsL .~
-                   [VR (Location (0, max 0 (min row lastTop))) (1, min imageHeight viewH)]
-         if tsTranscriptScrollMode == FollowTail
-           then pure (pin lastTop)
-           else case tsHistoryWindowOrigin of
-             Just (TranscriptWindowOrigin previousStart previousTop) -> do
-               let first = min start previousStart
-                   lastItem = max start previousStart
-               prefix <- render (vBox (renderTranscriptItems state Nothing first lastItem))
-               let height = Vty.imageHeight (prefix ^. imageL)
-                   offset = if start < previousStart then height else negate height
-               pure (pin (previousTop + offset))
-             Nothing
-               -- A taller viewport can leave blank rows below the live tail.
-               -- Keep the browse anchor unless the content itself shrank.
-               | top > lastTop, Just vp <- previous, snd (vp ^. vpContentSize) > imageHeight
-               , null (result ^. visibilityRequestsL) -> pure (pin lastTop)
-               | otherwise -> pure result)
+  in borderMod (withBorderStyle borderGlyph (hBorderWithLabel (txt headerText)))
+
+renderTranscriptViewport :: TuiState -> RenderM Name (Result Name)
+renderTranscriptViewport state@TuiState{..} = do
+  ctx <- getContext
+  let viewH = ctx ^. availHeightL
+      TranscriptWindow start size = transcriptWindow (ctx ^. windowHeightL) state
+      end = min (start + size) (transcriptLength tsTranscript)
+      items = transcriptBodyItems state start end
+      content = transcriptViewportContent state size items
+  previous <- unsafeLookupViewport VpTranscript
+  render $ viewport VpTranscript Vertical $ Widget Greedy Fixed $ do
+    result <- render content
+    pinTranscriptResult state previous viewH start result
+
+streamingAssistantWidget :: Maybe Text -> Maybe (Widget Name)
+streamingAssistantWidget = \case
+  Just streamText | not (T.null (T.strip streamText)) -> Just (renderAssistant streamText)
+  _ -> Nothing
+
+transcriptTailWidgets :: TuiState -> Bool -> Maybe (Widget Name) -> [Widget Name]
+transcriptTailWidgets TuiState{..} atTail = \case
+  Just w | atTail ->
+    [withAttr inactiveBorderAttr hBorder | not (transcriptNull tsTranscript)] ++ [w]
+  _ -> [renderThinkingLine | tsStatus == StatusThinking && atTail]
+
+transcriptBodyItems :: TuiState -> Int -> Int -> [Widget Name]
+transcriptBodyItems state@TuiState{..} start end
+  | transcriptNull tsTranscript && tsStatus /= StatusThinking && isNothing streamingBlock =
+      [padAll 1 (withAttr dimAttr (txtWrap "No dialogue yet. Type a prompt below and press Enter to start."))]
+  | otherwise =
+      renderTranscriptItems state (selectedTranscriptItem state) start end
+        ++ transcriptTailWidgets state atTail streamingBlock
+  where
+    streamingBlock = streamingAssistantWidget tsStreamingReply
+    atTail = end == transcriptLength tsTranscript
+
+-- Brick redraws at the new dimensions before dispatching EvResize.
+transcriptViewportContent :: TuiState -> Int -> [Widget Name] -> Widget Name
+transcriptViewportContent TuiState{..} size items
+  | tsTranscriptScrollMode /= FollowTail && size > twCapacity tsHistoryWindow = vBox items
+  | otherwise = cached VpTranscriptCache (vBox items)
+
+pinViewportRow :: Int -> Int -> Result Name -> Int -> Result Name
+pinViewportRow viewH imageHeight result row
+  | imageHeight <= 0 || viewH <= 0 = result
+  | otherwise =
+      let lastTop = max 0 (imageHeight - viewH)
+      in result & visibilityRequestsL .~
+           [VR (Location (0, max 0 (min row lastTop))) (1, min imageHeight viewH)]
+
+shouldClampShrunkBrowse :: Maybe Viewport -> Int -> Int -> Result Name -> Bool
+shouldClampShrunkBrowse (Just vp) imageHeight lastTop result =
+  vp ^. vpTop > lastTop
+    && snd (vp ^. vpContentSize) > imageHeight
+    && null (result ^. visibilityRequestsL)
+shouldClampShrunkBrowse Nothing _ _ _ = False
+
+pinTranscriptResult :: TuiState -> Maybe Viewport -> Int -> Int -> Result Name -> RenderM Name (Result Name)
+pinTranscriptResult state previous viewH start result
+  | tsTranscriptScrollMode state == FollowTail = pure (pin lastTop)
+  | Just (TranscriptWindowOrigin previousStart previousTop) <- tsHistoryWindowOrigin state = do
+      prefix <- render (vBox (renderTranscriptItems state Nothing (min start previousStart) (max start previousStart)))
+      let height = Vty.imageHeight (prefix ^. imageL)
+          offset = if start < previousStart then height else negate height
+      pure (pin (previousTop + offset))
+  -- A taller viewport can leave blank rows below the live tail.
+  -- Keep the browse anchor unless the content itself shrank.
+  | shouldClampShrunkBrowse previous imageHeight lastTop result = pure (pin lastTop)
+  | otherwise = pure result
+  where
+    imageHeight = Vty.imageHeight (result ^. imageL)
+    lastTop = max 0 (imageHeight - viewH)
+    pin = pinViewportRow viewH imageHeight result
 
 transcriptWindowStep :: Int
 transcriptWindowStep = 8
@@ -579,57 +638,51 @@ renderToolCard :: Bool -> ToolCard -> Widget Name
 renderToolCard isSelected ToolCardData{..} =
   let cursorMark = if isSelected then withAttr userPromptAttr (txt "▸ ") else txt "  "
       (statusTxt, statusAttr, iconAttr) = formatLifecycleSummary tcLifecycle
-      icon = withAttr iconAttr (txt "⏺ ")
-      nameWidget = withAttr toolNameAttr (txt tcName)
       targetText = formatToolTarget tcName tcArgs
       targetWidget = if T.null targetText
                        then emptyWidget
                        else withAttr toolTargetAttr (txt (" " <> targetText))
-      statusWidget = withAttr statusAttr (txt statusTxt)
-
-      headerLine = hBox [cursorMark, icon, nameWidget, targetWidget]
+      headerLine = hBox [cursorMark, withAttr iconAttr (txt "⏺ "), withAttr toolNameAttr (txt tcName), targetWidget]
+      expandHint = if tcExpanded then "  (expanded)" else "  (↵ details)"
       subLine = padLeft (Pad 4) $
                 hBox
                   [ withAttr dimAttr (txt "⎿  ")
-                  , statusWidget
-                  , if tcExpanded
-                      then withAttr dimAttr (txt "  (expanded)")
-                      else withAttr dimAttr (txt "  (↵ details)")
+                  , withAttr statusAttr (txt statusTxt)
+                  , withAttr dimAttr (txt expandHint)
                   ]
+      expandedBody = if tcExpanded then renderToolCardExpanded tcArgs tcLifecycle else emptyWidget
+  in padBottom (Pad 1) (vBox [headerLine, subLine, expandedBody])
 
-      expandedBody = if tcExpanded
-        then padLeft (Pad 4) $
-             padTop (Pad 1) $
-             vBox
-               [ (withAttr dimAttr (txt " Arguments ") <=>) $
-                 padLeftRight 1 (withAttr codeBlockAttr (txtWrap tcArgs))
-               , case tcLifecycle of
-                   Pending ->
-                     padTop (Pad 1) (withAttr dimAttr (txt "Pending execution..."))
-                   Running ->
-                     padTop (Pad 1) (withAttr statusThinkingAttr (txt "Waiting for execution output..."))
-                   Finished (ToolSuccess out) ->
-                     padTop (Pad 1) $
-                     (withAttr toolSuccessAttr (txt " Output ") <=>) $
-                     padLeftRight 1 (withAttr codeBlockAttr (txtWrap (if T.null out then "(empty output)" else out)))
-                   Finished (ToolError err) ->
-                     padTop (Pad 1) $
-                     (withAttr toolErrorAttr (txt " Error ") <=>) $
-                     padLeftRight 1 (withAttr toolErrorAttr (txtWrap err))
-                   Denied reason ->
-                     padTop (Pad 1) $
-                     (withAttr toolErrorAttr (txt " Denied ") <=>) $
-                     padLeftRight 1 (withAttr toolErrorAttr (txtWrap reason))
-                   Cancelled ->
-                     padTop (Pad 1) (withAttr toolErrorAttr (txt "Tool call was cancelled."))
-               ]
-        else emptyWidget
+renderToolCardExpanded :: Text -> ToolLifecycle -> Widget Name
+renderToolCardExpanded args lifecycle =
+  padLeft (Pad 4) $
+  padTop (Pad 1) $
+  vBox
+    [ (withAttr dimAttr (txt " Arguments ") <=>) $
+        padLeftRight 1 (withAttr codeBlockAttr (txtWrap args))
+    , renderLifecycleDetail lifecycle
+    ]
 
-      cardWidget =
-        padBottom (Pad 1) $
-        vBox [headerLine, subLine, expandedBody]
-
-  in cardWidget
+renderLifecycleDetail :: ToolLifecycle -> Widget Name
+renderLifecycleDetail = \case
+  Pending ->
+    padTop (Pad 1) (withAttr dimAttr (txt "Pending execution..."))
+  Running ->
+    padTop (Pad 1) (withAttr statusThinkingAttr (txt "Waiting for execution output..."))
+  Finished (ToolSuccess out) ->
+    padTop (Pad 1) $
+    (withAttr toolSuccessAttr (txt " Output ") <=>) $
+    padLeftRight 1 (withAttr codeBlockAttr (txtWrap (if T.null out then "(empty output)" else out)))
+  Finished (ToolError err) ->
+    padTop (Pad 1) $
+    (withAttr toolErrorAttr (txt " Error ") <=>) $
+    padLeftRight 1 (withAttr toolErrorAttr (txtWrap err))
+  Denied reason ->
+    padTop (Pad 1) $
+    (withAttr toolErrorAttr (txt " Denied ") <=>) $
+    padLeftRight 1 (withAttr toolErrorAttr (txtWrap reason))
+  Cancelled ->
+    padTop (Pad 1) (withAttr toolErrorAttr (txt "Tool call was cancelled."))
 
 --------------------------------------------------------------------------------
 -- Task Input Panel

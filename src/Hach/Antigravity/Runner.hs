@@ -45,7 +45,7 @@ import Hach.Types
   , permissionDenialReason
   )
 import Control.Concurrent (MVar, modifyMVar, newMVar, withMVar)
-import Control.Concurrent.Async (race, wait, withAsync)
+import Control.Concurrent.Async (Async, race, wait, withAsync)
 import Control.Concurrent.STM
   ( TVar
   , atomically
@@ -55,7 +55,7 @@ import Control.Concurrent.STM
   , readTVarIO
   , writeTVar
   )
-import Control.Exception (bracket, finally, onException)
+import Control.Exception (bracket_, finally, onException)
 import Control.Monad (void, when)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -274,96 +274,163 @@ runAntigravityTurnWithContext rt ioEnv emit context prompt = withMVar (arTurnLoc
   cancelVar <- newTVarIO False
   stateVar <- newMVar emptyTurnState
   let client = arClient rt
-      wirePrompt = maybe prompt (\history -> history <> "\n\nCurrent user request:\n" <> prompt) context
-      onUpdate updateSid upd = when (updateSid == sid) $ modifyMVar stateVar $ \st -> do
-        let (st', evs) = applySessionUpdate upd st
-        mapM_ emit evs
-        pure (st', ())
-      onPermission req
-        | aprSessionId req /= sid = pure AcpOutcomeCancelled
-        | otherwise = handlePermissionRequest (acAgent client) stateVar cancelVar ioEnv emit req
-      install = atomically $ do
-        writeTVar (arActiveCancel rt) (Just cancelVar)
-        writeTVar (acOnUpdate client) onUpdate
-        writeTVar (acOnPermission client) onPermission
-      uninstall = atomically $ do
-        writeTVar (arActiveCancel rt) Nothing
-        writeTVar (acOnUpdate client) (\_ _ -> pure ())
-        writeTVar (acOnPermission client) (const (pure AcpOutcomeCancelled))
-
-  bracket install (const uninstall) $ \_ -> do
-    cancelSentVar <- newTVarIO False
-    let sendCancelOnce = do
-          shouldSend <- atomically $ do
-            writeTVar cancelVar True
-            sent <- readTVar cancelSentVar
-            if sent
-              then pure False
-              else writeTVar cancelSentVar True >> pure True
-          when shouldSend $ void (acpCancel client sid)
-    promptRes <- withAsync (acpPrompt client sid wirePrompt) $ \promptAsync ->
-      let awaitCancel = atomically (readTVar cancelVar >>= check)
-          gracefulStop = do
-            sendCancelOnce
-            mRes <- timeout cancelGraceMicros (wait promptAsync)
-            case mRes of
-              Just res -> pure res
-              Nothing -> do
-                acpKillGroup client
-                void (timeout 500000 (wait promptAsync))
-                pure (Left (AcpProcessExited Nothing "Turn cancelled."))
-      in (`onException` void gracefulStop) $ do
-        raced <- race awaitCancel (wait promptAsync)
-        case raced of
-          Right res -> pure res
-          Left () -> gracefulStop
-
+      wirePrompt = buildWirePrompt context prompt
+  withTurnCallbacks rt sid stateVar cancelVar ioEnv emit $ do
+    promptRes <- runCancellablePrompt client sid wirePrompt cancelVar
     wasCancelled <- readTVarIO cancelVar
-    st <- modifyMVar stateVar $ \st0 -> do
-      let (st1, remainingEvs) = flushPendingTools wasCancelled st0
-      mapM_ emit remainingEvs
-      pure (st1, st1)
+    st <- flushTurnState wasCancelled stateVar emit
+    finalizeTurnResult (acAgent client) sid prompt st wasCancelled emit promptRes
 
-    case promptRes of
-      Right AcpPromptResult{..} -> do
-        let mUsage = fmap promptUsageToTokenUsage aprUsage
-            finalText = tsPendingText st
-        case aprStopReason of
-          "cancelled" -> do
-            let msg = "Turn cancelled by user."
-            emit (EvError msg)
-            let msgs = buildTurnMessages prompt st True
-            pure (AntigravityTurnResult (AgentFailed msg) msgs mUsage aprStopReason sid)
-          "refusal" -> do
-            let errText = if T.null (T.strip finalText)
-                  then externalAgentName (externalAgentConfig (acAgent client)) <> " refused the request."
-                  else finalText
-            emit (EvError errText)
-            let msgs = buildTurnMessages prompt st False
-            pure (AntigravityTurnResult (AgentFailed errText) msgs mUsage aprStopReason sid)
-          _ -> do
-            let mAssistant = nonBlankText (Just finalText)
-            when (isJust mAssistant || isJust mUsage) $
-              emit (EvLLMResponse mAssistant [] mUsage)
-            emit (EvDone finalText)
-            let msgs = buildTurnMessages prompt st False
-            pure (AntigravityTurnResult (AgentCompleted finalText) msgs mUsage aprStopReason sid)
+buildWirePrompt :: Maybe Text -> Text -> Text
+buildWirePrompt Nothing prompt = prompt
+buildWirePrompt (Just history) prompt = history <> "\n\nCurrent user request:\n" <> prompt
 
-      Left acpErr ->
-        if wasCancelled
-          then do
-            let msg = "Turn cancelled by user."
-            emit (EvError msg)
-            let msgs = buildTurnMessages prompt st True
-            pure (AntigravityTurnResult (AgentFailed msg) msgs Nothing "cancelled" sid)
-          else do
-            let errText = renderAcpErrorFor (acAgent client) acpErr
-            emit (EvError errText)
-            let msgs = buildTurnMessages prompt st False
-            pure (AntigravityTurnResult (AgentFailed errText) msgs Nothing "error" sid)
+withTurnCallbacks
+  :: AntigravityRuntime
+  -> Text
+  -> MVar TurnState
+  -> TVar Bool
+  -> IOEnv
+  -> (AgentEvent -> IO ())
+  -> IO a
+  -> IO a
+withTurnCallbacks rt sid stateVar cancelVar ioEnv emit = bracket_ install uninstall
+  where
+    client = arClient rt
+    onUpdate updateSid upd = when (updateSid == sid) $ modifyMVar stateVar $ \st -> do
+      let (st', evs) = applySessionUpdate upd st
+      mapM_ emit evs
+      pure (st', ())
+    onPermission req
+      | aprSessionId req /= sid = pure AcpOutcomeCancelled
+      | otherwise = handlePermissionRequest (acAgent client) stateVar cancelVar ioEnv emit req
+    install = atomically $ do
+      writeTVar (arActiveCancel rt) (Just cancelVar)
+      writeTVar (acOnUpdate client) onUpdate
+      writeTVar (acOnPermission client) onPermission
+    uninstall = atomically $ do
+      writeTVar (arActiveCancel rt) Nothing
+      writeTVar (acOnUpdate client) (\_ _ -> pure ())
+      writeTVar (acOnPermission client) (const (pure AcpOutcomeCancelled))
+
+runCancellablePrompt
+  :: AcpClient -> Text -> Text -> TVar Bool -> IO (Either AcpError AcpPromptResult)
+runCancellablePrompt client sid wirePrompt cancelVar = do
+  cancelSentVar <- newTVarIO False
+  withAsync (acpPrompt client sid wirePrompt) $ \promptAsync ->
+    let awaitCancel = atomically (readTVar cancelVar >>= check)
+        stopPrompt = gracefulStopPrompt client sid cancelVar cancelSentVar promptAsync
+    in (`onException` void stopPrompt) $ do
+      raced <- race awaitCancel (wait promptAsync)
+      case raced of
+        Right res -> pure res
+        Left () -> stopPrompt
+
+gracefulStopPrompt
+  :: AcpClient
+  -> Text
+  -> TVar Bool
+  -> TVar Bool
+  -> Async (Either AcpError AcpPromptResult)
+  -> IO (Either AcpError AcpPromptResult)
+gracefulStopPrompt client sid cancelVar cancelSentVar promptAsync = do
+  sendCancelOnce client sid cancelVar cancelSentVar
+  mRes <- timeout cancelGraceMicros (wait promptAsync)
+  case mRes of
+    Just res -> pure res
+    Nothing -> do
+      acpKillGroup client
+      void (timeout 500000 (wait promptAsync))
+      pure (Left (AcpProcessExited Nothing "Turn cancelled."))
+
+sendCancelOnce :: AcpClient -> Text -> TVar Bool -> TVar Bool -> IO ()
+sendCancelOnce client sid cancelVar cancelSentVar = do
+  shouldSend <- atomically $ do
+    writeTVar cancelVar True
+    sent <- readTVar cancelSentVar
+    if sent
+      then pure False
+      else writeTVar cancelSentVar True >> pure True
+  when shouldSend $ void (acpCancel client sid)
+
+flushTurnState :: Bool -> MVar TurnState -> (AgentEvent -> IO ()) -> IO TurnState
+flushTurnState wasCancelled stateVar emit = modifyMVar stateVar $ \st0 -> do
+  let (st1, remainingEvs) = flushPendingTools wasCancelled st0
+  mapM_ emit remainingEvs
+  pure (st1, st1)
+
+finalizeTurnResult
+  :: ExternalAgent
+  -> Text
+  -> Text
+  -> TurnState
+  -> Bool
+  -> (AgentEvent -> IO ())
+  -> Either AcpError AcpPromptResult
+  -> IO AntigravityTurnResult
+finalizeTurnResult agent sid prompt st wasCancelled emit = \case
+  Right promptResult -> finalizePromptSuccess agent sid prompt st emit promptResult
+  Left acpErr -> finalizePromptFailure agent sid prompt st wasCancelled emit acpErr
+
+finalizePromptSuccess
+  :: ExternalAgent
+  -> Text
+  -> Text
+  -> TurnState
+  -> (AgentEvent -> IO ())
+  -> AcpPromptResult
+  -> IO AntigravityTurnResult
+finalizePromptSuccess agent sid prompt st emit AcpPromptResult{..} = case aprStopReason of
+  "cancelled" -> do
+    let msg = "Turn cancelled by user."
+    emit (EvError msg)
+    pure (AntigravityTurnResult (AgentFailed msg) (buildTurnMessages prompt st True) mUsage aprStopReason sid)
+  "refusal" -> do
+    let errText = refusalMessage agent finalText
+    emit (EvError errText)
+    pure (AntigravityTurnResult (AgentFailed errText) (buildTurnMessages prompt st False) mUsage aprStopReason sid)
+  _ -> do
+    let mAssistant = nonBlankText (Just finalText)
+    when (isJust mAssistant || isJust mUsage) $
+      emit (EvLLMResponse mAssistant [] mUsage)
+    emit (EvDone finalText)
+    pure (AntigravityTurnResult (AgentCompleted finalText) (buildTurnMessages prompt st False) mUsage aprStopReason sid)
+  where
+    mUsage = fmap promptUsageToTokenUsage aprUsage
+    finalText = tsPendingText st
+
+refusalMessage :: ExternalAgent -> Text -> Text
+refusalMessage agent finalText
+  | T.null (T.strip finalText) = externalAgentName (externalAgentConfig agent) <> " refused the request."
+  | otherwise = finalText
+
+finalizePromptFailure
+  :: ExternalAgent
+  -> Text
+  -> Text
+  -> TurnState
+  -> Bool
+  -> (AgentEvent -> IO ())
+  -> AcpError
+  -> IO AntigravityTurnResult
+finalizePromptFailure agent sid prompt st wasCancelled emit acpErr
+  | wasCancelled = do
+      let msg = "Turn cancelled by user."
+      emit (EvError msg)
+      pure (AntigravityTurnResult (AgentFailed msg) (buildTurnMessages prompt st True) Nothing "cancelled" sid)
+  | otherwise = do
+      let errText = renderAcpErrorFor agent acpErr
+      emit (EvError errText)
+      pure (AntigravityTurnResult (AgentFailed errText) (buildTurnMessages prompt st False) Nothing "error" sid)
 
 cancelGraceMicros :: Int
 cancelGraceMicros = 1500000
+
+data AcpPermissionDecision
+  = AcpPermissionAllow
+  | AcpPermissionDeny !PermissionDenial
+  | AcpPermissionAsk
+  deriving (Show, Eq)
 
 handlePermissionRequest
   :: ExternalAgent
@@ -379,40 +446,61 @@ handlePermissionRequest agent stateVar cancelVar ioEnv emit AcpPermissionRequest
       toolName = acpToolDisplayName tc
       argsTxt = acpToolArgsText tc
       reasonTxt = buildPermissionReason agent toolName tc
-  modifyMVar stateVar $ \st -> do
-    let (st', startEvs) = ensureToolStarted tc st
-    mapM_ emit startEvs
-    pure (st', ())
-
+  recordToolStarted tc stateVar emit
   mode <- currentIOPermissionMode ioEnv
-  decision <- case mode of
-    ModeBypassPermissions -> pure (Right Nothing)
-    ModeDontAsk -> pure (Right Nothing)
-    ModeAcceptEdits
-      | isAcpEditOrRead tc -> pure (Right Nothing)
-      | otherwise -> askUser toolName argsTxt reasonTxt
-    ModeAuto
-      | isAcpEditOrRead tc -> pure (Right Nothing)
-      | otherwise -> askUser toolName argsTxt reasonTxt
-    ModePlan
-      | isAcpReadOnly tc -> pure (Right Nothing)
-      | otherwise -> pure (Right (Just (PolicyDenied "Plan mode is read-only. Tool execution denied.")))
-    ModeDefault -> askUser toolName argsTxt reasonTxt
+  decision <- resolvePermissionDecision (evaluateAcpPermissionPolicy mode tc) cancelVar ioEnv toolName argsTxt reasonTxt
+  applyPermissionOutcome cid toolName aprOptions stateVar decision
 
-  case decision of
-    Left () -> pure AcpOutcomeCancelled
-    Right Nothing ->
-      pure (maybe AcpOutcomeCancelled AcpOutcomeSelected (selectPermissionOption True aprOptions))
-    Right (Just denial) -> do
-      let reason = permissionDenialReason denial
-      modifyMVar stateVar $ \st ->
-        pure (st { tsDenied = Map.insert cid (toolName, reason) (tsDenied st) }, ())
-      pure (maybe AcpOutcomeCancelled AcpOutcomeSelected (selectPermissionOption False aprOptions))
-  where
-    askUser toolName argsTxt reasonTxt =
-      race
-        (atomically (readTVar cancelVar >>= check))
-        (ioResolveAsk ioEnv toolName argsTxt reasonTxt)
+recordToolStarted :: AcpToolCallData -> MVar TurnState -> (AgentEvent -> IO ()) -> IO ()
+recordToolStarted tc stateVar emit = modifyMVar stateVar $ \st -> do
+  let (st', startEvs) = ensureToolStarted tc st
+  mapM_ emit startEvs
+  pure (st', ())
+
+evaluateAcpPermissionPolicy :: PermissionMode -> AcpToolCallData -> AcpPermissionDecision
+evaluateAcpPermissionPolicy ModeBypassPermissions _ = AcpPermissionAllow
+evaluateAcpPermissionPolicy ModeDontAsk _ = AcpPermissionAllow
+evaluateAcpPermissionPolicy ModeAcceptEdits tc = allowOrAsk (isAcpEditOrRead tc)
+evaluateAcpPermissionPolicy ModeAuto tc = allowOrAsk (isAcpEditOrRead tc)
+evaluateAcpPermissionPolicy ModePlan tc
+  | isAcpReadOnly tc = AcpPermissionAllow
+  | otherwise = AcpPermissionDeny (PolicyDenied "Plan mode is read-only. Tool execution denied.")
+evaluateAcpPermissionPolicy ModeDefault _ = AcpPermissionAsk
+
+allowOrAsk :: Bool -> AcpPermissionDecision
+allowOrAsk True = AcpPermissionAllow
+allowOrAsk False = AcpPermissionAsk
+
+resolvePermissionDecision
+  :: AcpPermissionDecision
+  -> TVar Bool
+  -> IOEnv
+  -> Text
+  -> Text
+  -> Text
+  -> IO (Either () (Maybe PermissionDenial))
+resolvePermissionDecision AcpPermissionAllow _ _ _ _ _ = pure (Right Nothing)
+resolvePermissionDecision (AcpPermissionDeny denial) _ _ _ _ _ = pure (Right (Just denial))
+resolvePermissionDecision AcpPermissionAsk cancelVar ioEnv toolName argsTxt reasonTxt =
+  race
+    (atomically (readTVar cancelVar >>= check))
+    (ioResolveAsk ioEnv toolName argsTxt reasonTxt)
+
+applyPermissionOutcome
+  :: Text
+  -> Text
+  -> [AcpPermissionOption]
+  -> MVar TurnState
+  -> Either () (Maybe PermissionDenial)
+  -> IO AcpPermissionOutcome
+applyPermissionOutcome _ _ _ _ (Left ()) = pure AcpOutcomeCancelled
+applyPermissionOutcome _ _ options _ (Right Nothing) =
+  pure (maybe AcpOutcomeCancelled AcpOutcomeSelected (selectPermissionOption True options))
+applyPermissionOutcome cid toolName options stateVar (Right (Just denial)) = do
+  let reason = permissionDenialReason denial
+  modifyMVar stateVar $ \st ->
+    pure (st { tsDenied = Map.insert cid (toolName, reason) (tsDenied st) }, ())
+  pure (maybe AcpOutcomeCancelled AcpOutcomeSelected (selectPermissionOption False options))
 
 buildPermissionReason :: ExternalAgent -> Text -> AcpToolCallData -> Text
 buildPermissionReason agent toolName AcpToolCallData{..} =
@@ -487,24 +575,45 @@ applySessionUpdate upd st = case upd of
   AcpUsageUpdate _ _ -> (st, [])
   AcpOtherUpdate _ _ -> (st, [])
 
+data TerminalToolStatus
+  = TerminalCompleted
+  | TerminalFailed
+  | TerminalCancelled
+
+terminalToolStatus :: AcpToolStatus -> Maybe TerminalToolStatus
+terminalToolStatus = \case
+  AcpToolPending         -> Nothing
+  AcpToolInProgress      -> Nothing
+  AcpToolCompleted       -> Just TerminalCompleted
+  AcpToolFailed          -> Just TerminalFailed
+  AcpToolCancelled       -> Just TerminalCancelled
+  AcpToolUnknownStatus _ -> Nothing
+
+resolveCompletedTool
+  :: AcpToolCallData
+  -> TerminalToolStatus
+  -> Text
+  -> Maybe (Text, Text)
+  -> CompletedTool
+resolveCompletedTool _ _ _ (Just (dName, dReason)) = CompletedToolDenied dName dReason
+resolveCompletedTool tc status infoName Nothing = case status of
+  TerminalCompleted -> CompletedToolResult infoName (ToolSuccess (acpToolOutputText tc))
+  TerminalFailed ->
+    let out = acpToolOutputText tc
+        msg = if T.null (T.strip out) then "Tool execution failed." else out
+    in CompletedToolResult infoName (ToolError msg)
+  TerminalCancelled -> CompletedToolCancelled infoName
+
 applyToolData :: AcpToolCallData -> TurnState -> (TurnState, [AgentEvent])
 applyToolData tc st0 =
   let (st1, startEvs) = ensureToolStarted tc st0
       cid = atcToolCallId tc
-      alreadyDone = maybe False (isJust . ttiFinished) (Map.lookup cid (tsToolInfo st1))
-  in case atcStatus tc of
-    Just status | not alreadyDone, isTerminalToolStatus status ->
-      let infoName = maybe (acpToolDisplayName tc) ttiName (Map.lookup cid (tsToolInfo st1))
-          completed = case Map.lookup cid (tsDenied st1) of
-            Just (dName, dReason) -> CompletedToolDenied dName dReason
-            Nothing -> case status of
-              AcpToolCompleted -> CompletedToolResult infoName (ToolSuccess (acpToolOutputText tc))
-              AcpToolFailed ->
-                let out = acpToolOutputText tc
-                    msg = if T.null (T.strip out) then "Tool execution failed." else out
-                in CompletedToolResult infoName (ToolError msg)
-              AcpToolCancelled -> CompletedToolCancelled infoName
-              _ -> CompletedToolResult infoName (ToolSuccess (acpToolOutputText tc))
+      mInfo = Map.lookup cid (tsToolInfo st1)
+      alreadyDone = maybe False (isJust . ttiFinished) mInfo
+  in case atcStatus tc >>= terminalToolStatus of
+    Just status | not alreadyDone ->
+      let infoName = maybe (acpToolDisplayName tc) ttiName mInfo
+          completed = resolveCompletedTool tc status infoName (Map.lookup cid (tsDenied st1))
           st2 = st1
             { tsToolInfo  = Map.adjust (\info -> info { ttiFinished = Just completed }) cid (tsToolInfo st1)
             , tsCompleted = Map.insert cid completed (tsCompleted st1)
@@ -512,13 +621,6 @@ applyToolData tc st0 =
           (st3, drainEvs) = drainCompletedFIFO st2
       in (st3, startEvs ++ drainEvs)
     _ -> (st1, startEvs)
-
-isTerminalToolStatus :: AcpToolStatus -> Bool
-isTerminalToolStatus = \case
-  AcpToolCompleted -> True
-  AcpToolFailed    -> True
-  AcpToolCancelled -> True
-  _                -> False
 
 ensureToolStarted :: AcpToolCallData -> TurnState -> (TurnState, [AgentEvent])
 ensureToolStarted tc st =
@@ -608,20 +710,25 @@ buildTurnMessages prompt TurnState{..} wasCancelled =
            then []
            else AssistantMsg mText calls : results
 
-    toToolMsg cid info = case ttiFinished info of
-      Just (CompletedToolResult _ (ToolSuccess out)) ->
-        ToolMsg cid (ttiName info) out
-      Just (CompletedToolResult _ (ToolError err)) ->
-        ToolOutcomeMsg ToolOutcomeError cid (ttiName info) ("Error: " <> err)
-      Just (CompletedToolDenied _ reason) ->
-        ToolOutcomeMsg ToolOutcomeDenied cid (ttiName info) reason
-      Just (CompletedToolCancelled _) ->
-        ToolOutcomeMsg ToolOutcomeCancelled cid (ttiName info) "Tool call was cancelled before completion."
-      Nothing -> case Map.lookup cid tsDenied of
-        Just (_, reason) ->
-          ToolOutcomeMsg ToolOutcomeDenied cid (ttiName info) reason
-        Nothing ->
-          ToolOutcomeMsg ToolOutcomeCancelled cid (ttiName info) "Tool call was cancelled before completion."
+    cancelledPlaceholder = "Tool call was cancelled before completion."
+
+    completedToToolMsg cid name = \case
+      CompletedToolResult _ res -> case res of
+        ToolSuccess out -> ToolMsg cid name out
+        ToolError err -> ToolOutcomeMsg ToolOutcomeError cid name ("Error: " <> err)
+      CompletedToolDenied _ reason ->
+        ToolOutcomeMsg ToolOutcomeDenied cid name reason
+      CompletedToolCancelled _ ->
+        ToolOutcomeMsg ToolOutcomeCancelled cid name cancelledPlaceholder
+
+    unfinishedToToolMsg cid name = case Map.lookup cid tsDenied of
+      Just (_, reason) -> ToolOutcomeMsg ToolOutcomeDenied cid name reason
+      Nothing -> ToolOutcomeMsg ToolOutcomeCancelled cid name cancelledPlaceholder
+
+    toToolMsg cid info =
+      maybe (unfinishedToToolMsg cid (ttiName info))
+            (completedToToolMsg cid (ttiName info))
+            (ttiFinished info)
 
 nonBlankText :: Maybe Text -> Maybe Text
 nonBlankText Nothing = Nothing

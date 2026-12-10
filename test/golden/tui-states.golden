@@ -1,0 +1,104 @@
+=== INITIAL ===
+ ✻ agent │ ● idle                   │ model: openai/gpt-5
+ turn: 0/∞      │ ctx: 0/?                      │ ses: 0
+───────────────────────────────── 💬 Transcript ────────────────────────────────
+
+ No dialogue yet. Type a prompt below and press Enter to start.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ [ ❯ Prompt (Active) ] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ❯ Type a task prompt…
+   Tab complete/focus • Enter send • Esc cancel • c clear • F1 help • ^Q quit
+
+=== AFTER /help ===
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━ ✻ Agent Keyboard Guide ━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Navigation & Global:                                                         ┃
+┃   Tab / Shift+Tab   Switch focus (Input ⇄ Transcript)                        ┃
+┃   Mouse wheel       Scroll transcript (with --mouse)                         ┃
+┃   Native selection  Drag to select and copy (default)                        ┃
+┃   Tab (in input)    Accept a /skill autocomplete suggestion, else switch     ┃
+┃                     focus                                                    ┃
+┃   Ctrl+Q            Quit the application immediately                         ┃
+┃   Ctrl+P            Cycle favorite models while idle                         ┃
+┃   Esc / Ctrl+C      Cancel running turn (Esc closes help first)              ┃
+┃   ? / F1            Toggle this help overlay                                 ┃
+┃                                                                              ┃
+┃ Task Input:                                                                  ┃
+┃   Enter             Submit prompt to the autonomous agent                    ┃
+┃   Ctrl+J            Insert a newline in the prompt                           ┃
+┃   Left / Right      Move caret (hold Option for words)                       ┃
+┃   Option+Backspace  Delete the previous word                                 ┃
+┃   Home / End        Jump to the start / end of the prompt                    ┃
+┃   Up / Down         Recall previous / next prompt history                    ┃
+┃   Ctrl+U            Clear the current prompt                                 ┃
+┃   /model            Search models, enter an ID, or Tab to favorite           ┃
+┃   /clear / /new     Start a new conversation                                 ┃
+┃ ↑/↓ scroll · Esc close                                                       ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+
+=== AFTER /status ===
+ ✻ agent │ ● idle                   │ model: openai/gpt-5
+ turn: 0/∞      │ ctx: 0/?                      │ ses: 0
+───────────────────────────────── 💬 Transcript ────────────────────────────────
+  ! Status: idle | Model: openai/gpt-5 | Turn: 0/∞
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ [ ❯ Prompt (Active) ] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ❯ Type a task prompt…
+   Tab complete/focus • Enter send • Esc cancel • c clear • F1 help • ^Q quit
+
+=== AFTER PERMISSION ASK ===
+ ✻ agent │ ● approve write_file?    │ model: openai/gpt-5
+ turn: 0/∞      │ ctx: 0/?                      │ ses: 0
+───────────────────────────────── 💬 Transcript ────────────────────────────────
+
+ No dialogue yet. Type a prompt below and press Enter to start.
+
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Approval required ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃                                                                              ┃
+┃                                                                              ┃
+┃  write_file                                                                  ┃
+┃  src/Main.hs                                                                 ┃
+┃                                                                              ┃
+┃  Approval required                                                           ┃
+┃                                                                              ┃
+┃  y approve  •  n deny  •  esc cancel                                         ┃
+┃                                                                              ┃
+┃                                                                              ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ [ ❯ Prompt (Active) ] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ❯ Type a task prompt…
+   Tab complete/focus • Enter send • Esc cancel • c clear • F1 help • ^Q quit
+

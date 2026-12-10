@@ -2,10 +2,45 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 
 module Hach.Core
   ( -- * The Agent Instruction Functor & Free Monad
-    AgentF(..)
+    AgentF
+      ( CoreEff
+      , PolicySessionEff
+      , AgentMcpTaskEff
+      , WorkspaceMemoryEff
+      , PromptLLM
+      , ExecuteTool
+      , LogEvent
+      , EvaluateGoal
+      , GoalStillAttached
+      , MonotonicTime
+      , CheckPermission
+      , RunHook
+      , SaveSession
+      , LoadSession
+      , SpawnAgent
+      , SendMessageToAgent
+      , ListRunningAgents
+      , CallMcpTool
+      , ListMcpTools
+      , RunBackground
+      , GetTaskOutput
+      , StopTask
+      , SendNotification
+      , GitStatus
+      , CreateWorktree
+      , EnterWorktree
+      , ExitWorktree
+      , LoadMemory
+      , ResolveImport
+      )
+  , CoreF(..)
+  , PolicySessionF(..)
+  , AgentMcpTaskF(..)
+  , WorkspaceMemoryF(..)
   , AgentProgram(..)
   , AgentAlgebra(..)
   , foldAgentProgram
@@ -75,6 +110,43 @@ import qualified Data.Text.Encoding as TE
 import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
 
+data CoreF next
+  = CorePromptLLM ![Message] ![ToolDef] (Either Text AssistantResponse -> next)
+  | CoreExecuteTool !ToolCall (ToolResult -> next)
+  | CoreLogEvent !AgentEvent next
+  | CoreEvaluateGoal !Text ![Message] (GoalEvaluation -> next)
+  | CoreGoalStillAttached (Bool -> next)
+  | CoreMonotonicTime (Double -> next)
+  deriving Functor
+
+data PolicySessionF next
+  = PolicyCheckPermission !Text !Text (Maybe PermissionDenial -> next)
+  | PolicyRunHook !HookEvent !Text (HookResult -> next)
+  | PolicySaveSession !SessionInfo (Text -> next)
+  | PolicyLoadSession !SessionId (Maybe SessionInfo -> next)
+  | PolicySendNotification !Text !Text (() -> next)
+  deriving Functor
+
+data AgentMcpTaskF next
+  = AgentSpawn !Text !Text (AgentId -> next)
+  | AgentSendMessage !AgentId !Text (Text -> next)
+  | AgentListRunning ([AgentInfo] -> next)
+  | McpCallTool !Text !Text !Text (ToolResult -> next)
+  | McpListTools ([ToolDef] -> next)
+  | TaskRunBackground !Text (TaskId -> next)
+  | TaskGetOutput !TaskId (TaskInfo -> next)
+  | TaskStop !TaskId (Bool -> next)
+  deriving Functor
+
+data WorkspaceMemoryF next
+  = WorkspaceGitStatus (GitStatusInfo -> next)
+  | WorkspaceCreateWorktree !Text (FilePath -> next)
+  | WorkspaceEnterWorktree !FilePath (() -> next)
+  | WorkspaceExitWorktree (() -> next)
+  | MemoryLoad !FilePath (Text -> next)
+  | MemoryResolveImport !FilePath (Text -> next)
+  deriving Functor
+
 -- | The core signature of interaction steps for an autonomous agent.
 --
 -- The interactions of an agent with its
@@ -82,32 +154,94 @@ import Text.Read (readMaybe)
 -- are modeled as a signature functor, separating the pure orchestration
 -- strategy from operational interpreters.
 data AgentF next
-  = PromptLLM ![Message] ![ToolDef] (Either Text AssistantResponse -> next)
-  | ExecuteTool !ToolCall (ToolResult -> next)
-  | LogEvent !AgentEvent next
-  | EvaluateGoal !Text ![Message] (GoalEvaluation -> next)
-  | GoalStillAttached (Bool -> next)
-  | MonotonicTime (Double -> next)
-  | CheckPermission !Text !Text (Maybe PermissionDenial -> next)
-  | RunHook !HookEvent !Text (HookResult -> next)
-  | SaveSession !SessionInfo (Text -> next)
-  | LoadSession !SessionId (Maybe SessionInfo -> next)
-  | SpawnAgent !Text !Text (AgentId -> next)
-  | SendMessageToAgent !AgentId !Text (Text -> next)
-  | ListRunningAgents ([AgentInfo] -> next)
-  | CallMcpTool !Text !Text !Text (ToolResult -> next)
-  | ListMcpTools ([ToolDef] -> next)
-  | RunBackground !Text (TaskId -> next)
-  | GetTaskOutput !TaskId (TaskInfo -> next)
-  | StopTask !TaskId (Bool -> next)
-  | SendNotification !Text !Text (() -> next)
-  | GitStatus (GitStatusInfo -> next)
-  | CreateWorktree !Text (FilePath -> next)
-  | EnterWorktree !FilePath (() -> next)
-  | ExitWorktree (() -> next)
-  | LoadMemory !FilePath (Text -> next)
-  | ResolveImport !FilePath (Text -> next)
+  = CoreEff (CoreF next)
+  | PolicySessionEff (PolicySessionF next)
+  | AgentMcpTaskEff (AgentMcpTaskF next)
+  | WorkspaceMemoryEff (WorkspaceMemoryF next)
   deriving Functor
+
+pattern PromptLLM :: [Message] -> [ToolDef] -> (Either Text AssistantResponse -> next) -> AgentF next
+pattern PromptLLM msgs tools k = CoreEff (CorePromptLLM msgs tools k)
+
+pattern ExecuteTool :: ToolCall -> (ToolResult -> next) -> AgentF next
+pattern ExecuteTool call k = CoreEff (CoreExecuteTool call k)
+
+pattern LogEvent :: AgentEvent -> next -> AgentF next
+pattern LogEvent ev next = CoreEff (CoreLogEvent ev next)
+
+pattern EvaluateGoal :: Text -> [Message] -> (GoalEvaluation -> next) -> AgentF next
+pattern EvaluateGoal cond msgs k = CoreEff (CoreEvaluateGoal cond msgs k)
+
+pattern GoalStillAttached :: (Bool -> next) -> AgentF next
+pattern GoalStillAttached k = CoreEff (CoreGoalStillAttached k)
+
+pattern MonotonicTime :: (Double -> next) -> AgentF next
+pattern MonotonicTime k = CoreEff (CoreMonotonicTime k)
+
+pattern CheckPermission :: Text -> Text -> (Maybe PermissionDenial -> next) -> AgentF next
+pattern CheckPermission tool args k = PolicySessionEff (PolicyCheckPermission tool args k)
+
+pattern RunHook :: HookEvent -> Text -> (HookResult -> next) -> AgentF next
+pattern RunHook ev payload k = PolicySessionEff (PolicyRunHook ev payload k)
+
+pattern SaveSession :: SessionInfo -> (Text -> next) -> AgentF next
+pattern SaveSession sinfo k = PolicySessionEff (PolicySaveSession sinfo k)
+
+pattern LoadSession :: SessionId -> (Maybe SessionInfo -> next) -> AgentF next
+pattern LoadSession sid k = PolicySessionEff (PolicyLoadSession sid k)
+
+pattern SpawnAgent :: Text -> Text -> (AgentId -> next) -> AgentF next
+pattern SpawnAgent role desc k = AgentMcpTaskEff (AgentSpawn role desc k)
+
+pattern SendMessageToAgent :: AgentId -> Text -> (Text -> next) -> AgentF next
+pattern SendMessageToAgent aid msg k = AgentMcpTaskEff (AgentSendMessage aid msg k)
+
+pattern ListRunningAgents :: ([AgentInfo] -> next) -> AgentF next
+pattern ListRunningAgents k = AgentMcpTaskEff (AgentListRunning k)
+
+pattern CallMcpTool :: Text -> Text -> Text -> (ToolResult -> next) -> AgentF next
+pattern CallMcpTool srv tool args k = AgentMcpTaskEff (McpCallTool srv tool args k)
+
+pattern ListMcpTools :: ([ToolDef] -> next) -> AgentF next
+pattern ListMcpTools k = AgentMcpTaskEff (McpListTools k)
+
+pattern RunBackground :: Text -> (TaskId -> next) -> AgentF next
+pattern RunBackground cmd k = AgentMcpTaskEff (TaskRunBackground cmd k)
+
+pattern GetTaskOutput :: TaskId -> (TaskInfo -> next) -> AgentF next
+pattern GetTaskOutput tid k = AgentMcpTaskEff (TaskGetOutput tid k)
+
+pattern StopTask :: TaskId -> (Bool -> next) -> AgentF next
+pattern StopTask tid k = AgentMcpTaskEff (TaskStop tid k)
+
+pattern SendNotification :: Text -> Text -> (() -> next) -> AgentF next
+pattern SendNotification title body k = PolicySessionEff (PolicySendNotification title body k)
+
+pattern GitStatus :: (GitStatusInfo -> next) -> AgentF next
+pattern GitStatus k = WorkspaceMemoryEff (WorkspaceGitStatus k)
+
+pattern CreateWorktree :: Text -> (FilePath -> next) -> AgentF next
+pattern CreateWorktree name k = WorkspaceMemoryEff (WorkspaceCreateWorktree name k)
+
+pattern EnterWorktree :: FilePath -> (() -> next) -> AgentF next
+pattern EnterWorktree path k = WorkspaceMemoryEff (WorkspaceEnterWorktree path k)
+
+pattern ExitWorktree :: (() -> next) -> AgentF next
+pattern ExitWorktree k = WorkspaceMemoryEff (WorkspaceExitWorktree k)
+
+pattern LoadMemory :: FilePath -> (Text -> next) -> AgentF next
+pattern LoadMemory path k = WorkspaceMemoryEff (MemoryLoad path k)
+
+pattern ResolveImport :: FilePath -> (Text -> next) -> AgentF next
+pattern ResolveImport path k = WorkspaceMemoryEff (MemoryResolveImport path k)
+
+{-# COMPLETE
+  PromptLLM, ExecuteTool, LogEvent, EvaluateGoal, GoalStillAttached, MonotonicTime,
+  CheckPermission, RunHook, SaveSession, LoadSession, SendNotification,
+  SpawnAgent, SendMessageToAgent, ListRunningAgents, CallMcpTool, ListMcpTools,
+  RunBackground, GetTaskOutput, StopTask,
+  GitStatus, CreateWorktree, EnterWorktree, ExitWorktree, LoadMemory, ResolveImport
+  #-}
 
 -- | The free monad over 'AgentF', describing an interactive agent script.
 data AgentProgram a
@@ -299,78 +433,51 @@ data AgentAlgebra m = AgentAlgebra
 foldAgentProgram :: Monad m => AgentAlgebra m -> AgentProgram a -> m a
 foldAgentProgram alg = \case
   Pure a -> pure a
-  Free step -> case step of
-    PromptLLM msgs tools k -> do
-      resp <- interpPrompt alg msgs tools
-      foldAgentProgram alg (k resp)
-    ExecuteTool call k -> do
-      res <- interpTool alg call
-      foldAgentProgram alg (k res)
-    LogEvent ev next -> do
-      interpLog alg ev
-      foldAgentProgram alg next
-    EvaluateGoal cond msgs k -> do
-      eval <- interpEvaluate alg cond msgs
-      foldAgentProgram alg (k eval)
-    GoalStillAttached k -> interpGoalAttached alg >>= foldAgentProgram alg . k
-    MonotonicTime k -> interpMonotonicTime alg >>= foldAgentProgram alg . k
-    CheckPermission tool args k -> do
-      decision <- interpCheckPermission alg tool args
-      foldAgentProgram alg (k decision)
-    RunHook ev payload k -> do
-      res <- interpRunHook alg ev payload
-      foldAgentProgram alg (k res)
-    SaveSession sinfo k -> do
-      sid <- interpSaveSession alg sinfo
-      foldAgentProgram alg (k sid)
-    LoadSession sid k -> do
-      res <- interpLoadSession alg sid
-      foldAgentProgram alg (k res)
-    SpawnAgent role desc k -> do
-      aid <- interpSpawnAgent alg role desc
-      foldAgentProgram alg (k aid)
-    SendMessageToAgent aid msg k -> do
-      reply <- interpSendMessage alg aid msg
-      foldAgentProgram alg (k reply)
-    ListRunningAgents k -> do
-      agents <- interpListAgents alg
-      foldAgentProgram alg (k agents)
-    CallMcpTool srv tool args k -> do
-      res <- interpCallMcpTool alg srv tool args
-      foldAgentProgram alg (k res)
-    ListMcpTools k -> do
-      tools <- interpListMcpTools alg
-      foldAgentProgram alg (k tools)
-    RunBackground cmd k -> do
-      tid <- interpRunBackground alg cmd
-      foldAgentProgram alg (k tid)
-    GetTaskOutput tid k -> do
-      info <- interpGetTaskOutput alg tid
-      foldAgentProgram alg (k info)
-    StopTask tid k -> do
-      ok <- interpStopTask alg tid
-      foldAgentProgram alg (k ok)
-    SendNotification title body k -> do
-      interpSendNotification alg title body
-      foldAgentProgram alg (k ())
-    GitStatus k -> do
-      st <- interpGitStatus alg
-      foldAgentProgram alg (k st)
-    CreateWorktree name k -> do
-      path <- interpCreateWorktree alg name
-      foldAgentProgram alg (k path)
-    EnterWorktree path k -> do
-      interpEnterWorktree alg path
-      foldAgentProgram alg (k ())
-    ExitWorktree k -> do
-      interpExitWorktree alg
-      foldAgentProgram alg (k ())
-    LoadMemory path k -> do
-      content <- interpLoadMemory alg path
-      foldAgentProgram alg (k content)
-    ResolveImport path k -> do
-      content <- interpResolveImport alg path
-      foldAgentProgram alg (k content)
+  Free step -> interpretStep alg step >>= foldAgentProgram alg
+
+interpretStep :: Functor m => AgentAlgebra m -> AgentF next -> m next
+interpretStep alg = \case
+  CoreEff step -> stepCoreF alg step
+  PolicySessionEff step -> stepPolicySessionF alg step
+  AgentMcpTaskEff step -> stepAgentMcpTaskF alg step
+  WorkspaceMemoryEff step -> stepWorkspaceMemoryF alg step
+
+stepCoreF :: Functor m => AgentAlgebra m -> CoreF next -> m next
+stepCoreF alg = \case
+  CorePromptLLM msgs tools k -> k <$> interpPrompt alg msgs tools
+  CoreExecuteTool call k -> k <$> interpTool alg call
+  CoreLogEvent ev next -> next <$ interpLog alg ev
+  CoreEvaluateGoal cond msgs k -> k <$> interpEvaluate alg cond msgs
+  CoreGoalStillAttached k -> k <$> interpGoalAttached alg
+  CoreMonotonicTime k -> k <$> interpMonotonicTime alg
+
+stepPolicySessionF :: Functor m => AgentAlgebra m -> PolicySessionF next -> m next
+stepPolicySessionF alg = \case
+  PolicyCheckPermission tool args k -> k <$> interpCheckPermission alg tool args
+  PolicyRunHook ev payload k -> k <$> interpRunHook alg ev payload
+  PolicySaveSession sinfo k -> k <$> interpSaveSession alg sinfo
+  PolicyLoadSession sid k -> k <$> interpLoadSession alg sid
+  PolicySendNotification title body k -> k () <$ interpSendNotification alg title body
+
+stepAgentMcpTaskF :: Functor m => AgentAlgebra m -> AgentMcpTaskF next -> m next
+stepAgentMcpTaskF alg = \case
+  AgentSpawn role desc k -> k <$> interpSpawnAgent alg role desc
+  AgentSendMessage aid msg k -> k <$> interpSendMessage alg aid msg
+  AgentListRunning k -> k <$> interpListAgents alg
+  McpCallTool srv tool args k -> k <$> interpCallMcpTool alg srv tool args
+  McpListTools k -> k <$> interpListMcpTools alg
+  TaskRunBackground cmd k -> k <$> interpRunBackground alg cmd
+  TaskGetOutput tid k -> k <$> interpGetTaskOutput alg tid
+  TaskStop tid k -> k <$> interpStopTask alg tid
+
+stepWorkspaceMemoryF :: Functor m => AgentAlgebra m -> WorkspaceMemoryF next -> m next
+stepWorkspaceMemoryF alg = \case
+  WorkspaceGitStatus k -> k <$> interpGitStatus alg
+  WorkspaceCreateWorktree name k -> k <$> interpCreateWorktree alg name
+  WorkspaceEnterWorktree path k -> k () <$ interpEnterWorktree alg path
+  WorkspaceExitWorktree k -> k () <$ interpExitWorktree alg
+  MemoryLoad path k -> k <$> interpLoadMemory alg path
+  MemoryResolveImport path k -> k <$> interpResolveImport alg path
 
 -- | Execute a single turn of the agent harness.
 -- Returns either 'Left (finalResult, updatedHistory, spent)' if the interaction
@@ -398,11 +505,22 @@ data ToolCallOutcome
 
 type StepResult = Either (AgentResult, [Message], Double) ([Message], Double)
 
+data StepEvidence = StepEvidence
+  { seAssistant :: !(Maybe Message)
+  , seToolResults :: ![Message]
+  }
+
+emptyStepEvidence :: StepEvidence
+emptyStepEvidence = StepEvidence Nothing []
+
+stepEvidenceMessages :: StepEvidence -> [Message]
+stepEvidenceMessages ev = maybe id (:) (seAssistant ev) (seToolResults ev)
+
 data StepObservation
   = NoPrompt
   | DetachedFollowup
   | PromptFailed
-  | PromptSucceeded !(Maybe TokenUsage) ![ToolCallOutcome] ![Message]
+  | PromptSucceeded !(Maybe TokenUsage) ![ToolCallOutcome] !StepEvidence
 
 stepOutcomes :: StepObservation -> [ToolCallOutcome]
 stepOutcomes (PromptSucceeded _ outcomes _) = outcomes
@@ -416,6 +534,21 @@ agentStepWithOutcomes
   -> AgentProgram (StepResult, StepObservation)
 agentStepWithOutcomes = agentStepWhen id
 
+data TurnContext = TurnContext
+  { tcConfig         :: !AgentConfig
+  , tcTools          :: ![ToolDef]
+  , tcTurn           :: !Int
+  , tcSpent          :: !Double
+  , tcOutcomes       :: ![ToolCallOutcome]
+  , tcHistory        :: ![Message]
+  , tcFreshGoalTools :: !(Maybe [Message])
+  }
+
+data ResolvedCallMeta = ResolvedCallMeta
+  { rcmCanonicalName :: !Text
+  , rcmAuthority     :: !ToolAuthority
+  }
+
 -- The automatic follow-up claims ownership immediately before dispatch, after
 -- the last event that can block on a TUI checkpoint or notification.
 agentStepWhen
@@ -428,123 +561,161 @@ agentStepWhen permit cfg tools turn spent outcomes currentHistory freshGoalTools
       result <- stopForLimit limit
       pure (Left (result, currentHistory, spent), NoPrompt)
   | otherwise = do
+      let ctx = TurnContext cfg tools turn spent outcomes currentHistory freshGoalTools
+          modelHistory = stepModelHistory currentHistory freshGoalTools
       logEvent (EvTurnStart turn)
       logEvent (EvPromptingLLM (length modelHistory))
-      permit $ promptLLM modelHistory tools >>= \case
-        Left err -> do
-          logEvent (EvError err)
-          pure (Left (AgentFailed err, currentHistory, spent), PromptFailed)
-        Right resp -> do
-          let usage = respUsage resp
-          logEvent (EvLLMResponse (respContent resp) (respToolCalls resp) usage)
-          let spent' = spent + usageCostUsd usage
+      permit (promptLLM modelHistory tools >>= handlePromptResponse ctx)
 
-          case respToolCalls resp of
-            [] -> do
-              -- The assistant did not call any tools; return its final message.
-              let content = fromMaybe "" (respContent resp)
-                  additions = [AssistantMsg (respContent resp) []]
-                  result
-                    | outcomesBlockedByHeadlessAsks outcomes =
-                        AgentFailed (headlessAskBlockedMessageForOutcomes outcomes)
-                    | otherwise = AgentCompleted content
-              finalHistory <- compactHistory cfg usage (currentHistory ++ additions)
-              case result of
-                AgentCompleted answer -> logEvent (EvDone answer)
-                AgentFailed err -> logEvent (EvError err)
-                _ -> pure ()
-              pure (Left (result, finalHistory, spent'), observed usage [] additions)
+stepModelHistory :: [Message] -> Maybe [Message] -> [Message]
+stepModelHistory currentHistory (Just results@(_:_)) =
+  dropWhileEnd isToolResultMessage currentHistory ++ results
+stepModelHistory currentHistory _ = currentHistory
 
-            calls -> do
-              -- The assistant invoked one or more tools.
-              -- Record the assistant's intention in history first.
-              let asstMsg = AssistantMsg (respContent resp) calls
-              -- Execute each tool call in sequence, checking hooks and permissions.
-              toolResults <- forM calls $ \call -> do
-                logEvent (EvToolCall (functionName call) (callArgsRaw call))
-                let offered = map toolName tools
-                    name = functionName call
-                    available = name `elem` offered || maybe False ((`elem` offered) . fst) (resolveToolIdentity name)
-                case if available then resolveTool call else Nothing of
-                  Just (Right _) -> do
-                    -- 1. Hook PreToolUse
-                    preHook <- runHook HookPreToolUse (functionName call <> " " <> callArgsRaw call)
-                    when (isJust (hrError preHook)) $
-                      logEvent (EvWarning preToolHookFailureMessage)
-                    let isBlocked = case hrDecision preHook of
-                          Just (PermDeny _) -> True
-                          _                 -> False
-                    if isBlocked
-                      then do
-                        logEvent (EvHookTriggered "PreToolUse" "Blocked tool execution")
-                        logEvent (EvPermissionDenied (functionName call) "Blocked by PreToolUse hook")
-                        pure (ToolOutcomeMsg ToolOutcomeDenied (callId call) (functionName call) "Execution blocked by PreToolUse hook.", ToolHookBlocked)
-                      else do
-                        let effectiveCall = case hrModifiedInput preHook of
-                              Just newVal -> call { callArgsRaw = TE.decodeUtf8 (BSL.toStrict (Aeson.encode newVal)) }
-                              Nothing     -> call
-                        case resolveTool effectiveCall of
-                          Just (Right tool) -> do
-                            -- Registry aliases are authorized under their canonical name.
-                            let permissionTool = resolvedToolCanonicalName tool
-                            mDenied <- checkPermission permissionTool (callArgsRaw effectiveCall)
-                            case mDenied of
-                              Just denial -> do
-                                let reason = permissionDenialReason denial
-                                logEvent (EvPermissionDenied permissionTool reason)
-                                pure (ToolOutcomeMsg ToolOutcomeDenied (callId effectiveCall) (functionName effectiveCall) reason, ToolPermissionDenied denial)
-                              Nothing -> do
-                                res <- executeTool effectiveCall
-                                logEvent (EvToolResult (functionName effectiveCall) res)
-                                let output = toolResultToText res
-                                postHook <- runHook HookPostToolUse (functionName effectiveCall <> " " <> output)
-                                finalOutput <- case hrAdditionalContext postHook of
-                                  Nothing -> pure output
-                                  Just extra -> do
-                                    let combined = output <> "\n[Additional Context]: " <> extra
-                                    logEvent (EvPostToolContext combined)
-                                    pure combined
-                                let msgCtor = case res of
-                                      ToolError _ -> ToolOutcomeMsg ToolOutcomeError
-                                      ToolSuccess _ -> ToolMsg
-                                pure (msgCtor (callId effectiveCall) (functionName effectiveCall) finalOutput, ToolExecuted (resolvedToolAuthority tool))
-                          Just (Left err) -> do
-                            let res = ToolError err
-                            logEvent (EvToolResult (functionName effectiveCall) res)
-                            pure (ToolOutcomeMsg ToolOutcomeError (callId effectiveCall) (functionName effectiveCall) (toolResultToText res), ToolInvalid)
-                          Nothing -> do
-                            let res = ToolError ("Unknown tool function: " <> functionName effectiveCall)
-                            logEvent (EvToolResult (functionName effectiveCall) res)
-                            pure (ToolOutcomeMsg ToolOutcomeError (callId effectiveCall) (functionName effectiveCall) (toolResultToText res), ToolInvalid)
-                  Just (Left err) -> do
-                        let res = ToolError err
-                        logEvent (EvToolResult (functionName call) res)
-                        pure (ToolOutcomeMsg ToolOutcomeError (callId call) (functionName call) (toolResultToText res), ToolInvalid)
-                  Nothing -> do
-                    let res = ToolError ("Unknown tool function: " <> functionName call)
-                    logEvent (EvToolResult (functionName call) res)
-                    pure (ToolOutcomeMsg ToolOutcomeError (callId call) (functionName call) (toolResultToText res), ToolInvalid)
+isToolResultMessage :: Message -> Bool
+isToolResultMessage ToolMsg{} = True
+isToolResultMessage ToolOutcomeMsg{} = True
+isToolResultMessage _ = False
 
-              let (toolMsgs, newOutcomes) = unzip toolResults
-                  additions = asstMsg : toolMsgs
-                  observation = observed usage newOutcomes additions
-              updatedHistory <- compactHistory cfg usage (currentHistory ++ additions)
-              logEvent (EvTurnComplete turn)
-              case unproductiveRepeatedToolCall updatedHistory of
-                Just err -> do
-                  logEvent (EvError err)
-                  pure (Left (AgentFailed err, updatedHistory, spent'), observation)
-                Nothing ->
-                  pure (Right (updatedHistory, spent'), observation)
+observePromptSuccess :: Maybe [Message] -> Maybe TokenUsage -> [ToolCallOutcome] -> Message -> [Message] -> StepObservation
+observePromptSuccess freshGoalTools usage newOutcomes asstMsg toolMsgs =
+  PromptSucceeded usage newOutcomes $
+    if isJust freshGoalTools
+      then StepEvidence (Just asstMsg) toolMsgs
+      else emptyStepEvidence
+
+handlePromptResponse :: TurnContext -> Either Text AssistantResponse -> AgentProgram (StepResult, StepObservation)
+handlePromptResponse ctx (Left err) = do
+  logEvent (EvError err)
+  pure (Left (AgentFailed err, tcHistory ctx, tcSpent ctx), PromptFailed)
+handlePromptResponse ctx (Right resp) = do
+  let usage = respUsage resp
+      spent' = tcSpent ctx + usageCostUsd usage
+  logEvent (EvLLMResponse (respContent resp) (respToolCalls resp) usage)
+  case respToolCalls resp of
+    [] -> finishAnswerTurn ctx resp spent'
+    calls -> executeToolTurn ctx resp calls spent'
+
+finishAnswerTurn :: TurnContext -> AssistantResponse -> Double -> AgentProgram (StepResult, StepObservation)
+finishAnswerTurn ctx resp spent' = do
+  let usage = respUsage resp
+      content = fromMaybe "" (respContent resp)
+      asstMsg = AssistantMsg (respContent resp) []
+      result
+        | outcomesBlockedByHeadlessAsks (tcOutcomes ctx) =
+            AgentFailed (headlessAskBlockedMessageForOutcomes (tcOutcomes ctx))
+        | otherwise = AgentCompleted content
+  finalHistory <- compactHistory (tcConfig ctx) usage (tcHistory ctx ++ [asstMsg])
+  logFinalAnswerResult result
+  pure (Left (result, finalHistory, spent'), observePromptSuccess (tcFreshGoalTools ctx) usage [] asstMsg [])
+
+logFinalAnswerResult :: AgentResult -> AgentProgram ()
+logFinalAnswerResult (AgentCompleted answer) = logEvent (EvDone answer)
+logFinalAnswerResult (AgentFailed err) = logEvent (EvError err)
+logFinalAnswerResult _ = pure ()
+
+executeToolTurn :: TurnContext -> AssistantResponse -> [ToolCall] -> Double -> AgentProgram (StepResult, StepObservation)
+executeToolTurn ctx resp calls spent' = do
+  let usage = respUsage resp
+      asstMsg = AssistantMsg (respContent resp) calls
+  toolResults <- forM calls (executeSingleToolCall (tcTools ctx))
+  let (toolMsgs, newOutcomes) = unzip toolResults
+      additions = asstMsg : toolMsgs
+      observation = observePromptSuccess (tcFreshGoalTools ctx) usage newOutcomes asstMsg toolMsgs
+  updatedHistory <- compactHistory (tcConfig ctx) usage (tcHistory ctx ++ additions)
+  logEvent (EvTurnComplete (tcTurn ctx))
+  case unproductiveRepeatedToolCall updatedHistory of
+    Just err -> do
+      logEvent (EvError err)
+      pure (Left (AgentFailed err, updatedHistory, spent'), observation)
+    Nothing ->
+      pure (Right (updatedHistory, spent'), observation)
+
+executeSingleToolCall :: [ToolDef] -> ToolCall -> AgentProgram (Message, ToolCallOutcome)
+executeSingleToolCall tools call = do
+  logEvent (EvToolCall (functionName call) (callArgsRaw call))
+  if not (isOfferedTool tools (functionName call))
+    then recordInvalidTool call ("Unknown tool function: " <> functionName call)
+    else case resolveCallMeta call of
+      Left err -> recordInvalidTool call err
+      Right _ -> runPreHookAndExecute call
+
+isOfferedTool :: [ToolDef] -> Text -> Bool
+isOfferedTool tools name =
+  name `elem` offered || maybe False ((`elem` offered) . fst) (resolveToolIdentity name)
   where
-    modelHistory = case freshGoalTools of
-      Just results@(_:_) -> dropWhileEnd isToolResult currentHistory ++ results
-      _ -> currentHistory
-    isToolResult ToolMsg{} = True
-    isToolResult ToolOutcomeMsg{} = True
-    isToolResult _ = False
-    observed usage newOutcomes additions =
-      PromptSucceeded usage newOutcomes (maybe [] (const additions) freshGoalTools)
+    offered = map toolName tools
+
+resolveCallMeta :: ToolCall -> Either Text ResolvedCallMeta
+resolveCallMeta call = case resolveTool call of
+  Just (Right tool) -> Right (ResolvedCallMeta (resolvedToolCanonicalName tool) (resolvedToolAuthority tool))
+  Just (Left err) -> Left err
+  Nothing -> Left ("Unknown tool function: " <> functionName call)
+
+recordInvalidTool :: ToolCall -> Text -> AgentProgram (Message, ToolCallOutcome)
+recordInvalidTool call err = do
+  let res = ToolError err
+  logEvent (EvToolResult (functionName call) res)
+  pure (ToolOutcomeMsg ToolOutcomeError (callId call) (functionName call) (toolResultToText res), ToolInvalid)
+
+runPreHookAndExecute :: ToolCall -> AgentProgram (Message, ToolCallOutcome)
+runPreHookAndExecute call = do
+  preHook <- runHook HookPreToolUse (functionName call <> " " <> callArgsRaw call)
+  when (isJust (hrError preHook)) $
+    logEvent (EvWarning preToolHookFailureMessage)
+  if isPreToolDenied preHook
+    then denyByPreToolHook call
+    else authorizeAndExecuteTool (applyHookModifiedInput call preHook)
+
+isPreToolDenied :: HookResult -> Bool
+isPreToolDenied hook = case hrDecision hook of
+  Just (PermDeny _) -> True
+  _ -> False
+
+denyByPreToolHook :: ToolCall -> AgentProgram (Message, ToolCallOutcome)
+denyByPreToolHook call = do
+  logEvent (EvHookTriggered "PreToolUse" "Blocked tool execution")
+  logEvent (EvPermissionDenied (functionName call) "Blocked by PreToolUse hook")
+  pure (ToolOutcomeMsg ToolOutcomeDenied (callId call) (functionName call) "Execution blocked by PreToolUse hook.", ToolHookBlocked)
+
+applyHookModifiedInput :: ToolCall -> HookResult -> ToolCall
+applyHookModifiedInput call preHook = case hrModifiedInput preHook of
+  Just newVal -> call { callArgsRaw = TE.decodeUtf8 (BSL.toStrict (Aeson.encode newVal)) }
+  Nothing -> call
+
+authorizeAndExecuteTool :: ToolCall -> AgentProgram (Message, ToolCallOutcome)
+authorizeAndExecuteTool call = case resolveCallMeta call of
+  Left err -> recordInvalidTool call err
+  Right meta -> do
+    -- Registry aliases are authorized under their canonical name.
+    let permissionTool = rcmCanonicalName meta
+    mDenied <- checkPermission permissionTool (callArgsRaw call)
+    case mDenied of
+      Just denial -> do
+        let reason = permissionDenialReason denial
+        logEvent (EvPermissionDenied permissionTool reason)
+        pure (ToolOutcomeMsg ToolOutcomeDenied (callId call) (functionName call) reason, ToolPermissionDenied denial)
+      Nothing -> runAuthorizedTool call (rcmAuthority meta)
+
+runAuthorizedTool :: ToolCall -> ToolAuthority -> AgentProgram (Message, ToolCallOutcome)
+runAuthorizedTool call authority = do
+  res <- executeTool call
+  logEvent (EvToolResult (functionName call) res)
+  let output = toolResultToText res
+  postHook <- runHook HookPostToolUse (functionName call <> " " <> output)
+  finalOutput <- applyPostToolContext output (hrAdditionalContext postHook)
+  pure (toolResultMessage res (callId call) (functionName call) finalOutput, ToolExecuted authority)
+
+applyPostToolContext :: Text -> Maybe Text -> AgentProgram Text
+applyPostToolContext output Nothing = pure output
+applyPostToolContext output (Just extra) = do
+  let combined = output <> "\n[Additional Context]: " <> extra
+  logEvent (EvPostToolContext combined)
+  pure combined
+
+toolResultMessage :: ToolResult -> Text -> Text -> Text -> Message
+toolResultMessage (ToolError _) = ToolOutcomeMsg ToolOutcomeError
+toolResultMessage (ToolSuccess _) = ToolMsg
 
 compactHistory :: AgentConfig -> Maybe TokenUsage -> [Message] -> AgentProgram [Message]
 compactHistory cfg usage history
@@ -631,6 +802,24 @@ goalLoop cfg tools condition blockCap history = do
   logEvent (EvGoalSet condition)
   goalLoopFrom cfg tools (initialGoalState condition) blockCap history
 
+data GoalRunEnv = GoalRunEnv
+  { greConfig    :: !AgentConfig
+  , greTools     :: ![ToolDef]
+  , greCondition :: !Text
+  , greBlockCap  :: !Int
+  }
+
+data GoalIterState = GoalIterState
+  { gisTurn      :: !Int
+  , gisSpent     :: !Double
+  , gisOutcomes  :: ![ToolCallOutcome]
+  , gisUsedTools :: !Bool
+  , gisGoal      :: !GoalState
+  , gisHistory   :: ![Message]
+  , gisEvidence  :: !(Maybe [Message])
+  , gisFresh     :: ![Message]
+  }
+
 -- | Run one user submission with an existing goal. Only the no-progress streak
 -- and the per-run Hach turn and spend limits start over.
 goalLoopFrom
@@ -641,129 +830,253 @@ goalLoopFrom cfg tools initialState blockCap initialHistory
       (result, hist, spent) <- agentLoop cfg tools initialHistory
       pure (result, hist, initialState, spent)
   | otherwise = do
-      gs <- refresh (initialState { gsNoProgressCount = 0 })
+      gs <- refreshGoalState (initialState { gsNoProgressCount = 0 })
       logEvent (EvGoalUpdated gs)
+      let env = GoalRunEnv cfg tools (gsCondition initialState) (normalizeBlockCap blockCap)
       withPromptHooks (\err -> (AgentFailed err, initialHistory, gs, 0))
         (\(result, _, _, _) -> result) initialHistory $ \hist ->
-          loop 1 0 [] False gs hist (reverse hist <$ compactionLimit cfg) []
+          goalLoopCheckpointStep env (initialGoalIterState cfg gs hist)
+
+normalizeBlockCap :: Int -> Int
+normalizeBlockCap blockCap
+  | blockCap < 0 = defaultBlockCap
+  | otherwise = blockCap
+
+initialGoalIterState :: AgentConfig -> GoalState -> [Message] -> GoalIterState
+initialGoalIterState cfg gs hist =
+  GoalIterState
+    { gisTurn = 1
+    , gisSpent = 0
+    , gisOutcomes = []
+    , gisUsedTools = False
+    , gisGoal = gs
+    , gisHistory = hist
+    , gisEvidence = reverse hist <$ compactionLimit cfg
+    , gisFresh = []
+    }
+
+refreshGoalState :: GoalState -> AgentProgram GoalState
+refreshGoalState gs = Free (MonotonicTime (Pure . (`goalStateAt` gs)))
+
+addGoalTokens :: Maybe TokenUsage -> GoalState -> GoalState
+addGoalTokens usage gs = gs { gsTokens = clampAdd (gsTokens gs) added }
   where
-    condition = gsCondition initialState
-    cap = if blockCap < 0 then defaultBlockCap else blockCap
-    refresh gs = Free (MonotonicTime (\now -> Pure (goalStateAt now gs)))
-    addTokens usage gs = gs { gsTokens = if tokens > maxBound - added then maxBound else tokens + added }
-      where
-        tokens = gsTokens gs
-        added = maybe 0 (max 0 . tuTotalTokens) usage
-    executed ToolExecuted{} = True
-    executed _ = False
+    added = maybe 0 (max 0 . tuTotalTokens) usage
+    clampAdd a b = if a > maxBound - b then maxBound else a + b
 
-    done result hist gs spent = do
-      when (gsStatus gs /= GoalActive) (logEvent (EvGoalCheckpoint gs hist spent))
-      logEvent (EvGoalUpdated gs)
-      pure (result, hist, gs, spent)
+isToolExecuted :: ToolCallOutcome -> Bool
+isToolExecuted ToolExecuted{} = True
+isToolExecuted _ = False
 
-    loop turn spent outcomes usedTools gs hist evidence fresh = do
-      logEvent (EvGoalCheckpoint gs hist spent)
-      runStep id turn spent outcomes usedTools gs hist evidence fresh
+finishGoalRun
+  :: AgentResult -> [Message] -> GoalState -> Double
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+finishGoalRun result hist gs spent = do
+  when (gsStatus gs /= GoalActive) (logEvent (EvGoalCheckpoint gs hist spent))
+  logEvent (EvGoalUpdated gs)
+  pure (result, hist, gs, spent)
 
-    runStep permit turn spent outcomes usedTools gs hist evidence fresh = do
-      (step, observation) <- agentStepWhen permit cfg tools turn spent outcomes hist (fresh <$ evidence)
-      let newOutcomes = stepOutcomes observation
-          outcomes' = outcomes ++ newOutcomes
-          usedTools' = usedTools || any executed newOutcomes
-          progressed = if usedTools' then gs { gsNoProgressCount = 0 } else gs
-          (evidence', fresh') = case observation of
-            PromptSucceeded usage _ additions ->
-              ( (reverse additions ++) <$> evidence
-              -- The first addition is the assistant message.
-              , if compactionTriggered cfg usage then drop 1 additions else []
-              )
-            _ -> (evidence, [])
-      gs' <- refresh $ case observation of
-        PromptSucceeded usage _ _ -> addTokens usage progressed
-        _ -> progressed
-      case step of
-        Right (nextHist, spent') -> do
-          logEvent (EvGoalUpdated gs')
-          loop (turn + 1) spent' outcomes' usedTools' gs' nextHist evidence' fresh'
-        Left (result, completed, spent') | DetachedFollowup <- observation -> do
-          logEvent (EvGoalCheckpoint gs' completed spent')
-          done result completed gs' spent'
-        Left (result@AgentCompleted{}, finalHist, spent') ->
-          case budgetLimit cfg spent' of
-            Just limit -> stopForLimit limit >>= \stopped -> done stopped finalHist gs' spent'
-            Nothing -> judge turn result finalHist spent' outcomes' usedTools' gs' evidence'
-        Left (result@(AgentFailed err), finalHist, spent')
-          | PromptFailed <- observation, Just kind <- goalUnrecoverableReason err -> do
-              logEvent (EvGoalCleared condition)
-              logEvent (EvGoalMessage ("Goal cleared after an unrecoverable error (" <> kind
-                <> "): \"" <> err <> "\". Run /goal again to continue."))
-              done result finalHist (gs' { gsStatus = GoalCleared }) spent'
-        Left (result, finalHist, spent') -> done result finalHist gs' spent'
+goalLoopCheckpointStep
+  :: GoalRunEnv -> GoalIterState
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+goalLoopCheckpointStep env st = do
+  logEvent (EvGoalCheckpoint (gisGoal st) (gisHistory st) (gisSpent st))
+  runGoalStep env id st
 
-    judge turn result hist spent outcomes usedTools gs evidence = do
-      logEvent (EvGoalCheckpoint gs hist spent)
-      evaluation <- evaluateGoal condition (maybe hist reverse evidence)
-      let usage = case evaluation of
-            GoalEvaluation _ _ u -> u
-            GoalEvaluatorError _ u -> u
-          spent' = spent + usageCostUsd usage
-      traverse_ (logEvent . EvGoalEvaluationUsage) usage
-      gs' <- refresh (addTokens usage gs)
-      case evaluation of
-        GoalEvaluatorError err _ -> do
-          logEvent (EvGoalMessage ("Goal evaluator error: " <> err
-            <> ". The goal stays set; the next turn is evaluated again."))
-          paused <- maybe (pure result) stopForLimit (budgetLimit cfg spent')
-          done paused hist gs' spent'
-        GoalEvaluation verdict reason _ -> do
-          let checked = gs'
-                { gsTurnCount = gsTurnCount gs' + 1
-                , gsLastVerdict = Just verdict
-                , gsLastReason = Just reason
-                }
-          logEvent (EvGoalEvaluated verdict reason)
-          case verdict of
-            GoalMet -> finish GoalAchieved (EvGoalAchieved condition) "Goal achieved" checked reason spent'
-            GoalImpossible -> finish GoalFailed (EvGoalFailed condition reason) "Goal could not be achieved" checked reason spent'
-            GoalNotYetMet -> do
-              let streak = if usedTools then 0 else gsNoProgressCount checked + 1
-                  active = checked { gsNoProgressCount = streak }
-              case nextTurnLimit cfg (turn + 1) spent' of
-                Just limit -> stopForLimit limit >>= \stopped -> done stopped hist active spent'
-                Nothing | cap > 0 && streak >= cap -> do
-                  logEvent (EvGoalBlocked condition)
-                  logEvent (EvGoalMessage ("Goal paused after " <> tshow cap
-                    <> " turns in a row without tool use; it stays set and evaluation resumes after your next prompt."))
-                  done result hist (active { gsNoProgressCount = 0 }) spent'
-                Nothing -> do
-                  let guidance = "Goal not yet met (turn " <> tshow (gsTurnCount active)
-                        <> " · " <> goalDurationText (gsElapsedSeconds active)
-                        <> " · " <> goalTokensText (gsTokens active) <> " tokens): " <> reason
-                        <> "\nGoal: " <> condition
-                      message = GoalGuidanceMsg guidance
-                      nextHist = hist ++ [message]
-                      permit start = do
-                        attached <- Free (GoalStillAttached Pure)
-                        let detached = pure (Left (result, hist, spent'), DetachedFollowup)
-                        if not attached then detached else start >>= \case
-                          failed@(_, PromptFailed) -> do
-                            stillAttached <- Free (GoalStillAttached Pure)
-                            if stillAttached then pure failed else detached
-                          completed -> pure completed
-                  logEvent (EvGoalCheckpoint active nextHist spent')
-                  logEvent (EvGoalUpdated active)
-                  logEvent (EvGoalMessage guidance)
-                  runStep permit (turn + 1) spent' outcomes False active nextHist ((message :) <$> evidence) []
-      where
-        finish status event title gs' reason total = do
-          logEvent event
-          let notice = title <> " (" <> goalSummaryText gs' <> "): " <> condition
-                <> if T.null reason then "" else "\nEvaluator: " <> reason
-          logEvent (EvGoalMessage notice)
-          done result (hist ++ [GoalNoticeMsg notice]) (gs' { gsStatus = status }) total
+runGoalStep
+  :: GoalRunEnv
+  -> (AgentProgram (StepResult, StepObservation) -> AgentProgram (StepResult, StepObservation))
+  -> GoalIterState
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+runGoalStep env permit st = do
+  (step, observation) <- agentStepWhen permit (greConfig env) (greTools env)
+    (gisTurn st) (gisSpent st) (gisOutcomes st) (gisHistory st) (gisFresh st <$ gisEvidence st)
+  st' <- applyStepObservation (greConfig env) observation st
+  handleGoalStepResult env st' observation step
 
-    tshow = T.pack . show
+applyStepObservation :: AgentConfig -> StepObservation -> GoalIterState -> AgentProgram GoalIterState
+applyStepObservation cfg observation st = do
+  let newOutcomes = stepOutcomes observation
+      usedTools' = gisUsedTools st || any isToolExecuted newOutcomes
+      progressed = if usedTools' then (gisGoal st) { gsNoProgressCount = 0 } else gisGoal st
+      (evidence', fresh') = updateGoalEvidence cfg observation (gisEvidence st)
+      withTokens = applyObservationTokens observation progressed
+  gs' <- refreshGoalState withTokens
+  pure st
+    { gisOutcomes = gisOutcomes st ++ newOutcomes
+    , gisUsedTools = usedTools'
+    , gisGoal = gs'
+    , gisEvidence = evidence'
+    , gisFresh = fresh'
+    }
+
+applyObservationTokens :: StepObservation -> GoalState -> GoalState
+applyObservationTokens (PromptSucceeded usage _ _) = addGoalTokens usage
+applyObservationTokens _ = id
+
+updateGoalEvidence :: AgentConfig -> StepObservation -> Maybe [Message] -> (Maybe [Message], [Message])
+updateGoalEvidence cfg (PromptSucceeded usage _ stepEv) evidence =
+  ( (reverse (stepEvidenceMessages stepEv) ++) <$> evidence
+  , if compactionTriggered cfg usage then seToolResults stepEv else []
+  )
+updateGoalEvidence _ _ evidence = (evidence, [])
+
+handleGoalStepResult
+  :: GoalRunEnv -> GoalIterState -> StepObservation -> StepResult
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+handleGoalStepResult env st observation = \case
+  Right (nextHist, spent') -> do
+    logEvent (EvGoalUpdated (gisGoal st))
+    goalLoopCheckpointStep env st
+      { gisTurn = gisTurn st + 1
+      , gisSpent = spent'
+      , gisHistory = nextHist
+      }
+  Left (result, completed, spent') | DetachedFollowup <- observation -> do
+    logEvent (EvGoalCheckpoint (gisGoal st) completed spent')
+    finishGoalRun result completed (gisGoal st) spent'
+  Left (result@AgentCompleted{}, finalHist, spent') ->
+    handleCompletedGoalStep env st { gisHistory = finalHist, gisSpent = spent' } result
+  Left (result@(AgentFailed err), finalHist, spent')
+    | PromptFailed <- observation, Just kind <- goalUnrecoverableReason err ->
+        clearGoalAfterUnrecoverable env result finalHist (gisGoal st) spent' err kind
+  Left (result, finalHist, spent') ->
+    finishGoalRun result finalHist (gisGoal st) spent'
+
+handleCompletedGoalStep
+  :: GoalRunEnv -> GoalIterState -> AgentResult
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+handleCompletedGoalStep env st result =
+  case budgetLimit (greConfig env) (gisSpent st) of
+    Just limit -> do
+      stopped <- stopForLimit limit
+      finishGoalRun stopped (gisHistory st) (gisGoal st) (gisSpent st)
+    Nothing -> evaluateGoalTurn env st result
+
+clearGoalAfterUnrecoverable
+  :: GoalRunEnv -> AgentResult -> [Message] -> GoalState -> Double -> Text -> Text
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+clearGoalAfterUnrecoverable env result finalHist gs spent err kind = do
+  logEvent (EvGoalCleared (greCondition env))
+  logEvent (EvGoalMessage ("Goal cleared after an unrecoverable error (" <> kind
+    <> "): \"" <> err <> "\". Run /goal again to continue."))
+  finishGoalRun result finalHist (gs { gsStatus = GoalCleared }) spent
+
+evaluateGoalTurn
+  :: GoalRunEnv -> GoalIterState -> AgentResult
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+evaluateGoalTurn env st result = do
+  logEvent (EvGoalCheckpoint (gisGoal st) (gisHistory st) (gisSpent st))
+  evaluation <- evaluateGoal (greCondition env) (maybe (gisHistory st) reverse (gisEvidence st))
+  let usage = goalEvaluationUsage evaluation
+      spent' = gisSpent st + usageCostUsd usage
+  traverse_ (logEvent . EvGoalEvaluationUsage) usage
+  gs' <- refreshGoalState (addGoalTokens usage (gisGoal st))
+  let st' = st { gisGoal = gs', gisSpent = spent' }
+  case evaluation of
+    GoalEvaluatorError err _ -> handleEvaluatorError env st' result err
+    GoalEvaluation verdict reason _ -> handleGoalVerdict env st' result verdict reason
+
+goalEvaluationUsage :: GoalEvaluation -> Maybe TokenUsage
+goalEvaluationUsage (GoalEvaluation _ _ u) = u
+goalEvaluationUsage (GoalEvaluatorError _ u) = u
+
+handleEvaluatorError
+  :: GoalRunEnv -> GoalIterState -> AgentResult -> Text
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+handleEvaluatorError env st result err = do
+  logEvent (EvGoalMessage ("Goal evaluator error: " <> err
+    <> ". The goal stays set; the next turn is evaluated again."))
+  paused <- maybe (pure result) stopForLimit (budgetLimit (greConfig env) (gisSpent st))
+  finishGoalRun paused (gisHistory st) (gisGoal st) (gisSpent st)
+
+handleGoalVerdict
+  :: GoalRunEnv -> GoalIterState -> AgentResult -> GoalVerdict -> Text
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+handleGoalVerdict env st result verdict reason = do
+  let checked = (gisGoal st)
+        { gsTurnCount = gsTurnCount (gisGoal st) + 1
+        , gsLastVerdict = Just verdict
+        , gsLastReason = Just reason
+        }
+      st' = st { gisGoal = checked }
+  logEvent (EvGoalEvaluated verdict reason)
+  case verdict of
+    GoalMet ->
+      concludeGoalWithNotice env st' result GoalAchieved (EvGoalAchieved (greCondition env)) "Goal achieved" reason
+    GoalImpossible ->
+      concludeGoalWithNotice env st' result GoalFailed (EvGoalFailed (greCondition env) reason) "Goal could not be achieved" reason
+    GoalNotYetMet ->
+      advanceUnmetGoal env st' result reason
+
+concludeGoalWithNotice
+  :: GoalRunEnv -> GoalIterState -> AgentResult -> GoalStatus -> AgentEvent -> Text -> Text
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+concludeGoalWithNotice env st result status event title reason = do
+  logEvent event
+  let gs = gisGoal st
+      notice = title <> " (" <> goalSummaryText gs <> "): " <> greCondition env
+        <> if T.null reason then "" else "\nEvaluator: " <> reason
+  logEvent (EvGoalMessage notice)
+  finishGoalRun result (gisHistory st ++ [GoalNoticeMsg notice]) (gs { gsStatus = status }) (gisSpent st)
+
+advanceUnmetGoal
+  :: GoalRunEnv -> GoalIterState -> AgentResult -> Text
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+advanceUnmetGoal env st result reason = do
+  let checked = gisGoal st
+      streak = if gisUsedTools st then 0 else gsNoProgressCount checked + 1
+      active = checked { gsNoProgressCount = streak }
+      cap = greBlockCap env
+  case nextTurnLimit (greConfig env) (gisTurn st + 1) (gisSpent st) of
+    Just limit -> do
+      stopped <- stopForLimit limit
+      finishGoalRun stopped (gisHistory st) active (gisSpent st)
+    Nothing | cap > 0 && streak >= cap -> do
+      logEvent (EvGoalBlocked (greCondition env))
+      logEvent (EvGoalMessage ("Goal paused after " <> T.pack (show cap)
+        <> " turns in a row without tool use; it stays set and evaluation resumes after your next prompt."))
+      finishGoalRun result (gisHistory st) (active { gsNoProgressCount = 0 }) (gisSpent st)
+    Nothing ->
+      dispatchGoalFollowup env st { gisGoal = active } result reason
+
+dispatchGoalFollowup
+  :: GoalRunEnv -> GoalIterState -> AgentResult -> Text
+  -> AgentProgram (AgentResult, [Message], GoalState, Double)
+dispatchGoalFollowup env st result reason = do
+  let active = gisGoal st
+      guidance = "Goal not yet met (turn " <> T.pack (show (gsTurnCount active))
+        <> " · " <> goalDurationText (gsElapsedSeconds active)
+        <> " · " <> goalTokensText (gsTokens active) <> " tokens): " <> reason
+        <> "\nGoal: " <> greCondition env
+      message = GoalGuidanceMsg guidance
+      nextHist = gisHistory st ++ [message]
+      permit = permitAttachedFollowup result (gisHistory st) (gisSpent st)
+  logEvent (EvGoalCheckpoint active nextHist (gisSpent st))
+  logEvent (EvGoalUpdated active)
+  logEvent (EvGoalMessage guidance)
+  runGoalStep env permit st
+    { gisTurn = gisTurn st + 1
+    , gisUsedTools = False
+    , gisHistory = nextHist
+    , gisEvidence = (message :) <$> gisEvidence st
+    , gisFresh = []
+    }
+
+permitAttachedFollowup
+  :: AgentResult -> [Message] -> Double
+  -> AgentProgram (StepResult, StepObservation)
+  -> AgentProgram (StepResult, StepObservation)
+permitAttachedFollowup result hist spent start = do
+  attached <- Free (GoalStillAttached Pure)
+  let detached = pure (Left (result, hist, spent), DetachedFollowup)
+  if not attached
+    then detached
+    else start >>= \case
+      failed@(_, PromptFailed) -> do
+        stillAttached <- Free (GoalStillAttached Pure)
+        if stillAttached then pure failed else detached
+      completed -> pure completed
 
 -- | Why a run stopped before finishing: a configured limit was reached.
 data StopReason

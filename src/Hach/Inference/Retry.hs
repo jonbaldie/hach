@@ -5,17 +5,21 @@ module Hach.Inference.Retry
   , withInferenceResponseCounting
   ) where
 
-import Control.Exception (fromException, throwIO, try)
+import Control.Exception (SomeException, fromException, throwIO, try)
 import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe)
 import Network.HTTP.Client
   ( BodyReader, HttpException(..), HttpExceptionContent(..), Manager, Request
   , Response, responseBody, responseStatus, withResponse )
 import Network.HTTP.Types (statusIsSuccessful)
 import Network.TLS (TLSException(HandshakeFailed), TLSError(Error_Misc))
 import System.Timeout (timeout)
+
+data RetryDecision
+  = RetryNext !(IO Bool) ![IO Bool]
+  | StopRetrying
 
 withInferenceResponse :: [IO Bool] -> Maybe Int -> Request -> Manager
                       -> (Response BodyReader -> IO a) -> IO a
@@ -29,49 +33,65 @@ withInferenceResponseCounting
   -> IO (Either (HttpException, Int) a)
 withInferenceResponseCounting retries deadline request manager consume = go 0 retries
   where
-    go !retried [] = do
-      result <- try attempt
-      pure $ case result of
-        Right reply -> Right reply
-        Left err -> Left (err, retried)
-    go !retried (permit : remaining) = do
-      result <- try attempt
+    go !retried permits = do
+      result <- try (executeInferenceAttempt deadline request manager consume)
       case result of
         Right reply -> pure (Right reply)
-        Left err
-          | isJust (interrupted err) -> do
-              permitted <- permit
-              if permitted then go (retried + 1) remaining else pure (Left (err, retried))
-          | otherwise -> pure (Left (err, retried))
+        Left err -> case decideRetry permits err of
+          StopRetrying -> pure (Left (err, retried))
+          RetryNext permit remaining -> do
+            permitted <- permit
+            if permitted then go (retried + 1) remaining else pure (Left (err, retried))
 
-    attempt = do
-      -- Once error headers arrive, a missing diagnostic body must not replay the POST.
-      errorReply <- newIORef Nothing
-      let exchange = withResponse request manager $ \response -> do
-            unless (statusIsSuccessful (responseStatus response)) $
-              writeIORef errorReply (Just (consume response {responseBody = pure BS.empty}))
-            consume response
-      result <- try $ case deadline of
-        Nothing -> exchange
-        Just micros -> timeout micros exchange >>=
-          maybe (throwIO (HttpExceptionRequest request ResponseTimeout)) pure
-      case result of
-        Right reply -> pure reply
-        Left (err :: HttpException) -> readIORef errorReply >>= fromMaybe (throwIO err)
+decideRetry :: [IO Bool] -> HttpException -> RetryDecision
+decideRetry (permit : remaining) err
+  | isRetryableHttpException err = RetryNext permit remaining
+decideRetry _ _ = StopRetrying
 
-    interrupted err@(HttpExceptionRequest _ failure) = case failure of
-      ConnectionTimeout -> Just err
-      ResponseTimeout -> Just err
-      ConnectionFailure{} -> Just err
-      -- tls erases the socket IOException inside HandshakeFailed. Match only a
-      -- reset while receiving the handshake, never a certificate or protocol error.
-      InternalException cause
-        | Just (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)"))
-            <- fromException cause -> Just err
-      NoResponseDataReceived -> Just err
-      ConnectionClosed -> Just err
-      ResponseBodyTooShort{} -> Just err
-      IncompleteHeaders -> Just err
-      InvalidChunkHeaders -> Just err  -- http-client also reports this for EOF inside a chunk.
-      _ -> Nothing
-    interrupted _ = Nothing
+executeInferenceAttempt
+  :: Maybe Int -> Request -> Manager -> (Response BodyReader -> IO a) -> IO a
+executeInferenceAttempt deadline request manager consume = do
+  -- Once error headers arrive, a missing diagnostic body must not replay the POST.
+  errorReply <- newIORef Nothing
+  let exchange = withResponse request manager $ \response -> do
+        unless (statusIsSuccessful (responseStatus response)) $
+          writeIORef errorReply (Just (consume response {responseBody = pure BS.empty}))
+        consume response
+  result <- try (withRequestDeadline request deadline exchange)
+  case result of
+    Right reply -> pure reply
+    Left (err :: HttpException) -> readIORef errorReply >>= fromMaybe (throwIO err)
+
+withRequestDeadline :: Request -> Maybe Int -> IO a -> IO a
+withRequestDeadline _ Nothing action = action
+withRequestDeadline request (Just micros) action =
+  timeout micros action >>= maybe (throwIO (HttpExceptionRequest request ResponseTimeout)) pure
+
+isRetryableHttpException :: HttpException -> Bool
+isRetryableHttpException (HttpExceptionRequest _ failure) = isRetryableFailure failure
+isRetryableHttpException _ = False
+
+isRetryableFailure :: HttpExceptionContent -> Bool
+isRetryableFailure = \case
+  ConnectionTimeout -> True
+  ResponseTimeout -> True
+  ConnectionFailure{} -> True
+  NoResponseDataReceived -> True
+  ConnectionClosed -> True
+  InternalException cause -> isTlsHandshakeReset cause
+  other -> isTruncatedResponseFailure other
+
+isTruncatedResponseFailure :: HttpExceptionContent -> Bool
+isTruncatedResponseFailure = \case
+  ResponseBodyTooShort{} -> True
+  IncompleteHeaders -> True
+  -- http-client also reports this for EOF inside a chunk.
+  InvalidChunkHeaders -> True
+  _ -> False
+
+-- tls erases the socket IOException inside HandshakeFailed. Match only a
+-- reset while receiving the handshake, never a certificate or protocol error.
+isTlsHandshakeReset :: SomeException -> Bool
+isTlsHandshakeReset cause = case fromException cause of
+  Just (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)")) -> True
+  _ -> False

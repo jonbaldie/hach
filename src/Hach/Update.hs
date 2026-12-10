@@ -9,6 +9,7 @@ import Data.Aeson (FromJSON(..), decodeStrict', withObject, (.:))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import Data.Char (isDigit)
+import Data.List (stripPrefix)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Version (showVersion)
@@ -117,10 +118,13 @@ latestRelease manager = do
   maybe (fail "GitHub did not return a valid stable Hach release.") pure (decodeStrict' bytes)
 
 homebrewPrefix :: FilePath -> Maybe FilePath
-homebrewPrefix target = case reverse (splitDirectories target) of
-  "hach" : "bin" : _version : "hach" : "Cellar" : prefix@(_ : _) ->
-    Just (joinPath (reverse prefix))
-  _ -> Nothing
+homebrewPrefix target = do
+  afterBin <- stripPrefix ["hach", "bin"] (reverse (splitDirectories target))
+  afterVersion <- case afterBin of
+    _version : rest -> Just rest
+    [] -> Nothing
+  prefix <- stripPrefix ["hach", "Cellar"] afterVersion
+  if null prefix then Nothing else Just (joinPath (reverse prefix))
 
 upgradeHomebrew :: FilePath -> Release -> IO Text
 upgradeHomebrew prefix release = do

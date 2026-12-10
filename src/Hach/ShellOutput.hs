@@ -31,6 +31,7 @@ import qualified Data.ByteString as BS
 import Data.Foldable (toList)
 import Data.Int (Int64)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Data.Maybe (maybeToList)
 import Data.Sequence (Seq)
 import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
@@ -256,41 +257,44 @@ formatCapturedShellResult codeInt outS errS mLogPath =
     _ ->
       renderSummary codeInt outS errS True mLogPath
 
+renderSavedOutputLine :: Bool -> Maybe FilePath -> [Text]
+renderSavedOutputLine False (Just path) = ["Full output saved to: " <> T.pack path]
+renderSavedOutputLine True  (Just path) = ["Captured output saved to: " <> T.pack path]
+renderSavedOutputLine True  Nothing     = ["Captured output could not be saved to disk."]
+renderSavedOutputLine False Nothing     = []
+
+renderSummaryHeader :: Int -> CapturedStream -> CapturedStream -> Bool -> Maybe FilePath -> Text
+renderSummaryHeader codeInt outS errS truncated mLogPath =
+  T.unlines $
+    [ "Exit Code: " <> T.pack (show codeInt)
+    , capturedStreamCountLine "STDOUT" outS
+    , capturedStreamCountLine "STDERR" errS
+    ]
+    ++ maybeToList (renderDiscardNotice outS errS)
+    ++ renderSavedOutputLine truncated mLogPath
+
+renderDiagnosticSection :: CapturedStream -> CapturedStream -> Text
+renderDiagnosticSection outS errS = case extractCapturedDiagnosticLines outS errS of
+  [] -> T.empty
+  diagLines ->
+    capText shellDiagnosticBudgetChars
+      ("Diagnostics:\n" <> T.unlines (map ("  " <>) diagLines))
+      <> "\n"
+
+renderStreamExcerpts :: Int -> CapturedStream -> CapturedStream -> Text
+renderStreamExcerpts remaining outS errS =
+  case filter (not . isStreamEmpty . snd) [("STDOUT", outS), ("STDERR", errS)] of
+    [] -> T.empty
+    nonEmpty ->
+      let perStreamBudget = max 200 (remaining `div` length nonEmpty)
+      in T.concat [renderCapturedStreamExcerpt label stream perStreamBudget | (label, stream) <- nonEmpty]
+
 renderSummary :: Int -> CapturedStream -> CapturedStream -> Bool -> Maybe FilePath -> Text
 renderSummary codeInt outS errS truncated mLogPath =
-  let discardLine = renderDiscardNotice outS errS
-      savedLine = case (truncated, mLogPath) of
-        (False, Just path) -> ["Full output saved to: " <> T.pack path]
-        (True, Just path)  -> ["Captured output saved to: " <> T.pack path]
-        (True, Nothing)    -> ["Captured output could not be saved to disk."]
-        (False, Nothing)   -> []
-      header = T.unlines $
-        [ "Exit Code: " <> T.pack (show codeInt)
-        , capturedStreamCountLine "STDOUT" outS
-        , capturedStreamCountLine "STDERR" errS
-        ]
-        ++ [ notice | Just notice <- [discardLine] ]
-        ++ savedLine
-      diagLines = extractCapturedDiagnosticLines outS errS
-      diagSection =
-        if null diagLines
-          then T.empty
-          else capText shellDiagnosticBudgetChars
-                 ("Diagnostics:\n" <> T.unlines (map ("  " <>) diagLines))
-               <> "\n"
+  let header = renderSummaryHeader codeInt outS errS truncated mLogPath
+      diagSection = renderDiagnosticSection outS errS
       remaining = max 400 (shellSummaryMaxChars - T.length header - T.length diagSection - 4)
-      nonEmptyStreams =
-        [ ("STDOUT", outS) | not (isStreamEmpty outS) ]
-        ++ [ ("STDERR", errS) | not (isStreamEmpty errS) ]
-      perStreamBudget =
-        case length nonEmptyStreams of
-          0 -> 0
-          n -> max 200 (remaining `div` n)
-      excerpts = T.concat
-        [ renderCapturedStreamExcerpt label stream perStreamBudget
-        | (label, stream) <- nonEmptyStreams
-        ]
-      assembled = header <> diagSection <> excerpts
+      assembled = header <> diagSection <> renderStreamExcerpts remaining outS errS
   in if T.length assembled <= shellSummaryMaxChars
        then assembled
        else T.take (shellSummaryMaxChars - 24) assembled <> "\n... (summary capped)\n"

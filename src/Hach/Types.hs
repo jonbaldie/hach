@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE DeriveGeneric #-}
 
@@ -58,7 +59,46 @@ module Hach.Types
   , ToolExecutionOwner(..)
   , AgentConfig(..)
   , AgentResult(..)
-  , AgentEvent(..)
+  , TurnEvent(..)
+  , ToolEvent(..)
+  , GoalEvent(..)
+  , SessionPolicyEvent(..)
+  , AgentEvent
+      ( TurnEv
+      , ToolEv
+      , GoalEv
+      , SessionPolicyEv
+      , EvTurnStart
+      , EvPromptingLLM
+      , EvInferenceRetry
+      , EvLLMResponse
+      , EvPartialResponse
+      , EvToolCallDelta
+      , EvToolCall
+      , EvToolResult
+      , EvPostToolContext
+      , EvContextCompacted
+      , EvTurnComplete
+      , EvDone
+      , EvWarning
+      , EvError
+      , EvGoalSet
+      , EvGoalEvaluated
+      , EvGoalEvaluationUsage
+      , EvGoalAchieved
+      , EvGoalFailed
+      , EvGoalCleared
+      , EvGoalBlocked
+      , EvGoalCheckpoint
+      , EvGoalUpdated
+      , EvGoalMessage
+      , EvPermissionDenied
+      , EvPermissionAsk
+      , EvPermissionModeChanged
+      , EvHookTriggered
+      , EvSessionSaved
+      , EvNotificationSent
+      )
 
     -- * Permissions
   , PermissionMode(..)
@@ -117,10 +157,11 @@ import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (FromJSONKeyFunction(..), Parser, parseMaybe, toJSONKeyText)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isAlphaNum, isDigit, isSpace)
-import Data.Foldable (toList)
+import Data.Foldable (find, toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
+import Data.Semigroup (Sum(..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -300,41 +341,50 @@ instance ToJSON TokenUsage where
     , "cached_tokens"     .= tuCachedTokens
     ] ++ maybe [] (\c -> ["cost" .= c]) tuCost
 
+firstJustM :: Monad m => [m (Maybe a)] -> m (Maybe a)
+firstJustM [] = pure Nothing
+firstJustM (act : rest) = act >>= maybe (firstJustM rest) (pure . Just)
+
+parseCachedTokens :: Aeson.Object -> Parser Int
+parseCachedTokens o = do
+  mDetails <- o .:? "prompt_tokens_details"
+  cachedFromDetails <- case mDetails of
+    Just (Aeson.Object d) -> d .:? "cached_tokens" .!= 0
+    _                     -> pure 0
+  cachedDirect <- o .:? "cached_tokens" .!= 0
+  cachedRead <- o .:? "cache_read_input_tokens" .!= 0
+  pure (max cachedFromDetails (max cachedDirect cachedRead))
+
+parseUpstreamCost :: Aeson.Object -> Parser (Maybe Double)
+parseUpstreamCost cd = firstJustM
+  [ cd .:? "upstream_inference_cost"
+  , do
+      mPromptCost <- cd .:? "upstream_inference_prompt_cost"
+      mCompCost   <- cd .:? "upstream_inference_completions_cost"
+      pure (getSum <$> (fmap Sum mPromptCost <> fmap Sum mCompCost))
+  ]
+
+parseCostDetails :: Aeson.Object -> Parser (Maybe Double)
+parseCostDetails o = do
+  mDetailsObj <- o .:? "cost_details"
+  case mDetailsObj of
+    Just (Aeson.Object cd) -> parseUpstreamCost cd
+    _                      -> pure Nothing
+
+parseTokenCost :: Aeson.Object -> Parser (Maybe Double)
+parseTokenCost o = firstJustM
+  [ o .:? "total_cost"
+  , o .:? "cost"
+  , parseCostDetails o
+  ]
+
 instance FromJSON TokenUsage where
   parseJSON = withObject "TokenUsage" $ \o -> do
     p <- o .:? "prompt_tokens"     .!= 0
     c <- o .:? "completion_tokens" .!= 0
     t <- o .:? "total_tokens"      .!= (p + c)
-    mDetails <- o .:? "prompt_tokens_details"
-    cachedFromDetails <- case mDetails of
-      Just (Aeson.Object d) -> d .:? "cached_tokens" .!= 0
-      _                     -> pure 0
-    cachedDirect <- o .:? "cached_tokens" .!= 0
-    cachedRead <- o .:? "cache_read_input_tokens" .!= 0
-    let cached = max cachedFromDetails (max cachedDirect cachedRead)
-    mTotalCost <- o .:? "total_cost"
-    costVal <- case mTotalCost of
-      Just cost -> pure (Just cost)
-      Nothing   -> do
-        mDirectCost <- o .:? "cost"
-        case mDirectCost of
-          Just cost -> pure (Just cost)
-          Nothing   -> do
-            mDetailsObj <- o .:? "cost_details"
-            case mDetailsObj of
-              Just (Aeson.Object cd) -> do
-                mUpstream <- cd .:? "upstream_inference_cost"
-                case mUpstream of
-                  Just cost -> pure (Just cost)
-                  Nothing   -> do
-                    mPromptCost <- cd .:? "upstream_inference_prompt_cost"
-                    mCompCost   <- cd .:? "upstream_inference_completions_cost"
-                    case (mPromptCost, mCompCost) of
-                      (Just pc, Just cc) -> pure (Just (pc + cc))
-                      (Just pc, Nothing) -> pure (Just pc)
-                      (Nothing, Just cc) -> pure (Just cc)
-                      (Nothing, Nothing) -> pure Nothing
-              _ -> pure Nothing
+    cached <- parseCachedTokens o
+    costVal <- parseTokenCost o
     pure TokenUsage
       { tuPromptTokens     = p
       , tuCompletionTokens = c
@@ -656,33 +706,94 @@ classifyCompletion content
 classifyError :: Text -> GoalErrorKind
 classifyError = maybe GoalErrTransient (const GoalErrUnrecoverable) . goalUnrecoverableReason
 
+data PromptFailureView = PromptFailureView
+  { pfvLower    :: !Text
+  , pfvStatuses :: ![Text]
+  , pfvWords    :: ![Text]
+  }
+
 -- | Pass a prompt failure, not assistant or tool output.
 goalUnrecoverableReason :: Text -> Maybe Text
 goalUnrecoverableReason err
-  | any transientStatus explicitStatuses || matches [] rateLimitPhrases = Nothing
-  | matches ["401", "403"] authPhrases = Just "authentication"
-  | matches ["402"] creditPhrases || any ("credit" `T.isPrefixOf`) wordsInError = Just "credits"
-  | matches [] contextPhrases = Just "context overflow"
-  | matches ["404"] modelPhrases || modelUnavailable = Just "model unavailable"
-  | otherwise = Nothing
+  | isTransientFailure view = Nothing
+  | otherwise = fst <$> find (\(_, rule) -> rule view) unrecoverableRules
+  where
+    view = parsePromptFailure err
+
+parsePromptFailure :: Text -> PromptFailureView
+parsePromptFailure err =
+  PromptFailureView
+    { pfvLower = lower
+    , pfvStatuses = extractExplicitHttpStatuses lower
+    , pfvWords = T.split (not . isIdentifierChar) lower
+    }
   where
     lower = T.toLower (T.stripStart err)
-    explicitStatuses =
-      [ code
-      | prefix <- ["openrouter api error (http ", "openai-compatible api error (http ", "chatgpt (http ", "http "
-                  , "openrouter api error:", "openai-compatible api error:"]
-      , Just rest <- [T.stripPrefix prefix lower]
-      , let (code, suffix) = T.span isDigit (T.stripStart rest)
-      , T.length code == 3
-      , maybe True (\(c, _) -> isSpace c || c == ':' || c == ')') (T.uncons suffix)
-      ]
-    transientStatus code = code `elem` ["408", "425", "429"]
-      || (T.length code == 3 && "5" `T.isPrefixOf` code)
-    wordsInError = T.split (\c -> not (isAlphaNum c || c == '_')) lower
-    matches codes phrases = any (`elem` explicitStatuses) codes || any (`T.isInfixOf` lower) phrases
-    afterModel = snd (T.breakOn "model" lower)
-    modelUnavailable = any (`T.isInfixOf` afterModel)
-      ["not found", "unavailable", "does not exist", "not available", "unsupported"]
+
+isIdentifierChar :: Char -> Bool
+isIdentifierChar c = isAlphaNum c || c == '_'
+
+httpErrorPrefixes :: [Text]
+httpErrorPrefixes =
+  [ "openrouter api error (http "
+  , "openai-compatible api error (http "
+  , "chatgpt (http "
+  , "http "
+  , "openrouter api error:"
+  , "openai-compatible api error:"
+  ]
+
+extractExplicitHttpStatuses :: Text -> [Text]
+extractExplicitHttpStatuses lower =
+  mapMaybe (`extractStatusAfterPrefix` lower) httpErrorPrefixes
+
+extractStatusAfterPrefix :: Text -> Text -> Maybe Text
+extractStatusAfterPrefix prefix lower = do
+  rest <- T.stripPrefix prefix lower
+  let (code, suffix) = T.span isDigit (T.stripStart rest)
+  if T.length code == 3 && hasStatusBoundary suffix
+    then Just code
+    else Nothing
+
+hasStatusBoundary :: Text -> Bool
+hasStatusBoundary suffix = case T.uncons suffix of
+  Nothing -> True
+  Just (c, _) -> isSpace c || c == ':' || c == ')'
+
+isTransientHttpStatus :: Text -> Bool
+isTransientHttpStatus code =
+  code `elem` ["408", "425", "429"]
+    || (T.length code == 3 && "5" `T.isPrefixOf` code)
+
+isTransientFailure :: PromptFailureView -> Bool
+isTransientFailure view =
+  any isTransientHttpStatus (pfvStatuses view)
+    || matchesErrorRule [] rateLimitPhrases view
+
+matchesErrorRule :: [Text] -> [Text] -> PromptFailureView -> Bool
+matchesErrorRule codes phrases view =
+  any (`elem` pfvStatuses view) codes || any (`T.isInfixOf` pfvLower view) phrases
+
+hasCreditWord :: PromptFailureView -> Bool
+hasCreditWord = any ("credit" `T.isPrefixOf`) . pfvWords
+
+hasModelUnavailablePhrase :: PromptFailureView -> Bool
+hasModelUnavailablePhrase view =
+  any (`T.isInfixOf` afterModel) modelUnavailablePhrases
+  where
+    afterModel = snd (T.breakOn "model" (pfvLower view))
+
+modelUnavailablePhrases :: [Text]
+modelUnavailablePhrases =
+  ["not found", "unavailable", "does not exist", "not available", "unsupported"]
+
+unrecoverableRules :: [(Text, PromptFailureView -> Bool)]
+unrecoverableRules =
+  [ ("authentication", matchesErrorRule ["401", "403"] authPhrases)
+  , ("credits", \v -> matchesErrorRule ["402"] creditPhrases v || hasCreditWord v)
+  , ("context overflow", matchesErrorRule [] contextPhrases)
+  , ("model unavailable", \v -> matchesErrorRule ["404"] modelPhrases v || hasModelUnavailablePhrase v)
+  ]
 
 unrecoverableKeywords :: [Text]
 unrecoverableKeywords = ["401", "403", "402", "404", "credit"]
@@ -788,40 +899,224 @@ data AgentResult
   | AgentFailed !Text
   deriving (Show, Eq)
 
+data TurnEvent
+  = TurnStart !Int
+  | PromptingLLM !Int
+  | InferenceRetry !Text
+  | LLMResponse !(Maybe Text) ![ToolCall] !(Maybe TokenUsage)
+  | PartialResponse !Text
+  | ContextCompacted
+  | TurnComplete !Int
+  | TurnDone !Text
+  deriving (Show, Eq)
+
+data ToolEvent
+  = ToolCallDelta !Text
+  | ToolCallStarted !Text !Text
+  | ToolCallResult !Text !ToolResult
+  | PostToolContext !Text
+  deriving (Show, Eq)
+
+data GoalEvent
+  = GoalSetEv !Text
+  | GoalEvaluatedEv !GoalVerdict !Text
+  | GoalEvaluationUsageEv !TokenUsage
+  | GoalAchievedEv !Text
+  | GoalFailedEv !Text !Text
+  | GoalClearedEv !Text
+  | GoalBlockedEv !Text
+  | GoalCheckpointEv !GoalState ![Message] !Double
+  | GoalUpdatedEv !GoalState
+  | GoalMessageEv !Text
+  deriving (Show, Eq)
+
+data SessionPolicyEvent
+  = PolicyWarning !Text
+  | PolicyError !Text
+  | PermissionDeniedEv !Text !Text
+  | PermissionAskEv !Int !Text !Text !Text
+  | PermissionModeChangedEv !PermissionMode
+  | HookTriggeredEv !Text !Text
+  | SessionSavedEv !Text
+  | NotificationSentEv !Text
+  deriving (Show, Eq)
+
 -- | Events emitted during harness execution for telemetry / UI rendering.
 data AgentEvent
-  = EvTurnStart !Int
-  | EvPromptingLLM !Int
-  | EvInferenceRetry !Text
-  | EvLLMResponse !(Maybe Text) ![ToolCall] !(Maybe TokenUsage)
-  | EvPartialResponse !Text
-  | EvToolCallDelta !Text
-  | EvToolCall !Text !Text
-  | EvToolResult !Text !ToolResult
-  -- | Complete model payload for the tool result just emitted, including its hook context.
-  | EvPostToolContext !Text
-  | EvContextCompacted
-  | EvTurnComplete !Int
-  | EvDone !Text
-  | EvWarning !Text
-  | EvError !Text
-  | EvGoalSet !Text
-  | EvGoalEvaluated !GoalVerdict !Text
-  | EvGoalEvaluationUsage !TokenUsage
-  | EvGoalAchieved !Text
-  | EvGoalFailed !Text !Text
-  | EvGoalCleared !Text
-  | EvGoalBlocked !Text
-  | EvGoalCheckpoint !GoalState ![Message] !Double -- ^ Canonical history and cumulative spend for this run.
-  | EvGoalUpdated !GoalState
-  | EvGoalMessage !Text
-  | EvPermissionDenied !Text !Text
-  | EvPermissionAsk !Int !Text !Text !Text
-  | EvPermissionModeChanged !PermissionMode
-  | EvHookTriggered !Text !Text
-  | EvSessionSaved !Text
-  | EvNotificationSent !Text
-  deriving (Show, Eq)
+  = TurnEv !TurnEvent
+  | ToolEv !ToolEvent
+  | GoalEv !GoalEvent
+  | SessionPolicyEv !SessionPolicyEvent
+  deriving Eq
+
+showCon1 :: Show a => String -> a -> Int -> ShowS
+showCon1 name a p = showParen (p > 10) (showString name . showChar ' ' . showsPrec 11 a)
+
+showCon2 :: (Show a, Show b) => String -> a -> b -> Int -> ShowS
+showCon2 name a b p =
+  showParen (p > 10) (showString name . showChar ' ' . showsPrec 11 a . showChar ' ' . showsPrec 11 b)
+
+showCon3 :: (Show a, Show b, Show c) => String -> a -> b -> c -> Int -> ShowS
+showCon3 name a b c p =
+  showParen (p > 10)
+    (showString name . showChar ' ' . showsPrec 11 a . showChar ' ' . showsPrec 11 b . showChar ' ' . showsPrec 11 c)
+
+showCon4 :: (Show a, Show b, Show c, Show d) => String -> a -> b -> c -> d -> Int -> ShowS
+showCon4 name a b c d p =
+  showParen (p > 10)
+    ( showString name . showChar ' ' . showsPrec 11 a . showChar ' ' . showsPrec 11 b
+        . showChar ' ' . showsPrec 11 c . showChar ' ' . showsPrec 11 d
+    )
+
+showsPrecTurnEvent :: Int -> TurnEvent -> ShowS
+showsPrecTurnEvent p = \case
+  TurnStart n             -> showCon1 "EvTurnStart" n p
+  PromptingLLM n          -> showCon1 "EvPromptingLLM" n p
+  InferenceRetry msg      -> showCon1 "EvInferenceRetry" msg p
+  LLMResponse c t u       -> showCon3 "EvLLMResponse" c t u p
+  PartialResponse d       -> showCon1 "EvPartialResponse" d p
+  ContextCompacted        -> showString "EvContextCompacted"
+  TurnComplete n          -> showCon1 "EvTurnComplete" n p
+  TurnDone ans            -> showCon1 "EvDone" ans p
+
+showsPrecToolEvent :: Int -> ToolEvent -> ShowS
+showsPrecToolEvent p = \case
+  ToolCallDelta d         -> showCon1 "EvToolCallDelta" d p
+  ToolCallStarted n a     -> showCon2 "EvToolCall" n a p
+  ToolCallResult n r      -> showCon2 "EvToolResult" n r p
+  PostToolContext ctx     -> showCon1 "EvPostToolContext" ctx p
+
+showsPrecGoalEvent :: Int -> GoalEvent -> ShowS
+showsPrecGoalEvent p = \case
+  GoalSetEv c             -> showCon1 "EvGoalSet" c p
+  GoalEvaluatedEv v r     -> showCon2 "EvGoalEvaluated" v r p
+  GoalEvaluationUsageEv u -> showCon1 "EvGoalEvaluationUsage" u p
+  GoalAchievedEv c        -> showCon1 "EvGoalAchieved" c p
+  GoalFailedEv c r        -> showCon2 "EvGoalFailed" c r p
+  GoalClearedEv c         -> showCon1 "EvGoalCleared" c p
+  GoalBlockedEv c         -> showCon1 "EvGoalBlocked" c p
+  GoalCheckpointEv g h s  -> showCon3 "EvGoalCheckpoint" g h s p
+  GoalUpdatedEv g         -> showCon1 "EvGoalUpdated" g p
+  GoalMessageEv m         -> showCon1 "EvGoalMessage" m p
+
+showsPrecSessionPolicyEvent :: Int -> SessionPolicyEvent -> ShowS
+showsPrecSessionPolicyEvent p = \case
+  PolicyWarning m         -> showCon1 "EvWarning" m p
+  PolicyError e           -> showCon1 "EvError" e p
+  PermissionDeniedEv t r  -> showCon2 "EvPermissionDenied" t r p
+  PermissionAskEv i t a r -> showCon4 "EvPermissionAsk" i t a r p
+  PermissionModeChangedEv m -> showCon1 "EvPermissionModeChanged" m p
+  HookTriggeredEv h m     -> showCon2 "EvHookTriggered" h m p
+  SessionSavedEv s        -> showCon1 "EvSessionSaved" s p
+  NotificationSentEv m    -> showCon1 "EvNotificationSent" m p
+
+instance Show AgentEvent where
+  showsPrec p = \case
+    TurnEv e          -> showsPrecTurnEvent p e
+    ToolEv e          -> showsPrecToolEvent p e
+    GoalEv e          -> showsPrecGoalEvent p e
+    SessionPolicyEv e -> showsPrecSessionPolicyEvent p e
+
+pattern EvTurnStart :: Int -> AgentEvent
+pattern EvTurnStart n = TurnEv (TurnStart n)
+
+pattern EvPromptingLLM :: Int -> AgentEvent
+pattern EvPromptingLLM n = TurnEv (PromptingLLM n)
+
+pattern EvInferenceRetry :: Text -> AgentEvent
+pattern EvInferenceRetry msg = TurnEv (InferenceRetry msg)
+
+pattern EvLLMResponse :: Maybe Text -> [ToolCall] -> Maybe TokenUsage -> AgentEvent
+pattern EvLLMResponse mContent calls mUsage = TurnEv (LLMResponse mContent calls mUsage)
+
+pattern EvPartialResponse :: Text -> AgentEvent
+pattern EvPartialResponse delta = TurnEv (PartialResponse delta)
+
+pattern EvToolCallDelta :: Text -> AgentEvent
+pattern EvToolCallDelta delta = ToolEv (ToolCallDelta delta)
+
+pattern EvToolCall :: Text -> Text -> AgentEvent
+pattern EvToolCall name args = ToolEv (ToolCallStarted name args)
+
+pattern EvToolResult :: Text -> ToolResult -> AgentEvent
+pattern EvToolResult name res = ToolEv (ToolCallResult name res)
+
+pattern EvPostToolContext :: Text -> AgentEvent
+pattern EvPostToolContext ctx = ToolEv (PostToolContext ctx)
+
+pattern EvContextCompacted :: AgentEvent
+pattern EvContextCompacted = TurnEv ContextCompacted
+
+pattern EvTurnComplete :: Int -> AgentEvent
+pattern EvTurnComplete n = TurnEv (TurnComplete n)
+
+pattern EvDone :: Text -> AgentEvent
+pattern EvDone ans = TurnEv (TurnDone ans)
+
+pattern EvWarning :: Text -> AgentEvent
+pattern EvWarning msg = SessionPolicyEv (PolicyWarning msg)
+
+pattern EvError :: Text -> AgentEvent
+pattern EvError err = SessionPolicyEv (PolicyError err)
+
+pattern EvGoalSet :: Text -> AgentEvent
+pattern EvGoalSet cond = GoalEv (GoalSetEv cond)
+
+pattern EvGoalEvaluated :: GoalVerdict -> Text -> AgentEvent
+pattern EvGoalEvaluated verdict reason = GoalEv (GoalEvaluatedEv verdict reason)
+
+pattern EvGoalEvaluationUsage :: TokenUsage -> AgentEvent
+pattern EvGoalEvaluationUsage usage = GoalEv (GoalEvaluationUsageEv usage)
+
+pattern EvGoalAchieved :: Text -> AgentEvent
+pattern EvGoalAchieved cond = GoalEv (GoalAchievedEv cond)
+
+pattern EvGoalFailed :: Text -> Text -> AgentEvent
+pattern EvGoalFailed cond reason = GoalEv (GoalFailedEv cond reason)
+
+pattern EvGoalCleared :: Text -> AgentEvent
+pattern EvGoalCleared cond = GoalEv (GoalClearedEv cond)
+
+pattern EvGoalBlocked :: Text -> AgentEvent
+pattern EvGoalBlocked cond = GoalEv (GoalBlockedEv cond)
+
+pattern EvGoalCheckpoint :: GoalState -> [Message] -> Double -> AgentEvent
+pattern EvGoalCheckpoint gs hist spent = GoalEv (GoalCheckpointEv gs hist spent)
+
+pattern EvGoalUpdated :: GoalState -> AgentEvent
+pattern EvGoalUpdated gs = GoalEv (GoalUpdatedEv gs)
+
+pattern EvGoalMessage :: Text -> AgentEvent
+pattern EvGoalMessage msg = GoalEv (GoalMessageEv msg)
+
+pattern EvPermissionDenied :: Text -> Text -> AgentEvent
+pattern EvPermissionDenied tool reason = SessionPolicyEv (PermissionDeniedEv tool reason)
+
+pattern EvPermissionAsk :: Int -> Text -> Text -> Text -> AgentEvent
+pattern EvPermissionAsk askId tool args reason = SessionPolicyEv (PermissionAskEv askId tool args reason)
+
+pattern EvPermissionModeChanged :: PermissionMode -> AgentEvent
+pattern EvPermissionModeChanged mode = SessionPolicyEv (PermissionModeChangedEv mode)
+
+pattern EvHookTriggered :: Text -> Text -> AgentEvent
+pattern EvHookTriggered hook msg = SessionPolicyEv (HookTriggeredEv hook msg)
+
+pattern EvSessionSaved :: Text -> AgentEvent
+pattern EvSessionSaved sid = SessionPolicyEv (SessionSavedEv sid)
+
+pattern EvNotificationSent :: Text -> AgentEvent
+pattern EvNotificationSent msg = SessionPolicyEv (NotificationSentEv msg)
+
+{-# COMPLETE
+  EvTurnStart, EvPromptingLLM, EvInferenceRetry, EvLLMResponse, EvPartialResponse,
+  EvToolCallDelta, EvToolCall, EvToolResult, EvPostToolContext,
+  EvContextCompacted, EvTurnComplete, EvDone,
+  EvWarning, EvError,
+  EvGoalSet, EvGoalEvaluated, EvGoalEvaluationUsage, EvGoalAchieved, EvGoalFailed,
+  EvGoalCleared, EvGoalBlocked, EvGoalCheckpoint, EvGoalUpdated, EvGoalMessage,
+  EvPermissionDenied, EvPermissionAsk, EvPermissionModeChanged,
+  EvHookTriggered, EvSessionSaved, EvNotificationSent
+  #-}
 
 --------------------------------------------------------------------------------
 -- Permissions

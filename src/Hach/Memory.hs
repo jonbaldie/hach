@@ -35,7 +35,6 @@ import System.Directory
   )
 import System.FilePath
   ( (</>)
-  , isAbsolute
   , makeRelative
   , splitDirectories
   , takeDirectory
@@ -144,6 +143,44 @@ ruleMatchesFiles Rule{..} fps
   | null rulePatterns = True
   | otherwise = any (\fp -> any (\pat -> matchGlob pat fp) rulePatterns) fps
 
+data MemoryLine
+  = PlainLine !Text
+  | ImportDirective !Text !FilePath
+  deriving (Eq, Show)
+
+stripQuotesAndSpace :: Text -> Text
+stripQuotesAndSpace = T.dropAround (\c -> c `elem` ("\"'" :: String) || isSpace c)
+
+parseMemoryLine :: Text -> MemoryLine
+parseMemoryLine line = case T.stripPrefix "@import " (T.strip line) of
+  Nothing -> PlainLine line
+  Just rawRel ->
+    ImportDirective line (T.unpack (stripQuotesAndSpace (T.strip rawRel)))
+
+newtype ValidatedWorkspacePath = ValidatedWorkspacePath FilePath
+
+expandMemoryFile :: FilePath -> Int -> ValidatedWorkspacePath -> IO Text
+expandMemoryFile _ depth _ | depth <= 0 = pure ""
+expandMemoryFile base depth (ValidatedWorkspacePath safeFp) = do
+  exists <- doesFileExist safeFp
+  mTxt <- if exists then readFileUtf8 safeFp else pure Nothing
+  case mTxt of
+    Nothing -> pure ""
+    Just txt -> do
+      expandedLines <- mapM (expandMemoryLine base (depth - 1) (takeDirectory safeFp)) (T.lines txt)
+      pure (T.unlines (concat expandedLines))
+
+expandMemoryLine :: FilePath -> Int -> FilePath -> Text -> IO [Text]
+expandMemoryLine base depth dir rawLine = case parseMemoryLine rawLine of
+  PlainLine line -> pure [line]
+  ImportDirective origLine _ | depth <= 0 ->
+    pure ["[Max @import depth exceeded: " <> origLine <> "]"]
+  ImportDirective _ cleanRel -> do
+    pathRes <- resolveWorkspacePath (workspaceAt base) (dir </> cleanRel)
+    case pathRes of
+      Left _ -> pure ["[Import denied: path escapes workspace]"]
+      Right safeFp -> T.lines <$> expandMemoryFile base depth (ValidatedWorkspacePath safeFp)
+
 -- | Recursively resolve @import directives up to a maximum recursion depth (default 4).
 -- Imported paths are resolved relative to the importing file, then rejected
 -- unless they remain inside 'baseDir' (typically the workspace root).
@@ -154,40 +191,7 @@ resolveMemoryImports baseDir maxDepth path = do
   pathRes <- resolveWorkspacePath (workspaceAt absBase) absPath
   case pathRes of
     Left _       -> pure ""
-    Right safeFp -> readAndExpand absBase maxDepth safeFp
-  where
-    -- 'safeFp' has already passed 'resolveWorkspacePath'.
-    readAndExpand _ depth _ | depth <= 0 = pure ""
-    readAndExpand base depth safeFp = do
-      exists <- doesFileExist safeFp
-      if not exists
-        then pure ""
-        else do
-          res <- trySync (readStartupContextBytes safeFp)
-          case res of
-            Left _ -> pure ""
-            Right bytes -> do
-              let txt = TE.decodeUtf8With (\_ _ -> Just ' ') bytes
-                  ls  = T.lines txt
-              expandedLines <- mapM (processLine base (depth - 1) (takeDirectory safeFp)) ls
-              pure (T.unlines (concat expandedLines))
-
-    processLine base depth dir line
-      | "@import " `T.isPrefixOf` T.strip line =
-          if depth <= 0
-            then pure ["[Max @import depth exceeded: " <> line <> "]"]
-            else do
-              let rawRel = T.strip (T.drop (T.length ("@import " :: T.Text)) (T.strip line))
-                  cleanRel = T.unpack (T.dropAround (\c -> c == '"' || c == '\'' || isSpace c) rawRel)
-                  targetFp = if isAbsolute cleanRel then cleanRel else dir </> cleanRel
-              pathRes <- resolveWorkspacePath (workspaceAt base) targetFp
-              case pathRes of
-                Left _ ->
-                  pure ["[Import denied: path escapes workspace]"]
-                Right safeFp -> do
-                  content <- readAndExpand base depth safeFp
-                  pure (T.lines content)
-      | otherwise = pure [line]
+    Right safeFp -> expandMemoryFile absBase maxDepth (ValidatedWorkspacePath safeFp)
 
 -- | Discover the workspace-level instructions file using the public policy:
 -- AGENTS.md, then AGENT.md, then CLAUDE.md.

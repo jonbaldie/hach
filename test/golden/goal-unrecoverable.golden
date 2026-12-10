@@ -1,0 +1,6 @@
+HTTP 401 Unauthorized: invalid API key => Just "authentication"
+HTTP 402 Payment Required: insufficient credits => Just "credits"
+HTTP 429 Too Many Requests: rate limit exceeded => Nothing
+maximum context length exceeded (128000 tokens) => Just "context overflow"
+Connection timeout while reading response => Nothing
+ChatGPT sign-in required: run hach --login => Nothing

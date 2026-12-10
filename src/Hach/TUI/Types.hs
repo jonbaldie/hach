@@ -72,7 +72,40 @@ module Hach.TUI.Types
   , TuiEvent(..)
   , WorkerEvent(..)
   , SlashCommandResult(..)
-  , TuiAction(..)
+  , WorkspaceAction(..)
+  , AgentAction(..)
+  , ModelEffortAction(..)
+  , SessionAction(..)
+  , ViewportAction(..)
+  , TuiAction
+      ( WorkspaceAct
+      , AgentAct
+      , ModelEffortAct
+      , SessionAct
+      , ViewportAct
+      , ActionInitializeProject
+      , ActionShowDiff
+      , ActionListTasks
+      , ActionCopyToClipboard
+      , ActionReloadSkills
+      , ActionRunAgent
+      , ActionSetGoal
+      , ActionKickoffGoal
+      , ActionDetachGoal
+      , ActionCancelAgent
+      , ActionQuit
+      , ActionScrollTranscript
+      , ActionScrollPermission
+      , ActionScrollHelp
+      , ActionSetPermissionMode
+      , ActionRespondPermission
+      , ActionDiscoverModels
+      , ActionSelectModel
+      , ActionToggleFavorite
+      , ActionEffort
+      , ActionListLogouts
+      , ActionLogout
+      )
   , pattern ActionScrollHistory
 
     -- * Built-in slash commands
@@ -714,31 +747,169 @@ data SlashCommandResult
     -- ^ The skill catalog just read from the current workspace.
   deriving (Show, Eq)
 
+data WorkspaceAction
+  = WsInitializeProject
+  | WsShowDiff
+  | WsListTasks
+  | WsCopyToClipboard !Text
+  | WsReloadSkills
+  deriving (Show, Eq)
+
+data AgentAction
+  = AgRunAgent !Text
+  | AgSetGoal !Text
+  | AgKickoffGoal !Text
+  | AgDetachGoal
+  | AgCancelAgent
+  deriving (Show, Eq)
+
+data ModelEffortAction
+  = MeDiscoverModels
+  | MeSelectModel !ModelTarget
+  | MeToggleFavorite !ModelTarget
+  | MeEffort !(Maybe Text)
+  deriving (Show, Eq)
+
+data SessionAction
+  = SessQuit
+  | SessSetPermissionMode !PermissionMode
+  | SessRespondPermission !Int !Bool
+  | SessListLogouts
+  | SessLogout !LogoutProvider
+  deriving (Show, Eq)
+
+data ViewportAction
+  = VpScrollTranscript !Int
+  | VpScrollPermission !Int !Int
+  | VpScrollHelp !Int
+  deriving (Show, Eq)
+
 -- | Actions requested by the reducer for the external environment to perform.
 data TuiAction
-  = ActionInitializeProject
-  | ActionShowDiff
-  | ActionListTasks
-  | ActionCopyToClipboard !Text
-  | ActionReloadSkills
-  | ActionRunAgent !Text
-  | ActionSetGoal !Text
-  | ActionKickoffGoal !Text
-  | ActionDetachGoal
-  | ActionCancelAgent
-  | ActionQuit
-  | ActionScrollTranscript !Int
-  | ActionScrollPermission !Int !Int
-  | ActionScrollHelp !Int
-  | ActionSetPermissionMode !PermissionMode
-  | ActionRespondPermission !Int !Bool
-  | ActionDiscoverModels
-  | ActionSelectModel !ModelTarget
-  | ActionToggleFavorite !ModelTarget
-  | ActionEffort !(Maybe Text)
-  | ActionListLogouts
-  | ActionLogout !LogoutProvider
-  deriving (Show, Eq)
+  = WorkspaceAct !WorkspaceAction
+  | AgentAct !AgentAction
+  | ModelEffortAct !ModelEffortAction
+  | SessionAct !SessionAction
+  | ViewportAct !ViewportAction
+  deriving Eq
+
+showAct1 :: Show a => String -> a -> Int -> ShowS
+showAct1 name a p = showParen (p > 10) (showString name . showChar ' ' . showsPrec 11 a)
+
+showAct2 :: (Show a, Show b) => String -> a -> b -> Int -> ShowS
+showAct2 name a b p =
+  showParen (p > 10) (showString name . showChar ' ' . showsPrec 11 a . showChar ' ' . showsPrec 11 b)
+
+showsPrecWorkspaceAction :: Int -> WorkspaceAction -> ShowS
+showsPrecWorkspaceAction p = \case
+  WsInitializeProject    -> showString "ActionInitializeProject"
+  WsShowDiff             -> showString "ActionShowDiff"
+  WsListTasks            -> showString "ActionListTasks"
+  WsCopyToClipboard text -> showAct1 "ActionCopyToClipboard" text p
+  WsReloadSkills         -> showString "ActionReloadSkills"
+
+showsPrecAgentAction :: Int -> AgentAction -> ShowS
+showsPrecAgentAction p = \case
+  AgRunAgent prompt  -> showAct1 "ActionRunAgent" prompt p
+  AgSetGoal cond     -> showAct1 "ActionSetGoal" cond p
+  AgKickoffGoal text -> showAct1 "ActionKickoffGoal" text p
+  AgDetachGoal       -> showString "ActionDetachGoal"
+  AgCancelAgent      -> showString "ActionCancelAgent"
+
+showsPrecModelEffortAction :: Int -> ModelEffortAction -> ShowS
+showsPrecModelEffortAction p = \case
+  MeDiscoverModels      -> showString "ActionDiscoverModels"
+  MeSelectModel target  -> showAct1 "ActionSelectModel" target p
+  MeToggleFavorite tgt  -> showAct1 "ActionToggleFavorite" tgt p
+  MeEffort requested    -> showAct1 "ActionEffort" requested p
+
+showsPrecSessionAction :: Int -> SessionAction -> ShowS
+showsPrecSessionAction p = \case
+  SessQuit                       -> showString "ActionQuit"
+  SessSetPermissionMode mode     -> showAct1 "ActionSetPermissionMode" mode p
+  SessRespondPermission aid ok   -> showAct2 "ActionRespondPermission" aid ok p
+  SessListLogouts                -> showString "ActionListLogouts"
+  SessLogout provider            -> showAct1 "ActionLogout" provider p
+
+showsPrecViewportAction :: Int -> ViewportAction -> ShowS
+showsPrecViewportAction p = \case
+  VpScrollTranscript delta     -> showAct1 "ActionScrollTranscript" delta p
+  VpScrollPermission aid delta -> showAct2 "ActionScrollPermission" aid delta p
+  VpScrollHelp delta           -> showAct1 "ActionScrollHelp" delta p
+
+instance Show TuiAction where
+  showsPrec p = \case
+    WorkspaceAct action   -> showsPrecWorkspaceAction p action
+    AgentAct action       -> showsPrecAgentAction p action
+    ModelEffortAct action -> showsPrecModelEffortAction p action
+    SessionAct action     -> showsPrecSessionAction p action
+    ViewportAct action    -> showsPrecViewportAction p action
+
+pattern ActionInitializeProject :: TuiAction
+pattern ActionInitializeProject = WorkspaceAct WsInitializeProject
+
+pattern ActionShowDiff :: TuiAction
+pattern ActionShowDiff = WorkspaceAct WsShowDiff
+
+pattern ActionListTasks :: TuiAction
+pattern ActionListTasks = WorkspaceAct WsListTasks
+
+pattern ActionCopyToClipboard :: Text -> TuiAction
+pattern ActionCopyToClipboard text = WorkspaceAct (WsCopyToClipboard text)
+
+pattern ActionReloadSkills :: TuiAction
+pattern ActionReloadSkills = WorkspaceAct WsReloadSkills
+
+pattern ActionRunAgent :: Text -> TuiAction
+pattern ActionRunAgent prompt = AgentAct (AgRunAgent prompt)
+
+pattern ActionSetGoal :: Text -> TuiAction
+pattern ActionSetGoal condition = AgentAct (AgSetGoal condition)
+
+pattern ActionKickoffGoal :: Text -> TuiAction
+pattern ActionKickoffGoal prompt = AgentAct (AgKickoffGoal prompt)
+
+pattern ActionDetachGoal :: TuiAction
+pattern ActionDetachGoal = AgentAct AgDetachGoal
+
+pattern ActionCancelAgent :: TuiAction
+pattern ActionCancelAgent = AgentAct AgCancelAgent
+
+pattern ActionQuit :: TuiAction
+pattern ActionQuit = SessionAct SessQuit
+
+pattern ActionScrollTranscript :: Int -> TuiAction
+pattern ActionScrollTranscript delta = ViewportAct (VpScrollTranscript delta)
+
+pattern ActionScrollPermission :: Int -> Int -> TuiAction
+pattern ActionScrollPermission askId delta = ViewportAct (VpScrollPermission askId delta)
+
+pattern ActionScrollHelp :: Int -> TuiAction
+pattern ActionScrollHelp delta = ViewportAct (VpScrollHelp delta)
+
+pattern ActionSetPermissionMode :: PermissionMode -> TuiAction
+pattern ActionSetPermissionMode mode = SessionAct (SessSetPermissionMode mode)
+
+pattern ActionRespondPermission :: Int -> Bool -> TuiAction
+pattern ActionRespondPermission askId approved = SessionAct (SessRespondPermission askId approved)
+
+pattern ActionDiscoverModels :: TuiAction
+pattern ActionDiscoverModels = ModelEffortAct MeDiscoverModels
+
+pattern ActionSelectModel :: ModelTarget -> TuiAction
+pattern ActionSelectModel target = ModelEffortAct (MeSelectModel target)
+
+pattern ActionToggleFavorite :: ModelTarget -> TuiAction
+pattern ActionToggleFavorite target = ModelEffortAct (MeToggleFavorite target)
+
+pattern ActionEffort :: Maybe Text -> TuiAction
+pattern ActionEffort requested = ModelEffortAct (MeEffort requested)
+
+pattern ActionListLogouts :: TuiAction
+pattern ActionListLogouts = SessionAct SessListLogouts
+
+pattern ActionLogout :: LogoutProvider -> TuiAction
+pattern ActionLogout provider = SessionAct (SessLogout provider)
 
 renderMaxTurns :: Maybe Int -> Text
 renderMaxTurns = maybe "∞" (T.pack . show)

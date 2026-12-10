@@ -231,72 +231,114 @@ resolveStoredInferenceConfig :: InferenceFlags -> Map Text Text -> Maybe Text ->
 resolveStoredInferenceConfig flags env content settings = runExceptT $
   resolveWithSaved (ExceptT (first T.unpack <$> savedOpenRouterKey)) flags env content settings
 
-resolveWithSaved :: Monad m => ExceptT String m (Maybe Text) -> InferenceFlags -> Map Text Text -> Maybe Text -> Settings -> ExceptT String m EnvConfig
-resolveWithSaved saved InferenceFlags{..} processEnv mDotEnvContent settings = do
-  let rawProvider = flagProvider <|> fromProcess "HACH_PROVIDER"
-                      <|> fromDotEnv "HACH_PROVIDER" <|> setLlmProvider settings
-  iface <- except $ maybe (Right InterfaceOpenRouter) parseInferenceInterface rawProvider
-  case iface of
-    InterfaceChatGPT -> do
-      case flagBaseUrl of
-        Just _ -> except $ Left "--base-url cannot be used with the ChatGPT plan."
-        Nothing -> pure ()
-      model <- except $ maybe (Left "Choose a ChatGPT plan model with --model. Run hach auth models chatgpt to list available models.") Right
-        ((flagModel >>= nonBlank) <|> (setModel settings >>= nonBlank))
-      conn <- except $ mkInferenceConnection iface openAIBaseUrl Nothing
-      pure (EnvConfig conn model settings)
-    InterfaceAntigravity -> externalConfig iface "Antigravity" antigravityEndpoint
-    InterfaceXAI -> externalConfig iface "Grok Build" xaiEndpoint
-    InterfaceOpenAICompatible -> do
-      let baseUrl = fromMaybe openAIBaseUrl
-            (flagBaseUrl <|> fromProcess "OPENAI_BASE_URL"
-               <|> fromDotEnv "OPENAI_BASE_URL" <|> setLlmBaseUrl settings)
-          mKey = nonBlankOf "OPENAI_API_KEY"
-          mModel = (flagModel >>= nonBlank)
-            <|> nonBlankOf "OPENAI_MODEL"
-            <|> (setModel settings >>= nonBlank)
-      model <- except $ maybe (Left compatibleModelMissing) Right mModel
-      conn <- except $ connection "OPENAI_API_KEY" iface baseUrl mKey
-      pure (EnvConfig conn model settings)
-    InterfaceOpenRouter -> do
-      let baseUrl = fromMaybe openRouterBaseUrl flagBaseUrl
-          mModel = (flagModel >>= nonBlank)
-            <|> (fromProcess "OPENROUTER_MODEL" >>= nonBlank)
-            <|> (mDotEnvContent >>= parseLineTwoModel . T.lines >>= nonBlank)
-            <|> (fromDotEnv "OPENROUTER_MODEL" >>= nonBlank)
-            <|> (setModel settings >>= nonBlank)
-      key <- case nonBlankOf "OPENROUTER_API_KEY" of
-        Just explicit -> pure explicit
-        Nothing | baseUrl == openRouterBaseUrl -> saved >>= except . maybe (Left openRouterKeyMissing) Right
-                | otherwise -> except (Left openRouterKeyMissing)
-      model <- except $ maybe (Left openRouterModelMissing) Right mModel
-      conn <- except $ connection "OPENROUTER_API_KEY" iface baseUrl (Just key)
-      pure (EnvConfig conn model settings)
+data InferenceContext = InferenceContext
+  { ctxFlags      :: !InferenceFlags
+  , ctxProcessEnv :: !(Map Text Text)
+  , ctxDotEnv     :: !(Map Text Text)
+  , ctxDotEnvText :: !(Maybe Text)
+  , ctxSettings   :: !Settings
+  }
+
+nonBlankText :: Text -> Maybe Text
+nonBlankText t =
+  let stripped = T.strip t
+  in if T.null stripped then Nothing else Just stripped
+
+lookupNonBlank :: Text -> InferenceContext -> Maybe Text
+lookupNonBlank name InferenceContext{..} =
+  (Map.lookup name ctxProcessEnv >>= nonBlankText)
+    <|> (Map.lookup name ctxDotEnv >>= nonBlankText)
+
+selectedModelOrSettings :: InferenceContext -> Maybe Text
+selectedModelOrSettings InferenceContext{..} =
+  (flagModel ctxFlags >>= nonBlankText) <|> (setModel ctxSettings >>= nonBlankText)
+
+rejectBaseUrlFor :: String -> InferenceFlags -> Either String ()
+rejectBaseUrlFor label InferenceFlags{..} = case flagBaseUrl of
+  Just _ -> Left ("--base-url cannot be used with " <> label <> ".")
+  Nothing -> Right ()
+
+mkKeyedConnection :: String -> InferenceInterface -> Text -> Maybe Text -> Either String InferenceConnection
+mkKeyedConnection keyName iface baseUrl mKey =
+  first formatErr (mkInferenceConnection iface baseUrl mKey)
   where
-    externalConfig iface label endpoint = do
-      case flagBaseUrl of
-        Just _ -> except $ Left ("--base-url cannot be used with " <> label <> ".")
-        Nothing -> pure ()
-      let model = fromMaybe "" ((flagModel >>= nonBlank) <|> (setModel settings >>= nonBlank))
-      conn <- except $ mkInferenceConnection iface endpoint Nothing
-      pure (EnvConfig conn model settings)
-    dotEnv = maybe Map.empty parseEnvContent mDotEnvContent
-    fromProcess name = Map.lookup name processEnv
-    fromDotEnv name = Map.lookup name dotEnv
+    formatErr err
+      | "Invalid base URL" `isPrefixOf` err = err
+      | otherwise = keyName <> " is invalid: " <> err
 
-    -- A blank key or model counts as absent, so dotenv can fill a blank
-    -- process value.
-    nonBlankOf name = (fromProcess name >>= nonBlank) <|> (fromDotEnv name >>= nonBlank)
-    nonBlank t = let s = T.strip t in if T.null s then Nothing else Just s
+resolveChatGPTConfig :: InferenceContext -> Either String EnvConfig
+resolveChatGPTConfig ctx@InferenceContext{..} = do
+  rejectBaseUrlFor "the ChatGPT plan" ctxFlags
+  model <- maybe (Left chatGPTModelMissing) Right (selectedModelOrSettings ctx)
+  conn <- mkInferenceConnection InterfaceChatGPT openAIBaseUrl Nothing
+  pure (EnvConfig conn model ctxSettings)
+  where
+    chatGPTModelMissing =
+      "Choose a ChatGPT plan model with --model. Run hach auth models chatgpt to list available models."
 
-    connection keyName iface baseUrl mKey =
-      first (\err -> if "Invalid base URL" `isPrefixOf` err then err else keyName <> " is invalid: " <> err)
-        (mkInferenceConnection iface baseUrl mKey)
+resolveExternalAgentConfig :: InferenceInterface -> String -> Text -> InferenceContext -> Either String EnvConfig
+resolveExternalAgentConfig iface label endpoint ctx@InferenceContext{..} = do
+  rejectBaseUrlFor label ctxFlags
+  let model = fromMaybe "" (selectedModelOrSettings ctx)
+  conn <- mkInferenceConnection iface endpoint Nothing
+  pure (EnvConfig conn model ctxSettings)
 
-    openRouterModelMissing =
-      "OpenRouter model not specified (use --model CLI flag, OPENROUTER_MODEL env var, line 2 of .env, or settings.json)"
+resolveOpenAICompatibleConfig :: InferenceContext -> Either String EnvConfig
+resolveOpenAICompatibleConfig ctx@InferenceContext{..} = do
+  let baseUrl = fromMaybe openAIBaseUrl
+        (flagBaseUrl ctxFlags
+          <|> Map.lookup "OPENAI_BASE_URL" ctxProcessEnv
+          <|> Map.lookup "OPENAI_BASE_URL" ctxDotEnv
+          <|> setLlmBaseUrl ctxSettings)
+      mKey = lookupNonBlank "OPENAI_API_KEY" ctx
+      mModel = (flagModel ctxFlags >>= nonBlankText)
+        <|> lookupNonBlank "OPENAI_MODEL" ctx
+        <|> (setModel ctxSettings >>= nonBlankText)
+  model <- maybe (Left compatibleModelMissing) Right mModel
+  conn <- mkKeyedConnection "OPENAI_API_KEY" InterfaceOpenAICompatible baseUrl mKey
+  pure (EnvConfig conn model ctxSettings)
+  where
     compatibleModelMissing =
       "openai-compatible model not specified (use --model CLI flag, OPENAI_MODEL env var or .env entry, or settings.json)"
+
+resolveOpenRouterKey :: Monad m => ExceptT String m (Maybe Text) -> Text -> InferenceContext -> ExceptT String m Text
+resolveOpenRouterKey saved baseUrl ctx = case lookupNonBlank "OPENROUTER_API_KEY" ctx of
+  Just explicit -> pure explicit
+  Nothing
+    | baseUrl == openRouterBaseUrl -> saved >>= except . maybe (Left openRouterKeyMissing) Right
+    | otherwise -> except (Left openRouterKeyMissing)
+
+resolveOpenRouterConfig :: Monad m => ExceptT String m (Maybe Text) -> InferenceContext -> ExceptT String m EnvConfig
+resolveOpenRouterConfig saved ctx@InferenceContext{..} = do
+  let baseUrl = fromMaybe openRouterBaseUrl (flagBaseUrl ctxFlags)
+      mModel = (flagModel ctxFlags >>= nonBlankText)
+        <|> (Map.lookup "OPENROUTER_MODEL" ctxProcessEnv >>= nonBlankText)
+        <|> (ctxDotEnvText >>= parseLineTwoModel . T.lines >>= nonBlankText)
+        <|> (Map.lookup "OPENROUTER_MODEL" ctxDotEnv >>= nonBlankText)
+        <|> (setModel ctxSettings >>= nonBlankText)
+  key <- resolveOpenRouterKey saved baseUrl ctx
+  model <- except $ maybe (Left openRouterModelMissing) Right mModel
+  conn <- except $ mkKeyedConnection "OPENROUTER_API_KEY" InterfaceOpenRouter baseUrl (Just key)
+  pure (EnvConfig conn model ctxSettings)
+  where
+    openRouterModelMissing =
+      "OpenRouter model not specified (use --model CLI flag, OPENROUTER_MODEL env var, line 2 of .env, or settings.json)"
+
+resolveWithSaved :: Monad m => ExceptT String m (Maybe Text) -> InferenceFlags -> Map Text Text -> Maybe Text -> Settings -> ExceptT String m EnvConfig
+resolveWithSaved saved flags processEnv mDotEnvContent settings = do
+  let dotEnv = maybe Map.empty parseEnvContent mDotEnvContent
+      ctx = InferenceContext flags processEnv dotEnv mDotEnvContent settings
+      rawProvider = flagProvider flags
+        <|> Map.lookup "HACH_PROVIDER" processEnv
+        <|> Map.lookup "HACH_PROVIDER" dotEnv
+        <|> setLlmProvider settings
+  iface <- except $ maybe (Right InterfaceOpenRouter) parseInferenceInterface rawProvider
+  case iface of
+    InterfaceChatGPT -> except (resolveChatGPTConfig ctx)
+    InterfaceAntigravity -> except (resolveExternalAgentConfig iface "Antigravity" antigravityEndpoint ctx)
+    InterfaceXAI -> except (resolveExternalAgentConfig iface "Grok Build" xaiEndpoint ctx)
+    InterfaceOpenAICompatible -> except (resolveOpenAICompatibleConfig ctx)
+    InterfaceOpenRouter -> resolveOpenRouterConfig saved ctx
 
 openRouterKeyMissing :: String
 openRouterKeyMissing =
@@ -428,8 +470,8 @@ buildSystemPrompt mProjectGuidelines =
 
 -- | Build the combined system prompt, appending project guidelines and optional custom instructions.
 buildSystemPromptWithAppend :: Maybe Text -> Maybe Text -> Text
-buildSystemPromptWithAppend mProjectGuidelines mAppend =
-  appendInstructions (buildSystemPrompt mProjectGuidelines) mAppend
+buildSystemPromptWithAppend mProjectGuidelines =
+  appendInstructions (buildSystemPrompt mProjectGuidelines)
 
 loadProfilePrompt :: ToolProfile -> FilePath -> Maybe Text -> IO (Text, Maybe FilePath)
 loadProfilePrompt StandardTools workspace extra = do

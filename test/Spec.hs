@@ -44,6 +44,9 @@ import qualified Hach.CLISpec as CLISpec
 import qualified Hach.TypesSpec as TypesSpec
 import qualified Hach.ShellOutputSpec as ShellOutputSpec
 import qualified Hach.UsageTelemetrySpec as UsageTelemetrySpec
+import qualified Hach.GoldenSpec as GoldenSpec
+import qualified Hach.DigitalTwinSpec as DigitalTwinSpec
+import qualified Hach.ComplexitySpec as ComplexitySpec
 
 main :: IO ()
 main = do
@@ -108,4 +111,7 @@ specs =
   , ("Hach.TypesSpec", describe "Hach.Types" TypesSpec.spec)
   , ("Hach.ShellOutputSpec", describe "Hach.ShellOutput" ShellOutputSpec.spec)
   , ("Hach.UsageTelemetrySpec", describe "Hach.UsageTelemetry" UsageTelemetrySpec.spec)
+  , ("Hach.GoldenSpec", describe "Hach.Golden" GoldenSpec.spec)
+  , ("Hach.DigitalTwinSpec", describe "Hach.DigitalTwin" DigitalTwinSpec.spec)
+  , ("Hach.ComplexitySpec", describe "Hach.Complexity" ComplexitySpec.spec)
   ]

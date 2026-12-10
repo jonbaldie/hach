@@ -17,17 +17,22 @@ module Hach.TUI.State
 
 import Hach.Core (preToolHookFailureMessage)
 import Hach.GoalCommand (GoalCommand(..), parseGoalCommand)
-import Hach.Inference (CostPolicy(..), ModelInfo(..), ProviderCapabilities(..), interfaceName)
+import Hach.Inference (CostPolicy(..), InferenceInterface, ModelInfo(..), ProviderCapabilities(..), interfaceName)
+import Hach.Logout (LogoutProvider)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (parseSkillInvocations, skillName)
 import Hach.TUI.Conversation (commitInterruptedTurn, compactVisibleConversation)
 import Hach.TUI.Grapheme (graphemes)
 import Hach.TUI.Models
-import Hach.TUI.Prompt (caretFromEnd, editAtCaret, leftCharsReversed, moveCaretTo, promptLength, promptWidth, resizePrompt, rightChars, wrapPrompt)
+import Hach.TUI.Prompt (PromptBuffer, caretFromEnd, editAtCaret, leftCharsReversed, moveCaretTo, promptLength, promptWidth, resizePrompt, rightChars, wrapPrompt)
 import Hach.TUI.Types
 import Hach.TUI.UI (formatTokens)
 import Hach.Types
   ( AgentEvent(..)
+  , TurnEvent(..)
+  , ToolEvent(..)
+  , GoalEvent(..)
+  , SessionPolicyEvent(..)
   , ExternalAgent(..)
   , externalAgentRunnerLabel
   , GoalState(..)
@@ -54,7 +59,7 @@ import Data.Char (isAlphaNum)
 import qualified Data.Foldable as Foldable
 import Data.List (findIndex)
 import qualified Data.List.NonEmpty as NonEmpty
-import Data.Maybe (fromMaybe, isJust, listToMaybe, maybeToList)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
 import qualified Data.Map.Strict as Map
 import Data.Sequence ((|>))
 import qualified Data.Sequence as Seq
@@ -77,20 +82,27 @@ applyProjectInitializationResult result state =
               , tsFocus = FocusInput
               }
 
+formatDiffResult :: Either T.Text T.Text -> T.Text
+formatDiffResult = either
+  ("Diff unavailable: " <>)
+  (\diff -> if T.null (T.strip diff)
+    then "Diff: no changes to tracked files against HEAD."
+    else "Diff against HEAD:\n" <> T.stripEnd diff)
+
+formatClipboardResult :: Either T.Text Int -> T.Text
+formatClipboardResult = either
+  ("Copy failed: " <>)
+  (\chars -> "Copied last response to clipboard (" <> T.pack (show chars) <> " characters).")
+
 -- | Report the outcome of an IO-backed slash command in the transcript.
 applySlashCommandResult :: SlashCommandResult -> TuiState -> TuiState
 applySlashCommandResult result state = case result of
-  DiffResult (Right diff)
-    | T.null (T.strip diff) -> tell "Diff: no changes to tracked files against HEAD."
-    | otherwise             -> tell ("Diff against HEAD:\n" <> T.stripEnd diff)
-  DiffResult (Left err) ->
-    tell ("Diff unavailable: " <> err)
+  DiffResult outcome ->
+    tell (formatDiffResult outcome)
   TaskListResult tasks ->
     tell ("Tasks:\n" <> T.stripEnd tasks)
-  ClipboardResult (Right chars) ->
-    tell ("Copied last response to clipboard (" <> T.pack (show chars) <> " characters).")
-  ClipboardResult (Left err) ->
-    tell ("Copy failed: " <> err)
+  ClipboardResult outcome ->
+    tell (formatClipboardResult outcome)
   SkillsReloaded catalog ->
     (tell ("Skills reloaded: " <> T.pack (show (Map.size catalog)) <> " available"))
       { tsSkills = catalog }
@@ -118,75 +130,114 @@ memoryNotice = \case
 -- yielding the updated state and any side-effecting 'TuiAction's.
 updateTui :: TuiEvent -> TuiState -> (TuiState, [TuiAction])
 updateTui event state = case event of
-  EvSubmit prompt ->
-    handleSubmitPrompt prompt state
-
-  EvUserKey key ->
-    handleUserKey key state
-
-  EvHarness agentEv ->
-    (handleAgentEvent agentEv (recordBilledUsage agentEv state), [])
-
-  EvAsyncPreToolHookFailure sessionEpoch modelEpoch
-    | sessionEpoch == tsSessionEpoch state && modelEpoch == tsModelEpoch state ->
-        (appendWarning preToolHookFailureMessage state, [])
-    | otherwise -> (state, [])
-
-  EvConversation messages
-    | tsCancelRequested state -> (state, [])
-    | otherwise -> (state { tsConversation = messages
-                          , tsRunTranscriptStart = Nothing
-                          , tsTranscript = case workerGeneration (tsRunState state) of
-                              Just run -> transcriptCommitToolContexts run (tsTranscript state)
-                              Nothing -> tsTranscript state }, [])
-
-  EvWorker runId workerEvent ->
-    let current = tsRunState state == RunActive runId
-    in case workerEvent of
-      WorkerAgent agentEv ->
-        let billed = recordBilledUsage agentEv state
-        in (if current then applyWorkerEvent agentEv billed else billed, [])
-      WorkerCheckpoint messages
-        | current, not (tsRunUsesGoal state), GoalGuidanceMsg{} : _ <- reverse messages ->
-            (state, [])  -- Keep the preceding answer, not the detached worker's proposed prompt.
-        | current -> (state { tsConversation = messages
-                            , tsRunTranscriptStart = Just (transcriptLength (tsTranscript state))
-                            , tsTranscript = transcriptCommitToolContexts runId (tsTranscript state) }, [])
-      WorkerGoalResolved goal history goalEvents
-        | current && tsRunUsesGoal state ->
-            let resolved = foldl (flip applyWorkerEvent) state (goalEvents ++ [EvGoalUpdated goal])
-            in (resolved { tsConversation = history
-                         , tsRunTranscriptStart = Nothing
-                         , tsTranscript = transcriptCommitToolContexts runId (tsTranscript resolved) }, [])
-      WorkerFinished messages terminal
-        | current -> finishRun runId [] messages terminal state
-      WorkerGoalFinished goalEvents messages terminal
-        | current -> finishRun runId goalEvents messages terminal state
-      _ -> (state, [])
-
+  EvSubmit prompt -> handleSubmitPrompt prompt state
+  EvUserKey key -> handleUserKey key state
+  EvHarness agentEv -> (handleAgentEvent agentEv (recordBilledUsage agentEv state), [])
+  EvAsyncPreToolHookFailure sessionEpoch modelEpoch ->
+    (handlePreToolHookFailure sessionEpoch modelEpoch state, [])
+  EvConversation messages -> (handleConversationSync messages state, [])
+  EvWorker runId workerEvent -> handleWorkerEvent runId workerEvent state
   EvGoalTick -> (state, [])
+  EvProviderModels generation iface catalog ->
+    (handleProviderModels generation iface catalog state, [])
+  EvModelDiscoveryDone generation -> (handleModelDiscoveryDone generation state, [])
 
-  EvProviderModels generation iface catalog | generation == tsCatalogGeneration state ->
-    let limits = Map.fromList [(miId m, n) | m <- providerModels catalog, Just n <- [miContext m]]
-        updated = state
-          { tsModelCatalogs = Map.insert iface catalog (tsModelCatalogs state)
-          , tsModelLimits = if iface == tsProvider state then Map.union limits (tsModelLimits state) else tsModelLimits state
-          }
-        picker = case tsPicker state of
-          Just (PickModel query index) ->
-            let selected = listToMaybe (drop index (tuiModelChoices state query))
-                rows = tuiModelChoices updated query
-                match (ListedModel a _) (ListedModel b _) = a == b
-                match a b = a == b
-                nextIndex = selected >>= \old -> findIndex (match old) rows
-            in Just (PickModel query (fromMaybe 0 nextIndex))
-          other -> other
-    in (updated { tsPicker = picker }, [])
+handlePreToolHookFailure :: Int -> Int -> TuiState -> TuiState
+handlePreToolHookFailure sessionEpoch modelEpoch state
+  | sessionEpoch == tsSessionEpoch state && modelEpoch == tsModelEpoch state =
+      appendWarning preToolHookFailureMessage state
+  | otherwise = state
 
-  EvModelDiscoveryDone generation | generation == tsCatalogGeneration state ->
-    (state { tsDiscoveringModels = False }, [])
-  EvProviderModels{} -> (state, [])
-  EvModelDiscoveryDone{} -> (state, [])
+handleConversationSync :: [Message] -> TuiState -> TuiState
+handleConversationSync messages state
+  | tsCancelRequested state = state
+  | otherwise = state
+      { tsConversation = messages
+      , tsRunTranscriptStart = Nothing
+      , tsTranscript = maybe (tsTranscript state) (`transcriptCommitToolContexts` tsTranscript state)
+          (workerGeneration (tsRunState state))
+      }
+
+handleWorkerEvent :: Int -> WorkerEvent -> TuiState -> (TuiState, [TuiAction])
+handleWorkerEvent runId workerEvent state
+  | tsRunState state == RunActive runId = handleActiveWorkerEvent runId workerEvent state
+  | otherwise = (handleStaleWorkerEvent workerEvent state, [])
+
+handleStaleWorkerEvent :: WorkerEvent -> TuiState -> TuiState
+handleStaleWorkerEvent = \case
+  WorkerAgent agentEv -> recordBilledUsage agentEv
+  WorkerCheckpoint{} -> id
+  WorkerCheckpointWritten -> id
+  WorkerGoalResolved{} -> id
+  WorkerFinished{} -> id
+  WorkerGoalFinished{} -> id
+
+handleActiveWorkerEvent :: Int -> WorkerEvent -> TuiState -> (TuiState, [TuiAction])
+handleActiveWorkerEvent runId workerEvent state = case workerEvent of
+  WorkerAgent agentEv ->
+    (applyWorkerEvent agentEv (recordBilledUsage agentEv state), [])
+  WorkerCheckpoint messages ->
+    (applyWorkerCheckpoint runId messages state, [])
+  WorkerCheckpointWritten ->
+    (state, [])
+  WorkerGoalResolved goal history goalEvents ->
+    (applyWorkerGoalResolved runId goal history goalEvents state, [])
+  WorkerFinished messages terminal ->
+    finishRun runId [] messages terminal state
+  WorkerGoalFinished goalEvents messages terminal ->
+    finishRun runId goalEvents messages terminal state
+
+applyWorkerCheckpoint :: Int -> [Message] -> TuiState -> TuiState
+applyWorkerCheckpoint runId messages state
+  | not (tsRunUsesGoal state), GoalGuidanceMsg{} : _ <- reverse messages = state
+  | otherwise = state
+      { tsConversation = messages
+      , tsRunTranscriptStart = Just (transcriptLength (tsTranscript state))
+      , tsTranscript = transcriptCommitToolContexts runId (tsTranscript state)
+      }
+
+applyWorkerGoalResolved :: Int -> GoalState -> [Message] -> [AgentEvent] -> TuiState -> TuiState
+applyWorkerGoalResolved runId goal history goalEvents state
+  | not (tsRunUsesGoal state) = state
+  | otherwise =
+      let resolved = foldl (flip applyWorkerEvent) state (goalEvents ++ [EvGoalUpdated goal])
+      in resolved
+           { tsConversation = history
+           , tsRunTranscriptStart = Nothing
+           , tsTranscript = transcriptCommitToolContexts runId (tsTranscript resolved)
+           }
+
+handleProviderModels :: Int -> InferenceInterface -> ProviderModels -> TuiState -> TuiState
+handleProviderModels generation iface catalog state
+  | generation /= tsCatalogGeneration state = state
+  | otherwise = updated { tsPicker = reselectPickerModel state updated (tsPicker state) }
+  where
+    limits = Map.fromList [(miId m, n) | m <- providerModels catalog, Just n <- [miContext m]]
+    updated = state
+      { tsModelCatalogs = Map.insert iface catalog (tsModelCatalogs state)
+      , tsModelLimits =
+          if iface == tsProvider state
+            then Map.union limits (tsModelLimits state)
+            else tsModelLimits state
+      }
+
+reselectPickerModel :: TuiState -> TuiState -> Maybe SessionPicker -> Maybe SessionPicker
+reselectPickerModel oldState newState = \case
+  Just (PickModel query index) ->
+    let selected = listToMaybe (drop index (tuiModelChoices oldState query))
+        rows = tuiModelChoices newState query
+        nextIndex = selected >>= \old -> findIndex (sameModelChoice old) rows
+    in Just (PickModel query (fromMaybe 0 nextIndex))
+  other -> other
+
+sameModelChoice :: ModelChoice -> ModelChoice -> Bool
+sameModelChoice (ListedModel a _) (ListedModel b _) = a == b
+sameModelChoice a b = a == b
+
+handleModelDiscoveryDone :: Int -> TuiState -> TuiState
+handleModelDiscoveryDone generation state
+  | generation == tsCatalogGeneration state = state { tsDiscoveringModels = False }
+  | otherwise = state
 
 applyWorkerEvent :: AgentEvent -> TuiState -> TuiState
 applyWorkerEvent event state = case event of
@@ -234,41 +285,46 @@ isBusy = \case
   StatusAwaitingPermission _   -> True
   _                            -> False
 
+formatCapacityPart :: Int -> Maybe Int -> T.Text
+formatCapacityPart contextTokens = \case
+  Just limit | limit > 0 ->
+    let pct = contextSaturationPercent contextTokens limit
+    in " — " <> formatTokens contextTokens <> "/" <> formatTokens limit <> " capacity (" <> T.pack (show pct) <> "%)"
+  _ ->
+    " — " <> formatTokens contextTokens <> "/? capacity"
+
+formatContextCostLine :: Int -> Maybe Int -> Maybe TokenUsage -> T.Text
+formatContextCostLine contextTokens mLimit mUsage =
+  let capacityPart = formatCapacityPart contextTokens mLimit
+  in case mUsage of
+    Just TokenUsage{..} ->
+      let cachePart = if tuCachedTokens > 0 then ", " <> formatTokens tuCachedTokens <> " cached" else ""
+          costPart = maybe "" (\c -> ", $" <> T.pack (printf "%.4f" c)) tuCost
+      in "Tokens: " <> formatTokens contextTokens <> " in context window (" <>
+         formatTokens tuPromptTokens <> " prompt" <> cachePart <> ", " <>
+         formatTokens tuCompletionTokens <> " completion" <> costPart <> ")" <> capacityPart
+    Nothing ->
+      "Tokens: " <> formatTokens contextTokens <> " in context window" <> capacityPart
+
+formatSessionCostLine :: SessionTokenUsage -> T.Text
+formatSessionCostLine stu =
+  let cachePart = if stuCachedTokens stu > 0 then ", " <> formatTokens (stuCachedTokens stu) <> " cached" else ""
+      evalPart = if stuEvaluationTokens stu > 0 then ", " <> formatTokens (stuEvaluationTokens stu) <> " goal-eval" else ""
+  in "Session Cumulative: " <> formatTokens (stuTotalTokens stu) <> " tokens (" <>
+     formatTokens (stuPromptTokens stu) <> " prompt" <> cachePart <> ", " <>
+     formatTokens (stuCompletionTokens stu) <> " completion" <> evalPart <> ")"
+
+formatApiCostLine :: Maybe Double -> CostPolicy -> T.Text
+formatApiCostLine (Just c) _ = "\nReported API Cost: $" <> T.pack (printf "%.4f" c)
+formatApiCostLine Nothing CostReportedOnly =
+  "\nAPI Cost: not reported by the endpoint (no estimate is made)"
+
 -- | Format a comprehensive cost and token breakdown report.
 formatCostReport :: TuiState -> T.Text
 formatCostReport state@TuiState{..} =
-  let mLimit = tuiModelContextLimit state
-      capacityPart = case mLimit of
-        Just limit | limit > 0 ->
-          let pct = contextSaturationPercent tsContextTokens limit
-          in " — " <> formatTokens tsContextTokens <> "/" <> formatTokens limit <> " capacity (" <> T.pack (show pct) <> "%)"
-        _ ->
-          " — " <> formatTokens tsContextTokens <> "/? capacity"
-      contextLine = case tsTokenUsage of
-        Just TokenUsage{..} ->
-          let cachePart = if tuCachedTokens > 0 then ", " <> formatTokens tuCachedTokens <> " cached" else ""
-              costPart = case tuCost of
-                Just c  -> ", $" <> T.pack (printf "%.4f" c)
-                Nothing -> ""
-          in "Tokens: " <> formatTokens tsContextTokens <> " in context window (" <>
-             formatTokens tuPromptTokens <> " prompt" <> cachePart <> ", " <>
-             formatTokens tuCompletionTokens <> " completion" <> costPart <> ")" <> capacityPart
-        Nothing ->
-          "Tokens: " <> formatTokens tsContextTokens <> " in context window" <> capacityPart
-
-      stu = tsDisplayedSessionTokens
-      cacheSessionPart = if stuCachedTokens stu > 0 then ", " <> formatTokens (stuCachedTokens stu) <> " cached" else ""
-      evalSessionPart = if stuEvaluationTokens stu > 0 then ", " <> formatTokens (stuEvaluationTokens stu) <> " goal-eval" else ""
-      sessionLine =
-        "Session Cumulative: " <> formatTokens (stuTotalTokens stu) <> " tokens (" <>
-        formatTokens (stuPromptTokens stu) <> " prompt" <> cacheSessionPart <> ", " <>
-        formatTokens (stuCompletionTokens stu) <> " completion" <> evalSessionPart <> ")"
-
-      costLine = case (stuTotalCost stu, tsCostPolicy) of
-        (Just c, _) -> "\nReported API Cost: $" <> T.pack (printf "%.4f" c)
-        (Nothing, CostReportedOnly) ->
-          "\nAPI Cost: not reported by the endpoint (no estimate is made)"
-  in contextLine <> "\n" <> sessionLine <> costLine
+  formatContextCostLine tsContextTokens (tuiModelContextLimit state) tsTokenUsage
+    <> "\n" <> formatSessionCostLine tsDisplayedSessionTokens
+    <> formatApiCostLine (stuTotalCost tsDisplayedSessionTokens) tsCostPolicy
 
 appendNotice :: T.Text -> TuiState -> TuiState
 appendNotice notice state = state { tsTranscript = appendTranscript [TiNotice notice] (tsTranscript state) }
@@ -338,190 +394,229 @@ startGoalRun condition state =
       (started, _) = startRun [TiUser kickoff] kickoff state
   in (started, [ActionKickoffGoal kickoff])
 
+type SlashHandler = TuiState -> (TuiState, [TuiAction])
+
+providerExternalAgent :: TuiState -> Maybe ExternalAgent
+providerExternalAgent state = case pcToolOwner (tsProviderCaps state) of
+  ExternalAgentTools owner -> Just owner
+  HachOwnedTools -> Nothing
+
+providerRunnerLabel :: TuiState -> T.Text
+providerRunnerLabel = maybe "Hach" externalAgentRunnerLabel . providerExternalAgent
+
+cmdNotice :: T.Text -> SlashHandler
+cmdNotice notice state = (appendNotice notice state, [])
+
+cmdAction :: TuiAction -> SlashHandler
+cmdAction action state = (state, [action])
+
+exactSlashCommands :: Map.Map T.Text SlashHandler
+exactSlashCommands = Map.fromList
+  [ ("/clear", cmdClearSession)
+  , ("/new", cmdClearSession)
+  , ("/logout", cmdLogout)
+  , ("/help", \s -> (s { tsShowHelp = True }, []))
+  , ("/cost reset", cmdCostReset)
+  , ("/cost clear", cmdCostReset)
+  , ("/cost", \s -> (appendNotice (formatCostReport s) s, []))
+  , ("/compact", cmdCompact)
+  , ("/exit", cmdQuit)
+  , ("/quit", cmdQuit)
+  , ("/model", openModelPicker "")
+  , ("/models", openModelPicker "")
+  , ("/model list", openModelPicker "")
+  , ("/model next", cycleModel)
+  , ("/model favorite", cmdModelFavorite)
+  , ("/effort", \s -> whenModelIdle s [ActionEffort Nothing])
+  , ("/config", cmdConfig)
+  , ("/context", cmdContext)
+  , ("/resume", cmdResume)
+  , ("/plan", cmdPlan)
+  , ("/diff", cmdAction ActionShowDiff)
+  , ("/tasks", cmdAction ActionListTasks)
+  , ("/theme", \s -> (appendNotice (themeNotice (tsTheme s)) s, []))
+  , ("/status", cmdStatus)
+  , ("/memory", \s -> (appendNotice (memoryNotice (tsProjectInstructions s)) s, []))
+  , ("/init", cmdAction ActionInitializeProject)
+  , ("/permissions", cmdPermissions)
+  , ("/fewer-permission-prompts", cmdAcceptEdits)
+  , ("/doctor", cmdNotice "/doctor is not implemented: no health checks were run.")
+  , ("/copy", cmdCopy)
+  , ("/reload-skills", cmdAction ActionReloadSkills)
+  , ("/mcp", cmdNotice "/mcp is not implemented: Hach does not connect to MCP servers yet.")
+  , ("/plugin", cmdNotice "/plugin is not implemented: Hach has no plugin system yet.")
+  ]
+
+prefixSlashCommands :: [(T.Text, T.Text -> SlashHandler)]
+prefixSlashCommands =
+  [ ("/logout ", const (cmdNotice "Run /logout and choose a provider."))
+  , ("/model list ", openModelPicker . T.strip)
+  , ("/model ", cmdSelectModel)
+  , ("/effort ", \effort s -> whenModelIdle s [ActionEffort (Just (T.strip effort))])
+  ]
+
+lookupPrefixCommand :: T.Text -> Maybe SlashHandler
+lookupPrefixCommand trimmed =
+  listToMaybe [handler arg | (prefix, handler) <- prefixSlashCommands, Just arg <- [T.stripPrefix prefix trimmed]]
+
 -- | Handle submitting a user task prompt.
 handleSubmitPrompt :: T.Text -> TuiState -> (TuiState, [TuiAction])
 handleSubmitPrompt rawPrompt state
   | T.null trimmed = (state, [])
-  | trimmed `elem` ["/clear", "/new"] =
-      let busy = isBusy (tsStatus state)
-          actions = if busy then [ActionCancelAgent] else []
-          newStatus = if busy then StatusIdle else tsStatus state
-      in ( submitted
-              { tsTranscript = emptyTranscript
-              , tsConversation = []
-              , tsSessionEpoch = tsSessionEpoch state + 1
-              , tsTranscriptScroll = 0
-              , tsTranscriptScrollMode = FollowTail
-              , tsSelectedToolIndex = 0
-              , tsGoalState = Nothing
-              , tsLastAchievedGoal = Nothing
-              , tsRunState = stopRun (tsRunState state)
-              , tsRunTranscriptStart = Nothing
-              , tsRunUsesGoal = False
-              , tsQueuedGoal = False
-              , tsStatus = newStatus
-              , tsCancelRequested = if busy then True else False
-              , tsContextTokens = 0
-              , tsTokenUsage = Nothing
-              , tsUsageStatus = UsageVerified
-              , tsPendingAsk = Nothing
-              , tsStreamingReply = Nothing
-              }
-         , actions
-         )
-  | trimmed == "/logout" = case tsRunState state of
-      RunIdle _ -> (submitted, [ActionListLogouts])
-      RunActive _ -> (appendNotice "Wait for the current turn to finish before signing out." submitted, [])
-  | "/logout " `T.isPrefixOf` trimmed =
-      (appendNotice "Run /logout and choose a provider." submitted, [])
-  | trimmed == "/help" =
-      (submitted { tsShowHelp = True }, [])
-  | trimmed == "/cost reset" || trimmed == "/cost clear" =
-      let newTranscript = appendTranscript [DiNotice "Session token usage reset to 0."] (tsTranscript state)
-      in ( submitted
-              { tsTranscript = newTranscript
-              , tsDisplayedSessionTokens = initialSessionTokenUsage
-              }
-         , []
-         )
-  | trimmed == "/cost" =
-      let costNotice = formatCostReport state
-          newTranscript = appendTranscript [DiNotice costNotice] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
-  | trimmed == "/compact" =
-      if pcSupportsCompaction (tsProviderCaps state)
-        then
-          let compacted = compactVisibleConversation submitted
-              compactions =
-                if tsConversation compacted /= tsConversation submitted
-                  then tsManualCompactions compacted + 1
-                  else tsManualCompactions compacted
-          in (compacted { tsManualCompactions = compactions }, [])
-        else (appendNotice ("Context compaction is managed by " <> runnerLabel <> " for this provider.") submitted, [])
-  | trimmed `elem` ["/exit", "/quit"] =
-      (submitted { tsShouldQuit = True }, [ActionQuit])
-  | trimmed == "/model" || trimmed == "/models" =
-      openModelPicker "" submitted
-  | trimmed == "/model next" =
-      cycleModel submitted
-  | trimmed == "/model favorite" =
-      if validModelId (tsModelName state)
-        then (submitted, [ActionToggleFavorite (tuiModelTarget state)])
-        else (appendNotice "Choose a named model before saving a favorite." submitted, [])
-  | trimmed == "/model list" =
-      openModelPicker "" submitted
-  | Just query <- T.stripPrefix "/model list " trimmed =
-      openModelPicker (T.strip query) submitted
-  | Just model <- T.stripPrefix "/model " trimmed =
-      case modelTarget (tsProvider state) model of
-        Just target -> whenModelIdle submitted [ActionSelectModel target]
-        Nothing -> (appendNotice "Usage: /model [PROVIDER] MODEL_ID" submitted, [])
-  | trimmed == "/effort" =
-      whenModelIdle submitted [ActionEffort Nothing]
-  | Just effort <- T.stripPrefix "/effort " trimmed =
-      whenModelIdle submitted [ActionEffort (Just (T.strip effort))]
-  | trimmed == "/config" =
-      let runnerPart = maybe "" ((", Tool runner: " <>) . externalAgentRunnerLabel) agent
-          effort = maybe "default" effortLevelName (tsEffort state)
-          notice = "Configuration: provider=" <> interfaceName (tsProvider state)
-            <> ", model=" <> tsModelName state <> ", effort=" <> effort <> ", maxTurns=" <> renderMaxTurns (tsMaxTurns state) <> runnerPart
-          newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
-  | trimmed == "/context" =
-      let notice = "Context tokens: " <> formatTokens (tsContextTokens state) <> " tracked"
-          newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
-  | trimmed == "/resume", agent == Just GrokAgent =
-      (appendNotice "Grok Build session resume is unsupported." submitted, [])
-  | trimmed == "/resume" =
-      let newTranscript = appendTranscript [DiNotice "/resume is not available inside the TUI. Restart with hach --continue to resume the latest session in this workspace, or hach --session-id <ID> for a specific one."] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
-  | trimmed == "/plan" =
-      if pcSupportsHachPermissions (tsProviderCaps state)
-        then
-          let newTranscript = appendTranscript [DiNotice "Plan mode activated. Read-only actions allowed."] (tsTranscript state)
-          in ( submitted
-                  { tsTranscript = newTranscript
-                  , tsPermissionMode = ModePlan
-                  }
-             , [ActionSetPermissionMode ModePlan]
-             )
-        else (appendNotice ("Plan mode is not supported when " <> runnerLabel <> " runs tools.") submitted, [])
-  | trimmed == "/diff" =
-      (submitted, [ActionShowDiff])
-  | trimmed == "/tasks" =
-      (submitted, [ActionListTasks])
-  | trimmed == "/theme" =
-      let newTranscript = appendTranscript [DiNotice (themeNotice (tsTheme state))] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
-  | trimmed == "/status" =
-      let runnerPart = maybe "" ((" | Tool runner: " <>) . externalAgentRunnerLabel) agent
-          notice = "Status: " <> (if isBusy (tsStatus state) then "busy" else "idle") <> " | Model: " <> tsModelName state <> " | Turn: " <> T.pack (show (tsCurrentTurn state)) <> "/" <> renderMaxTurns (tsMaxTurns state) <> runnerPart
-          goalLine = maybe "" (\goal -> "\nGoal active (" <> goalSummaryText goal <> "): " <> gsCondition goal) (activeTuiGoal state)
-          newTranscript = appendTranscript [DiNotice (notice <> goalLine)] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
-  | trimmed == "/memory" =
-      let newTranscript = appendTranscript [DiNotice (memoryNotice (tsProjectInstructions state))] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
-  | trimmed == "/init" =
-      (submitted, [ActionInitializeProject])
-  | trimmed == "/permissions" =
-      if pcSupportsHachPermissions (tsProviderCaps state)
-        then
-          let notice = "Permissions policy: " <> permissionModeName (tsPermissionMode state)
-              newTranscript = appendTranscript [DiNotice notice] (tsTranscript state)
-          in (submitted { tsTranscript = newTranscript }, [])
-        else (appendNotice ("Permission rules are managed by " <> runnerLabel <> " for this provider.") submitted, [])
-  | trimmed == "/fewer-permission-prompts" =
-      if pcSupportsHachPermissions (tsProviderCaps state)
-        then
-          let newTranscript = appendTranscript [DiNotice "Permissions set to acceptEdits: Auto-approving file edits."] (tsTranscript state)
-          in ( submitted
-                  { tsTranscript = newTranscript
-                  , tsPermissionMode = ModeAcceptEdits
-                  }
-             , [ActionSetPermissionMode ModeAcceptEdits]
-             )
-        else (appendNotice ("Permission rules are managed by " <> runnerLabel <> " for this provider.") submitted, [])
-  | trimmed == "/doctor" =
-      let newTranscript = appendTranscript [DiNotice "/doctor is not implemented: no health checks were run."] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
-  | trimmed == "/copy" =
-      case lastAssistantText state of
-           Just reply -> (submitted, [ActionCopyToClipboard reply])
-           Nothing ->
-             ( submitted { tsTranscript = appendTranscript [DiNotice "Nothing to copy: there is no assistant response yet."] (tsTranscript state) }
-             , []
-             )
-  | trimmed == "/reload-skills" =
-      (submitted, [ActionReloadSkills])
-  | trimmed == "/mcp" =
-      let newTranscript = appendTranscript [DiNotice "/mcp is not implemented: Hach does not connect to MCP servers yet."] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
-  | trimmed == "/plugin" =
-      let newTranscript = appendTranscript [DiNotice "/plugin is not implemented: Hach has no plugin system yet."] (tsTranscript state)
-      in (submitted { tsTranscript = newTranscript }, [])
-  | Just command <- parseGoalCommand trimmed =
-      if not (pcSupportsGoals (tsProviderCaps state))
-        then (appendNotice ("/goal is not supported when " <> runnerLabel <> " runs tools.") submitted, [])
-        else
-          let tell notice = (appendNotice notice submitted, [])
-          in case command of
-            GoalStatusQuery -> tell (goalStatusText (activeTuiGoal state <|> tsLastAchievedGoal state))
-            ClearGoal -> clearGoal submitted
-            InvalidGoal notice -> tell notice
-            SetGoal condition -> (submitted, [ActionSetGoal condition])
-  | otherwise =
-      let (_, invokedSkills) = parseSkillInvocations (tsSkills state) trimmed
-          skillNotices = [ DiNotice ("Activated skill: " <> skillName s) | s <- invokedSkills ]
-      in startRun (DiUser trimmed : skillNotices) trimmed submitted
+  | Just handler <- Map.lookup trimmed exactSlashCommands = handler submitted
+  | Just handler <- lookupPrefixCommand trimmed = handler submitted
+  | Just command <- parseGoalCommand trimmed = handleGoalCommand command submitted
+  | otherwise = submitUserPrompt trimmed submitted
   where
     trimmed = T.strip rawPrompt
     submitted = rememberPrompt trimmed state
-    agent = case pcToolOwner (tsProviderCaps state) of
-      ExternalAgentTools owner -> Just owner
-      HachOwnedTools -> Nothing
-    runnerLabel = maybe "Hach" externalAgentRunnerLabel agent
+
+resetConversationSession :: TuiState -> TuiState
+resetConversationSession state = state
+  { tsTranscript = emptyTranscript
+  , tsConversation = []
+  , tsSessionEpoch = tsSessionEpoch state + 1
+  , tsTranscriptScroll = 0
+  , tsTranscriptScrollMode = FollowTail
+  , tsSelectedToolIndex = 0
+  , tsGoalState = Nothing
+  , tsLastAchievedGoal = Nothing
+  , tsRunTranscriptStart = Nothing
+  , tsContextTokens = 0
+  , tsTokenUsage = Nothing
+  , tsUsageStatus = UsageVerified
+  , tsStreamingReply = Nothing
+  }
+
+cmdClearSession :: SlashHandler
+cmdClearSession state =
+  let busy = isBusy (tsStatus state)
+      cleared = (resetConversationSession state)
+        { tsRunState = stopRun (tsRunState state)
+        , tsRunUsesGoal = False
+        , tsQueuedGoal = False
+        , tsStatus = if busy then StatusIdle else tsStatus state
+        , tsCancelRequested = busy
+        , tsPendingAsk = Nothing
+        }
+  in (cleared, [ActionCancelAgent | busy])
+
+cmdLogout :: SlashHandler
+cmdLogout state = case tsRunState state of
+  RunIdle _ -> (state, [ActionListLogouts])
+  RunActive _ -> (appendNotice "Wait for the current turn to finish before signing out." state, [])
+
+cmdCostReset :: SlashHandler
+cmdCostReset state =
+  ( appendNotice "Session token usage reset to 0."
+      state { tsDisplayedSessionTokens = initialSessionTokenUsage }
+  , []
+  )
+
+cmdCompact :: SlashHandler
+cmdCompact state
+  | pcSupportsCompaction (tsProviderCaps state) =
+      let compacted = compactVisibleConversation state
+          compactions
+            | tsConversation compacted /= tsConversation state = tsManualCompactions compacted + 1
+            | otherwise = tsManualCompactions compacted
+      in (compacted { tsManualCompactions = compactions }, [])
+  | otherwise =
+      cmdNotice ("Context compaction is managed by " <> providerRunnerLabel state <> " for this provider.") state
+
+cmdQuit :: SlashHandler
+cmdQuit state = (state { tsShouldQuit = True }, [ActionQuit])
+
+cmdModelFavorite :: SlashHandler
+cmdModelFavorite state
+  | validModelId (tsModelName state) = (state, [ActionToggleFavorite (tuiModelTarget state)])
+  | otherwise = cmdNotice "Choose a named model before saving a favorite." state
+
+cmdSelectModel :: T.Text -> SlashHandler
+cmdSelectModel model state = case modelTarget (tsProvider state) model of
+  Just target -> whenModelIdle state [ActionSelectModel target]
+  Nothing -> cmdNotice "Usage: /model [PROVIDER] MODEL_ID" state
+
+cmdConfig :: SlashHandler
+cmdConfig state =
+  let runnerPart = maybe "" ((", Tool runner: " <>) . externalAgentRunnerLabel) (providerExternalAgent state)
+      effort = maybe "default" effortLevelName (tsEffort state)
+      notice = "Configuration: provider=" <> interfaceName (tsProvider state)
+        <> ", model=" <> tsModelName state
+        <> ", effort=" <> effort
+        <> ", maxTurns=" <> renderMaxTurns (tsMaxTurns state)
+        <> runnerPart
+  in cmdNotice notice state
+
+cmdContext :: SlashHandler
+cmdContext state =
+  cmdNotice ("Context tokens: " <> formatTokens (tsContextTokens state) <> " tracked") state
+
+cmdResume :: SlashHandler
+cmdResume state
+  | providerExternalAgent state == Just GrokAgent =
+      cmdNotice "Grok Build session resume is unsupported." state
+  | otherwise =
+      cmdNotice "/resume is not available inside the TUI. Restart with hach --continue to resume the latest session in this workspace, or hach --session-id <ID> for a specific one." state
+
+cmdPlan :: SlashHandler
+cmdPlan state
+  | pcSupportsHachPermissions (tsProviderCaps state) =
+      ( appendNotice "Plan mode activated. Read-only actions allowed."
+          state { tsPermissionMode = ModePlan }
+      , [ActionSetPermissionMode ModePlan]
+      )
+  | otherwise =
+      cmdNotice ("Plan mode is not supported when " <> providerRunnerLabel state <> " runs tools.") state
+
+cmdStatus :: SlashHandler
+cmdStatus state =
+  let runnerPart = maybe "" ((" | Tool runner: " <>) . externalAgentRunnerLabel) (providerExternalAgent state)
+      busyLabel = if isBusy (tsStatus state) then "busy" else "idle"
+      notice = "Status: " <> busyLabel
+        <> " | Model: " <> tsModelName state
+        <> " | Turn: " <> T.pack (show (tsCurrentTurn state)) <> "/" <> renderMaxTurns (tsMaxTurns state)
+        <> runnerPart
+      goalLine = maybe "" (\goal -> "\nGoal active (" <> goalSummaryText goal <> "): " <> gsCondition goal) (activeTuiGoal state)
+  in cmdNotice (notice <> goalLine) state
+
+cmdPermissions :: SlashHandler
+cmdPermissions state
+  | pcSupportsHachPermissions (tsProviderCaps state) =
+      cmdNotice ("Permissions policy: " <> permissionModeName (tsPermissionMode state)) state
+  | otherwise =
+      cmdNotice ("Permission rules are managed by " <> providerRunnerLabel state <> " for this provider.") state
+
+cmdAcceptEdits :: SlashHandler
+cmdAcceptEdits state
+  | pcSupportsHachPermissions (tsProviderCaps state) =
+      ( appendNotice "Permissions set to acceptEdits: Auto-approving file edits."
+          state { tsPermissionMode = ModeAcceptEdits }
+      , [ActionSetPermissionMode ModeAcceptEdits]
+      )
+  | otherwise =
+      cmdNotice ("Permission rules are managed by " <> providerRunnerLabel state <> " for this provider.") state
+
+cmdCopy :: SlashHandler
+cmdCopy state = case lastAssistantText state of
+  Just reply -> (state, [ActionCopyToClipboard reply])
+  Nothing -> cmdNotice "Nothing to copy: there is no assistant response yet." state
+
+handleGoalCommand :: GoalCommand -> SlashHandler
+handleGoalCommand command state
+  | not (pcSupportsGoals (tsProviderCaps state)) =
+      cmdNotice ("/goal is not supported when " <> providerRunnerLabel state <> " runs tools.") state
+  | otherwise = case command of
+      GoalStatusQuery -> cmdNotice (goalStatusText (activeTuiGoal state <|> tsLastAchievedGoal state)) state
+      ClearGoal -> clearGoal state
+      InvalidGoal notice -> cmdNotice notice state
+      SetGoal condition -> (state, [ActionSetGoal condition])
+
+submitUserPrompt :: T.Text -> SlashHandler
+submitUserPrompt trimmed state =
+  let (_, invokedSkills) = parseSkillInvocations (tsSkills state) trimmed
+      skillNotices = [DiNotice ("Activated skill: " <> skillName s) | s <- invokedSkills]
+  in startRun (DiUser trimmed : skillNotices) trimmed state
 
 clearGoal :: TuiState -> (TuiState, [TuiAction])
 clearGoal state = case activeTuiGoal state of
@@ -561,37 +656,38 @@ interruptRun status state =
 
 -- | Process user keypress events.
 handleUserKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
-handleUserKey key state@TuiState{..} =
-  -- 1. Global shortcuts (work in any focus mode)
-  case key of
-    KeyCtrl 'q' ->
-      (state { tsShouldQuit = True }, [ActionQuit])
+handleUserKey key state =
+  fromMaybe (handleOverlayOrFocusKey key state) (handleGlobalKey key state)
 
-    KeyCtrl 'c'
-      | isBusy tsStatus ->
-          (interruptRun (StatusError "Turn cancelled by user.") state, [ActionCancelAgent])
-      | otherwise ->
-          (state { tsShouldQuit = True }, [ActionQuit])
+handleGlobalKey :: UserKey -> TuiState -> Maybe (TuiState, [TuiAction])
+handleGlobalKey key state@TuiState{..} = case key of
+  KeyCtrl 'q' -> Just (state { tsShouldQuit = True }, [ActionQuit])
+  KeyCtrl 'c'
+    | isBusy tsStatus ->
+        Just (interruptRun (StatusError "Turn cancelled by user.") state, [ActionCancelAgent])
+    | otherwise -> Just (state { tsShouldQuit = True }, [ActionQuit])
+  KeyEsc -> Just (handleEscKey state)
+  _ -> Nothing
 
-    KeyEsc
-      | isJust tsPicker -> (state { tsPicker = Nothing }, [])
-      | tsShowHelp && not (isJust tsPendingAsk) ->
-          (state { tsShowHelp = False }, [])
-      | isBusy tsStatus ->
-          (interruptRun (StatusError "Turn cancelled by user.") state, [ActionCancelAgent])
-      | otherwise ->
-          (state, [])
+handleEscKey :: TuiState -> (TuiState, [TuiAction])
+handleEscKey state@TuiState{..}
+  | isJust tsPicker = (state { tsPicker = Nothing }, [])
+  | tsShowHelp && isNothing tsPendingAsk = (state { tsShowHelp = False }, [])
+  | isBusy tsStatus = (interruptRun (StatusError "Turn cancelled by user.") state, [ActionCancelAgent])
+  | otherwise = (state, [])
 
-    other ->
-      case tsPendingAsk of
-        Just prompt -> handlePermissionKey other prompt state
-        Nothing
-          | Just picker <- tsPicker -> handlePicker other picker state
-          | tsShowHelp -> case other of
-              KeyF1 -> (state { tsShowHelp = False }, [])
-              KeyChar '?' -> (state { tsShowHelp = False }, [])
-              _ -> (state, map ActionScrollHelp (maybeToList (overlayScrollDelta other)))
-          | otherwise -> handleUnaskedKey other state
+handleOverlayOrFocusKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
+handleOverlayOrFocusKey key state@TuiState{..}
+  | Just prompt <- tsPendingAsk = handlePermissionKey key prompt state
+  | Just picker <- tsPicker = handlePicker key picker state
+  | tsShowHelp = handleHelpKey key state
+  | otherwise = handleUnaskedKey key state
+
+handleHelpKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
+handleHelpKey key state = case key of
+  KeyF1 -> (state { tsShowHelp = False }, [])
+  KeyChar '?' -> (state { tsShowHelp = False }, [])
+  _ -> (state, map ActionScrollHelp (maybeToList (overlayScrollDelta key)))
 
 whenModelIdle :: TuiState -> [TuiAction] -> (TuiState, [TuiAction])
 whenModelIdle state actions = case tsRunState state of
@@ -612,39 +708,69 @@ cycleModel state = case tsModelFavorites state of
           _ -> first
     in whenModelIdle state [ActionSelectModel next]
 
+clampPickerIndex :: Int -> Int -> Int
+clampPickerIndex count = max 0 . min (count - 1)
+
+setModelPicker :: T.Text -> Int -> TuiState -> (TuiState, [TuiAction])
+setModelPicker query index state = (state { tsPicker = Just (PickModel query index) }, [])
+
+isInlineQueryChar :: Char -> Bool
+isInlineQueryChar c = c /= '\n' && c /= '\t'
+
 handlePicker :: UserKey -> SessionPicker -> TuiState -> (TuiState, [TuiAction])
 handlePicker key picker state = case picker of
-  PickModel query index ->
-    let rows = tuiModelChoices state query
-        set q i = (state { tsPicker = Just (PickModel q i) }, [])
-        selected = listToMaybe (drop index rows)
-    in case key of
-      KeyEnter -> case selected of
-        Just (ListedModel target _) -> whenModelIdle state { tsPicker = Nothing } [ActionSelectModel target]
-        Just (ManualModel iface) -> set (interfaceName iface <> ":") 0
-        Nothing -> (state, [])
-      KeyTab | Just (ListedModel target _) <- selected -> (state, [ActionToggleFavorite target])
-      KeyBackspace -> set (T.dropEnd 1 query) 0
-      KeyCtrl 'u' -> set "" 0
-      KeyChar c | T.length query < 220 && c /= '\n' -> set (T.snoc query c) 0
-      KeyPaste text -> set (T.take 220 (query <> T.takeWhile (\c -> c /= '\n' && c /= '\t') text)) 0
-      _ | Just delta <- overlayScrollDelta key -> set query (clamp (length rows) (index + delta))
-        | otherwise -> (state, [])
-  PickLogout providers index -> case key of
-    KeyEnter | provider : _ <- drop index (NonEmpty.toList providers) ->
-      (state { tsPicker = Nothing }, [ActionLogout provider])
-    _ | Just delta <- overlayScrollDelta key ->
-        (state { tsPicker = Just (PickLogout providers (clamp (length providers) (index + delta))) }, [])
-      | otherwise -> (state, [])
-  PickEffort index -> case key of
-    KeyEnter | effort : _ <- drop index (tuiEffortChoices state) ->
-      whenModelIdle state { tsPicker = Nothing }
-        [ActionEffort (Just (maybe "default" effortLevelName effort))]
-    _ | Just delta <- overlayScrollDelta key ->
-        (state { tsPicker = Just (PickEffort (clamp (length (tuiEffortChoices state)) (index + delta))) }, [])
-      | otherwise -> (state, [])
+  PickModel query index -> handleModelPickerKey key query index state
+  PickLogout providers index -> handleLogoutPickerKey key providers index state
+  PickEffort index -> handleEffortPickerKey key index state
+
+handleModelPickerKey :: UserKey -> T.Text -> Int -> TuiState -> (TuiState, [TuiAction])
+handleModelPickerKey key query index state
+  | Just delta <- overlayScrollDelta key =
+      setModelPicker query (clampPickerIndex (length rows) (index + delta)) state
+  | otherwise = case key of
+      KeyEnter -> selectModelChoice selected state
+      KeyTab -> toggleSelectedFavorite selected state
+      _ -> editModelPickerQuery key query state
   where
-    clamp count = max 0 . min (count - 1)
+    rows = tuiModelChoices state query
+    selected = listToMaybe (drop index rows)
+
+selectModelChoice :: Maybe ModelChoice -> TuiState -> (TuiState, [TuiAction])
+selectModelChoice choice state = case choice of
+  Just (ListedModel target _) -> whenModelIdle state { tsPicker = Nothing } [ActionSelectModel target]
+  Just (ManualModel iface) -> setModelPicker (interfaceName iface <> ":") 0 state
+  Nothing -> (state, [])
+
+toggleSelectedFavorite :: Maybe ModelChoice -> TuiState -> (TuiState, [TuiAction])
+toggleSelectedFavorite (Just (ListedModel target _)) state = (state, [ActionToggleFavorite target])
+toggleSelectedFavorite _ state = (state, [])
+
+editModelPickerQuery :: UserKey -> T.Text -> TuiState -> (TuiState, [TuiAction])
+editModelPickerQuery key query state = case key of
+  KeyBackspace -> setModelPicker (T.dropEnd 1 query) 0 state
+  KeyCtrl 'u' -> setModelPicker "" 0 state
+  KeyChar c | T.length query < 220 && c /= '\n' -> setModelPicker (T.snoc query c) 0 state
+  KeyPaste text -> setModelPicker (T.take 220 (query <> T.takeWhile isInlineQueryChar text)) 0 state
+  _ -> (state, [])
+
+handleLogoutPickerKey :: UserKey -> NonEmpty.NonEmpty LogoutProvider -> Int -> TuiState -> (TuiState, [TuiAction])
+handleLogoutPickerKey key providers index state = case key of
+  KeyEnter | provider : _ <- drop index (NonEmpty.toList providers) ->
+    (state { tsPicker = Nothing }, [ActionLogout provider])
+  _ | Just delta <- overlayScrollDelta key ->
+      (state { tsPicker = Just (PickLogout providers (clampPickerIndex (length providers) (index + delta))) }, [])
+    | otherwise -> (state, [])
+
+handleEffortPickerKey :: UserKey -> Int -> TuiState -> (TuiState, [TuiAction])
+handleEffortPickerKey key index state = case key of
+  KeyEnter | effort : _ <- drop index choices ->
+    whenModelIdle state { tsPicker = Nothing }
+      [ActionEffort (Just (maybe "default" effortLevelName effort))]
+  _ | Just delta <- overlayScrollDelta key ->
+      (state { tsPicker = Just (PickEffort (clampPickerIndex (length choices) (index + delta))) }, [])
+    | otherwise -> (state, [])
+  where
+    choices = tuiEffortChoices state
 
 overlayScrollDelta :: UserKey -> Maybe Int
 overlayScrollDelta = \case
@@ -656,66 +782,71 @@ overlayScrollDelta = \case
   KeyScrollDown -> Just 3
   _             -> Nothing
 
+permissionDecisionKey :: UserKey -> Maybe Bool
+permissionDecisionKey key = lookup key
+  [ (KeyChar 'y', True)
+  , (KeyChar 'Y', True)
+  , (KeyEnter, True)
+  , (KeyChar 'n', False)
+  , (KeyChar 'N', False)
+  ]
+
 handlePermissionKey :: UserKey -> PermissionPrompt -> TuiState -> (TuiState, [TuiAction])
-handlePermissionKey key prompt state = case key of
-  _ | Just delta <- overlayScrollDelta key -> (state, [ActionScrollPermission (ppId prompt) delta])
-  KeyChar 'y' -> approve
-  KeyChar 'Y' -> approve
-  KeyEnter    -> approve
-  KeyChar 'n' -> deny
-  KeyChar 'N' -> deny
-  _           -> (state, [])
+handlePermissionKey key prompt state = case overlayScrollDelta key of
+  Just delta -> (state, [ActionScrollPermission (ppId prompt) delta])
+  Nothing -> maybe (state, []) respond (permissionDecisionKey key)
   where
-    approve =
-      ( state { tsPendingAsk = Nothing, tsStatus = StatusRunningTool (ppTool prompt) }
-      , [ActionRespondPermission (ppId prompt) True]
-      )
-    deny =
-      ( state { tsPendingAsk = Nothing, tsStatus = StatusThinking }
-      , [ActionRespondPermission (ppId prompt) False]
-      )
+    respond approved =
+      let nextStatus = if approved then StatusRunningTool (ppTool prompt) else StatusThinking
+      in ( state { tsPendingAsk = Nothing, tsStatus = nextStatus }
+         , [ActionRespondPermission (ppId prompt) approved]
+         )
+
+unaskedKeyBindings :: [(UserKey, TuiState -> (TuiState, [TuiAction]))]
+unaskedKeyBindings =
+  [ (KeyF1, \s -> (s { tsShowHelp = not (tsShowHelp s) }, []))
+  , (KeyCtrl 'p', cycleModel)
+  , (KeyTab, handleTabKey)
+  , (KeyBackTab, \s -> changeFocus (prevFocus (tsFocus s)) s)
+  , (KeyLatest, \s -> (s { tsTranscriptScrollMode = FollowTail }, []))
+  , (KeyScrollUp, scrollTranscript (-2))
+  , (KeyScrollDown, scrollTranscript 2)
+  , (KeyPageUp, scrollTranscript (-5))
+  , (KeyPageDown, scrollTranscript 5)
+  ]
+
+changeFocus :: FocusArea -> TuiState -> (TuiState, [TuiAction])
+changeFocus focus state@TuiState{..} =
+  let mode
+        | tsFocus == FocusTranscript && focus /= FocusTranscript = leaveToolFollow tsTranscriptScrollMode
+        | otherwise = tsTranscriptScrollMode
+  in (state { tsFocus = focus, tsTranscriptScrollMode = mode }, [])
+
+handleTabKey :: TuiState -> (TuiState, [TuiAction])
+handleTabKey state@TuiState{..} = case promptCompletion state of
+  Just suffix | tsFocus == FocusInput ->
+    ( state
+        { tsInputBuffer = editAtCaret 0 0 (T.unpack suffix) tsInputBuffer
+        , tsPromptHistoryIndex = Nothing
+        }
+    , []
+    )
+  _ -> changeFocus (nextFocus tsFocus) state
+
+handleUnfocusedShortcut :: UserKey -> TuiState -> Maybe (TuiState, [TuiAction])
+handleUnfocusedShortcut key state@TuiState{..}
+  | tsFocus == FocusInput = Nothing
+  | key == KeyChar 'q' && not (isBusy tsStatus) = Just (state { tsShouldQuit = True }, [ActionQuit])
+  | key == KeyChar '?' = Just (state { tsShowHelp = not tsShowHelp }, [])
+  | otherwise = Nothing
 
 handleUnaskedKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
-handleUnaskedKey key state@TuiState{..} = case key of
-  KeyF1 ->
-    (state { tsShowHelp = not tsShowHelp }, [])
-
-  KeyCtrl 'p' -> cycleModel state
-
-  KeyChar 'q'
-    | tsFocus /= FocusInput && not (isBusy tsStatus) ->
-        (state { tsShouldQuit = True }, [ActionQuit])
-
-  KeyChar '?'
-    | tsFocus /= FocusInput ->
-        (state { tsShowHelp = not tsShowHelp }, [])
-
-  KeyTab ->
-    case promptCompletion state of
-      Just suffix | tsFocus == FocusInput ->
-        (state { tsInputBuffer = editAtCaret 0 0 (T.unpack suffix) tsInputBuffer
-               , tsPromptHistoryIndex = Nothing }, [])
-      _ -> changeFocus (nextFocus tsFocus)
-
-  KeyBackTab -> changeFocus (prevFocus tsFocus)
-
-  KeyLatest     -> (state { tsTranscriptScrollMode = FollowTail }, [])
-  KeyScrollUp   -> scrollTranscript (-2) state
-  KeyScrollDown -> scrollTranscript 2 state
-  KeyPageUp     -> scrollTranscript (-5) state
-  KeyPageDown   -> scrollTranscript 5 state
-
-  _ -> case tsFocus of
-    FocusInput ->
-      handleInputKey key state
-    FocusTranscript ->
-      handleTranscriptKey key state
-  where
-    changeFocus focus =
-      let mode
-            | tsFocus == FocusTranscript && focus /= FocusTranscript = leaveToolFollow tsTranscriptScrollMode
-            | otherwise = tsTranscriptScrollMode
-      in (state { tsFocus = focus, tsTranscriptScrollMode = mode }, [])
+handleUnaskedKey key state
+  | Just handler <- lookup key unaskedKeyBindings = handler state
+  | Just result <- handleUnfocusedShortcut key state = result
+  | otherwise = case tsFocus state of
+      FocusInput -> handleInputKey key state
+      FocusTranscript -> handleTranscriptKey key state
 
 scrollTranscript :: Int -> TuiState -> (TuiState, [TuiAction])
 scrollTranscript delta state@TuiState{..} =
@@ -736,179 +867,296 @@ asciiBoundary l r = printableAscii l && printableAscii r
   where
     printableAscii c = c >= ' ' && c <= '~'
 
+isTurnTranscriptEvent :: TurnEvent -> Bool
+isTurnTranscriptEvent = \case
+  TurnStart{}       -> False
+  PromptingLLM{}    -> False
+  InferenceRetry{}  -> True
+  LLMResponse{}     -> True
+  PartialResponse{} -> True
+  ContextCompacted  -> False
+  TurnComplete{}    -> False
+  TurnDone{}        -> True
+
+isToolTranscriptEvent :: ToolEvent -> Bool
+isToolTranscriptEvent = \case
+  ToolCallDelta{}   -> False
+  ToolCallStarted{} -> True
+  ToolCallResult{}  -> True
+  PostToolContext{} -> False
+
+isGoalTranscriptEvent :: GoalEvent -> Bool
+isGoalTranscriptEvent = \case
+  GoalSetEv{}             -> False
+  GoalEvaluatedEv{}       -> False
+  GoalEvaluationUsageEv{} -> False
+  GoalAchievedEv{}        -> False
+  GoalFailedEv{}          -> False
+  GoalClearedEv{}         -> False
+  GoalBlockedEv{}         -> False
+  GoalCheckpointEv{}      -> False
+  GoalUpdatedEv{}         -> False
+  GoalMessageEv{}         -> True
+
+isSessionPolicyTranscriptEvent :: SessionPolicyEvent -> Bool
+isSessionPolicyTranscriptEvent = \case
+  PolicyWarning{}           -> True
+  PolicyError{}             -> True
+  PermissionDeniedEv{}      -> True
+  PermissionAskEv{}         -> False
+  PermissionModeChangedEv{} -> False
+  HookTriggeredEv{}         -> True
+  SessionSavedEv{}          -> True
+  NotificationSentEv{}      -> True
+
 -- | True when a Harness event changes the transcript view — either by
 -- appending a Transcript Item or by updating a Tool Card in place.
 isTranscriptAppendingEvent :: AgentEvent -> Bool
 isTranscriptAppendingEvent = \case
-  EvLLMResponse{}          -> True
-  EvPartialResponse{}      -> True
-  EvDone{}                 -> True
-  EvWarning{}              -> True
-  EvError{}                -> True
-  EvToolCall{}             -> True
-  EvToolResult{}           -> True
-  EvPermissionDenied{}     -> True
-  EvHookTriggered{}        -> True
-  EvSessionSaved{}         -> True
-  EvNotificationSent{}     -> True
-  EvGoalMessage{}          -> True
-  EvInferenceRetry{}       -> True
-  _                        -> False
+  TurnEv e          -> isTurnTranscriptEvent e
+  ToolEv e          -> isToolTranscriptEvent e
+  GoalEv e          -> isGoalTranscriptEvent e
+  SessionPolicyEv e -> isSessionPolicyTranscriptEvent e
+
+inputKeyBindings :: [(UserKey, TuiState -> (TuiState, [TuiAction]))]
+inputKeyBindings =
+  [ (KeyEnter, \s -> handleSubmitPrompt (promptText (tsInputBuffer s)) s)
+  , (KeyUp, recallPreviousPrompt)
+  , (KeyDown, recallNextPrompt)
+  , (KeyLeft, \s -> moveInputCaret (caretFromEnd (tsInputBuffer s) + leftGraphemeStep (tsInputBuffer s)) s)
+  , (KeyRight, \s -> moveInputCaret (caretFromEnd (tsInputBuffer s) - rightGraphemeStep (tsInputBuffer s)) s)
+  , (KeyWordLeft, \s -> moveInputCaret (caretFromEnd (tsInputBuffer s) + leftWordStep (tsInputBuffer s)) s)
+  , (KeyWordRight, \s -> moveInputCaret (caretFromEnd (tsInputBuffer s) - rightWordStep (tsInputBuffer s)) s)
+  , (KeyHome, \s -> moveInputCaret (promptLength (tsInputBuffer s)) s)
+  , (KeyEnd, moveInputCaret 0)
+  , (KeyBackspace, handleInputBackspace)
+  , (KeyWordBackspace, handleInputWordBackspace)
+  , (KeyDelete, handleInputDelete)
+  , (KeyCtrl 'u', handleInputClear)
+  ]
 
 -- | Key handling inside the input text area.
 handleInputKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
-handleInputKey key state@TuiState{..} = case key of
-  KeyEnter ->
-    handleSubmitPrompt (promptText tsInputBuffer) state
+handleInputKey (KeyChar c) state = editInputBuffer 0 0 [c] state
+handleInputKey (KeyPaste text) state
+  | not (T.null text) = editInputBuffer 0 0 (T.unpack text) state
+handleInputKey key state
+  | Just handler <- lookup key inputKeyBindings = handler state
+  | otherwise = (state, [])
 
-  KeyUp
-    | Seq.null tsPromptHistory -> (state, [])
-    | otherwise ->
-        let total = Seq.length tsPromptHistory
-            (newIdx, draft) = case tsPromptHistoryIndex of
-              Nothing  -> (total - 1, tsInputBuffer)
-              Just idx -> (max 0 (idx - 1), tsPromptDraft)
+recallPreviousPrompt :: TuiState -> (TuiState, [TuiAction])
+recallPreviousPrompt state@TuiState{..}
+  | Seq.null tsPromptHistory = (state, [])
+  | otherwise =
+      let total = Seq.length tsPromptHistory
+          (newIdx, draft) = case tsPromptHistoryIndex of
+            Nothing  -> (total - 1, tsInputBuffer)
+            Just idx -> (max 0 (idx - 1), tsPromptDraft)
+          newBuffer = wrapPrompt (promptWidth tsInputBuffer) (Seq.index tsPromptHistory newIdx)
+      in ( state
+             { tsInputBuffer        = newBuffer
+             , tsPromptHistoryIndex = Just newIdx
+             , tsPromptDraft        = draft
+             }
+         , []
+         )
+
+recallNextPrompt :: TuiState -> (TuiState, [TuiAction])
+recallNextPrompt state@TuiState{..} = case tsPromptHistoryIndex of
+  Nothing -> (state, [])
+  Just idx
+    | idx + 1 < Seq.length tsPromptHistory ->
+        let newIdx = idx + 1
             newBuffer = wrapPrompt (promptWidth tsInputBuffer) (Seq.index tsPromptHistory newIdx)
-        in ( state { tsInputBuffer        = newBuffer
-                   , tsPromptHistoryIndex = Just newIdx
-                   , tsPromptDraft        = draft
-                   }
+        in ( state
+               { tsInputBuffer        = newBuffer
+               , tsPromptHistoryIndex = Just newIdx
+               }
            , []
            )
+    | otherwise ->
+        ( state
+            { tsInputBuffer        = resizePrompt (promptWidth tsInputBuffer) tsPromptDraft
+            , tsPromptHistoryIndex = Nothing
+            , tsPromptDraft        = ""
+            }
+        , []
+        )
 
-  KeyDown -> case tsPromptHistoryIndex of
-    Nothing -> (state, [])
-    Just idx
-      | idx + 1 < Seq.length tsPromptHistory ->
-          let newIdx = idx + 1
-              newBuffer = wrapPrompt (promptWidth tsInputBuffer) (Seq.index tsPromptHistory newIdx)
-          in ( state { tsInputBuffer        = newBuffer
-                     , tsPromptHistoryIndex = Just newIdx
-                     }
-             , []
-             )
-      | otherwise ->
-          -- Reached past the newest prompt: restore draft buffer
-          ( state { tsInputBuffer        = resizePrompt (promptWidth tsInputBuffer) tsPromptDraft
-                  , tsPromptHistoryIndex = Nothing
-                  , tsPromptDraft        = ""
-                  }
-          , []
-          )
+isWordCluster :: T.Text -> Bool
+isWordCluster = T.any (\c -> isAlphaNum c || c == '_')
 
-  KeyLeft -> moveCaret (offset + leftStep)
-  KeyRight -> moveCaret (offset - rightStep)
-  KeyWordLeft -> moveCaret (offset + wordStep leftClusters)
-  KeyWordRight -> moveCaret (offset - wordStep rightClusters)
-  KeyHome -> moveCaret inputLength
-  KeyEnd -> moveCaret 0
-
-  KeyChar c -> edit 0 0 [c]
-  KeyPaste text | not (T.null text) -> edit 0 0 (T.unpack text)
-  KeyBackspace | offset < inputLength -> backspace
-  KeyWordBackspace | offset < inputLength -> edit (wordStep leftClusters) 0 []
-  KeyDelete
-    | offset > 0 -> edit 0 rightStep []
-    -- Preserve Delete as Backspace at the end of the prompt.
-    | offset < inputLength -> backspace
-  KeyCtrl 'u' ->
-    (state { tsInputBuffer = wrapPrompt (promptWidth tsInputBuffer) ""
-           , tsPromptHistoryIndex = Nothing }, [])
-
-  _ ->
-    (state, [])
+wordClusterStep :: [T.Text] -> Int
+wordClusterStep clusters = sum (map T.length (separators ++ takeWhile isWordCluster rest))
   where
-    offset = caretFromEnd tsInputBuffer
-    inputLength = promptLength tsInputBuffer
-    before = T.pack (reverse (leftCharsReversed tsInputBuffer))
-    after = T.pack (rightChars tsInputBuffer)
-    -- Every edit leaves the caret on a boundary, so each side can be
-    -- segmented independently. Traverse whole clusters in either direction.
-    leftClusters = reverse (graphemes before)
-    rightClusters = graphemes after
-    wordStep clusters = sum (map T.length (separators ++ takeWhile isWord rest))
-      where
-        (separators, rest) = break isWord clusters
-    isWord = T.any (\c -> isAlphaNum c || c == '_')
-    leftStep
-      | inputLength - offset <= 1 = inputLength - offset
-      | r : l : _ <- leftCharsReversed tsInputBuffer
-      , asciiBoundary l r = 1
-      | otherwise = Foldable.foldl' (\_ cluster -> T.length cluster) 0 (graphemes before)
-    rightStep
-      | offset <= 1 = offset
-      | l : r : _ <- rightChars tsInputBuffer
-      , asciiBoundary l r = 1
-      | otherwise = clusterStep rightClusters
-    clusterStep [] = 0
-    clusterStep (cluster : _) = T.length cluster
-    moveCaret count = (state { tsInputBuffer = moveCaretTo count tsInputBuffer }, [])
-    backspace = edit leftStep 0 []
-    edit removeLeft removeRight inserted =
-      (state { tsInputBuffer = snapped, tsPromptHistoryIndex = Nothing }, [])
-      where
-        edited = editAtCaret removeLeft removeRight inserted tsInputBuffer
-        snapped = case (rightChars edited, leftCharsReversed edited) of
-          (r : _, l : _) | not (asciiBoundary l r) ->
-            let skip = overshoot (promptLength edited - caretFromEnd edited) (graphemes (promptText edited))
-            in moveCaretTo (caretFromEnd edited - skip) edited
-          _ -> edited
-        -- The edit can join a cluster across the caret. Advance to its end.
-        overshoot remaining _ | remaining <= 0 = negate remaining
-        overshoot remaining (cluster : rest) = overshoot (remaining - T.length cluster) rest
-        overshoot _ [] = 0
+    (separators, rest) = break isWordCluster clusters
+
+-- Every edit leaves the caret on a boundary, so each side can be
+-- segmented independently. Traverse whole clusters in either direction.
+leftWordStep :: PromptBuffer -> Int
+leftWordStep buf = wordClusterStep (reverse (graphemes (T.pack (reverse (leftCharsReversed buf)))))
+
+rightWordStep :: PromptBuffer -> Int
+rightWordStep buf = wordClusterStep (graphemes (T.pack (rightChars buf)))
+
+leftGraphemeStep :: PromptBuffer -> Int
+leftGraphemeStep buf
+  | leftLen <= 1 = leftLen
+  | r : l : _ <- leftCharsReversed buf, asciiBoundary l r = 1
+  | otherwise = Foldable.foldl' (\_ cluster -> T.length cluster) 0 (graphemes before)
+  where
+    leftLen = promptLength buf - caretFromEnd buf
+    before = T.pack (reverse (leftCharsReversed buf))
+
+rightGraphemeStep :: PromptBuffer -> Int
+rightGraphemeStep buf
+  | offset <= 1 = offset
+  | l : r : _ <- rightChars buf, asciiBoundary l r = 1
+  | otherwise = case graphemes (T.pack (rightChars buf)) of
+      [] -> 0
+      cluster : _ -> T.length cluster
+  where
+    offset = caretFromEnd buf
+
+moveInputCaret :: Int -> TuiState -> (TuiState, [TuiAction])
+moveInputCaret count state =
+  (state { tsInputBuffer = moveCaretTo count (tsInputBuffer state) }, [])
+
+editInputBuffer :: Int -> Int -> String -> TuiState -> (TuiState, [TuiAction])
+editInputBuffer removeLeft removeRight inserted state =
+  let edited = editAtCaret removeLeft removeRight inserted (tsInputBuffer state)
+  in (state { tsInputBuffer = snapCaretBoundary edited, tsPromptHistoryIndex = Nothing }, [])
+
+snapCaretBoundary :: PromptBuffer -> PromptBuffer
+snapCaretBoundary edited = case (rightChars edited, leftCharsReversed edited) of
+  (r : _, l : _) | not (asciiBoundary l r) ->
+    let skip = graphemeOvershoot (promptLength edited - caretFromEnd edited) (graphemes (promptText edited))
+    in moveCaretTo (caretFromEnd edited - skip) edited
+  _ -> edited
+
+-- The edit can join a cluster across the caret. Advance to its end.
+graphemeOvershoot :: Int -> [T.Text] -> Int
+graphemeOvershoot remaining _ | remaining <= 0 = negate remaining
+graphemeOvershoot remaining (cluster : rest) = graphemeOvershoot (remaining - T.length cluster) rest
+graphemeOvershoot _ [] = 0
+
+handleInputBackspace :: TuiState -> (TuiState, [TuiAction])
+handleInputBackspace state
+  | caretFromEnd buf < promptLength buf = editInputBuffer (leftGraphemeStep buf) 0 [] state
+  | otherwise = (state, [])
+  where
+    buf = tsInputBuffer state
+
+handleInputWordBackspace :: TuiState -> (TuiState, [TuiAction])
+handleInputWordBackspace state
+  | caretFromEnd buf < promptLength buf = editInputBuffer (leftWordStep buf) 0 [] state
+  | otherwise = (state, [])
+  where
+    buf = tsInputBuffer state
+
+handleInputDelete :: TuiState -> (TuiState, [TuiAction])
+handleInputDelete state
+  | caretFromEnd buf > 0 = editInputBuffer 0 (rightGraphemeStep buf) [] state
+  -- Preserve Delete as Backspace at the end of the prompt.
+  | caretFromEnd buf < promptLength buf = editInputBuffer (leftGraphemeStep buf) 0 [] state
+  | otherwise = (state, [])
+  where
+    buf = tsInputBuffer state
+
+handleInputClear :: TuiState -> (TuiState, [TuiAction])
+handleInputClear state =
+  ( state
+      { tsInputBuffer = wrapPrompt (promptWidth (tsInputBuffer state)) ""
+      , tsPromptHistoryIndex = Nothing
+      }
+  , []
+  )
+
+transcriptKeyBindings :: [(UserKey, TuiState -> (TuiState, [TuiAction]))]
+transcriptKeyBindings =
+  [ (KeyUp, selectPrevTool)
+  , (KeyDown, selectNextTool)
+  , (KeyEnd, followLatestTranscript)
+  , (KeyEnter, toggleSelectedTranscriptTool)
+  , (KeyChar ' ', toggleSelectedTranscriptTool)
+  , (KeyChar 'c', clearIdleTranscript)
+  ]
 
 -- | Key handling when the unified transcript panel is focused.
 handleTranscriptKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
-handleTranscriptKey key state@TuiState{..} = case key of
-    KeyUp -> selectTool (-1) (max 0 (tsSelectedToolIndex - 1))
-    KeyEnd -> followLatest
-    KeyDown | totalCards > 0 && (tsTranscriptScrollMode == FollowTail ||
-              (tsTranscriptScrollMode == FollowSelectedTool && tsSelectedToolIndex == totalCards - 1)) -> followLatest
-    KeyDown -> selectTool 1 (min (totalCards - 1) (tsSelectedToolIndex + 1))
+handleTranscriptKey key state
+  | Just handler <- lookup key transcriptKeyBindings = handler state
+  | otherwise = (state, [])
 
-    KeyEnter -> toggleSelectedTool
-    KeyChar ' ' -> toggleSelectedTool
+followLatestTranscript :: TuiState -> (TuiState, [TuiAction])
+followLatestTranscript state = (state { tsTranscriptScrollMode = FollowTail }, [])
 
-    KeyChar 'c'
-      | isBusy tsStatus ->
-          -- While a turn is active, printable keys are not transcript commands.
-          -- In particular, typing 'c' must not clear the in-flight transcript.
-          (state, [])
-      | otherwise ->
-          -- Clear transcript and reset context window tokens when explicitly idle.
-          (state { tsTranscript = emptyTranscript, tsConversation = [], tsSessionEpoch = tsSessionEpoch + 1, tsGoalState = Nothing, tsLastAchievedGoal = Nothing, tsRunTranscriptStart = Nothing, tsTranscriptScroll = 0, tsTranscriptScrollMode = FollowTail, tsSelectedToolIndex = 0, tsContextTokens = 0, tsTokenUsage = Nothing, tsUsageStatus = UsageVerified, tsStreamingReply = Nothing }, [])
+selectTranscriptTool :: Int -> Int -> TuiState -> (TuiState, [TuiAction])
+selectTranscriptTool delta idx state =
+  let (scrolled, actions) = scrollTranscript delta state
+      selected
+        | transcriptToolCount (tsTranscript state) > 0 =
+            scrolled { tsSelectedToolIndex = idx, tsTranscriptScrollMode = FollowSelectedTool }
+        | otherwise = scrolled
+  in (selected, actions)
 
-    _ ->
-      (state, [])
+selectPrevTool :: TuiState -> (TuiState, [TuiAction])
+selectPrevTool state =
+  selectTranscriptTool (-1) (max 0 (tsSelectedToolIndex state - 1)) state
+
+selectNextTool :: TuiState -> (TuiState, [TuiAction])
+selectNextTool state@TuiState{..}
+  | atEndOfTools = followLatestTranscript state
+  | otherwise = selectTranscriptTool 1 (min (totalCards - 1) (tsSelectedToolIndex + 1)) state
   where
-    followLatest = (state { tsTranscriptScrollMode = FollowTail }, [])
     totalCards = transcriptToolCount tsTranscript
-    selectTool delta idx =
-      let (scrolled, actions) = scrollTranscript delta state
-          selected
-            | totalCards > 0 = scrolled { tsSelectedToolIndex = idx, tsTranscriptScrollMode = FollowSelectedTool }
-            | otherwise = scrolled
-      in (selected, actions)
-    toggleSelectedTool
-      | totalCards > 0 = (toggleToolExpanded tsSelectedToolIndex (state { tsTranscriptScrollMode = FollowSelectedTool }), [])
-      | otherwise = (state, [])
+    atEndOfTools = totalCards > 0
+      && (tsTranscriptScrollMode == FollowTail
+            || (tsTranscriptScrollMode == FollowSelectedTool && tsSelectedToolIndex == totalCards - 1))
+
+toggleSelectedTranscriptTool :: TuiState -> (TuiState, [TuiAction])
+toggleSelectedTranscriptTool state@TuiState{..}
+  | transcriptToolCount tsTranscript > 0 =
+      (toggleToolExpanded tsSelectedToolIndex (state { tsTranscriptScrollMode = FollowSelectedTool }), [])
+  | otherwise = (state, [])
+
+clearIdleTranscript :: TuiState -> (TuiState, [TuiAction])
+clearIdleTranscript state
+  | isBusy (tsStatus state) = (state, [])
+  | otherwise = (resetConversationSession state, [])
+
+isAlreadyAtViewportTop :: Maybe TranscriptViewport -> Bool
+isAlreadyAtViewportTop (Just vp) = tvTop vp <= 0
+isAlreadyAtViewportTop Nothing = False
+
+-- Returning to live output gives the button's row back to the viewport.
+scrollReachesTail :: Int -> Maybe TranscriptViewport -> Bool
+scrollReachesTail delta (Just vp) =
+  tvIncludesTail vp && tvTop vp + delta >= max 0 (tvContentHeight vp - tvHeight vp - 1)
+scrollReachesTail _ Nothing = False
 
 resolveTranscriptScroll :: Maybe TranscriptViewport -> Int -> TranscriptScrollMode -> TuiState -> (TuiState, Maybe TranscriptScrollEffect)
 resolveTranscriptScroll mViewport delta prevMode state
   | delta == 0 = (state, Nothing)
-  | tsTranscriptScrollMode state == FollowSelectedTool = (state, scrollByRows)
-  | delta < 0 && prevMode == FollowTail && maybe False ((<= 0) . tvTop) mViewport = (follow, Nothing)
-  | delta > 0 && prevMode == FollowTail = (follow, Nothing)
-  | delta > 0 && maybe False reachesEnd mViewport = (follow, Just ScrollToEnd)
-  | otherwise = (browse, scrollByRows)
-  where
-    browse = state { tsTranscriptScrollMode = BrowseHistory }
-    follow = state { tsTranscriptScrollMode = FollowTail }
-    scrollByRows = Just (ScrollByRows delta)
-    -- Returning to live output gives the button's row back to the viewport.
-    reachesEnd viewport = tvIncludesTail viewport
-      && tvTop viewport + delta >= max 0 (tvContentHeight viewport - tvHeight viewport - 1)
+  | tsTranscriptScrollMode state == FollowSelectedTool = (state, Just (ScrollByRows delta))
+  | delta < 0 = resolveUpwardScroll mViewport delta prevMode state
+  | otherwise = resolveDownwardScroll mViewport delta prevMode state
+
+resolveUpwardScroll :: Maybe TranscriptViewport -> Int -> TranscriptScrollMode -> TuiState -> (TuiState, Maybe TranscriptScrollEffect)
+resolveUpwardScroll mViewport delta prevMode state
+  | prevMode == FollowTail && isAlreadyAtViewportTop mViewport =
+      (state { tsTranscriptScrollMode = FollowTail }, Nothing)
+  | otherwise =
+      (state { tsTranscriptScrollMode = BrowseHistory }, Just (ScrollByRows delta))
+
+resolveDownwardScroll :: Maybe TranscriptViewport -> Int -> TranscriptScrollMode -> TuiState -> (TuiState, Maybe TranscriptScrollEffect)
+resolveDownwardScroll mViewport delta prevMode state
+  | prevMode == FollowTail =
+      (state { tsTranscriptScrollMode = FollowTail }, Nothing)
+  | scrollReachesTail delta mViewport =
+      (state { tsTranscriptScrollMode = FollowTail }, Just ScrollToEnd)
+  | otherwise =
+      (state { tsTranscriptScrollMode = BrowseHistory }, Just (ScrollByRows delta))
 
 -- | Toggle the expanded state of a tool card.
 toggleToolExpanded :: Int -> TuiState -> TuiState
@@ -920,129 +1168,147 @@ toggleToolExpanded targetIdx state@TuiState{..} =
 -- stale in-flight events are dropped to prevent ghost output from the
 -- cancelled turn polluting the cleared history.
 handleAgentEvent :: AgentEvent -> TuiState -> TuiState
-handleAgentEvent event state@TuiState{..}
-  | tsCancelRequested = state
+handleAgentEvent event state
+  | tsCancelRequested state = state
   | otherwise = case event of
-  EvTurnStart n ->
-    state { tsCurrentTurn = n, tsStatus = StatusThinking }
+      TurnEv e          -> handleTurnEvent e state
+      ToolEv e          -> handleToolEvent e state
+      GoalEv e          -> handleGoalEvent e state
+      SessionPolicyEv e -> handleSessionPolicyEvent e state
 
-  EvPromptingLLM _ ->
-    state { tsStatus = StatusThinking }
+handleTurnEvent :: TurnEvent -> TuiState -> TuiState
+handleTurnEvent event state = case event of
+  TurnStart n -> state { tsCurrentTurn = n, tsStatus = StatusThinking }
+  PromptingLLM _ -> state { tsStatus = StatusThinking }
+  InferenceRetry message -> appendNotice message state
+  LLMResponse mContent calls mUsage -> applyLlmResponse mContent calls mUsage state
+  PartialResponse delta -> applyPartialResponse delta state
+  ContextCompacted ->
+    state { tsTranscript = transcriptCompactToolContexts (workerGeneration (tsRunState state)) (tsTranscript state) }
+  TurnComplete _ -> state
+  TurnDone ans -> applyAgentDone ans state
 
-  EvLLMResponse mContent calls mUsage ->
-    let textItems = case mContent of
-          Just c | not (T.null (T.strip c)) -> [TiAssistant c]
-          _                                  -> []
-        cardItems = [ TiToolCard ((ToolCard (callId tc) (functionName tc) (callArgsRaw tc) Pending False)
-                        { tcPendingRun = workerGeneration tsRunState })
-                    | tc <- calls
-                    ]
-        newTranscript = appendTranscript (textItems ++ cardItems) tsTranscript
-        newStatus = case tsRunState of
-          RunActive _ -> tsStatus
-          RunIdle _ | null calls -> StatusFinished
-          _ -> tsStatus
-        (newContextTokens, newUsage, newUsageStatus) = case mUsage of
-          Just u  -> (tuTotalTokens u, Just u, UsageVerified)
-          Nothing -> (tsContextTokens, tsTokenUsage, UsageMissing)
-    in state
-         { tsTranscript     = newTranscript
-         , tsStatus         = newStatus
-         , tsContextTokens  = newContextTokens
-         , tsTokenUsage     = newUsage
-         , tsUsageStatus    = newUsageStatus
-         , tsStreamingReply = Nothing
-         }
+mkPendingToolCard :: Maybe Int -> ToolCall -> TranscriptItem
+mkPendingToolCard runGen tc =
+  TiToolCard ((ToolCard (callId tc) (functionName tc) (callArgsRaw tc) Pending False) { tcPendingRun = runGen })
 
-  EvToolCall name args ->
-    let (newTranscript, mIdx) = transcriptUpdateFirstPending name args tsTranscript
-        newSelected
-          | tsTranscriptScrollMode /= FollowSelectedTool, Just idx <- mIdx = idx
-          | otherwise = tsSelectedToolIndex
-    in state
-      { tsTranscript        = newTranscript
-      , tsStatus            = StatusRunningTool name
-      , tsSelectedToolIndex = newSelected
+applyLlmResponse :: Maybe T.Text -> [ToolCall] -> Maybe TokenUsage -> TuiState -> TuiState
+applyLlmResponse mContent calls mUsage state@TuiState{..} =
+  let textItems = [TiAssistant c | Just c <- [mContent], not (T.null (T.strip c))]
+      cardItems = map (mkPendingToolCard (workerGeneration tsRunState)) calls
+      newStatus = case tsRunState of
+        RunIdle _ | null calls -> StatusFinished
+        _ -> tsStatus
+      (newContextTokens, newUsage, newUsageStatus) = case mUsage of
+        Just u  -> (tuTotalTokens u, Just u, UsageVerified)
+        Nothing -> (tsContextTokens, tsTokenUsage, UsageMissing)
+  in state
+       { tsTranscript     = appendTranscript (textItems ++ cardItems) tsTranscript
+       , tsStatus         = newStatus
+       , tsContextTokens  = newContextTokens
+       , tsTokenUsage     = newUsage
+       , tsUsageStatus    = newUsageStatus
+       , tsStreamingReply = Nothing
+       }
+
+applyPartialResponse :: T.Text -> TuiState -> TuiState
+applyPartialResponse delta state
+  | T.null delta = state
+  | otherwise = state { tsStreamingReply = Just (fromMaybe "" (tsStreamingReply state) <> delta) }
+
+applyAgentDone :: T.Text -> TuiState -> TuiState
+applyAgentDone ans state@TuiState{..} =
+  let finalTranscript
+        | transcriptLastAssistant tsTranscript == Just ans = tsTranscript
+        | otherwise = appendTranscript [TiAssistant ans] tsTranscript
+  in state
+       { tsTranscript = finalTranscript
+       , tsStatus = StatusFinished
+       , tsFocus = FocusInput
+       , tsTranscriptScrollMode = leaveToolFollow tsTranscriptScrollMode
+       , tsPendingAsk = Nothing
+       , tsStreamingReply = Nothing
+       }
+
+handleToolEvent :: ToolEvent -> TuiState -> TuiState
+handleToolEvent event state@TuiState{..} = case event of
+  ToolCallDelta _ -> state
+  ToolCallStarted name args -> applyToolCallStarted name args state
+  ToolCallResult _name res ->
+    state
+      { tsTranscript = transcriptUpdateFirstRunning res tsTranscript
+      , tsStatus = StatusThinking
       }
-
-  EvToolResult _name res ->
-    let newTranscript = transcriptUpdateFirstRunning res tsTranscript
-    in state { tsTranscript = newTranscript, tsStatus = StatusThinking }
-
-  EvPostToolContext context ->
+  PostToolContext context ->
     state { tsTranscript = transcriptAttachPostToolContext context tsTranscript }
 
-  EvContextCompacted ->
-    state { tsTranscript = transcriptCompactToolContexts (workerGeneration tsRunState) tsTranscript }
+applyToolCallStarted :: T.Text -> T.Text -> TuiState -> TuiState
+applyToolCallStarted name args state@TuiState{..} =
+  let (newTranscript, mIdx) = transcriptUpdateFirstPending name args tsTranscript
+      newSelected
+        | tsTranscriptScrollMode /= FollowSelectedTool, Just idx <- mIdx = idx
+        | otherwise = tsSelectedToolIndex
+  in state
+       { tsTranscript        = newTranscript
+       , tsStatus            = StatusRunningTool name
+       , tsSelectedToolIndex = newSelected
+       }
 
-  EvDone ans ->
-    let finalTranscript
-          | transcriptLastAssistant tsTranscript == Just ans = tsTranscript
-          | otherwise = appendTranscript [TiAssistant ans] tsTranscript
-    in state
-      { tsTranscript = finalTranscript
-      , tsStatus = StatusFinished
-      , tsFocus = FocusInput
-      , tsTranscriptScrollMode = leaveToolFollow tsTranscriptScrollMode
-      , tsPendingAsk = Nothing
-      , tsStreamingReply = Nothing
-      }
+handleGoalEvent :: GoalEvent -> TuiState -> TuiState
+handleGoalEvent event state = case event of
+  GoalSetEv _ -> state
+  GoalEvaluatedEv _ _ -> state
+  GoalEvaluationUsageEv _ -> state
+  GoalAchievedEv _ -> state
+  GoalFailedEv _ _ -> state
+  GoalClearedEv _ -> state
+  GoalBlockedEv _ -> state
+  GoalCheckpointEv _ _ _ -> state
+  GoalUpdatedEv goal -> applyGoalUpdated goal state
+  GoalMessageEv message -> appendNotice message state
 
-  EvWarning message -> appendWarning message state
-  EvError err ->
-    state
-      { tsTranscript = appendTranscript [TiNotice ("Error: " <> err)] tsTranscript
-      , tsStatus     = StatusError err
-      , tsFocus      = FocusInput
-      , tsTranscriptScrollMode = leaveToolFollow tsTranscriptScrollMode
-      , tsPendingAsk = Nothing
-      , tsStreamingReply = Nothing
-      }
-
-  EvTurnComplete _ ->
-    state
-
-  EvGoalUpdated goal | Just current <- activeTuiGoal state ->
+applyGoalUpdated :: GoalState -> TuiState -> TuiState
+applyGoalUpdated goal state = case activeTuiGoal state of
+  Nothing -> state
+  Just current ->
     let updated = goal { gsElapsedSeconds = max (gsElapsedSeconds current) (gsElapsedSeconds goal) }
     in case gsStatus goal of
-      GoalCleared  -> state { tsGoalState = Nothing }
-      GoalAchieved -> state { tsGoalState = Just updated, tsLastAchievedGoal = Just updated }
-      _            -> state { tsGoalState = Just updated }
-  EvGoalUpdated{} -> state
-  EvInferenceRetry message -> appendNotice message state
-  EvGoalMessage message -> appendNotice message state
-  EvGoalCheckpoint{} -> state
-  EvGoalSet{} -> state
-  EvGoalEvaluated{} -> state
-  EvGoalEvaluationUsage{} -> state
-  EvGoalAchieved{} -> state
-  EvGoalFailed{} -> state
-  EvGoalCleared{} -> state
-  EvGoalBlocked{} -> state
+         GoalCleared  -> state { tsGoalState = Nothing }
+         GoalAchieved -> state { tsGoalState = Just updated, tsLastAchievedGoal = Just updated }
+         GoalActive   -> state { tsGoalState = Just updated }
+         GoalFailed   -> state { tsGoalState = Just updated }
 
-  EvPartialResponse delta
-    | T.null delta -> state
-    | otherwise ->
-        state { tsStreamingReply = Just (fromMaybe "" tsStreamingReply <> delta) }
-  EvToolCallDelta _ -> state
-  EvPermissionDenied tool reason ->
-    let updatedTranscript = transcriptDenyRunning reason tsTranscript
-        finalTranscript   = appendTranscript [TiNotice ("Permission denied for " <> tool <> ": " <> reason)] updatedTranscript
-    in state { tsTranscript = finalTranscript, tsStatus = StatusThinking, tsPendingAsk = Nothing }
-
-  EvPermissionAsk askId tool args reason ->
+handleSessionPolicyEvent :: SessionPolicyEvent -> TuiState -> TuiState
+handleSessionPolicyEvent event state = case event of
+  PolicyWarning message -> appendWarning message state
+  PolicyError err -> applyAgentError err state
+  PermissionDeniedEv tool reason -> applyPermissionDenied tool reason state
+  PermissionAskEv askId tool args reason ->
     state
       { tsPendingAsk = Just (PermissionPrompt askId tool args reason)
-      , tsStatus     = StatusAwaitingPermission tool
+      , tsStatus = StatusAwaitingPermission tool
       }
-  EvPermissionModeChanged mode ->
-    state { tsPermissionMode = mode }
-  EvHookTriggered hook res ->
-    state { tsTranscript = appendTranscript [TiNotice ("Hook triggered: " <> hook <> " -> " <> res)] tsTranscript }
-  EvSessionSaved path ->
-    state { tsTranscript = appendTranscript [DiNotice ("Session saved to " <> path)] tsTranscript }
-  EvNotificationSent msg ->
-    state { tsTranscript = appendTranscript [DiNotice ("Notification: " <> msg)] tsTranscript }
+  PermissionModeChangedEv mode -> state { tsPermissionMode = mode }
+  HookTriggeredEv hook res -> appendNotice ("Hook triggered: " <> hook <> " -> " <> res) state
+  SessionSavedEv path -> appendNotice ("Session saved to " <> path) state
+  NotificationSentEv msg -> appendNotice ("Notification: " <> msg) state
+
+applyPermissionDenied :: T.Text -> T.Text -> TuiState -> TuiState
+applyPermissionDenied tool reason state@TuiState{..} =
+  let updatedTranscript = transcriptDenyRunning reason tsTranscript
+      finalTranscript = appendTranscript [TiNotice ("Permission denied for " <> tool <> ": " <> reason)] updatedTranscript
+  in state { tsTranscript = finalTranscript, tsStatus = StatusThinking, tsPendingAsk = Nothing }
+
+applyAgentError :: T.Text -> TuiState -> TuiState
+applyAgentError err state@TuiState{..} =
+  state
+    { tsTranscript = appendTranscript [TiNotice ("Error: " <> err)] tsTranscript
+    , tsStatus = StatusError err
+    , tsFocus = FocusInput
+    , tsTranscriptScrollMode = leaveToolFollow tsTranscriptScrollMode
+    , tsPendingAsk = Nothing
+    , tsStreamingReply = Nothing
+    }
 
 -- | Determine whether the transcript viewport should automatically scroll to the bottom.
 shouldAutoScroll :: TuiState -> AgentEvent -> Bool
