@@ -54,13 +54,15 @@ import Hach.Inference
   , antigravityEndpoint
   , xaiEndpoint
   , mkInferenceConnection
+  , defaultInferenceEffort
   , openAIBaseUrl
+  , openCodeGoBaseUrl
   , openRouterBaseUrl
   , parseInferenceInterface
   )
 import Hach.Types
   ( ToolProfile(..)
-  , EffortLevel(EffortMedium)
+  , EffortLevel
   , PermissionMode(..)
   )
 import Control.Monad.Trans.Except (ExceptT(..), except, runExceptT)
@@ -143,9 +145,9 @@ ordNubPaths = go Set.empty
       | otherwise           = x : go (Set.insert x seen) xs
 
 -- | Resolve the main session's effort after layering settings.
-resolveEffortLevel :: Settings -> Either String (Maybe EffortLevel)
-resolveEffortLevel settings =
-  maybe (Right (Just EffortMedium)) parseSessionEffortLevel (setEffortLevel settings)
+resolveEffortLevel :: InferenceInterface -> Settings -> Either String (Maybe EffortLevel)
+resolveEffortLevel iface settings =
+  maybe (Right (defaultInferenceEffort iface)) parseSessionEffortLevel (setEffortLevel settings)
 
 -- | Extract the model specifically from line two of the lines of .env.
 -- Follows the requirement: "always use the model on line two of the .env".
@@ -170,7 +172,7 @@ parseLineTwoModel rawLines =
   where
     cleanVal = T.dropAround (\c -> c == '"' || c == '\'' || isSpace c)
     stripExport s = fromMaybe s (T.stripPrefix "export " s)
-    notModels = ["HACH_PROVIDER", "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL"]
+    notModels = ["HACH_PROVIDER", "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENCODE_API_KEY"]
 
 -- | Parse key-value pairs from .env content, respecting comments and quotes.
 parseEnvContent :: Text -> Map Text Text
@@ -207,6 +209,7 @@ inferenceEnvNames =
   [ "HACH_PROVIDER"
   , "OPENROUTER_API_KEY", "OPENROUTER_MODEL"
   , "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL"
+  , "OPENCODE_API_KEY"
   ]
 
 -- | Resolve the inference connection and model. The interface is chosen
@@ -300,6 +303,13 @@ resolveOpenAICompatibleConfig ctx@InferenceContext{..} = do
     compatibleModelMissing =
       "openai-compatible model not specified (use --model CLI flag, OPENAI_MODEL env var or .env entry, or settings.json)"
 
+resolveOpenCodeGoConfig :: InferenceContext -> Either String StartupConfig
+resolveOpenCodeGoConfig ctx@InferenceContext{..} = do
+  rejectBaseUrlFor "OpenCode Go" ctxFlags
+  key <- maybe (Left "OPENCODE_API_KEY is required for OpenCode Go.") Right (lookupNonBlank "OPENCODE_API_KEY" ctx)
+  conn <- mkKeyedConnection "OPENCODE_API_KEY" InterfaceOpenCodeGo openCodeGoBaseUrl (Just key)
+  pure (EnvConfig conn (Just (fromMaybe "muse-ember-1.1-free" (selectedModelOrSettings ctx))) ctxSettings)
+
 resolveOpenRouterKey :: Monad m => ExceptT String m (Maybe Text) -> Text -> InferenceContext -> ExceptT String m Text
 resolveOpenRouterKey saved baseUrl ctx = case lookupNonBlank "OPENROUTER_API_KEY" ctx of
   Just explicit -> pure explicit
@@ -333,6 +343,7 @@ resolveWithSaved saved flags processEnv mDotEnvContent settings = do
     InterfaceAntigravity -> except (resolveExternalAgentConfig iface "Antigravity" antigravityEndpoint ctx)
     InterfaceXAI -> except (resolveExternalAgentConfig iface "Grok Build" xaiEndpoint ctx)
     InterfaceOpenAICompatible -> except (resolveOpenAICompatibleConfig ctx)
+    InterfaceOpenCodeGo -> except (resolveOpenCodeGoConfig ctx)
     InterfaceOpenRouter -> resolveOpenRouterConfig saved ctx
 
 openRouterKeyMissing :: String

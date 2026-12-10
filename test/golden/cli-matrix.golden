@@ -6,7 +6,7 @@ Options:
   -h, --help                      Show this help and exit
   -v, --version                   Print the version and exit
   -m, --model MODEL               Model identifier to request, passed unchanged (overrides .env)
-  --provider PROVIDER             Inference provider: openrouter (default), openai-compatible, chatgpt, antigravity, or xai
+  --provider PROVIDER             Inference provider: openrouter (default), openai-compatible, opencode-go, chatgpt, antigravity, or xai
   --base-url URL                  Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)
   --extended                      Use the full tool set and include project instructions (Hach-owned tools only)
   --slimline                      Alias for the default Bash-only tool set; read project instructions on demand
@@ -53,6 +53,8 @@ Inference (each setting: flag > process environment > .env > settings.json):
   Provider  --provider, HACH_PROVIDER, or llm_provider; openrouter by default.
   openrouter         saved login or OPENROUTER_API_KEY, model OPENROUTER_MODEL;
                      API root --base-url, else https://openrouter.ai/api/v1.
+  opencode-go        key OPENCODE_API_KEY, default model muse-ember-1.1-free;
+                     fixed Go endpoint, model-default reasoning effort.
   openai-compatible  key OPENAI_API_KEY (optional), model OPENAI_MODEL;
                      API root --base-url, OPENAI_BASE_URL, or llm_base_url,
                      else https://api.openai.com/v1.
@@ -97,6 +99,8 @@ bypass => Nothing
 unknown => Nothing
 === PROVIDER VALIDATION ===
 openrouter-default => Right ()
+opencode-go-default => Right ()
+opencode-go-custom-base => Left "--base-url cannot be used with this provider."
 antigravity-usage-log => Left "--usage-log is not supported when Antigravity (agy) runs tools."
 antigravity-budget => Left "--max-budget-usd is not supported when Antigravity (agy) runs."
 chatgpt-default => Right ()

@@ -13,6 +13,8 @@ module Hach.Inference
   , parseInferenceInterface
   , InferenceConnection(..)
   , openRouterBaseUrl
+  , openCodeGoBaseUrl
+  , defaultInferenceEffort
   , openAIBaseUrl
   , antigravityEndpoint
   , xaiEndpoint
@@ -70,7 +72,7 @@ import Data.Either (rights)
 import Data.Foldable (traverse_)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (GeneralCategory(Format, LineSeparator, ParagraphSeparator), generalCategory, isAlphaNum, isAscii, isControl, isDigit, isHexDigit, isSpace)
@@ -93,7 +95,8 @@ import Network.HTTP.Client
   , responseTimeoutMicro
   )
 import Network.HTTP.Client.TLS (tlsManagerSettings)
-import Network.HTTP.Types.Header (HeaderName, hAuthorization, hContentType)
+import Network.HTTP.Types.Header (HeaderName, hAuthorization, hContentType, hUserAgent)
+import Network.HTTP.Types.URI (urlEncode)
 import Network.HTTP.Types.Status (statusCode, statusMessage)
 import System.Directory
   ( createDirectoryIfMissing, doesFileExist, getHomeDirectory, getXdgDirectory
@@ -113,6 +116,7 @@ import Text.Read (readMaybe)
 data InferenceInterface
   = InterfaceOpenRouter
   | InterfaceOpenAICompatible
+  | InterfaceOpenCodeGo
   | InterfaceChatGPT
   | InterfaceAntigravity
   | InterfaceXAI
@@ -123,6 +127,7 @@ interfaceName :: InferenceInterface -> Text
 interfaceName InterfaceChatGPT          = "chatgpt"
 interfaceName InterfaceOpenRouter       = "openrouter"
 interfaceName InterfaceOpenAICompatible = "openai-compatible"
+interfaceName InterfaceOpenCodeGo       = "opencode-go"
 interfaceName InterfaceAntigravity      = externalAgentProvider (externalAgentConfig AntigravityAgent)
 interfaceName InterfaceXAI              = externalAgentProvider (externalAgentConfig GrokAgent)
 
@@ -131,6 +136,7 @@ interfaceLabel :: InferenceInterface -> Text
 interfaceLabel InterfaceChatGPT          = "ChatGPT plan"
 interfaceLabel InterfaceOpenRouter       = "OpenRouter"
 interfaceLabel InterfaceOpenAICompatible = "OpenAI-compatible API"
+interfaceLabel InterfaceOpenCodeGo       = "OpenCode Go"
 interfaceLabel InterfaceAntigravity      = "Antigravity (Google AI subscription)"
 interfaceLabel InterfaceXAI              = externalAgentName (externalAgentConfig GrokAgent)
 
@@ -152,6 +158,7 @@ data InferenceConnection = InferenceConnection
   { icInterface :: !InferenceInterface
   , icEndpoint  :: !Text          -- ^ Complete Chat Completions URL.
   , icApiKey    :: !(Maybe Text)  -- ^ Bearer token; 'Nothing' sends none.
+  , icSessionId :: !(Maybe Text)
   } deriving (Eq)
 
 instance Show InferenceConnection where
@@ -166,6 +173,16 @@ openRouterBaseUrl = "https://openrouter.ai/api/v1"
 -- | Default API root in OpenAI-compatible mode.
 openAIBaseUrl :: Text
 openAIBaseUrl = "https://api.openai.com/v1"
+
+openCodeGoBaseUrl :: Text
+openCodeGoBaseUrl = openCodeGoRoot <> "/openai/v1"
+
+openCodeGoRoot :: Text
+openCodeGoRoot = "https://opencode.ai/inference/go"
+
+defaultInferenceEffort :: InferenceInterface -> Maybe EffortLevel
+defaultInferenceEffort InterfaceOpenCodeGo = Nothing
+defaultInferenceEffort _ = Just EffortMedium
 
 -- | Fixed ACP stdio command for Antigravity.
 antigravityEndpoint :: Text
@@ -182,24 +199,36 @@ agentEndpoint agent = T.unwords (externalAgentRunner config : map T.pack (extern
 -- before any request can be made.
 mkInferenceConnection
   :: InferenceInterface -> Text -> Maybe Text -> Either String InferenceConnection
-mkInferenceConnection InterfaceChatGPT baseUrl key
-  | baseUrl == openAIBaseUrl && key == Nothing = Right (InferenceConnection InterfaceChatGPT (openAIBaseUrl <> "/responses") Nothing)
-  | otherwise = Left "The ChatGPT plan uses its own sign-in and a fixed OpenAI endpoint."
-mkInferenceConnection InterfaceAntigravity baseUrl key
-  | baseUrl == antigravityEndpoint && key == Nothing = Right (InferenceConnection InterfaceAntigravity antigravityEndpoint Nothing)
-  | otherwise = Left "Antigravity uses its own Google sign-in via agy and does not accept a custom base URL or API key."
-mkInferenceConnection InterfaceXAI baseUrl key
-  | baseUrl == xaiEndpoint && key == Nothing = Right (InferenceConnection InterfaceXAI xaiEndpoint Nothing)
-  | otherwise = Left "Grok Build requires the official Grok CLI and its own OAuth sign-in."
-mkInferenceConnection iface baseUrl mKey =
-  InferenceConnection iface
-    <$> chatCompletionsEndpoint baseUrl
-    <*> traverse validateApiKey mKey
+mkInferenceConnection iface baseUrl key = case iface of
+  InterfaceChatGPT -> keyless openAIBaseUrl (openAIBaseUrl <> "/responses")
+    "The ChatGPT plan uses its own sign-in and a fixed OpenAI endpoint."
+  InterfaceAntigravity -> keyless antigravityEndpoint antigravityEndpoint
+    "Antigravity uses its own Google sign-in via agy and does not accept a custom base URL or API key."
+  InterfaceXAI -> keyless xaiEndpoint xaiEndpoint
+    "Grok Build requires the official Grok CLI and its own OAuth sign-in."
+  InterfaceOpenCodeGo -> openCodeGoConnection baseUrl key
+  InterfaceOpenRouter -> compatible
+  InterfaceOpenAICompatible -> compatible
+  where
+    keyless base endpoint message
+      | baseUrl == base && isNothing key = Right (InferenceConnection iface endpoint Nothing Nothing)
+      | otherwise = Left message
+    compatible = InferenceConnection iface
+      <$> chatCompletionsEndpoint baseUrl
+      <*> traverse validateApiKey key
+      <*> pure Nothing
+
+openCodeGoConnection :: Text -> Maybe Text -> Either String InferenceConnection
+openCodeGoConnection baseUrl mKey
+  | baseUrl /= openCodeGoBaseUrl = Left "OpenCode Go uses a fixed endpoint."
+  | otherwise = do
+      key <- maybe (Left "OpenCode Go requires an API key.") validateApiKey mKey
+      pure (InferenceConnection InterfaceOpenCodeGo (baseUrl <> "/chat/completions") (Just key) Nothing)
 
 -- | The default OpenRouter connection for a key.
 openRouterConnection :: Text -> InferenceConnection
 openRouterConnection key =
-  InferenceConnection InterfaceOpenRouter (openRouterBaseUrl <> "/chat/completions") (Just key)
+  InferenceConnection InterfaceOpenRouter (openRouterBaseUrl <> "/chat/completions") (Just key) Nothing
 
 -- | A key goes into a header verbatim, so a line break would split it.
 validateApiKey :: Text -> Either String Text
@@ -356,6 +385,7 @@ providerCapabilities :: InferenceInterface -> ProviderCapabilities
 providerCapabilities = \case
   InterfaceOpenRouter -> standardCaps
   InterfaceOpenAICompatible -> standardCaps
+  InterfaceOpenCodeGo -> standardCaps { pcSupportsCustomBaseUrl = False }
   InterfaceChatGPT -> standardCaps
     { pcSupportsCustomBaseUrl = False
     , pcSupportsApiKey = False
@@ -453,6 +483,7 @@ fetchHttpModels manager conn = case httpModelsEndpoint conn of
 
 httpModelsEndpoint :: InferenceConnection -> Maybe Text
 httpModelsEndpoint conn
+  | icInterface conn == InterfaceOpenCodeGo = Just (openCodeGoRoot <> "/v1/models")
   | icInterface conn `elem` [InterfaceOpenRouter, InterfaceOpenAICompatible] =
       (<> "/models") <$> T.stripSuffix "/chat/completions" (icEndpoint conn)
   | otherwise = Nothing
@@ -508,7 +539,7 @@ requestModels :: Manager -> InferenceConnection -> Text -> IO (Int, Maybe LBS.By
 requestModels mgr conn endpoint = do
   req0 <- parseRequest (T.unpack endpoint)
   let req = req0
-        { requestHeaders = [("User-Agent", userAgent), ("Accept", "application/json")]
+        { requestHeaders = [(hUserAgent, userAgent), ("Accept", "application/json")]
             ++ maybe [] (\k -> [(hAuthorization, "Bearer " <> TE.encodeUtf8 k)]) (icApiKey conn)
         , responseTimeout = responseTimeoutMicro 3000000
         , redirectCount = 0
@@ -716,6 +747,7 @@ apiErrorPrefix :: InferenceInterface -> Text
 apiErrorPrefix InterfaceChatGPT          = "ChatGPT plan error"
 apiErrorPrefix InterfaceOpenRouter       = "OpenRouter API error"
 apiErrorPrefix InterfaceOpenAICompatible = "OpenAI-compatible API error"
+apiErrorPrefix InterfaceOpenCodeGo       = "OpenCode Go API error"
 apiErrorPrefix InterfaceAntigravity      = "Antigravity error"
 apiErrorPrefix InterfaceXAI              = "Grok Build error"
 
@@ -815,7 +847,7 @@ buildInferenceHttpRequest InferenceConnection{..} maxTokens chatReq = do
   initReq <- parseRequest (T.unpack icEndpoint)
   pure initReq
     { method = "POST"
-    , requestHeaders = authHeader ++ (hContentType, "application/json") : attributionHeaders icInterface
+    , requestHeaders = authHeader ++ (hContentType, "application/json") : attributionHeaders icInterface icSessionId
     , requestBody = RequestBodyLBS (Aeson.encode (encodeChatRequestWithMaxTokens icInterface maxTokens chatReq))
     , redirectCount = 0
     , checkResponse = \_ _ -> pure ()
@@ -823,12 +855,14 @@ buildInferenceHttpRequest InferenceConnection{..} maxTokens chatReq = do
   where
     authHeader = [(hAuthorization, "Bearer " <> TE.encodeUtf8 k) | Just k <- [icApiKey]]
 
-attributionHeaders :: InferenceInterface -> [(HeaderName, BS.ByteString)]
-attributionHeaders InterfaceOpenRouter =
+attributionHeaders :: InferenceInterface -> Maybe Text -> [(HeaderName, BS.ByteString)]
+attributionHeaders InterfaceOpenRouter _ =
   [ ("HTTP-Referer", "https://github.com/jonbaldie/agent")
   , ("X-Title", "Haskell Agentic Coding Harness")
   ]
-attributionHeaders _ = []
+attributionHeaders InterfaceOpenCodeGo sessionId =
+  (hUserAgent, userAgent) : [("x-opencode-session", urlEncode False (TE.encodeUtf8 sid)) | Just sid <- [sessionId]]
+attributionHeaders _ _ = []
 
 extractResponseUsage :: Response LBS.ByteString -> Maybe TokenUsage
 extractResponseUsage response

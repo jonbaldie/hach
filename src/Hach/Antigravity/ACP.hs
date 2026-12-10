@@ -641,6 +641,7 @@ scrubbedBilledEnvVars =
   , "GOOGLE_CLOUD_PROJECT"
   , "OPENROUTER_API_KEY"
   , "OPENAI_API_KEY"
+  , "OPENCODE_API_KEY"
   ]
 
 acpKillGroup :: AcpClient -> IO ()

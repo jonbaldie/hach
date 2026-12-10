@@ -27,7 +27,7 @@ module Hach.Interpreter.IO
 
 import Hach.Core
 import Hach.ChatGPT.Responses (ResponsesReplay, sendChatGPTResponsesWithRetry)
-import Hach.Env (EnvConfig(envConnection), InferenceFlags(..), inferenceEnvNames, noInferenceFlags, readDotEnv, resolveStoredInferenceConfig)
+import Hach.Env (EnvConfig(envConnection, envModel), InferenceFlags(..), StartupConfig, inferenceEnvNames, noInferenceFlags, readDotEnv, resolveStoredInferenceConfig)
 import qualified Hach.Git as Git
 import Hach.Hooks (executeHooks)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile, loadHierarchicalMemory, resolveMemoryImports)
@@ -108,6 +108,7 @@ data IOEnv = IOEnv
   , ioCurrentWorktree  :: !(IORef (Maybe FilePath))
   , ioVerbose          :: !Bool
   , ioPerms            :: !PermissionRuntime
+  , ioSessionId         :: !Text
   , ioEffortLevel       :: !(Maybe EffortLevel)
   , ioUsageTelemetry    :: !(Maybe UsageTelemetrySink)
   , ioTelemetryEpoch    :: !(Maybe Int)
@@ -125,6 +126,7 @@ newIOEnv apiKey = newIOEnvWithPermissions defaultIOEnvPermissions (openRouterCon
 newIOEnvWithPermissions
   :: IOEnvPermissions -> InferenceConnection -> Text -> FilePath -> Bool -> IO IOEnv
 newIOEnvWithPermissions perms conn model workspace verbose = do
+  sessionId <- Sessions.generateSessionId
   mgr <- newInferenceManager
   replay <- newIORef Nothing
   modeRef <- newIORef (iopInitialMode perms)
@@ -144,6 +146,7 @@ newIOEnvWithPermissions perms conn model workspace verbose = do
     , ioCurrentWorktree   = wtRef
     , ioVerbose           = verbose
     , ioPerms             = PermissionRuntime modeRef modeBeforePlanRef (iopRules perms) (iopHooks perms)
+    , ioSessionId         = sessionId
     , ioEffortLevel       = Nothing
     , ioUsageTelemetry    = Nothing
     , ioTelemetryEpoch    = Nothing
@@ -459,14 +462,16 @@ evaluateGoalIO env condition transcript = do
       modelOverride <- nonBlankEnv "ANTHROPIC_DEFAULT_HAIKU_MODEL"
       provider <- fmap T.toLower <$> nonBlankEnv "CLAUDE_CODE_GOAL_PROVIDER"
       effort <- nonBlankEnv "CLAUDE_CODE_GOAL_REASONING_EFFORT"
-      target@(conn, model, _) <- evaluatorTarget env modelOverride provider
-      result <- ask effort target
-      case result of
-        GoalEvaluatorError err _
-          | icInterface conn == InterfaceOpenAICompatible
-          , conn /= ioConnection env || model /= ioModel env
-          , missingCompatibleModel model err -> evaluatorTarget env Nothing Nothing >>= ask effort
-        _ -> pure result
+      evaluatorTarget env modelOverride provider >>= \case
+        Left err -> pure (GoalEvaluatorError err Nothing)
+        Right target@(conn, model, _) -> do
+          result <- ask effort target
+          case result of
+            GoalEvaluatorError err _
+              | icInterface conn == InterfaceOpenAICompatible
+              , conn /= ioConnection env || model /= ioModel env
+              , missingCompatibleModel model err -> selectEvaluatorTarget env (ioConnection env) Nothing >>= ask effort
+            _ -> pure result
 
     ask effort (conn, model, contextWindow) =
       if T.null (T.strip model)
@@ -478,10 +483,10 @@ evaluateGoalIO env condition transcript = do
                 <> "Based on the conversation transcript above, has the following stopping condition been satisfied? Answer based on transcript evidence only.\nCondition: "
                 <> condition
               request = ChatRequest model [SystemMsg evaluatorSystemPrompt, UserMsg prompt] [] Nothing
-                (case maybe (Just EffortMedium) (either (const Nothing) Just . parseEffortLevel) effort of
+                (case maybe (defaultInferenceEffort (icInterface conn)) (either (const Nothing) Just . parseEffortLevel) effort of
                    Just e | e /= EffortNone -> Just e
                    _ -> Nothing)
-          response <- sendInferenceWithMaxTokens 512 (ioManager env) conn request
+          response <- sendInferenceWithMaxTokens 512 (ioManager env) conn { icSessionId = Just (ioSessionId env) } request
           pure $! case response of
             Left (err, usage) -> GoalEvaluatorError err usage
             Right AssistantResponse{..} -> case respContent of
@@ -513,18 +518,18 @@ nonBlankEnv name = fmap nonBlank (lookupEnv name)
       text <- T.strip . T.pack <$> raw
       if T.null text then Nothing else Just text
 
-evaluatorTarget :: IOEnv -> Maybe Text -> Maybe Text -> IO (InferenceConnection, Text, Int)
+evaluatorTarget :: IOEnv -> Maybe Text -> Maybe Text -> IO (Either Text (InferenceConnection, Text, Int))
 evaluatorTarget env _ _ | icInterface (ioConnection env) == InterfaceChatGPT =
-  pure (ioConnection env, ioModel env, 200000)
+  pure (Right (ioConnection env, ioModel env, 200000))
 evaluatorTarget env modelOverride provider =
   case traverse (parseInferenceInterface . normalizeProviderAlias) provider of
-    Left _ -> selectEvaluatorTarget env session Nothing
-    Right (Just iface) | iface /= icInterface session -> do
-      mConn <- resolveEvaluatorProviderConnection env modelOverride iface
-      case mConn of
-        Nothing -> selectEvaluatorTarget env session Nothing
-        Just conn -> selectEvaluatorTarget env conn (modelOverride <|> Just (ioModel env))
-    _ -> selectEvaluatorTarget env session modelOverride
+    Left _ -> Right <$> selectEvaluatorTarget env session Nothing
+    Right (Just iface) | iface /= icInterface session ->
+      resolveEvaluatorProviderConfig env modelOverride iface >>= \case
+        Left err | iface == InterfaceOpenCodeGo -> pure (Left (T.pack err))
+        Left _ -> Right <$> selectEvaluatorTarget env session Nothing
+        Right cfg -> Right <$> selectEvaluatorTarget env (envConnection cfg) (envModel cfg)
+    _ -> Right <$> selectEvaluatorTarget env session modelOverride
   where
     session = ioConnection env
 
@@ -532,18 +537,16 @@ normalizeProviderAlias :: Text -> Text
 normalizeProviderAlias "openai" = "openai-compatible"
 normalizeProviderAlias name = name
 
-resolveEvaluatorProviderConnection
-  :: IOEnv -> Maybe Text -> InferenceInterface -> IO (Maybe InferenceConnection)
-resolveEvaluatorProviderConnection env modelOverride iface = do
+resolveEvaluatorProviderConfig
+  :: IOEnv -> Maybe Text -> InferenceInterface -> IO (Either String StartupConfig)
+resolveEvaluatorProviderConfig env modelOverride iface = do
   vars <- mapM (\name -> fmap (name,) <$> nonBlankEnv (T.unpack name)) inferenceEnvNames
   dotEnv <- try (readDotEnv (ioWorkspace env </> ".env")) :: IO (Either IOException (Maybe Text))
   let flags = noInferenceFlags
         { flagProvider = Just (interfaceName iface)
-        , flagModel = modelOverride <|> Just (ioModel env)
+        , flagModel = if iface == InterfaceOpenCodeGo then modelOverride else modelOverride <|> Just (ioModel env)
         }
-  result <- resolveStoredInferenceConfig flags (Map.fromList (catMaybes vars))
-    (fromRight Nothing dotEnv) defaultSettings
-  pure (either (const Nothing) (Just . envConnection) result)
+  resolveStoredInferenceConfig flags (Map.fromList (catMaybes vars)) (fromRight Nothing dotEnv) defaultSettings
 
 loadEvaluatorModelLimits
   :: IOEnv -> InferenceConnection -> Maybe Text -> IO (Maybe (Map Text Int))
@@ -569,7 +572,7 @@ selectEvaluatorTarget env conn requested = do
   let target model = (conn, model, evaluatorContextWindow limits model)
   case requested of
     Nothing -> pure (target (ioModel env))
-    Just name | icInterface conn `elem` [InterfaceOpenAICompatible, InterfaceChatGPT] ->
+    Just name | icInterface conn `elem` [InterfaceOpenAICompatible, InterfaceOpenCodeGo, InterfaceChatGPT] ->
       pure (target name)
     Just name -> case limits >>= findCachedModel name . Map.keys of
       Just model -> pure (target model)
@@ -594,8 +597,10 @@ sessionInference retry IOEnv{..} req@ChatRequest{..}
       case result of
         Right (answer, next) -> writeIORef ioPlanReplay (Just next) >> pure (Right answer)
         Left (err, _) -> pure (Left err)
-  | not (null retry) = sendInteractiveInference retry ioManager ioConnection req
-  | otherwise = sendInference ioManager ioConnection req
+  | not (null retry) = sendInteractiveInference retry ioManager sessionConnection req
+  | otherwise = sendInference ioManager sessionConnection req
+  where
+    sessionConnection = ioConnection { icSessionId = Just ioSessionId }
 
 -- | Concrete IO algebra interpreting agent instructions against the configured inference endpoint and OS.
 ioAlgebra :: IOEnv -> AgentAlgebra IO

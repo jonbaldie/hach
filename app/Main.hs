@@ -367,6 +367,7 @@ resolveStartupModel opts EnvConfig{..} = case icInterface envConnection of
   InterfaceXAI -> externalModel
   InterfaceAntigravity -> externalModel
   InterfaceOpenAICompatible -> httpModel
+  InterfaceOpenCodeGo -> httpModel
   InterfaceOpenRouter -> httpModel
   where
     externalModel = pure (StartupModel (fromMaybe "" envModel) Nothing Nothing)
@@ -392,10 +393,10 @@ resolveStartupModel opts EnvConfig{..} = case icInterface envConnection of
     firstAvailable (first : _) = pure first
     firstAvailable [] = failConfigurationFor opts "No usable model in the provider catalog. Check provider access or specify --model."
 
-resolveStartupEffort :: CliOptions -> Settings -> IO (Maybe EffortLevel)
-resolveStartupEffort opts settings = case optEffort opts of
+resolveStartupEffort :: CliOptions -> InferenceInterface -> Settings -> IO (Maybe EffortLevel)
+resolveStartupEffort opts iface settings = case optEffort opts of
   Just override -> pure override
-  Nothing -> either (failConfigurationFor opts . ("Configuration error: " <>)) pure (resolveEffortLevel settings)
+  Nothing -> either (failConfigurationFor opts . ("Configuration error: " <>)) pure (resolveEffortLevel iface settings)
 
 ensureTuiTerminals :: IO ()
 ensureTuiTerminals =
@@ -417,7 +418,8 @@ initializeStartupIOEnv opts@CliOptions{..} SessionBootstrap{..} EnvConfig{..} pe
   ioEnv0 <- either (const (failConfigurationFor opts (T.unpack httpClientInitializationError))) pure ioEnvResult
   mTelemetrySink <- mapM newUsageTelemetrySink (resolveUsageLog optUsageLog envSettings)
   let ioEnv = ioEnv0
-        { ioEffortLevel = effort
+        { ioSessionId = sbSessionId
+        , ioEffortLevel = effort
         , ioWorkingDirs = workingDirs
         , ioToolProfile = fromMaybe Slimline optToolProfile
         , ioUsageTelemetry = mTelemetrySink
@@ -436,7 +438,7 @@ buildRuntimeContext opts@CliOptions{..} intent bs@SessionBootstrap{..} = do
   either (failConfigurationFor opts) pure (validateProviderOptions caps opts envSettings)
   validateHeadlessGoalCapability opts caps sbHeadlessTurn
   settingDirs <- resolveStartupSettingDirs opts sbWorktreeConfig envSettings
-  configuredEffort <- resolveStartupEffort opts envSettings
+  configuredEffort <- resolveStartupEffort opts (icInterface envConnection) envSettings
   when (intent == IntentTui) ensureTuiTerminals
   StartupModel{..} <- resolveStartupModel opts startup
   let envCfg = startup { envModel = startupModelId }

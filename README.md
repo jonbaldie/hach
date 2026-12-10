@@ -30,11 +30,14 @@ You do not need an OpenRouter key for any of these options.
 | If you have… | How to start |
 | --- | --- |
 | An eligible ChatGPT subscription | Run `hach auth login chatgpt` in a local terminal and sign in through the browser. Start with `hach --provider chatgpt`. To pick a different model, use `/model` in the session. |
+| An OpenCode Go subscription | Set `OPENCODE_API_KEY` and run `hach --provider opencode-go`. |
 | An OpenAI-compatible server | Run `hach --provider openai-compatible --base-url http://localhost:8080/v1 --model MODEL_ID`. Substitute your API root and model. Set `OPENAI_API_KEY` if the server requires a bearer token. Leave `/chat/completions` off the URL. |
 | Grok Build | Install the [Grok CLI](https://docs.grok.com/build/overview#install) (`grok`). Run `hach auth login xai`, then `hach --provider xai`. |
 | Antigravity | Install the Antigravity CLI (`agy`). Run `hach auth login antigravity`, then `hach --provider antigravity`. |
 
-Grok and Antigravity run their own tools. Hach can relay their approval requests, but its permission rules, hooks, plan mode, and `/goal` do not govern those tools. Hach refuses to start these providers with configured Hach permission rules, hooks, or plan mode. To keep those controls, choose OpenRouter, ChatGPT, or an OpenAI-compatible server.
+Grok and Antigravity run their own tools. Hach can relay their approval requests, but its permission rules, hooks, plan mode, and `/goal` do not govern those tools. Hach refuses to start these providers with configured Hach permission rules, hooks, or plan mode. Choose a provider that uses Hach’s tools if you need those controls.
+
+OpenCode Go defaults to `muse-ember-1.1-free` and lets the model choose its reasoning effort. Use a bare model ID from the [Go model catalog](https://opencode.ai/inference/go/v1/models) with `--model` to choose another model. Set `HACH_PROVIDER=opencode-go` or `"llm_provider": "opencode-go"` in Hach settings to make Go your default. Hach does not read Pi credentials. When resuming with `--continue`, keep Go selected through the same flag or your saved provider settings.
 
 ## Work in a project
 

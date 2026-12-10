@@ -320,6 +320,8 @@ renderCliMatrix =
       ]
     validationCases =
       [ ("openrouter-default", InterfaceOpenRouter, defaultCliOptions, defaultSettings)
+      , ("opencode-go-default", InterfaceOpenCodeGo, defaultCliOptions, defaultSettings)
+      , ("opencode-go-custom-base", InterfaceOpenCodeGo, defaultCliOptions { optBaseUrl = Just "https://example.test" }, defaultSettings)
       , ("antigravity-usage-log", InterfaceAntigravity, defaultCliOptions {optUsageLog = Just "/tmp/u.jsonl"}, defaultSettings)
       , ("antigravity-budget", InterfaceAntigravity, defaultCliOptions {optMaxBudgetUsd = Just 1.0}, defaultSettings)
       , ("chatgpt-default", InterfaceChatGPT, defaultCliOptions, defaultSettings)

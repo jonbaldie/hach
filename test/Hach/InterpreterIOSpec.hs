@@ -892,7 +892,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
           loadSettingsOrFail = loadLayeredSettings testDir >>= either (fail . show) pure
           envFromLoadedSettings = do
             settings <- loadSettingsOrFail
-            effort <- case resolveEffortLevel settings of
+            effort <- case resolveEffortLevel InterfaceOpenRouter settings of
               Left err -> fail err
               Right e  -> pure e
             env0 <- newIOEnv "k" "openai/gpt-5.6-luna" testDir False

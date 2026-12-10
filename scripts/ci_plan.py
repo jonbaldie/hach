@@ -42,6 +42,7 @@ CLI = {
     'test-xai-oauth.py': ('scripts/xai/',),
     'test-startup-proxy.py': (),
     'test-model-switch-tui.py': (),
+    'test-opencode-go.py': ('scripts/fixtures/opencode-go.json',),
     'test-xai-quota-tui.py': ('scripts/xai/',),
     'test-update.py': (),
     'test-version-surfaces.py': ('scripts/xai/',),
