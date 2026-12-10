@@ -238,7 +238,9 @@ def go_model(model, *, kind='chat', tools=True, training=False, input_price=0, o
 
 
 def default_contract(binary, workspace, env, server):
-    rejected = [go_model('aa-paid-input', input_price=1), go_model('aa-paid-output', output_price=1),
+    paid_request = go_model('aa-paid-request')
+    paid_request['cost']['request'] = {'price': 1}
+    rejected = [paid_request, go_model('aa-paid-input', input_price=1), go_model('aa-paid-output', output_price=1),
                 go_model('aa-paid-cache', cache_price=1), go_model('aa-cache-price-unknown', cache_price=None),
                 go_model('aa-no-tools', tools=False), go_model('aa-training', training=True),
                 go_model('aa-no-privacy', training=None), go_model('aa-embedding', kind='embedding'),

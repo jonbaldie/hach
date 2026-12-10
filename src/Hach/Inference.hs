@@ -546,9 +546,10 @@ eligibleGoModel entry = do
   supportsTools <- entry .: "capabilities" >>= (.: "tools") >>= (.: "supported")
   trains <- entry .: "go" >>= (.: "training")
   guard (kind == ("chat" :: Text) && supportsTools && not trains)
-  cost <- entry .: "cost" >>= (.: "text")
-  input <- cost .: "input" >>= (.: "price")
-  output <- cost .: "output" >>= (.: "price")
+  cost <- entry .: "cost"
+  textCost <- cost .: "text"
+  input <- textCost .: "input" >>= (.: "price")
+  output <- textCost .: "output" >>= (.: "price")
   guard (input == Aeson.Number 0 && output == Aeson.Number 0)
   guard (all zeroGoCharge (KM.elems cost))
 
