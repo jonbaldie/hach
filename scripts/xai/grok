@@ -77,10 +77,13 @@ for line in sys.stdin:
             assert params['sessionId'] == sid
         send(id=req['id'], result={'sessionId': sid, 'models': {
             'currentModelId': 'grok-fixture',
-            'availableModels': [{'modelId': 'grok-fixture'}, {'modelId': 'grok-fixture-two'}],
+            'availableModels': [{'modelId': m} for m in (['grok-fixture-two', 'grok-fixture'] if mode in ('reordered', 'reject-model') else ['grok-fixture', 'grok-fixture-two'])],
         }})
     elif method == 'session/set_model':
         assert authed and params == {'sessionId': sid, 'modelId': 'grok-fixture-two'}
+        if mode == 'reject-model':
+            send(id=req['id'], error={'code': -32602, 'message': 'Model unavailable'})
+            continue
         active_model = params['modelId']
         send(id=req['id'], result={})
     elif method == 'session/prompt':

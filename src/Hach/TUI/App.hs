@@ -604,7 +604,7 @@ resolveRouteEnv runtime old (ModelTarget iface model)
   | iface == icInterface (ioConnection current) = pure (Right (runEnvForModel model current))
   | iface == icInterface (ioConnection launch) = pure (Right (runEnvForModel model launch))
   | otherwise = resolveTuiModelConfig iface model >>= \case
-      Right config -> pure (Right launch { ioConnection = envConnection config, ioModel = envModel config })
+      Right config -> pure (Right launch { ioConnection = envConnection config, ioModel = model })
       Left _ -> pure (Left ("Configure " <> interfaceName iface <> " before selecting its models."))
   where
     current = routeEnv old

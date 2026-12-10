@@ -33,6 +33,7 @@ import System.Process (CreateProcess(..), proc, readCreateProcessWithExitCode)
 import Test.Hspec
 
 import Hach.ExecutableFixture
+import Hach.GoldenSpec (assertGolden)
 import Hach.InferenceFixture
 import Hach.Sessions (listSessions)
 
@@ -90,7 +91,8 @@ chatGPTSelectionSpec = describe "ChatGPT subscription routing" $ do
       result <- runWith ws [("OPENAI_MODEL", "billed-model"), ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl fx))]
         ["--print", "--provider", "chatgpt", "hello"]
       hrExit result `shouldNotBe` ExitSuccess
-      output result `shouldSatisfy` isInfixOf "hach auth models chatgpt"
+      output result `shouldContain` "ChatGPT"
+      shouldNotLeak "billing-canary" result
       shouldHaveNoRequests fx
 
 planPermissionSpec :: Spec
@@ -573,6 +575,55 @@ precedenceSpec = describe "configuration precedence" $ do
       req <- singleRequest fx
       field ["model"] req `shouldBe` Just (String "Qwen/Qwen3-Coder:Q4_K_M")
       requestHeader "authorization" req `shouldBe` Nothing
+
+  forM_ [("openrouter", "OPENROUTER_API_KEY", ["reasoning", "effort"]),
+         ("openai-compatible", "OPENAI_API_KEY", ["reasoning_effort"])] $ \(provider, key, effortPath) -> do
+    let start fx = ["--print", "--provider", provider, "--base-url", T.unpack (fixtureBaseUrl fx)]
+        catalog = reply 200 "{\"data\":[{}, {\"id\":\"bad id\"}, {\"id\":\"z-first\"}, {\"id\":\"a-second\"}]}"
+    it (provider <> " first turn matches the authenticated defaults golden") $
+      withSandbox $ \ws -> withInferenceFixture [catalog, completion "done"] $ \fx -> do
+        result <- runWith ws [(key, "fixture-key")] (start fx <> ["hi"])
+        hrExit result `shouldBe` ExitSuccess
+        reqs <- fixtureRequests fx
+        let receipt req = BC.unwords ([crMethod req, crPath req] <>
+              [TE.encodeUtf8 value | path <- [["model"], effortPath], Just (String value) <- [field path req]])
+        assertGolden "authenticated-defaults" (TE.decodeUtf8 (BC.unlines (map receipt reqs)))
+    it (provider <> " keeps the configured effort with a discovered model") $
+      withSandbox $ \ws -> withInferenceFixture [catalog, completion "done"] $ \fx -> do
+        writeSettings ws $ object ["effort_level" .= ("low" :: Text)]
+        result <- runWith ws [(key, "fixture-key")] (start fx <> ["hi"])
+        hrExit result `shouldBe` ExitSuccess
+        [_, turn] <- fixtureRequests fx
+        field effortPath turn `shouldBe` Just (String "low")
+    it (provider <> " skips default discovery for an explicit model") $
+      withSandbox $ \ws -> withInferenceFixture [completion "done"] $ \fx -> do
+        result <- runWith ws [(key, "fixture-key")] (start fx <> ["--model", "manual", "--effort", "high", "hi"])
+        hrExit result `shouldBe` ExitSuccess
+        turn <- singleRequest fx
+        field ["model"] turn `shouldBe` Just (String "manual")
+        field effortPath turn `shouldBe` Just (String "high")
+    forM_ [("empty", reply 200 "{\"data\":[]}"), ("invalid", reply 200 "not json"),
+           ("no usable IDs", reply 200 "{\"data\":[null,{\"id\":\"bad id\"}]}"),
+           ("unauthorized", reply 401 "fixture-key"), ("server error", reply 503 "fixture-key")] $ \(label, response) ->
+      it (provider <> " sends no turn after " <> label <> " catalog response") $
+        withSandbox $ \ws -> withInferenceFixture [response] $ \fx -> do
+          result <- runWith ws [(key, "fixture-key")] (start fx <> ["hi"])
+          hrExit result `shouldNotBe` ExitSuccess
+          output result `shouldContain` "catalog"
+          shouldNotLeak "fixture-key" result
+          map crMethod <$> fixtureRequests fx `shouldReturn` ["GET"]
+
+  forM_ ["project", "dotenv"] $ \source ->
+    it ("does not send a process key to a " <> source <> " catalog on startup") $
+      withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
+        if source == "project"
+          then writeSettings ws $ object ["llm_base_url" .= fixtureBaseUrl fx]
+          else writeDotenv ws ["OPENAI_BASE_URL=" <> fixtureBaseUrl fx]
+        result <- runWith ws [("OPENAI_API_KEY", "credential-canary")] ["--provider", "openai-compatible", "--print", "hi"]
+        hrExit result `shouldNotBe` ExitSuccess
+        output result `shouldContain` "trusted endpoint"
+        shouldNotLeak "credential-canary" result
+        shouldHaveNoRequests fx
 
   it "requires a model in compatible mode and sends nothing without one" $
     withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do

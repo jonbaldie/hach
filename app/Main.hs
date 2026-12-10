@@ -30,6 +30,11 @@ import Hach.Inference
   ( InferenceConnection(..)
   , InferenceInterface(..)
   , ProviderCapabilities(..)
+  , ModelInfo(miId, miEfforts)
+  , fetchHttpModels
+  , openAIBaseUrl
+  , chatCompletionsEndpoint
+  , newInferenceManager
   , interfaceLabel
   , interfaceName
   , parseInferenceInterface
@@ -52,7 +57,7 @@ import Hach.Sessions
   , saveRunSession
   )
 import Hach.Skills (expandSlashInvokedPrompt)
-import Hach.Settings (Settings (..), defaultSettings, goalUnavailable, loadLayeredSettings)
+import Hach.Settings (Settings (..), defaultSettings, goalUnavailable, loadLayeredSettings, loadUserSettings)
 import Hach.Tools
 import Hach.TUI.App (runTui)
 import Hach.Types
@@ -62,11 +67,11 @@ import Control.Monad (forM_, unless, void, when)
 import Data.Char (isSpace)
 import Data.Either (fromRight)
 import Data.List ((\\))
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import System.Directory (doesDirectoryExist, getCurrentDirectory, makeAbsolute)
-import System.Environment (getArgs)
+import System.Environment (getArgs, lookupEnv)
 import Data.Version (showVersion)
 import qualified Paths_hach as Paths
 import System.Exit (ExitCode(..), exitFailure, exitSuccess, exitWith)
@@ -95,7 +100,7 @@ data SessionBootstrap = SessionBootstrap
 data RuntimeContext = RuntimeContext
   { rcOptions          :: !CliOptions
   , rcBootstrap        :: !SessionBootstrap
-  , rcEnvConfig        :: !EnvConfig
+  , rcEnvConfig        :: !(EnvConfig T.Text)
   , rcCapabilities     :: !ProviderCapabilities
   , rcPermissions      :: !IOEnvPermissions
   , rcIOEnv            :: !IOEnv
@@ -139,11 +144,11 @@ dispatchAuthLogin :: String -> IO ()
 dispatchAuthLogin "openrouter" =
   runAuth loginOpenRouter (const (putStrLn "Saved OpenRouter key for this user."))
 dispatchAuthLogin "chatgpt" =
-  runAuth chatGPTLogin (const (putStrLn "Connected. Run hach auth models chatgpt to choose a model."))
+  runAuth chatGPTLogin (const (putStrLn "Connected. Run hach --provider chatgpt to start."))
 dispatchAuthLogin provider = case authAgent provider of
   Just agent ->
     runAuth (externalAgentLogin agent)
-      (const (putStrLn ("Connected. Run hach auth models " <> provider <> " to choose a model.")))
+      (const (putStrLn ("Connected. Run hach --provider " <> provider <> " to start.")))
   Nothing -> dieCommand authUsageMessage
 
 dispatchAuthLogout :: String -> IO ()
@@ -306,7 +311,7 @@ resolveSessionInferenceFlags opts@CliOptions{..} mPrevInfo = case mPrevInfo of
     pure (InferenceFlags (Just locked) optBaseUrl (Just (resolveLockedModel optModel (siModel info))))
   _ -> pure (InferenceFlags optProvider optBaseUrl optModel)
 
-loadStartupEnvConfig :: CliOptions -> InferenceFlags -> Maybe (Settings, [FilePath]) -> IO EnvConfig
+loadStartupEnvConfig :: CliOptions -> InferenceFlags -> Maybe (Settings, [FilePath]) -> IO StartupConfig
 loadStartupEnvConfig opts flags mWorktreeConfig = do
   envRes <- case mWorktreeConfig of
     Nothing -> resolveEnvConfig flags (Just ".env")
@@ -341,14 +346,50 @@ resolveStartupSettingDirs opts mWorktreeConfig settings = case mWorktreeConfig o
   Nothing -> validateSettingsDirsFor opts settings
   Just (_, dirs) -> pure dirs
 
-validateChatGPTPlanModels :: CliOptions -> InferenceConnection -> T.Text -> IO (Maybe [(T.Text, [EffortLevel])])
-validateChatGPTPlanModels opts conn model
-  | icInterface conn /= InterfaceChatGPT = pure Nothing
-  | otherwise = do
-      available <- chatGPTModelOptions >>= either (failConfigurationFor opts . T.unpack) pure
-      unless (model `elem` map fst available) $
-        failConfigurationFor opts "Model not available for this ChatGPT plan. Run hach auth models chatgpt."
-      pure (Just available)
+data StartupModel = StartupModel
+  { startupModelId :: !T.Text
+  , advertisedEfforts :: ![EffortLevel]
+  , planCatalog :: !(Maybe [(T.Text, [EffortLevel])])
+  }
+
+verifyCatalogEndpoint :: CliOptions -> InferenceConnection -> IO ()
+verifyCatalogEndpoint opts conn = when (icInterface conn == InterfaceOpenAICompatible && optBaseUrl opts == Nothing) $ do
+  processUrl <- fmap T.pack <$> lookupEnv "OPENAI_BASE_URL"
+  userUrl <- either (const Nothing) setLlmBaseUrl <$> loadUserSettings
+  let trusted = [openAIBaseUrl] <> catMaybes [processUrl, userUrl]
+  unless (Right (icEndpoint conn) `elem` map chatCompletionsEndpoint trusted) $
+    failConfigurationFor opts "Automatic model discovery requires a trusted endpoint. Set --base-url, OPENAI_BASE_URL in your shell, or llm_base_url in user settings."
+
+resolveStartupModel :: CliOptions -> StartupConfig -> IO StartupModel
+resolveStartupModel opts EnvConfig{..} = case icInterface envConnection of
+  InterfaceChatGPT -> chatGPTModel
+  InterfaceXAI -> externalModel
+  InterfaceAntigravity -> externalModel
+  InterfaceOpenAICompatible -> httpModel
+  InterfaceOpenRouter -> httpModel
+  where
+    externalModel = pure (StartupModel (fromMaybe "" envModel) [] Nothing)
+    chatGPTModel = do
+      available <- chatGPTModelOptions >>= checked
+      selected <- case envModel of
+        Nothing -> firstAvailable available
+        Just requested -> case lookup requested available of
+          Just efforts -> pure (requested, efforts)
+          Nothing -> failConfigurationFor opts "Model not available for this ChatGPT plan. Run hach auth models chatgpt."
+      pure (StartupModel (fst selected) (snd selected) (Just available))
+    httpModel = case envModel of
+      Just model -> pure (StartupModel model [] Nothing)
+      Nothing -> do
+        verifyCatalogEndpoint opts envConnection
+        manager <- trySync newInferenceManager >>= either (const (failConfigurationFor opts (T.unpack httpClientInitializationError))) pure
+        entries <- fetchHttpModels manager envConnection >>= checked
+        entry <- firstAvailable (fromMaybe [] entries)
+        pure (StartupModel (miId entry) (miEfforts entry) Nothing)
+    checked :: Either T.Text a -> IO a
+    checked = either (failConfigurationFor opts . T.unpack) pure
+    firstAvailable :: [a] -> IO a
+    firstAvailable (first : _) = pure first
+    firstAvailable [] = failConfigurationFor opts "No usable model in the provider catalog. Check provider access or specify --model."
 
 resolveStartupEffort :: CliOptions -> Settings -> IO (Maybe EffortLevel)
 resolveStartupEffort opts settings = case optEffort opts of
@@ -365,7 +406,7 @@ ensureTuiTerminals =
 initializeStartupIOEnv
   :: CliOptions
   -> SessionBootstrap
-  -> EnvConfig
+  -> EnvConfig T.Text
   -> IOEnvPermissions
   -> [FilePath]
   -> Maybe EffortLevel
@@ -388,16 +429,20 @@ buildRuntimeContext :: CliOptions -> StartupIntent -> SessionBootstrap -> IO Run
 buildRuntimeContext opts@CliOptions{..} intent bs@SessionBootstrap{..} = do
   let mPrevInfo = fst <$> sbLoadedSession
   flags <- resolveSessionInferenceFlags opts mPrevInfo
-  envCfg@EnvConfig{..} <- loadStartupEnvConfig opts flags sbWorktreeConfig
+  startup@EnvConfig{..} <- loadStartupEnvConfig opts flags sbWorktreeConfig
   let caps = providerCapabilities (icInterface envConnection)
   validateExternalSessionMatch opts caps envConnection mPrevInfo
   either (failConfigurationFor opts) pure (validateProviderOptions caps opts envSettings)
   validateHeadlessGoalCapability opts caps sbHeadlessTurn
   settingDirs <- resolveStartupSettingDirs opts sbWorktreeConfig envSettings
-  planModels <- validateChatGPTPlanModels opts envConnection envModel
-  effort <- resolveStartupEffort opts envSettings
+  configuredEffort <- resolveStartupEffort opts envSettings
   when (intent == IntentTui) ensureTuiTerminals
-  let perms = defaultIOEnvPermissions
+  StartupModel{..} <- resolveStartupModel opts startup
+  let envCfg = startup { envModel = startupModelId }
+      effort | not (null advertisedEfforts) && EffortMedium `notElem` advertisedEfforts
+                 && optEffort == Nothing && setEffortLevel envSettings == Nothing = Nothing
+             | otherwise = configuredEffort
+      perms = defaultIOEnvPermissions
         { iopInitialMode = resolvePermissionMode optPermissionMode optDangerouslySkipPerms envSettings
         , iopRules       = setPermissionRules envSettings
         , iopHooks       = setHooks envSettings
@@ -410,7 +455,7 @@ buildRuntimeContext opts@CliOptions{..} intent bs@SessionBootstrap{..} = do
     , rcCapabilities = caps
     , rcPermissions = perms
     , rcIOEnv = ioEnv
-    , rcPlanModels = planModels
+    , rcPlanModels = planCatalog
     , rcMaxBudgetUsd = resolveMaxBudgetUsd optMaxBudgetUsd envSettings
     , rcAutoCompactLimit = resolveAutoCompactLimit optAutoCompactLimit envSettings
     }

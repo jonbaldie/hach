@@ -29,7 +29,8 @@ main = do
 
   putStrLn ("Using provider " <> T.unpack (interfaceName (icInterface envConnection))
              <> " at " <> T.unpack (icEndpoint envConnection))
-  putStrLn ("Using model: " <> T.unpack envModel)
+  model <- maybe (putStrLn "Set a model for the integration fixture." >> exitFailure) pure envModel
+  putStrLn ("Using model: " <> T.unpack model)
 
   -- 2. Setup isolated sandbox workspace for test
   cwd <- getCurrentDirectory
@@ -39,7 +40,7 @@ main = do
   -- The integration test exercises the autonomous write path, so it opts
   -- out of permission enforcement explicitly.
   let perms = defaultIOEnvPermissions { iopInitialMode = ModeBypassPermissions }
-  ioEnv <- newIOEnvWithPermissions perms envConnection envModel sandboxDir True
+  ioEnv <- newIOEnvWithPermissions perms envConnection model sandboxDir True
 
   let prompt =
         "Please use the write_file tool to write 'Hello from Haskell Pearl' into a file named 'live_test.txt'. " <>
@@ -47,7 +48,7 @@ main = do
         "Finally, answer with the file contents."
 
   let agentConfig = AgentConfig
-        { cfgModel = envModel
+        { cfgModel = model
         , cfgSystemPrompt = Just "You are an autonomous coding assistant. Use the provided tools to complete user requests."
         , cfgMaxTurns = Just 6
         , cfgMaxBudgetUsd = Nothing
