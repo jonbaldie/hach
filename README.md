@@ -37,7 +37,7 @@ You do not need an OpenRouter key for any of these options.
 
 Grok and Antigravity run their own tools. Hach can relay their approval requests, but its permission rules, hooks, plan mode, and `/goal` do not govern those tools. Hach refuses to start these providers with configured Hach permission rules, hooks, or plan mode. Choose a provider that uses Hach’s tools if you need those controls.
 
-OpenCode Go defaults to `muse-ember-1.1-free` and lets the model choose its reasoning effort. Use a bare model ID from the [Go model catalog](https://opencode.ai/inference/go/v1/models) with `--model` to choose another model. Set `HACH_PROVIDER=opencode-go` or `"llm_provider": "opencode-go"` in Hach settings to make Go your default. Hach does not read Pi credentials. When resuming with `--continue`, keep Go selected through the same flag or your saved provider settings.
+Without a configured model, Hach checks the Go catalog at startup. It prefers `muse-ember-1.1-free` if the catalog still lists it as a free chat model with tool support and training disabled. Otherwise Hach selects another model that meets those criteria or stops before sending a prompt. Hach leaves reasoning effort to the model by default. Use a bare model ID from the [Go model catalog](https://opencode.ai/inference/go/v1/models) with `--model` to choose another model. Set `HACH_PROVIDER=opencode-go` or `"llm_provider": "opencode-go"` in Hach settings to make Go your default. Hach does not read Pi credentials. When resuming with `--continue`, keep Go selected through the same flag or your saved provider settings.
 
 ## Work in a project
 

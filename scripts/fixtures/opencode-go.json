@@ -8,8 +8,113 @@
     [
       "opencode.ai",
       "/inference/go/v1/models",
+      "Bearer fixture-dotenv-key"
+    ],
+    [
+      "opencode.ai",
+      "/inference/go/v1/models",
       "Bearer fixture-go-token"
     ]
+  ],
+  "defaults": [
+    {
+      "announced": null,
+      "case": "preferred",
+      "diagnostic": null,
+      "models_requested": [
+        "muse-ember-1.1-free"
+      ]
+    },
+    {
+      "announced": "OpenCode Go selected another free model: b-free",
+      "case": "retired",
+      "diagnostic": null,
+      "models_requested": [
+        "b-free"
+      ]
+    },
+    {
+      "announced": "OpenCode Go selected another free model: b-free",
+      "case": "preferred now paid",
+      "diagnostic": null,
+      "models_requested": [
+        "b-free"
+      ]
+    },
+    {
+      "announced": null,
+      "case": "no safe models",
+      "diagnostic": "No free OpenCode Go model with tool support and training disabled was confirmed. Specify --model to choose one explicitly.",
+      "models_requested": []
+    },
+    {
+      "announced": null,
+      "case": "empty catalog",
+      "diagnostic": "No free OpenCode Go model with tool support and training disabled was confirmed. Specify --model to choose one explicitly.",
+      "models_requested": []
+    },
+    {
+      "announced": null,
+      "case": "malformed catalog",
+      "diagnostic": "Invalid OpenCode Go model catalog. Retry or specify --model.",
+      "models_requested": []
+    },
+    {
+      "announced": null,
+      "case": "catalog unavailable",
+      "diagnostic": "Could not load the OpenCode Go model catalog. Retry or specify --model.",
+      "models_requested": []
+    },
+    {
+      "announced": null,
+      "case": "catalog rejected key",
+      "diagnostic": "OpenCode Go rejected the catalog credentials. Check OPENCODE_API_KEY.",
+      "models_requested": []
+    },
+    {
+      "announced": null,
+      "case": "catalog redirect refused",
+      "diagnostic": "Could not load the OpenCode Go model catalog. Retry or specify --model.",
+      "models_requested": []
+    },
+    {
+      "announced": null,
+      "case": "explicit CLI pin survives a catalog outage",
+      "diagnostic": null,
+      "models_requested": [
+        "manual-model"
+      ]
+    },
+    {
+      "announced": null,
+      "case": "explicit retired CLI pin is not replaced",
+      "diagnostic": "OpenCode Go API error (HTTP 404): model not found",
+      "models_requested": [
+        "muse-ember-1.1-free"
+      ]
+    },
+    {
+      "announced": null,
+      "case": "settings pin bypasses discovery",
+      "diagnostic": null,
+      "models_requested": [
+        "settings-model"
+      ]
+    },
+    {
+      "announced": null,
+      "case": "implicit Go judge",
+      "diagnostic": null,
+      "models_requested": [
+        "b-free"
+      ]
+    },
+    {
+      "announced": null,
+      "case": "implicit Go judge has no safe model",
+      "diagnostic": "Goal not met: condition not satisfied",
+      "models_requested": []
+    }
   ],
   "errors": {
     "custom_url": "Configuration error: --base-url cannot be used with OpenCode Go.\nRun hach --help for the inference configuration options.",

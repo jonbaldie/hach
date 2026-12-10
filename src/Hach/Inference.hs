@@ -14,6 +14,10 @@ module Hach.Inference
   , InferenceConnection(..)
   , openRouterBaseUrl
   , openCodeGoBaseUrl
+  , openCodeGoPreferredModel
+  , FreeGoModel
+  , freeGoModelId
+  , discoverOpenCodeGoModel
   , defaultInferenceEffort
   , openAIBaseUrl
   , antigravityEndpoint
@@ -65,6 +69,7 @@ import Data.Aeson
   ( FromJSON(..), Key, ToJSON(..), Value, object, withObject, (.:), (.:?), (.=)
   )
 import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.KeyMap as KM
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import Control.Monad (forM, forM_, guard, join, void)
@@ -72,7 +77,7 @@ import Data.Either (rights)
 import Data.Foldable (traverse_)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (GeneralCategory(Format, LineSeparator, ParagraphSeparator), generalCategory, isAlphaNum, isAscii, isControl, isDigit, isHexDigit, isSpace)
@@ -176,6 +181,9 @@ openAIBaseUrl = "https://api.openai.com/v1"
 
 openCodeGoBaseUrl :: Text
 openCodeGoBaseUrl = openCodeGoRoot <> "/openai/v1"
+
+openCodeGoPreferredModel :: Text
+openCodeGoPreferredModel = "muse-ember-1.1-free"
 
 openCodeGoRoot :: Text
 openCodeGoRoot = "https://opencode.ai/inference/go"
@@ -483,7 +491,7 @@ fetchHttpModels manager conn = case httpModelsEndpoint conn of
 
 httpModelsEndpoint :: InferenceConnection -> Maybe Text
 httpModelsEndpoint conn
-  | icInterface conn == InterfaceOpenCodeGo = Just (openCodeGoRoot <> "/v1/models")
+  | icInterface conn == InterfaceOpenCodeGo = Just openCodeGoCatalogUrl
   | icInterface conn `elem` [InterfaceOpenRouter, InterfaceOpenAICompatible] =
       (<> "/models") <$> T.stripSuffix "/chat/completions" (icEndpoint conn)
   | otherwise = Nothing
@@ -499,17 +507,75 @@ classifyModelsResponse mKey (Right (_, body)) =
   Right (body >>= parseModelCatalog mKey)
 classifyModelsResponse _ (Left _) = Right Nothing
 
-parseModelCatalog :: Maybe Text -> LBS.ByteString -> Maybe [ModelInfo]
-parseModelCatalog mKey bytes = do
+openCodeGoCatalogUrl :: Text
+openCodeGoCatalogUrl = openCodeGoRoot <> "/v1/models"
+
+newtype FreeGoModel = FreeGoModel Text
+
+freeGoModelId :: FreeGoModel -> Text
+freeGoModelId (FreeGoModel model) = model
+
+discoverOpenCodeGoModel :: Manager -> InferenceConnection -> IO (Either Text FreeGoModel)
+discoverOpenCodeGoModel manager conn
+  | icInterface conn /= InterfaceOpenCodeGo = pure (Left "Expected an OpenCode Go connection.")
+  | otherwise = do
+      result <- trySync (requestModels manager conn openCodeGoCatalogUrl)
+      pure $ case result of
+        Right (200, Just body) -> chooseOpenCodeGoModel (icApiKey conn) body
+        Right (status, _) | status `elem` [401, 403] -> Left "OpenCode Go rejected the catalog credentials. Check OPENCODE_API_KEY."
+        _ -> Left "Could not load the OpenCode Go model catalog. Retry or specify --model."
+
+chooseOpenCodeGoModel :: Maybe Text -> LBS.ByteString -> Either Text FreeGoModel
+chooseOpenCodeGoModel key body = do
+  facts <- maybe (Left "Invalid OpenCode Go model catalog. Retry or specify --model.") Right
+    (parseCatalog (goModelFact key) body)
+  let admitted = Map.mapMaybe id (Map.fromListWith (*>) facts)
+      selected = Map.lookup openCodeGoPreferredModel admitted <|> listToMaybe (Map.elems admitted)
+  maybe (Left noEligibleGoModel) Right selected
+  where
+    noEligibleGoModel = "No free OpenCode Go model with tool support and training disabled was confirmed. Specify --model to choose one explicitly."
+
+goModelFact :: Maybe Text -> Value -> AesonTypes.Parser (Text, Maybe FreeGoModel)
+goModelFact key = withObject "Go model" $ \entry -> do
+  model <- catalogModelId key entry
+  pure (model, FreeGoModel model <$ AesonTypes.parseMaybe eligibleGoModel entry)
+
+eligibleGoModel :: Aeson.Object -> AesonTypes.Parser ()
+eligibleGoModel entry = do
+  kind <- entry .: "type"
+  supportsTools <- entry .: "capabilities" >>= (.: "tools") >>= (.: "supported")
+  trains <- entry .: "go" >>= (.: "training")
+  guard (kind == ("chat" :: Text) && supportsTools && not trains)
+  cost <- entry .: "cost" >>= (.: "text")
+  input <- cost .: "input" >>= (.: "price")
+  output <- cost .: "output" >>= (.: "price")
+  guard (input == Aeson.Number 0 && output == Aeson.Number 0)
+  guard (all zeroGoCharge (KM.elems cost))
+
+zeroGoCharge :: Value -> Bool
+zeroGoCharge (Aeson.Number amount) = amount == 0
+zeroGoCharge (Aeson.Object fields) = not (KM.null fields) && all zeroGoCharge (KM.elems fields)
+zeroGoCharge _ = False
+
+parseCatalog :: (Value -> AesonTypes.Parser a) -> LBS.ByteString -> Maybe [a]
+parseCatalog parseEntry bytes = do
   value <- Aeson.decode bytes
   AesonTypes.parseMaybe
-    (withObject "model catalog" (\o -> mapMaybe (AesonTypes.parseMaybe (parseModelEntry mKey)) <$> o .: "data"))
+    (withObject "model catalog" (\o -> mapMaybe (AesonTypes.parseMaybe parseEntry) <$> o .: "data"))
     value
+
+parseModelCatalog :: Maybe Text -> LBS.ByteString -> Maybe [ModelInfo]
+parseModelCatalog = parseCatalog . parseModelEntry
+
+catalogModelId :: Maybe Text -> Aeson.Object -> AesonTypes.Parser Text
+catalogModelId key entry = do
+  model <- entry .: "id"
+  guard (validModelId model && redactSecret key model == model)
+  pure model
 
 parseModelEntry :: Maybe Text -> Value -> AesonTypes.Parser ModelInfo
 parseModelEntry mKey = withObject "model" $ \o -> do
-  model <- o .: "id"
-  guard (validModelId model && redactSecret mKey model == model)
+  model <- catalogModelId mKey o
   let label = sanitizeModelLabel . redactSecret mKey <$> optionalField o "name"
       ctx = optionalField o "context_length"
       efforts = parseModelEfforts o

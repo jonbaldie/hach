@@ -52,7 +52,10 @@ class Api(QuietHandler):
 
     def do_GET(self):
         self.server.catalogs.append((self.headers['Host'], self.path, self.headers['Authorization']))
-        self.reply({'data': [{'id': MODEL}, {'id': 'fixture-model'}]})
+        if self.headers['Host'] == 'opencode.ai':
+            body, status, headers = self.server.go_catalog
+            return self.reply(body, status, headers)
+        self.reply({'data': [{'id': 'fixture-model'}]})
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -68,6 +71,8 @@ class Api(QuietHandler):
         })
         if '<transcript>' in prompt:
             return self.reply({'choices': [{'message': {'role': 'assistant', 'content': 'Yes.'}}]})
+        if prompt == 'retired explicit':
+            return self.reply({'error': {'message': 'model not found'}}, 404)
         if prompt == 'reject':
             return self.reply({'error': {'message': f'bad credential {KEY}'}}, 401)
         if prompt == 'redirect':
@@ -178,6 +183,7 @@ def cli_contract(binary, workspace, env, server):
     assert result.returncode == 0, (result.stdout, result.stderr)
     errors['missing_judge_key'] = failure('/goal finish', *compatible, **judge_env, OPENCODE_API_KEY=' ')
     assert set(server.targets) == {GO, 'compatible.test:443'}, server.targets
+    settings.unlink()
     return errors
 
 
@@ -202,8 +208,7 @@ def tui_contract(binary, workspace, env, root):
         raise AssertionError((strings, pane))
 
     try:
-        tmux('new-session', '-d', '-x', '120', '-y', '32', binary,
-             '--provider', 'opencode-go', '--model', MODEL)
+        tmux('new-session', '-d', '-x', '120', '-y', '32', binary, '--provider', 'opencode-go')
         wait('● idle')
         submit('retry')
         wait('fixture answer for retry', '✔ ready')
@@ -224,6 +229,85 @@ def tui_contract(binary, workspace, env, root):
             tmux('kill-server')
 
 
+def go_model(model, *, kind='chat', tools=True, training=False, input_price=0, output_price=0, cache_price=0):
+    return {'id': model, 'type': kind, 'capabilities': {'tools': {'supported': tools}},
+            'go': {'training': training}, 'cost': {'text': {
+                'input': {'price': input_price, 'cache': {'read': cache_price}},
+                'output': {'price': output_price},
+            }}}
+
+
+def default_contract(binary, workspace, env, server):
+    rejected = [go_model('aa-paid-input', input_price=1), go_model('aa-paid-output', output_price=1),
+                go_model('aa-paid-cache', cache_price=1), go_model('aa-cache-price-unknown', cache_price=None),
+                go_model('aa-no-tools', tools=False), go_model('aa-training', training=True),
+                go_model('aa-no-privacy', training=None), go_model('aa-embedding', kind='embedding'),
+                go_model('aa-string-price', input_price='0'), go_model('aa blank'), go_model(KEY),
+                go_model('aa-contradiction'), go_model('aa-contradiction', output_price=1),
+                {'id': 'aa-unknown'}]
+    choices = [go_model('z-free'), *rejected, go_model('b-free')]
+    go = ('--provider', 'opencode-go')
+
+    def run(label, payload, model, *, status=200, headers=(), flags=(), gets=1, prompt='default', extra=None):
+        server.calls.clear()
+        server.catalogs.clear()
+        server.targets.clear()
+        server.go_catalog = (payload, status, headers)
+        result = subprocess.run([binary, '-p', '--output-format', 'json', *flags, prompt], cwd=workspace,
+                                env={**env, **(extra or {})}, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=20)
+        assert server.catalogs == [('opencode.ai', '/inference/go/v1/models', f'Bearer {KEY}')] * gets
+        assert set(server.targets) <= {GO, 'compatible.test:443'}, server.targets
+        assert KEY not in result.stdout + result.stderr
+        result_json = json.loads(result.stdout)
+        go_calls = [call['model'] for call in server.calls if call['host'] == 'opencode.ai']
+        assert go_calls == ([] if model is None else [model]), go_calls
+        compatible_calls = [call['model'] for call in server.calls if call['host'] == 'compatible.test']
+        assert compatible_calls == (['other-model'] if prompt == '/goal finish' else []), compatible_calls
+        if model is None:
+            assert result.returncode == 1, (result.stdout, result.stderr)
+        elif prompt == 'retired explicit':
+            assert result.returncode == 1 and 'model not found' in result_json['error']
+        else:
+            assert result.returncode == 0 and result_json.get('answer'), (result.stdout, result.stderr)
+        return {'case': label, 'models_requested': go_calls, 'diagnostic': result_json.get('error'),
+                'announced': next((line for line in result.stderr.splitlines()
+                                   if 'selected another free model' in line), None)}
+
+    cases = [run('preferred', {'data': choices + [go_model(MODEL)]}, MODEL, flags=go),
+             run('retired', {'data': choices}, 'b-free', flags=go),
+             run('preferred now paid', {'data': [go_model(MODEL, output_price=1), *choices]}, 'b-free', flags=go),
+             run('no safe models', {'data': rejected}, None, flags=go),
+             run('empty catalog', {'data': []}, None, flags=go),
+             run('malformed catalog', {'data': {}}, None, flags=go),
+             run('catalog unavailable', {}, None, status=503, flags=go),
+             run('catalog rejected key', {'error': KEY}, None, status=401, flags=go),
+             run('catalog redirect refused', {}, None, status=307, flags=go,
+                 headers=[('Location', 'https://redirect.test/models')]),
+             run('explicit CLI pin survives a catalog outage', {}, 'manual-model', status=503,
+                 flags=(*go, '--model', 'manual-model'), gets=0),
+             run('explicit retired CLI pin is not replaced', {'data': choices}, MODEL,
+                 flags=(*go, '--model', MODEL), gets=0, prompt='retired explicit')]
+    settings = workspace / '.hach' / 'settings.json'
+    settings.parent.mkdir(exist_ok=True)
+    settings.write_text(json.dumps({'llm_provider': 'opencode-go', 'model': 'settings-model'}), encoding='utf-8')
+    cases.append(run('settings pin bypasses discovery', {}, 'settings-model', status=503, gets=0))
+    settings.unlink()
+    compatible = ('--provider', 'openai-compatible', '--base-url', 'https://compatible.test/v1',
+                  '--model', 'other-model', '--permission-mode', 'plan')
+    judge_env = {'OPENAI_API_KEY': 'other-key', 'CLAUDE_CODE_GOAL_PROVIDER': 'opencode-go',
+                 'HACH_GOAL_TRUST': json.dumps({str(workspace): True}), 'CLAUDE_CODE_STOP_HOOK_BLOCK_CAP': '1'}
+    cases.append(run('implicit Go judge', {'data': choices}, 'b-free', flags=compatible,
+                     prompt='/goal finish', extra=judge_env))
+    cases.append(run('implicit Go judge has no safe model', {'data': rejected}, None, flags=compatible,
+                     prompt='/goal finish', extra=judge_env))
+    server.go_catalog = ({'data': [go_model(MODEL), {'id': 'fixture-model'}]}, 200, ())
+    server.calls.clear()
+    server.catalogs.clear()
+    server.targets.clear()
+    return cases
+
+
 def verify(binary, root):
     cert, tls = make_tls(root)
     home, workspace = root / 'home', root / 'workspace'
@@ -242,10 +326,11 @@ def verify(binary, root):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            defaults = default_contract(binary, workspace, env, server)
             errors = cli_contract(binary, workspace, env, server)
             tui_contract(binary, workspace, dict(env, OPENAI_BASE_URL='https://compatible.test/v1',
                                                  OPENAI_API_KEY='other-key'), root)
-            assert_golden({'errors': errors, 'requests': normalize_calls(server.calls, version),
+            assert_golden({'defaults': defaults, 'errors': errors, 'requests': normalize_calls(server.calls, version),
                            'catalogs': sorted(set(server.catalogs))})
         finally:
             server.shutdown()
