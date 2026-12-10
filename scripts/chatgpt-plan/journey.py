@@ -241,6 +241,7 @@ class Plan:
     def models(self):
         self.catalog_count += 1
         return {"models": [
+            {"visibility": "list"},
             {"slug": MODEL, "display_name": "Fixture plan coder", "visibility": "list"},
             {"slug": "a-second-plan-model", "display_name": "Second", "visibility": "list"},
             {"slug": "fixture-hidden", "display_name": "Hidden", "visibility": "hide"},

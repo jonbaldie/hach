@@ -22,7 +22,7 @@ import qualified Data.Aeson as Aeson
 import Data.Aeson ((.:), (.=))
 import qualified Data.ByteString.Lazy as LBS
 import Control.Monad (join)
-import Data.Char (GeneralCategory(Format), generalCategory, isControl, isSpace)
+import Hach.Types (validModelId)
 import Data.Containers.ListUtils (nubOrd)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
@@ -63,10 +63,6 @@ data SessionPicker
 
 data ModelChoice = ListedModel !ModelTarget !(Maybe Text) | ManualModel !InferenceInterface
   deriving (Show, Eq)
-
-validModelId :: Text -> Bool
-validModelId model = not (T.null model) && T.length model <= 200
-  && not (T.any (\c -> isSpace c || isControl c || generalCategory c == Format) model)
 
 modelTarget :: InferenceInterface -> Text -> Maybe ModelTarget
 modelTarget current input = case T.words input of

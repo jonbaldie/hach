@@ -104,10 +104,10 @@ spec = do
         ] `shouldSatisfy` all (either (const False) isLeft)
 
   describe "ChatGPT plan model discovery" $
-    it "preserves listed slugs and their order, and rejects an incomplete listed model" $ do
+    it "preserves listed slugs and their order, and skips incomplete entries" $ do
       let model visibility slug = object
             ["visibility" .= (visibility :: Text), "slug" .= (slug :: Text), "display_name" .= slug]
-      modelCatalog (object ["models" .= [model "list" "available-z", model "hidden" "hidden-id", model "list" "available-a"]])
+      modelCatalog (object ["models" .= [object ["visibility" .= ("list" :: Text)], model "list" "available-z", model "hidden" "hidden-id", model "list" "available-a"]])
         `shouldBe` Right ["available-z", "available-a"]
       modelOptions (object ["models" .= [object
         ["visibility" .= ("list" :: Text), "slug" .= ("available" :: Text)
@@ -118,7 +118,7 @@ spec = do
         , "display_name" .= ("Available" :: Text), "supported_reasoning_levels" .= ([] :: [Value])]]])
         `shouldBe` Right [("available", Just [])]
       modelCatalog (object ["models" .= [object ["visibility" .= ("list" :: Text)]]])
-        `shouldSatisfy` isLeft
+        `shouldBe` Right []
 
 jwkNumber :: Integer -> Text
 jwkNumber = TE.decodeUtf8 . Base64.encodeUnpadded . i2osp

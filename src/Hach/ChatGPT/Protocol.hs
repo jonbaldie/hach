@@ -15,7 +15,7 @@ module Hach.ChatGPT.Protocol
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (guard)
+import Control.Monad (guard, join)
 import Crypto.Hash (Digest, SHA256(..), hash)
 import Crypto.Number.Serialize (os2ip)
 import qualified Crypto.PubKey.RSA.PKCS15 as RSA
@@ -29,7 +29,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base64.URL as Base64
 import Data.Char (isAlphaNum, isAscii, isControl, isSpace)
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -231,7 +231,7 @@ modelOptions :: Value -> Either Text [(Text, Maybe [EffortLevel])]
 modelOptions raw =
   maybe (Left "ChatGPT returned an invalid model catalog.") Right $
     parseMaybe
-      (withObject "model catalog" (\obj -> catMaybes <$> (obj .: "models" >>= traverse parseCatalogModel)))
+      (withObject "model catalog" (\obj -> mapMaybe (join . parseMaybe parseCatalogModel) <$> obj .: "models"))
       raw
 
 data DecodedJwt = DecodedJwt
