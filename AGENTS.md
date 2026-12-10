@@ -14,9 +14,14 @@ All development work on `jonbaldie/hach` must use the public Hach interface that
 | Compaction may fill an evicted reply between provider turns, never inside a single provider message. | `Hach.WireTurn` supplies boundaries to both consumers. `python3 scripts/repro-goal-interrupt.py "$(cabal list-bin exe:hach)"` compares outgoing resumed messages with compaction on and off. |
 | `wideGlyphs` in `src/Hach/TUI/UI.hs` lists only Unicode `East_Asian_Width` `W`/`F` glyphs (never 1-column glyphs like `⏺` U+23FA) and omits none used in `UI.hs`. | `python3 scripts/check-wide-glyphs.py` (runs in CI `scripts` job on `src/Hach/TUI/UI.hs` changes) and `Hach.TUILayoutSpec`. |
 | Production code in `src/` and `app/` never uses bare `try`/`catch`/`handle` on `SomeException` (swallows `AsyncCancelled`); use `Hach.Exception.trySync`. | `python3 scripts/check-sync-exceptions.py` (runs in CI `scripts` job on `src/` and `app/` changes). |
+| Every production function, method, and parameterized local helper in `src/` and `app/` stays at CC <= 10 and NPath <= 200. | `runghc -package=ghc scripts/check-complexity.hs` and `Hach.ComplexitySpec` (wired into `scripts/ci_hspec.py` on `src/` and `app/` changes). |
 | TUI turns persist incrementally, `/clear` rotates to a fresh session id, failed startups write no empty session, and tool outcomes round-trip via `ToolOutcomeMsg` (`hach_tool_status`). | `ToolOutcomeMsg`, `TuiSessionSlot`, `rtPersistSession`, and `env -u GHCRTS cabal test hach:test:hach-test` (`InferenceTuiSpec`, `InferenceCliSpec`, `SessionsSpec`, `TUISpec`). |
 
 ## Agent skills
+
+### Coding standards
+
+Read [`CODING_STANDARDS.md`](CODING_STANDARDS.md) before writing, refactoring, or reviewing Haskell in `src/`, `app/`, or `test/`. Covers functional-pearl design, CC/NPath ceilings, total domain ADTs, async-exception/resource boundaries, comment discipline, and golden/digital-twin verification.
 
 ### Issue tracker
 
