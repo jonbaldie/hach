@@ -19,12 +19,12 @@ Every production function, class method, instance method, and parameterized loca
 Enforcement:
 
 - Run `runghc -package=ghc scripts/check-complexity.hs` directly, or run `Hach.ComplexitySpec` inside `cabal test hach:test:hach-test`.
-- `scripts/ci_hspec.py` runs `Hach.ComplexitySpec` automatically whenever `src/` or `app/` changes.
+- `scripts/ci_hspec.py` selects `Hach.ComplexitySpec` whenever production `.hs` files in `src/` or `app/` change, and `scripts/ci_plan.py` runs selected specs through `cabal test hach:test:hach-test --test-show-details=always`.
 - Decompose by domain responsibility rather than mechanical line-splitting. Keep Template Haskell splices, arrow `proc` syntax, and complexity-checker exemptions out of production code; the checker fails visibly on unsupported syntax.
 
 ## 3. Total Domain Modeling and Type Discipline
 
-- **Group large sums into total domain sub-ADTs.** When a flat sum type grows past a clean single-handler size (such as `AgentF`, `AgentEvent`, or `TuiAction`), partition it into domain sub-ADTs and expose bundled bidirectional `PatternSynonyms`, `{-# COMPLETE ... #-}` pragmas, and exact delegating `Show` instances so callers stay concise while GHC enforces exhaustiveness at CC <= 10 per handler.
+- **Group large sums into total domain sub-ADTs.** When a flat sum type grows past a clean single-handler size (such as `AgentF`, `AgentEvent`, or `TuiAction`), partition it into domain sub-ADTs and expose bundled bidirectional `PatternSynonyms` and `{-# COMPLETE ... #-}` pragmas (plus exact delegating `Show` instances for types that expose `Show`, such as `AgentEvent` and `TuiAction`) so GHC enforces exhaustiveness while each domain handler stays at CC <= 10 under the complexity checker.
 - **Make invariants structural.** Encode validated inputs, capability checks, and explicit decision outcomes in domain newtypes and sum types (such as `ValidatedWorkspacePath`, `StepEvidence`, `RetryDecision`, `StreamStep`, and `GrepTarget`) instead of passing raw strings, booleans, or tuples.
 - **Keep pattern matching total on closed ADTs.** Enumerate constructors explicitly so adding a new variant triggers a compiler warning everywhere it must be handled; replace wildcard fallthroughs, silent `asum` drops, and runtime `error` fallbacks with exhaustive matches.
 - **Zero GHC warnings.** All production modules in `src/` and `app/` must compile cleanly under the `hach.cabal` warning flags (`-Wall -Wcompat -Wincomplete-record-updates -Wincomplete-uni-patterns -Wredundant-constraints`) with no incomplete patterns, shadowed bindings, unused imports, or redundant constraints.
@@ -32,7 +32,7 @@ Enforcement:
 ## 4. Boundaries, Resources, and Async-Exception Safety
 
 - **Validate once at the boundary.** Parse bounded numeric inputs in a single pass, probe filesystem targets once (`GrepTarget`), and enforce explicit allowlists (such as `ModeAcceptEdits`) at the policy boundary.
-- **Preserve async exceptions.** Use `Hach.Exception.trySync` for synchronous exception handling in `src/` and `app/` so `AsyncCancelled` propagates cleanly (enforced by `scripts/check-sync-exceptions.py`).
+- **Preserve async exceptions.** Use `Hach.Exception.trySync` for synchronous exception handling in `src/` and `app/` so `AsyncCancelled` propagates cleanly (`scripts/check-sync-exceptions.py` flags line-level bare `try`/`catch`/`handle` patterns on `SomeException`).
 - **Bracket full lifecycles.** Wrap callback registration, subprocesses, sockets, and temporary resources in `bracket` covering both execution and finalization (for example, `withTurnCallbacks` around both prompt execution and `finalizeTurnResult`).
 - **Avoid lazy-IO and exec races.** Use strict reads (`System.IO.readFile'`) before deleting or closing files inside a `bracket`, and create temporary executables with `O_CLOEXEC` to avoid Linux `ETXTBSY` races under concurrent test execution.
 

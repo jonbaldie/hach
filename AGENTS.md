@@ -8,13 +8,13 @@ All development work on `jonbaldie/hach` must use the public Hach interface that
 
 ## Regression gates
 
-| Observable contract | Enforcement (same command locally and in CI) |
+| Observable contract | Enforcement |
 | --- | --- |
-| With more than four visible cards, `/compact` rebuilds history from the last four; a `/cost` notice takes one slot. At four or fewer it leaves model history alone. | `compactVisibleConversation` uses one selection for both views. `python3 scripts/test-autocompact-tui.py "$(cabal list-bin exe:hach)"` inspects the follow-up request. |
+| For providers with Hach-managed compaction, `/compact` rebuilds history from the last four visible transcript items (including notices such as `/cost`) when more than four are visible, and leaves model history alone at four or fewer. | `compactVisibleConversation` uses one selection for both views. `python3 scripts/test-autocompact-tui.py "$(cabal list-bin exe:hach)"` inspects the follow-up request. |
 | Compaction may fill an evicted reply between provider turns, never inside a single provider message. | `Hach.WireTurn` supplies boundaries to both consumers. `python3 scripts/repro-goal-interrupt.py "$(cabal list-bin exe:hach)"` compares outgoing resumed messages with compaction on and off. |
 | `wideGlyphs` in `src/Hach/TUI/UI.hs` lists only Unicode `East_Asian_Width` `W`/`F` glyphs (never 1-column glyphs like `⏺` U+23FA) and omits none used in `UI.hs`. | `python3 scripts/check-wide-glyphs.py` (runs in CI `scripts` job on `src/Hach/TUI/UI.hs` changes) and `Hach.TUILayoutSpec`. |
 | Production code in `src/` and `app/` never uses bare `try`/`catch`/`handle` on `SomeException` (swallows `AsyncCancelled`); use `Hach.Exception.trySync`. | `python3 scripts/check-sync-exceptions.py` (runs in CI `scripts` job on `src/` and `app/` changes). |
-| Every production function, method, and parameterized local helper in `src/` and `app/` stays at CC <= 10 and NPath <= 200. | `runghc -package=ghc scripts/check-complexity.hs` and `Hach.ComplexitySpec` (wired into `scripts/ci_hspec.py` on `src/` and `app/` changes). |
+| Every production function, method, and parameterized local helper in `src/` and `app/` stays at CC <= 10 and NPath <= 200. | `runghc -package=ghc scripts/check-complexity.hs`; in CI, `scripts/ci_hspec.py` selects `Hach.ComplexitySpec` on `src/` or `app/` `.hs` changes and `scripts/ci_plan.py` runs it via `cabal test hach:test:hach-test --test-show-details=always`. |
 | TUI turns persist incrementally, `/clear` rotates to a fresh session id, failed startups write no empty session, and tool outcomes round-trip via `ToolOutcomeMsg` (`hach_tool_status`). | `ToolOutcomeMsg`, `TuiSessionSlot`, `rtPersistSession`, and `env -u GHCRTS cabal test hach:test:hach-test` (`InferenceTuiSpec`, `InferenceCliSpec`, `SessionsSpec`, `TUISpec`). |
 
 ## Agent skills

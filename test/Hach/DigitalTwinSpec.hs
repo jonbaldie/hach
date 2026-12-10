@@ -4,7 +4,7 @@
 module Hach.DigitalTwinSpec (spec) where
 
 import Control.Concurrent (newEmptyMVar, putMVar, takeMVar)
-import Control.Concurrent.Async (async, link, wait)
+import Control.Concurrent.Async (link, wait, withAsync)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
 import Control.Exception (finally, try)
 import Control.Monad (void)
@@ -394,7 +394,8 @@ acpProtocolTwinSpec = describe "Antigravity ACP wire digital twin" $ do
             putMVar permSeen req
             pure (maybe AcpOutcomeCancelled AcpOutcomeSelected (selectPermissionOption True (aprOptions req)))
 
-        server <- async $ do
+        withAsync
+          ( do
           initObj <- readPipeJsonObj serverIn
           KM.lookup "method" initObj `shouldBe` Just (Aeson.String "initialize")
           rid1 <- maybe (fail "Missing initialize id") pure (KM.lookup "id" initObj)
@@ -508,31 +509,33 @@ acpProtocolTwinSpec = describe "Antigravity ACP wire digital twin" $ do
                           ]
                     ]
               ]
-        link server
+          )
+          $ \server -> do
+          link server
 
-        initRes <- acpInitialize client
-        case initRes of
-          Right info -> airProtocolVersion info `shouldBe` 1
-          Left err -> expectationFailure ("acpInitialize failed: " <> show err)
+          initRes <- acpInitialize client
+          case initRes of
+            Right info -> airProtocolVersion info `shouldBe` 1
+            Left err -> expectationFailure ("acpInitialize failed: " <> show err)
 
-        sessRes <- acpNewSession client "/tmp/workspace"
-        case sessRes of
-          Right sess -> asrSessionId sess `shouldBe` "sess-twin"
-          Left err -> expectationFailure ("acpNewSession failed: " <> show err)
+          sessRes <- acpNewSession client "/tmp/workspace"
+          case sessRes of
+            Right sess -> asrSessionId sess `shouldBe` "sess-twin"
+            Left err -> expectationFailure ("acpNewSession failed: " <> show err)
 
-        promptRes <- acpPrompt client "sess-twin" "Run checks"
-        permReq <- takeMVar permSeen
-        aprSessionId permReq `shouldBe` "sess-twin"
-        wait server
+          promptRes <- acpPrompt client "sess-twin" "Run checks"
+          permReq <- takeMVar permSeen
+          aprSessionId permReq `shouldBe` "sess-twin"
+          wait server
 
-        case promptRes of
-          Right res -> do
-            aprStopReason res `shouldBe` "end_turn"
-            aprUsage res `shouldBe` Just (AcpPromptUsage 12 8 0 0 0 20)
-          Left err -> expectationFailure ("acpPrompt failed: " <> show err)
+          case promptRes of
+            Right res -> do
+              aprStopReason res `shouldBe` "end_turn"
+              aprUsage res `shouldBe` Just (AcpPromptUsage 12 8 0 0 0 20)
+            Left err -> expectationFailure ("acpPrompt failed: " <> show err)
 
-        updates <- reverse <$> readTVarIO updatesVar
-        updates `shouldBe` [AcpAgentMessageChunk "Twin chunk ", AcpAgentMessageChunk "complete."]
+          updates <- reverse <$> readTVarIO updatesVar
+          updates `shouldBe` [AcpAgentMessageChunk "Twin chunk ", AcpAgentMessageChunk "complete."]
 
     mResult `shouldBe` Just ()
 
