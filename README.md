@@ -14,15 +14,14 @@ brew install jonbaldie/tap/hach
 
 For Linux x86-64, [install the release binary](docs/running-hach.md#install-on-linux-x86-64). You can also [build from source](docs/running-hach.md#build-from-source) or [run in Docker](docs/running-hach.md#run-in-docker).
 
-Open a terminal in the repository you want to explore. For the default provider, OpenRouter, enter your API key at the hidden login prompt. Replace `MODEL_ID` with an ID from the [OpenRouter model list](https://openrouter.ai/models).
+Open a terminal in the repository you want to explore. For the default provider, OpenRouter, enter your API key at the hidden login prompt.
 
 ```sh
 hach auth login openrouter
-export OPENROUTER_MODEL='MODEL_ID'
-hach --provider openrouter "Where do the tests for this project live, and how do I run them?"
+hach "Where do the tests for this project live, and how do I run them?"
 ```
 
-Hach opens an interactive session. Read its answer, then type a follow-up. Hach offers the model only Bash by default. With the default permissions, it asks before running commands, including reads. Use `hach --extended` for the former default: all Hach tools and project instructions loaded at startup. See [tool profiles](docs/running-hach.md#tool-profiles). Use `/diff` to inspect changes in a Git workspace. Enter `/quit` to exit.
+Hach opens an interactive session with the first model in the OpenRouter catalog and `medium` reasoning effort. Use `/model` or `/effort` to change either for the session. Read its answer, then type a follow-up. Hach offers the model only Bash by default. With the default permissions, it asks before running commands, including reads. Use `hach --extended` for the former default: all Hach tools and project instructions loaded at startup. See [tool profiles](docs/running-hach.md#tool-profiles). Use `/diff` to inspect changes in a Git workspace. Enter `/quit` to exit.
 
 ## Use another provider
 
@@ -30,7 +29,7 @@ You do not need an OpenRouter key for any of these options.
 
 | If you have… | How to start |
 | --- | --- |
-| An eligible ChatGPT subscription | Run `hach auth login chatgpt` in a local terminal and sign in through the browser. Run `hach auth models chatgpt`, then `hach --provider chatgpt --model MODEL_ID` with an ID from the list. |
+| An eligible ChatGPT subscription | Run `hach auth login chatgpt` in a local terminal and sign in through the browser. Start with `hach --provider chatgpt`. To pick a different model, use `/model` in the session. |
 | An OpenCode Go subscription | Set `OPENCODE_API_KEY` and run `hach --provider opencode-go`. |
 | An OpenAI-compatible server | Run `hach --provider openai-compatible --base-url http://localhost:8080/v1 --model MODEL_ID`. Substitute your API root and model. Set `OPENAI_API_KEY` if the server requires a bearer token. Leave `/chat/completions` off the URL. |
 | Grok Build | Install the [Grok CLI](https://docs.grok.com/build/overview#install) (`grok`). Run `hach auth login xai`, then `hach --provider xai`. |

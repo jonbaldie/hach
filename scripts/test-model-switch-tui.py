@@ -51,7 +51,7 @@ def verify(binary, root, stack):
         stack.callback(server.shutdown)
         return server, f'http://127.0.0.1:{server.server_port}/v1'
 
-    first, first_url = listen('ORIGINAL RECEIPT 8192', 'first-catalog-model')
+    first, first_url = listen('ORIGINAL RECEIPT 8192', 'first-fixture-model')
     second, second_url = listen('SWITCHED RECEIPT 9917', 'second-catalog-model')
     home, workspace = root / 'home', root / 'workspace'
     home.mkdir()
@@ -83,12 +83,14 @@ def verify(binary, root, stack):
         tmux('send-keys', '-l', text)
         tmux('send-keys', 'Enter')
 
-    argv = [binary, '--provider', 'openrouter', '--base-url', first_url, '--model', 'first-fixture-model']
+    argv = [binary, '--provider', 'openrouter', '--base-url', first_url]
     try:
         tmux('new-session', '-d', '-x', '120', '-y', '32', shlex.join(argv))
         wait('Prompt (Active)')
         submit('Preserve this first user turn')
         wait(first.receipt, '✔ ready')
+        first_turn = next(body for method, _, _, body in first.calls if method == 'POST')
+        assert first_turn['model'] == 'first-fixture-model' and 'reasoning' not in first_turn, first_turn
         submit('/model')
         wait('second-catalog-model')
         tmux('send-keys', '-l', 'second-catalog-model')

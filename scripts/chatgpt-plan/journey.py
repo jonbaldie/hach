@@ -241,7 +241,9 @@ class Plan:
     def models(self):
         self.catalog_count += 1
         return {"models": [
+            {"visibility": "list"},
             {"slug": MODEL, "display_name": "Fixture plan coder", "visibility": "list"},
+            {"slug": "a-second-plan-model", "display_name": "Second", "visibility": "list"},
             {"slug": "fixture-hidden", "display_name": "Hidden", "visibility": "hide"},
         ]}
 
@@ -304,7 +306,7 @@ class Endpoint(BaseHTTPRequestHandler):
         method, path = self.command, url.path
         if host == BILLED and getattr(plan, "router_reply", None) is not None:
             if (method, path) == ("GET", "/api/v1/models"):
-                self.payload(200, {"data": []})
+                self.payload(200, {"data": [{"id": "fixture-router"}]})
                 return
             check((method, path) == ("POST", "/api/v1/chat/completions"), "unexpected OpenRouter route")
             check(self.headers.get("Authorization") == f"Bearer {plan.router_key}", "wrong saved bearer")
@@ -590,6 +592,9 @@ def exercise(plan, workspace, bin_dir):
     check(not (redirected_auth / router_record.name).exists()
           and not (redirected / router_record.name).exists(), "login wrote a redirected key")
     check(router_record.read_bytes() == saved_record, "a failed login replaced the saved key")
+    plan.router_reply = "Default model accepted."
+    stdout, _ = run("saved key without model", "env", "-u", "OPENROUTER_API_KEY", "-u", "OPENROUTER_MODEL", "hach", "-p", "hello")
+    check("Default model accepted." in stdout, "saved login did not start without a model")
     for directory in (AUTH_DIR.parent, AUTH_DIR):
         marker = directory / ".git"
         run("stage nested checkout", "mkdir", marker)
@@ -659,7 +664,7 @@ def exercise(plan, workspace, bin_dir):
     check_opener_reaped()
     check(plan.consent_count == 1, "sign-in did not finish")
     catalog, _ = run("model discovery", *hach, *MODELS)
-    check(catalog.splitlines() == [MODEL], "CLI did not list the offered plan model")
+    check(catalog.splitlines() == [MODEL, "a-second-plan-model"], "CLI did not list the offered plan model")
     print("PASS browser sign-in and model discovery", flush=True)
     output("model selection rejects an unlisted model", [
         "--provider", "chatgpt", "--model", "fixture-hidden", *print_json, "Say hello.",
@@ -667,7 +672,7 @@ def exercise(plan, workspace, bin_dir):
 
     config = HOME / ".config/hach/settings.json"
     config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text(json.dumps({"llm_provider": "chatgpt", "model": MODEL}))
+    config.write_text(json.dumps({"llm_provider": "chatgpt"}))
     legacy = HOME / ".claude/settings.json"
     legacy.parent.mkdir(exist_ok=True)
     legacy.write_text("{")
@@ -866,7 +871,7 @@ def exercise(plan, workspace, bin_dir):
     before = plan.refresh_count
     for _ in range(2):
         catalog, _ = run("models after expired access", *hach, *MODELS)
-        check(catalog.splitlines() == [MODEL], "rotated credentials could not list models")
+        check(catalog.splitlines() == [MODEL, "a-second-plan-model"], "rotated credentials could not list models")
     check(plan.access != old_access and plan.refresh_count == before + 1,
           "CLI did not reuse the credential rotated after expiry")
     check(RECORD.is_file() and legacy_chatgpt.read_bytes() == legacy_bytes,

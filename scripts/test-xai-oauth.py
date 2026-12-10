@@ -102,6 +102,11 @@ def verify(binary, root):
     result, observed = prompt('--provider', 'xai', 'Hello')
     assert result == {'answer': 'Grok ACP fixture replied'}, result
     assert observed == session + ['session/prompt', 'session/close'], observed
+    for args in (['Hello'], ['--model', 'grok-fixture-two', 'Hello']):
+        expect_error(args, 'model', session + ['session/set_model'], mode='reject-model')
+    result, observed = prompt('Hello', mode='reordered')
+    assert result == {'answer': 'Grok ACP fixture replied'}, result
+    assert observed == session + ['session/set_model', 'session/prompt', 'session/close'], observed
     result, observed = prompt('--model', 'grok-fixture-two', 'Hello', mode='null-auth-metadata')
     assert result == {'answer': 'Grok ACP fixture replied'}, result
     assert observed == session + ['session/set_model', 'session/prompt', 'session/close'], observed

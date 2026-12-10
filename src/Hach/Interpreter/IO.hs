@@ -27,7 +27,7 @@ module Hach.Interpreter.IO
 
 import Hach.Core
 import Hach.ChatGPT.Responses (ResponsesReplay, sendChatGPTResponsesWithRetry)
-import Hach.Env (EnvConfig(envConnection, envModel), InferenceFlags(..), inferenceEnvNames, noInferenceFlags, readDotEnv, resolveStoredInferenceConfig)
+import Hach.Env (EnvConfig(envConnection, envModel), InferenceFlags(..), StartupConfig, inferenceEnvNames, noInferenceFlags, readDotEnv, resolveStoredInferenceConfig)
 import qualified Hach.Git as Git
 import Hach.Hooks (executeHooks)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile, loadHierarchicalMemory, resolveMemoryImports)
@@ -528,7 +528,7 @@ evaluatorTarget env modelOverride provider =
       resolveEvaluatorProviderConfig env modelOverride iface >>= \case
         Left err | iface == InterfaceOpenCodeGo -> pure (Left (T.pack err))
         Left _ -> Right <$> selectEvaluatorTarget env session Nothing
-        Right cfg -> Right <$> selectEvaluatorTarget env (envConnection cfg) (Just (envModel cfg))
+        Right cfg -> Right <$> selectEvaluatorTarget env (envConnection cfg) (envModel cfg)
     _ -> Right <$> selectEvaluatorTarget env session modelOverride
   where
     session = ioConnection env
@@ -538,7 +538,7 @@ normalizeProviderAlias "openai" = "openai-compatible"
 normalizeProviderAlias name = name
 
 resolveEvaluatorProviderConfig
-  :: IOEnv -> Maybe Text -> InferenceInterface -> IO (Either String EnvConfig)
+  :: IOEnv -> Maybe Text -> InferenceInterface -> IO (Either String StartupConfig)
 resolveEvaluatorProviderConfig env modelOverride iface = do
   vars <- mapM (\name -> fmap (name,) <$> nonBlankEnv (T.unpack name)) inferenceEnvNames
   dotEnv <- try (readDotEnv (ioWorkspace env </> ".env")) :: IO (Either IOException (Maybe Text))

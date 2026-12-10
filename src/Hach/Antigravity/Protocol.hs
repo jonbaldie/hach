@@ -45,7 +45,7 @@ module Hach.Antigravity.Protocol
   , acpToolOutputText
   ) where
 
-import Hach.Types (ExternalAgent(..), TokenUsage(..))
+import Hach.Types (ExternalAgent(..), TokenUsage(..), validModelId)
 import Control.Applicative ((<|>))
 import Data.Aeson
   ( FromJSON(..), ToJSON(..), Value, object, withObject, (.:), (.:?), (.!=), (.=)
@@ -53,13 +53,13 @@ import Data.Aeson
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
-import Data.Aeson.Types (Parser, parseEither)
+import Data.Aeson.Types (Parser, parseEither, parseMaybe)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Foldable as Foldable
 import Data.Int (Int64)
 import Data.List (find)
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -570,7 +570,7 @@ parseSessionWith fallbackSid =
       (avail, curModel) <- case mModels of
         Just (Aeson.Object m) -> do
           rawAvail <- m .:? "availableModels" .!= []
-          models <- mapM parseModelInfo rawAvail
+          let models = filter (validModelId . amiModelId) (mapMaybe (parseMaybe parseModelInfo) rawAvail)
           cur <- m .:? "currentModelId"
           pure (models, cur)
         _ -> pure ([], Nothing)

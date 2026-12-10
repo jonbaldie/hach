@@ -134,7 +134,7 @@ spec = do
                   (Just dotEnvSample)
       res `shouldBe` Right EnvConfig
         { envConnection = openRouterConnection "sk-os-env"
-        , envModel = "custom/cli-model"
+        , envModel = Just "custom/cli-model"
         , envSettings = defaultSettings
         }
 
@@ -146,7 +146,7 @@ spec = do
                   (Just dotEnvSample)
       res `shouldBe` Right EnvConfig
         { envConnection = openRouterConnection "sk-os-env"
-        , envModel = "meta/muse-glimmer-30b"
+        , envModel = Just "meta/muse-glimmer-30b"
         , envSettings = defaultSettings
         }
 
@@ -158,7 +158,7 @@ spec = do
                   (Just dotEnvSample)
       res `shouldBe` Right EnvConfig
         { envConnection = openRouterConnection "sk-dotenv"
-        , envModel = "meta/muse-glimmer-30b"
+        , envModel = Just "meta/muse-glimmer-30b"
         , envSettings = defaultSettings
         }
 
@@ -171,7 +171,7 @@ spec = do
                   (Just dotEnvExport)
       res `shouldBe` Right EnvConfig
         { envConnection = openRouterConnection "sk-dotenv"
-        , envModel = "meta/muse-glimmer-30b"
+        , envModel = Just "meta/muse-glimmer-30b"
         , envSettings = defaultSettings
         }
 
@@ -183,7 +183,7 @@ spec = do
                   Nothing
       res `shouldBe` Right EnvConfig
         { envConnection = openRouterConnection "sk-os-env"
-        , envModel = "os-model"
+        , envModel = Just "os-model"
         , envSettings = defaultSettings
         }
 

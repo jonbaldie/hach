@@ -15,7 +15,7 @@ module Hach.ChatGPT.Protocol
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (guard)
+import Control.Monad (guard, join)
 import Crypto.Hash (Digest, SHA256(..), hash)
 import Crypto.Number.Serialize (os2ip)
 import qualified Crypto.PubKey.RSA.PKCS15 as RSA
@@ -29,7 +29,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base64.URL as Base64
 import Data.Char (isAlphaNum, isAscii, isControl, isSpace)
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -207,15 +207,15 @@ validModelSlug :: Text -> Bool
 validModelSlug slug =
   validModelField slug && T.all (\ch -> isAscii ch && not (isControl ch || isSpace ch)) slug
 
-parseSupportedEfforts :: Object -> [EffortLevel]
+parseSupportedEfforts :: Object -> Maybe [EffortLevel]
 parseSupportedEfforts obj =
-  let entries = fromMaybe [] (KM.lookup "supported_reasoning_levels" obj >>= parseMaybe parseJSON)
+  let entries = KM.lookup "supported_reasoning_levels" obj >>= parseMaybe parseJSON
       parseEntry entry = do
         rawLevel <- parseMaybe (withObject "effort" (.: "effort")) entry
         either (const Nothing) Just (parseEffortLevel rawLevel)
-  in mapMaybe parseEntry entries
+  in mapMaybe parseEntry <$> entries
 
-parseCatalogModel :: Value -> Parser (Maybe (Text, [EffortLevel]))
+parseCatalogModel :: Value -> Parser (Maybe (Text, Maybe [EffortLevel]))
 parseCatalogModel = withObject "model" $ \obj -> do
   visibility <- obj .:? "visibility"
   case (visibility :: Maybe Text) of
@@ -227,11 +227,11 @@ parseCatalogModel = withObject "model" $ \obj -> do
         else fail "invalid listed model"
     _ -> pure Nothing
 
-modelOptions :: Value -> Either Text [(Text, [EffortLevel])]
+modelOptions :: Value -> Either Text [(Text, Maybe [EffortLevel])]
 modelOptions raw =
   maybe (Left "ChatGPT returned an invalid model catalog.") Right $
     parseMaybe
-      (withObject "model catalog" (\obj -> catMaybes <$> (obj .: "models" >>= traverse parseCatalogModel)))
+      (withObject "model catalog" (\obj -> mapMaybe (join . parseMaybe parseCatalogModel) <$> obj .: "models"))
       raw
 
 data DecodedJwt = DecodedJwt

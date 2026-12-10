@@ -501,7 +501,7 @@ spec = do
       forAll (T.pack <$> listOf1 (elements ['a'..'z'])) $ \key ->
         let envText = "OPENROUTER_API_KEY=" <> key <> "\nOPENROUTER_MODEL=from-dotenv\n"
         in case resolveConfigWith (Just cli) (Just key) (Just osM) (Just envText) of
-             Right cfg -> envModel cfg === cli
+             Right cfg -> envModel cfg === Just cli
              Left err  -> counterexample err False
 
   describe "CGPT campaign: JSON codec round-trips" $ do

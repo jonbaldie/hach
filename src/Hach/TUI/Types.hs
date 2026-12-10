@@ -129,6 +129,7 @@ import Hach.Types (AgentEvent, EffortLevel, GoalState(..), GoalStatus(..), Messa
 import Control.Applicative ((<|>))
 import Data.Foldable (toList)
 import Data.List (find, nub)
+import Data.Maybe (fromMaybe)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Sequence (Seq, ViewL(..), ViewR(..), (|>))
@@ -602,9 +603,9 @@ tuiModelChoices state = modelChoices (tuiModelTarget state) (tsModelFavorites st
 tuiEffortChoices :: TuiState -> [Maybe EffortLevel]
 tuiEffortChoices state = Nothing : map Just (nub (tsEffortChoices state ++ advertised))
   where
-    advertised = maybe [] miEfforts $ do
+    advertised = fromMaybe [] $ do
       catalog <- Map.lookup (tsProvider state) (tsModelCatalogs state)
-      find ((== tsModelName state) . miId) (providerModels catalog)
+      find ((== tsModelName state) . miId) (providerModels catalog) >>= miEfforts
 
 -- | Resolve the active model's context limit in the TUI, if known.
 tuiModelContextLimit :: TuiState -> Maybe Int
