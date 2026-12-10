@@ -25,6 +25,39 @@ import qualified Data.List.NonEmpty as NonEmpty
 import Hach.Inference (ProviderCapabilities(..), interfaceName)
 import Hach.TUI.Models
 import Hach.TUI.Prompt (PromptBuffer, displayColWidth, displayWidth, expandPromptTabs, promptLength, promptWindow)
+import Hach.TUI.Theme
+  ( activeBorderAttr
+  , asstAttr
+  , asstTextAttr
+  , brandAttr
+  , codeBlockAttr
+  , dimAttr
+  , inactiveBorderAttr
+  , modelAttr
+  , noticeAttr
+  , promptBandDimAttr
+  , promptBandPromptAttr
+  , promptBandTextAttr
+  , shortcutKeyAttr
+  , statusErrorAttr
+  , statusIdleAttr
+  , statusRunningAttr
+  , statusThinkingAttr
+  , sysAttr
+  , tokenAttr
+  , tokenCritAttr
+  , tokenWarnAttr
+  , toolErrorAttr
+  , toolNameAttr
+  , toolSuccessAttr
+  , toolTargetAttr
+  , tuiAttrMap
+  , turnAttr
+  , userBandLabelAttr
+  , userBandPromptAttr
+  , userBandTextAttr
+  , userPromptAttr
+  )
 import Hach.TUI.Types
 import Hach.Tools (TaskCreateArgs(..), parseTaskCreateArgs, resolveToolIdentity, toolTarget)
 import Hach.Types (externalAgentConfig, externalAgentName, GoalState(..), SessionTokenUsage(..), ToolCall(..), ToolExecutionOwner(..), ToolResult(..), contextSaturationPercent, effortLevelName, goalDurationText)
@@ -86,82 +119,6 @@ installWideGlyphWidths =
   where
     ignoreInstallFailure :: TableInstallException -> IO ()
     ignoreInstallFailure _ = pure ()
-
---------------------------------------------------------------------------------
--- Theme Attributes (Claude Code / AGY CLI Style)
---------------------------------------------------------------------------------
-
-brandAttr, modelAttr, turnAttr, tokenAttr, tokenWarnAttr, tokenCritAttr, dimAttr :: AttrName
-brandAttr     = attrName "brand"
-modelAttr     = attrName "model"
-turnAttr      = attrName "turn"
-tokenAttr     = attrName "token"
-tokenWarnAttr = attrName "tokenWarn"
-tokenCritAttr = attrName "tokenCrit"
-dimAttr       = attrName "dim"
-
-statusIdleAttr, statusThinkingAttr, statusRunningAttr, statusErrorAttr :: AttrName
-statusIdleAttr     = attrName "statusIdle"
-statusThinkingAttr = attrName "statusThinking"
-statusRunningAttr  = attrName "statusRunning"
-statusErrorAttr    = attrName "statusError"
-
-userAttr, userPromptAttr, userTextAttr :: AttrName
-userAttr       = attrName "user"
-userPromptAttr = attrName "userPrompt"
-userTextAttr   = attrName "userText"
-
-asstAttr, asstTextAttr, codeBlockAttr :: AttrName
-asstAttr     = attrName "assistant"
-asstTextAttr = attrName "assistantText"
-codeBlockAttr = attrName "codeBlock"
-
-sysAttr, noticeAttr :: AttrName
-sysAttr    = attrName "system"
-noticeAttr = attrName "notice"
-
-toolIconAttr, toolNameAttr, toolTargetAttr, toolSuccessAttr, toolErrorAttr :: AttrName
-toolIconAttr    = attrName "toolIcon"
-toolNameAttr    = attrName "toolName"
-toolTargetAttr  = attrName "toolTarget"
-toolSuccessAttr = attrName "toolSuccess"
-toolErrorAttr   = attrName "toolError"
-
-shortcutKeyAttr, activeBorderAttr, inactiveBorderAttr :: AttrName
-shortcutKeyAttr    = attrName "shortcutKey"
-activeBorderAttr   = attrName "activeBorder"
-inactiveBorderAttr = attrName "inactiveBorder"
-
-tuiAttrMap :: AttrMap
-tuiAttrMap = attrMap Vty.defAttr
-  [ (brandAttr,          Vty.withStyle (fg (Vty.rgbColor (249 :: Int) (115 :: Int) (22 :: Int))) Vty.bold)  -- Claude Warm Amber/Orange
-  , (modelAttr,          Vty.withStyle (fg (Vty.rgbColor (192 :: Int) (132 :: Int) (252 :: Int))) Vty.bold)  -- Lavender / Purple
-  , (turnAttr,           fg (Vty.rgbColor (251 :: Int) (191 :: Int) (36 :: Int)))                            -- Gold
-  , (tokenAttr,          Vty.withStyle (fg (Vty.rgbColor (56 :: Int) (189 :: Int) (248 :: Int))) Vty.bold)  -- Electric Sky Blue
-  , (tokenWarnAttr,      Vty.withStyle (fg (Vty.rgbColor (251 :: Int) (191 :: Int) (36 :: Int))) Vty.bold)  -- Amber Warning (>80%)
-  , (tokenCritAttr,      Vty.withStyle (fg (Vty.rgbColor (248 :: Int) (113 :: Int) (113 :: Int))) Vty.bold)  -- Coral/Red Critical (>90%)
-  , (dimAttr,            fg (Vty.rgbColor (100 :: Int) (116 :: Int) (139 :: Int)))                           -- Slate Gray
-  , (statusIdleAttr,     Vty.withStyle (fg (Vty.rgbColor (52 :: Int) (211 :: Int) (153 :: Int))) Vty.bold)  -- Mint Green
-  , (statusThinkingAttr, Vty.withStyle (fg (Vty.rgbColor (251 :: Int) (191 :: Int) (36 :: Int))) Vty.bold)  -- Amber
-  , (statusRunningAttr,  Vty.withStyle (fg (Vty.rgbColor (56 :: Int) (189 :: Int) (248 :: Int))) Vty.bold)  -- Sky Blue
-  , (statusErrorAttr,    Vty.withStyle (fg (Vty.rgbColor (248 :: Int) (113 :: Int) (113 :: Int))) Vty.bold)  -- Coral Red
-  , (userPromptAttr,     Vty.withStyle (fg (Vty.rgbColor (56 :: Int) (189 :: Int) (248 :: Int))) Vty.bold)  -- Vibrant Cyan
-  , (userAttr,           Vty.withStyle (fg (Vty.rgbColor (241 :: Int) (245 :: Int) (249 :: Int))) Vty.bold)  -- Crisp White
-  , (userTextAttr,       fg (Vty.rgbColor (248 :: Int) (250 :: Int) (252 :: Int)))                            -- High Contrast White
-  , (asstAttr,           Vty.withStyle (fg (Vty.rgbColor (249 :: Int) (115 :: Int) (22 :: Int))) Vty.bold)  -- Warm Claude Accent
-  , (asstTextAttr,       fg (Vty.rgbColor (226 :: Int) (232 :: Int) (240 :: Int)))                            -- Soft Off-White
-  , (codeBlockAttr,      fg (Vty.rgbColor (148 :: Int) (163 :: Int) (184 :: Int)))                           -- Code Slate
-  , (sysAttr,            fg (Vty.rgbColor (251 :: Int) (191 :: Int) (36 :: Int)))                            -- Amber Notice
-  , (noticeAttr,         Vty.withStyle (fg (Vty.rgbColor (248 :: Int) (113 :: Int) (113 :: Int))) Vty.bold)  -- Alert Red
-  , (toolIconAttr,       Vty.withStyle (fg (Vty.rgbColor (129 :: Int) (140 :: Int) (248 :: Int))) Vty.bold)  -- Electric Violet
-  , (toolNameAttr,       Vty.withStyle (fg (Vty.rgbColor (199 :: Int) (210 :: Int) (254 :: Int))) Vty.bold)  -- Soft Indigo
-  , (toolTargetAttr,     fg (Vty.rgbColor (253 :: Int) (224 :: Int) (71 :: Int)))                            -- Soft Yellow
-  , (toolSuccessAttr,    Vty.withStyle (fg (Vty.rgbColor (52 :: Int) (211 :: Int) (153 :: Int))) Vty.bold)  -- Emerald
-  , (toolErrorAttr,      Vty.withStyle (fg (Vty.rgbColor (248 :: Int) (113 :: Int) (113 :: Int))) Vty.bold)  -- Coral
-  , (shortcutKeyAttr,    Vty.withStyle (fg (Vty.rgbColor (241 :: Int) (245 :: Int) (249 :: Int))) Vty.bold)  -- White
-  , (activeBorderAttr,   Vty.withStyle (fg (Vty.rgbColor (56 :: Int) (189 :: Int) (248 :: Int))) Vty.bold)  -- Glowing Cyan
-  , (inactiveBorderAttr, fg (Vty.rgbColor (51 :: Int) (65 :: Int) (85 :: Int)))                            -- Muted Slate
-  ]
 
 --------------------------------------------------------------------------------
 -- Main Layout
@@ -527,21 +484,16 @@ renderThinkingLine =
 
 renderUser :: Text -> Widget Name
 renderUser u =
-  tintBand (Vty.rgbColor (25 :: Int) (34 :: Int) (39 :: Int)) [userAttr, userTextAttr, userPromptAttr] $
-  withAttr userTextAttr $ padRight Max $
+  withAttr userBandTextAttr $ padRight Max $
   padBottom (Pad 1) $
   vBox
     [ hBox
-        [ withAttr userPromptAttr (txt "❯ ")
-        , withAttr userAttr (txt "You")
+        [ withAttr userBandPromptAttr (txt "❯ ")
+        , withAttr userBandLabelAttr (txt "You")
         ]
     , padLeft (Pad 2) $
-      withAttr userTextAttr (txtWrap (expandPromptTabs u))
+      withAttr userBandTextAttr (txtWrap (expandPromptTabs u))
     ]
-
-tintBand :: Vty.Color -> [AttrName] -> Widget Name -> Widget Name
-tintBand color names = updateAttrMap $ \attrs ->
-  applyAttrMappings [(n, Vty.withBackColor (attrMapLookup n attrs) color) | n <- names] attrs
 
 renderAssistant :: Text -> Widget Name
 renderAssistant a =
@@ -753,17 +705,15 @@ renderInputPanel state@TuiState{..} =
       body
         | promptLength tsInputBuffer == 0 =
             let placeholder =
-                  withAttr userPromptAttr (txt promptPrefixText)
-                    <+> withAttr dimAttr (txt "Type a task prompt…")
+                  withAttr promptBandPromptAttr (txt promptPrefixText)
+                    <+> withAttr promptBandDimAttr (txt "Type a task prompt…")
             in if isFocused
                  then showCursor VpInput (Location (promptPrefixCols, 0)) placeholder
                  else placeholder
         | otherwise =
             wrappedPromptBody isFocused tsInputBuffer (promptCompletion state)
-      promptBg = Vty.rgbColor (26 :: Int) (48 :: Int) (46 :: Int)
   in borderMod (withBorderStyle borderGlyph (hBorderWithLabel (txt promptLabel))) <=>
-     tintBand promptBg [userTextAttr, userPromptAttr, dimAttr]
-       (withAttr userTextAttr (padLeftRight promptPadding (padRight Max body)))
+     withAttr promptBandTextAttr (padLeftRight promptPadding (padRight Max body))
 
 wrappedPromptBody :: Bool -> PromptBuffer -> Maybe Text -> Widget Name
 wrappedPromptBody focused buffer mSuffix =
@@ -777,14 +727,14 @@ wrappedPromptBody focused buffer mSuffix =
         indent = txt (T.replicate promptPrefixCols " ")
         lineWidget i ln =
           let lead
-                | i == 0 = withAttr userPromptAttr (txt promptPrefixText)
+                | i == 0 = withAttr promptBandPromptAttr (txt promptPrefixText)
                 | otherwise = indent
               ghost
                 | i == caretRow
                 , Just suffix <- mSuffix
-                = withAttr dimAttr (txt suffix)
+                = withAttr promptBandDimAttr (txt suffix)
                 | otherwise = emptyWidget
-          in lead <+> withAttr userTextAttr (txt (expandPromptTabs ln)) <+> ghost
+          in lead <+> withAttr promptBandTextAttr (txt (expandPromptTabs ln)) <+> ghost
         stacked = vBox (zipWith lineWidget [dropped..] shown)
         placed
           | focused = showCursor VpInput cursorLoc stacked

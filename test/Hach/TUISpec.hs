@@ -2681,12 +2681,20 @@ spec = do
         toolResultToText listed `shouldSatisfy` T.isInfixOf "issue-155-task"
         tsHistory shown `shouldBe` [DiNotice ("Tasks:\n" <> T.stripEnd (toolResultToText listed))]
 
-      it "reports the configured theme for /theme (Issue #155)" $ do
+      it "reports the active theme and source for /theme (Issue #155)" $ do
         let (sNone, _) = updateTui (EvSubmit "/theme") baseState
-        tsHistory sNone `shouldBe` [DiNotice "Theme: none configured; the TUI uses its built-in colours."]
+        tsHistory sNone `shouldBe` [DiNotice "Theme: dark (default)."]
 
-        let (sLight, _) = updateTui (EvSubmit "/theme") baseState { tsTheme = Just "light" }
-        tsHistory sLight `shouldBe` [DiNotice "Theme: light (from settings; not applied yet, the TUI always uses its built-in colours)."]
+        let lightFromSettings = baseState
+              { tsTheme = Just "light"
+              , tsActiveTheme = LightTheme
+              , tsThemeSource = ThemeFromSettings
+              }
+            (sLight, _) = updateTui (EvSubmit "/theme") lightFromSettings
+        tsHistory sLight `shouldBe` [DiNotice "Theme: light (from settings)."]
+
+        let (sUnknown, _) = updateTui (EvSubmit "/theme") baseState { tsTheme = Just "solarized" }
+        tsHistory sUnknown `shouldBe` [DiNotice "Theme: dark (default); unrecognized settings value \"solarized\" (use dark, light, or auto)."]
 
       it "points /resume at the CLI flags that actually resume a session (Issue #155)" $ do
         let (s, actions) = updateTui (EvSubmit "/resume") baseState

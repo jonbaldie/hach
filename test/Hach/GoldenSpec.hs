@@ -2,6 +2,7 @@
 
 module Hach.GoldenSpec (spec) where
 
+import Brick.AttrMap (AttrMap)
 import qualified Brick.Main as M
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
@@ -10,10 +11,13 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Either (isLeft, isRight)
 import Data.List (sortOn)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (mapMaybe)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Lazy as TL
 import qualified Data.Vector as V
+import qualified Graphics.Vty as Vty
 import qualified Graphics.Vty.PictureToSpans as PTS
 import qualified Graphics.Vty.Span as Span
 import Hach.Antigravity.Protocol
@@ -53,14 +57,25 @@ import Hach.Permissions (evalPermissionForAuthorityPaths, matchRule)
 import Hach.Settings (defaultSettings)
 import Hach.TUI.App (messagesToTranscriptItems, transcriptToMessages)
 import Hach.TUI.State (updateTui)
+import Hach.TUI.Theme
+  ( Rgb (..)
+  , ThemePolarity (..)
+  , contrastRatio
+  , themeAttrMap
+  , vtyColorToRgb
+  )
 import Hach.TUI.Types
-  ( ToolCard (..)
+  ( FocusArea (..)
+  , ToolCard (..)
   , ToolLifecycle (..)
   , TranscriptItem (..)
   , TuiEvent (..)
   , TuiState (..)
+  , TuiStatus (..)
   , UserKey (..)
   , initialTuiState
+  , promptBuffer
+  , transcriptFromList
   )
 import Hach.TUI.UI (drawUI, installWideGlyphWidths, tuiAttrMap)
 import Hach.Types
@@ -79,6 +94,7 @@ import Hach.Types
   , ToolResult (..)
   , effortLevelName
   , goalUnrecoverableReason
+  , initialGoalState
   , permissionModeName
   )
 import System.Directory (createDirectoryIfMissing, doesFileExist)
@@ -128,6 +144,83 @@ renderTuiFrame st region =
         Span.Skip n -> acc <> T.replicate n " "
         Span.RowEnd n -> acc <> T.replicate n " "
    in T.unlines (map (T.stripEnd . flattenRow) (V.toList (PTS.displayOpsForPic pic region)))
+
+formatVtyColor :: Vty.Color -> T.Text
+formatVtyColor = \case
+  Vty.ISOColor n -> "iso(" <> T.pack (show n) <> ")"
+  Vty.Color240 n -> "c240(" <> T.pack (show n) <> ")"
+  Vty.RGBColor r g b ->
+    "rgb(" <> T.pack (show r) <> "," <> T.pack (show g) <> "," <> T.pack (show b) <> ")"
+
+formatMaybeColor :: Vty.MaybeDefault Vty.Color -> T.Text
+formatMaybeColor = \case
+  Vty.Default -> "def"
+  Vty.KeepCurrent -> "keep"
+  Vty.SetTo c -> formatVtyColor c
+
+formatAttrStyle :: Vty.MaybeDefault Vty.Style -> T.Text
+formatAttrStyle = \case
+  Vty.Default -> "-"
+  Vty.KeepCurrent -> "keep"
+  Vty.SetTo s ->
+    let flags =
+          [ flag
+          | (bit, flag) <-
+              [ (Vty.bold, 'B')
+              , (Vty.dim, 'D')
+              , (Vty.italic, 'I')
+              , (Vty.underline, 'U')
+              , (Vty.reverseVideo, 'R')
+              , (Vty.standout, 'S')
+              , (Vty.blink, 'K')
+              , (Vty.strikethrough, 'X')
+              ]
+          , Vty.hasStyle s bit
+          ]
+     in if null flags then "-" else T.pack flags
+
+formatVtyAttr :: Vty.Attr -> T.Text
+formatVtyAttr attr =
+  "["
+    <> formatAttrStyle (Vty.attrStyle attr)
+    <> " fg="
+    <> formatMaybeColor (Vty.attrForeColor attr)
+    <> " bg="
+    <> formatMaybeColor (Vty.attrBackColor attr)
+    <> "]"
+
+quoteSpanText :: T.Text -> T.Text
+quoteSpanText t = "\"" <> T.concatMap escapeChar t <> "\""
+  where
+    escapeChar '"' = "\\\""
+    escapeChar '\\' = "\\\\"
+    escapeChar '\n' = "\\n"
+    escapeChar '\r' = "\\r"
+    escapeChar '\t' = "\\t"
+    escapeChar c = T.singleton c
+
+formatRowIndex :: Int -> T.Text
+formatRowIndex n
+  | n < 10 = "R0" <> T.pack (show n)
+  | otherwise = "R" <> T.pack (show n)
+
+renderStyledTuiFrame :: AttrMap -> TuiState -> (Int, Int) -> T.Text
+renderStyledTuiFrame am st region =
+  let pic = M.renderWidget (Just am) (drawUI st) region
+      rows = V.toList (PTS.displayOpsForPic pic region)
+      renderOp = \case
+        Span.TextSpan attr _ _ lazyTxt ->
+          let txt = TL.toStrict lazyTxt
+           in if T.null txt || (T.null (T.strip txt) && attr == Vty.defAttr)
+                then Nothing
+                else Just (formatVtyAttr attr <> quoteSpanText txt)
+        Span.Skip _ -> Nothing
+        Span.RowEnd _ -> Nothing
+      renderRow idx ops =
+        case mapMaybe renderOp (V.toList ops) of
+          [] -> Nothing
+          spans -> Just (formatRowIndex idx <> ": " <> T.intercalate " " spans)
+   in T.unlines (mapMaybe (uncurry renderRow) (zip [1 ..] rows))
 
 validCliParseCases :: [[String]]
 validCliParseCases =
@@ -523,6 +616,113 @@ renderTuiGolden =
         (EvHarness (EvPermissionAsk 1 "write_file" "{\"path\":\"src/Main.hs\"}" "Approval required"))
         base
 
+styledTuiScenes :: [(T.Text, (Int, Int), TuiState)]
+styledTuiScenes =
+  [ ("HEADER + TRANSCRIPT (RICH)", (100, 46), richState)
+  , ("TRANSCRIPT FOCUS + WARN + DRAFT", (100, 24), transcriptFocusState)
+  , ("PERMISSION OVERLAY", (80, 24), permissionState)
+  , ("HELP OVERLAY", (80, 24), helpState)
+  ]
+  where
+    base = initialTuiState "openai/gpt-5" Nothing
+    limits = Map.singleton "openai/gpt-5" 128000
+    richState =
+      base
+        { tsModelLimits = limits
+        , tsCurrentTurn = 4
+        , tsContextTokens = 120000
+        , tsStatus = StatusThinking
+        , tsFocus = FocusInput
+        , tsGoalState = Just (initialGoalState "verify")
+        , tsTranscript =
+            transcriptFromList
+              [ TiUser "Inspect src/Main.hs"
+              , TiAssistant "Here is a snippet:\n```haskell\nmain = putStrLn \"hi\"\n```"
+              , TiSystem "System info"
+              , TiNotice "Notice alert"
+              , TiToolCard (ToolCard "c1" "run_command" "{\"command\":\"ls -la\"}" (Finished (ToolSuccess "line1\nline2")) True)
+              , TiToolCard (ToolCard "c2" "write_file" "{\"path\":\"a.hs\"}" (Finished (ToolError "denied")) False)
+              , TiToolCard (ToolCard "c3" "read_file" "{\"path\":\"b.hs\"}" Running False)
+              ]
+        }
+    transcriptFocusState =
+      base
+        { tsFocus = FocusTranscript
+        , tsSelectedToolIndex = 0
+        , tsContextTokens = 105000
+        , tsModelLimits = limits
+        , tsStatus = StatusIdle
+        , tsInputBuffer = promptBuffer "/hel"
+        , tsTranscript =
+            transcriptFromList
+              [ TiToolCard (ToolCard "c1" "read_file" "{\"path\":\"src/Main.hs\"}" (Finished (ToolSuccess "ok")) False)
+              ]
+        }
+    (permissionState, _) =
+      updateTui
+        (EvHarness (EvPermissionAsk 1 "write_file" "{\"path\":\"src/Main.hs\"}" "Approval required"))
+        base
+    helpState = base {tsShowHelp = True}
+
+renderStyledTuiGolden :: AttrMap -> T.Text
+renderStyledTuiGolden am =
+  T.unlines $
+    concatMap
+      (\(label, region, st) -> ["=== " <> label <> " ===", renderStyledTuiFrame am st region])
+      styledTuiScenes
+
+collectNonWhitespaceSpans :: AttrMap -> TuiState -> (Int, Int) -> [(Vty.Attr, T.Text)]
+collectNonWhitespaceSpans am st region =
+  let pic = M.renderWidget (Just am) (drawUI st) region
+      rows = V.toList (PTS.displayOpsForPic pic region)
+      keep = \case
+        Span.TextSpan attr _ _ lazyTxt ->
+          let txt = TL.toStrict lazyTxt
+           in if T.null (T.strip txt) then Nothing else Just (attr, txt)
+        Span.Skip _ -> Nothing
+        Span.RowEnd _ -> Nothing
+   in concatMap (mapMaybe keep . V.toList) rows
+
+resolveSpanColor :: Rgb -> Vty.MaybeDefault Vty.Color -> Either String Rgb
+resolveSpanColor fallback = \case
+  Vty.SetTo c -> maybe (Left ("Unsupported Vty color: " <> show c)) Right (vtyColorToRgb c)
+  Vty.Default -> Right fallback
+  Vty.KeepCurrent -> Right fallback
+
+assertSceneContrast :: String -> Rgb -> Rgb -> Double -> AttrMap -> (T.Text, (Int, Int), TuiState) -> Expectation
+assertSceneContrast bgName defaultFg defaultBg minRatio am (label, region, st) =
+  mapM_ checkSpan (collectNonWhitespaceSpans am st region)
+  where
+    checkSpan (attr, txt) =
+      case (resolveSpanColor defaultFg (Vty.attrForeColor attr), resolveSpanColor defaultBg (Vty.attrBackColor attr)) of
+        (Left err, _) -> expectationFailure err
+        (_, Left err) -> expectationFailure err
+        (Right fgRgb, Right bgRgb) -> do
+          let ratio = contrastRatio fgRgb bgRgb
+          if ratio >= minRatio
+            then pure ()
+            else
+              expectationFailure $
+                "Insufficient contrast (" <> show ratio <> " < " <> show minRatio <> ") on "
+                  <> bgName <> " in " <> T.unpack label <> " for span " <> show txt
+                  <> " fg=" <> show fgRgb <> " bg=" <> show bgRgb
+
+assertSceneDistinctFgBg :: Rgb -> Rgb -> AttrMap -> (T.Text, (Int, Int), TuiState) -> Expectation
+assertSceneDistinctFgBg defaultFg defaultBg am (label, region, st) =
+  mapM_ checkSpan (collectNonWhitespaceSpans am st region)
+  where
+    checkSpan (attr, txt) =
+      case (resolveSpanColor defaultFg (Vty.attrForeColor attr), resolveSpanColor defaultBg (Vty.attrBackColor attr)) of
+        (Left err, _) -> expectationFailure err
+        (_, Left err) -> expectationFailure err
+        (Right fgRgb, Right bgRgb) ->
+          if fgRgb /= bgRgb
+            then pure ()
+            else
+              expectationFailure $
+                "Invisible same-color span in " <> T.unpack label <> " for span " <> show txt
+                  <> " color=" <> show fgRgb
+
 renderGoalUnrecoverableGolden :: T.Text
 renderGoalUnrecoverableGolden =
   T.unlines
@@ -558,6 +758,22 @@ spec = describe "Golden behavior pins" $ do
     let (_, statusActions) = typeAndSubmit "/status" (initialTuiState "openai/gpt-5" Nothing)
     statusActions `shouldBe` []
     assertGolden "tui-states" renderTuiGolden
+
+  it "pins dark-mode styled TUI frames (colors, backgrounds, styles)" $ do
+    installWideGlyphWidths
+    assertGolden "tui-styled-dark" (renderStyledTuiGolden tuiAttrMap)
+
+  it "pins light-mode styled TUI frames (colors, backgrounds, styles)" $ do
+    installWideGlyphWidths
+    assertGolden "tui-styled-light" (renderStyledTuiGolden (themeAttrMap LightTheme))
+
+  it "enforces WCAG AA contrast on every rendered light-mode span" $ do
+    installWideGlyphWidths
+    let lightMap = themeAttrMap LightTheme
+        darkMap = themeAttrMap DarkTheme
+    mapM_ (assertSceneContrast "Terminal.app white" (Rgb 0 0 0) (Rgb 255 255 255) 4.5 lightMap) styledTuiScenes
+    mapM_ (assertSceneContrast "Solarized Light" (Rgb 0 0 0) (Rgb 253 246 227) 4.0 lightMap) styledTuiScenes
+    mapM_ (assertSceneDistinctFgBg (Rgb 255 255 255) (Rgb 0 0 0) darkMap) styledTuiScenes
 
   it "pins goal unrecoverable error classification" $
     assertGolden "goal-unrecoverable" renderGoalUnrecoverableGolden

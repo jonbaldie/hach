@@ -25,6 +25,7 @@ import Hach.TUI.Conversation (commitInterruptedTurn, compactVisibleConversation)
 import Hach.TUI.Grapheme (graphemes)
 import Hach.TUI.Models
 import Hach.TUI.Prompt (PromptBuffer, caretFromEnd, editAtCaret, leftCharsReversed, moveCaretTo, promptLength, promptWidth, resizePrompt, rightChars, wrapPrompt)
+import Hach.TUI.Theme (formatThemeNotice)
 import Hach.TUI.Types
 import Hach.TUI.UI (formatTokens)
 import Hach.Types
@@ -112,12 +113,6 @@ applySlashCommandResult result state = case result of
 -- | Text of the most recent non-empty assistant reply, if any.
 lastAssistantText :: TuiState -> Maybe T.Text
 lastAssistantText = transcriptLastAssistant . tsTranscript
-
--- | Report the theme named in settings; the TUI has one built-in colour scheme.
-themeNotice :: Maybe T.Text -> T.Text
-themeNotice = \case
-  Just theme -> "Theme: " <> theme <> " (from settings; not applied yet, the TUI always uses its built-in colours)."
-  Nothing    -> "Theme: none configured; the TUI uses its built-in colours."
 
 -- | Report which project instructions file reached the system prompt at launch.
 memoryNotice :: Maybe FilePath -> T.Text
@@ -434,7 +429,7 @@ exactSlashCommands = Map.fromList
   , ("/plan", cmdPlan)
   , ("/diff", cmdAction ActionShowDiff)
   , ("/tasks", cmdAction ActionListTasks)
-  , ("/theme", \s -> (appendNotice (themeNotice (tsTheme s)) s, []))
+  , ("/theme", \s -> (appendNotice (formatThemeNotice (tsTheme s) (tsActiveTheme s) (tsThemeSource s)) s, []))
   , ("/status", cmdStatus)
   , ("/memory", \s -> (appendNotice (memoryNotice (tsProjectInstructions s)) s, []))
   , ("/init", cmdAction ActionInitializeProject)
@@ -453,6 +448,7 @@ prefixSlashCommands =
   , ("/model list ", openModelPicker . T.strip)
   , ("/model ", cmdSelectModel)
   , ("/effort ", \effort s -> whenModelIdle s [ActionEffort (Just (T.strip effort))])
+  , ("/theme ", cmdSetTheme . T.strip)
   ]
 
 lookupPrefixCommand :: T.Text -> Maybe SlashHandler
@@ -601,6 +597,21 @@ cmdCopy :: SlashHandler
 cmdCopy state = case lastAssistantText state of
   Just reply -> (state, [ActionCopyToClipboard reply])
   Nothing -> cmdNotice "Nothing to copy: there is no assistant response yet." state
+
+cmdSetTheme :: T.Text -> SlashHandler
+cmdSetTheme arg state = case T.toLower (T.strip arg) of
+  "dark" ->
+    let next = state { tsActiveTheme = DarkTheme, tsThemeSource = ThemeFromSession }
+    in cmdNotice (formatThemeNotice (tsTheme next) DarkTheme ThemeFromSession) next
+  "light" ->
+    let next = state { tsActiveTheme = LightTheme, tsThemeSource = ThemeFromSession }
+    in cmdNotice (formatThemeNotice (tsTheme next) LightTheme ThemeFromSession) next
+  "auto" ->
+    let (polarity, source) = maybe (DarkTheme, ThemeDefault) (fmap ThemeFromDetection) (tsDetectedTheme state)
+        next = state { tsActiveTheme = polarity, tsThemeSource = source }
+    in cmdNotice (formatThemeNotice (tsTheme next) polarity source) next
+  _ ->
+    cmdNotice "Usage: /theme dark | light | auto" state
 
 handleGoalCommand :: GoalCommand -> SlashHandler
 handleGoalCommand command state
