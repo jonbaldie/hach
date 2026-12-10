@@ -441,7 +441,7 @@ data ModelInfo = ModelInfo
   { miId :: !Text
   , miLabel :: !(Maybe Text)
   , miContext :: !(Maybe Int)
-  , miEfforts :: ![EffortLevel]
+  , miEfforts :: !(Maybe [EffortLevel])
   } deriving (Show, Eq)
 
 fetchHttpModels :: Manager -> InferenceConnection -> IO (Either Text (Maybe [ModelInfo]))
@@ -491,15 +491,14 @@ isValidModelId mKey model =
     && not (T.any isInvalidModelIdChar model)
     && redactSecret mKey model == model
 
-parseModelEfforts :: Aeson.Object -> [EffortLevel]
+parseModelEfforts :: Aeson.Object -> Maybe [EffortLevel]
 parseModelEfforts o = case optionalField o "supported_reasoning_efforts" of
-  Just values -> rights (map parseEffortLevel values)
-  Nothing
-    | any (`elem` params) ["reasoning", "reasoning_effort"] ->
-        [EffortLow, EffortMedium, EffortHigh]
-    | otherwise -> []
+  Just values -> Just (rights (map parseEffortLevel values))
+  Nothing -> fromParameters <$> optionalField o "supported_parameters"
   where
-    params = fromMaybe [] (optionalField o "supported_parameters" :: Maybe [Text])
+    fromParameters params
+      | any (`elem` (params :: [Text])) ["reasoning", "reasoning_effort"] = [EffortLow, EffortMedium, EffortHigh]
+      | otherwise = []
 
 optionalField :: FromJSON a => Aeson.Object -> Key -> Maybe a
 optionalField obj key = join (AesonTypes.parseMaybe (.:? key) obj)

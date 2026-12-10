@@ -104,7 +104,7 @@ data RuntimeContext = RuntimeContext
   , rcCapabilities     :: !ProviderCapabilities
   , rcPermissions      :: !IOEnvPermissions
   , rcIOEnv            :: !IOEnv
-  , rcPlanModels       :: !(Maybe [(T.Text, [EffortLevel])])
+  , rcPlanModels       :: !(Maybe [(T.Text, Maybe [EffortLevel])])
   , rcMaxBudgetUsd     :: !(Maybe Double)
   , rcAutoCompactLimit :: !(Maybe Int)
   }
@@ -348,8 +348,8 @@ resolveStartupSettingDirs opts mWorktreeConfig settings = case mWorktreeConfig o
 
 data StartupModel = StartupModel
   { startupModelId :: !T.Text
-  , advertisedEfforts :: ![EffortLevel]
-  , planCatalog :: !(Maybe [(T.Text, [EffortLevel])])
+  , advertisedEfforts :: !(Maybe [EffortLevel])
+  , planCatalog :: !(Maybe [(T.Text, Maybe [EffortLevel])])
   }
 
 verifyCatalogEndpoint :: CliOptions -> InferenceConnection -> IO ()
@@ -368,7 +368,7 @@ resolveStartupModel opts EnvConfig{..} = case icInterface envConnection of
   InterfaceOpenAICompatible -> httpModel
   InterfaceOpenRouter -> httpModel
   where
-    externalModel = pure (StartupModel (fromMaybe "" envModel) [] Nothing)
+    externalModel = pure (StartupModel (fromMaybe "" envModel) Nothing Nothing)
     chatGPTModel = do
       available <- chatGPTModelOptions >>= checked
       selected <- case envModel of
@@ -378,7 +378,7 @@ resolveStartupModel opts EnvConfig{..} = case icInterface envConnection of
           Nothing -> failConfigurationFor opts "Model not available for this ChatGPT plan. Run hach auth models chatgpt."
       pure (StartupModel (fst selected) (snd selected) (Just available))
     httpModel = case envModel of
-      Just model -> pure (StartupModel model [] Nothing)
+      Just model -> pure (StartupModel model Nothing Nothing)
       Nothing -> do
         verifyCatalogEndpoint opts envConnection
         manager <- trySync newInferenceManager >>= either (const (failConfigurationFor opts (T.unpack httpClientInitializationError))) pure
@@ -439,7 +439,7 @@ buildRuntimeContext opts@CliOptions{..} intent bs@SessionBootstrap{..} = do
   when (intent == IntentTui) ensureTuiTerminals
   StartupModel{..} <- resolveStartupModel opts startup
   let envCfg = startup { envModel = startupModelId }
-      effort | not (null advertisedEfforts) && EffortMedium `notElem` advertisedEfforts
+      effort | maybe False (EffortMedium `notElem`) advertisedEfforts
                  && optEffort == Nothing && setEffortLevel envSettings == Nothing = Nothing
              | otherwise = configuredEffort
       perms = defaultIOEnvPermissions

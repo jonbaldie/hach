@@ -588,10 +588,10 @@ shiftHistoryWindow (TranscriptWindow start size) rows vp
 
 simpleCatalog :: InferenceInterface -> [Text] -> ProviderModels
 simpleCatalog iface models =
-  ProviderModels [ModelInfo model Nothing Nothing [] | model <- models, validModelId model]
+  ProviderModels [ModelInfo model Nothing Nothing Nothing | model <- models, validModelId model]
     (null models && iface /= InterfaceChatGPT)
 
-planCatalog :: [(Text, [EffortLevel])] -> ProviderModels
+planCatalog :: [(Text, Maybe [EffortLevel])] -> ProviderModels
 planCatalog models = ProviderModels [ModelInfo model Nothing Nothing levels | (model, levels) <- models] False
 
 httpCatalog :: IOEnv -> IO (Either Text ProviderModels)
@@ -850,7 +850,7 @@ initTuiRoute (Just launch) ioEnv _ _ = do
   route <- ExternalRoute ioEnv (alRuntime launch) <$> newIORef Nothing
   pure (route, Nothing)
 
-initialProviderCatalog :: Maybe AntigravityLaunch -> InferenceInterface -> Maybe [(Text, [EffortLevel])] -> ProviderModels
+initialProviderCatalog :: Maybe AntigravityLaunch -> InferenceInterface -> Maybe [(Text, Maybe [EffortLevel])] -> ProviderModels
 initialProviderCatalog (Just launch) iface _ = simpleCatalog iface (alAvailableModels launch)
 initialProviderCatalog Nothing iface planModels = maybe (simpleCatalog iface []) planCatalog planModels
 
@@ -977,7 +977,7 @@ executeExitLogout provider =
 -- | Run the full modern TUI application.
 runTui
   :: Maybe AntigravityLaunch -> (ProviderCapabilities -> Either String ())
-  -> Bool -> IOEnv -> Maybe [(Text, [EffortLevel])] -> Maybe Text -> Maybe Int
+  -> Bool -> IOEnv -> Maybe [(Text, Maybe [EffortLevel])] -> Maybe Text -> Maybe Int
   -> Maybe Double -> Maybe Int -> Maybe Text -> Maybe Text -> SessionDestination -> Text
   -> Maybe (SessionInfo, [Message]) -> Maybe Text -> IO ()
 runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mMaxTurns mMaxBudgetUsd mAutoCompactLimit mAppendPrompt mTheme destination activeSid mLoadedSession mRestoredCondition = do

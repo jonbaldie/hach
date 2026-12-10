@@ -149,7 +149,7 @@ chatGPTToken = withCredentialLock $ runExceptT $ do
 chatGPTModels :: IO (Either Text [Text])
 chatGPTModels = fmap (fmap (map fst)) chatGPTModelOptions
 
-chatGPTModelOptions :: IO (Either Text [(Text, [EffortLevel])])
+chatGPTModelOptions :: IO (Either Text [(Text, Maybe [EffortLevel])])
 chatGPTModelOptions = runExceptT $ do
   token <- ExceptT chatGPTToken
   request <- officialRequest (resource <> "/models")

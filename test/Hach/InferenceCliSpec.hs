@@ -587,7 +587,7 @@ precedenceSpec = describe "configuration precedence" $ do
         reqs <- fixtureRequests fx
         let receipt req = BC.unwords ([crMethod req, crPath req] <>
               [TE.encodeUtf8 value | path <- [["model"], effortPath], Just (String value) <- [field path req]])
-        assertGolden "authenticated-defaults" (TE.decodeUtf8 (BC.unlines (map receipt reqs)))
+        assertGolden ("authenticated-defaults-" <> provider) (TE.decodeUtf8 (BC.unlines (map receipt reqs)))
     it (provider <> " keeps the configured effort with a discovered model") $
       withSandbox $ \ws -> withInferenceFixture [catalog, completion "done"] $ \fx -> do
         writeSettings ws $ object ["effort_level" .= ("low" :: Text)]
@@ -595,6 +595,13 @@ precedenceSpec = describe "configuration precedence" $ do
         hrExit result `shouldBe` ExitSuccess
         [_, turn] <- fixtureRequests fx
         field effortPath turn `shouldBe` Just (String "low")
+    forM_ [([], Nothing), (["--effort", "high"], Just (String "high"))] $ \(args, expected) ->
+      it (provider <> " advertises no supported efforts with flags " <> show args) $
+        withSandbox $ \ws -> withInferenceFixture [reply 200 "{\"data\":[{\"id\":\"z-first\",\"supported_reasoning_efforts\":[]}]}", completion "done"] $ \fx -> do
+          result <- runWith ws [(key, "fixture-key")] (start fx <> args <> ["hi"])
+          hrExit result `shouldBe` ExitSuccess
+          [_, turn] <- fixtureRequests fx
+          field effortPath turn `shouldBe` expected
     it (provider <> " skips default discovery for an explicit model") $
       withSandbox $ \ws -> withInferenceFixture [completion "done"] $ \fx -> do
         result <- runWith ws [(key, "fixture-key")] (start fx <> ["--model", "manual", "--effort", "high", "hi"])

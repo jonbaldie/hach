@@ -207,15 +207,15 @@ validModelSlug :: Text -> Bool
 validModelSlug slug =
   validModelField slug && T.all (\ch -> isAscii ch && not (isControl ch || isSpace ch)) slug
 
-parseSupportedEfforts :: Object -> [EffortLevel]
+parseSupportedEfforts :: Object -> Maybe [EffortLevel]
 parseSupportedEfforts obj =
-  let entries = fromMaybe [] (KM.lookup "supported_reasoning_levels" obj >>= parseMaybe parseJSON)
+  let entries = KM.lookup "supported_reasoning_levels" obj >>= parseMaybe parseJSON
       parseEntry entry = do
         rawLevel <- parseMaybe (withObject "effort" (.: "effort")) entry
         either (const Nothing) Just (parseEffortLevel rawLevel)
-  in mapMaybe parseEntry entries
+  in mapMaybe parseEntry <$> entries
 
-parseCatalogModel :: Value -> Parser (Maybe (Text, [EffortLevel]))
+parseCatalogModel :: Value -> Parser (Maybe (Text, Maybe [EffortLevel]))
 parseCatalogModel = withObject "model" $ \obj -> do
   visibility <- obj .:? "visibility"
   case (visibility :: Maybe Text) of
@@ -227,7 +227,7 @@ parseCatalogModel = withObject "model" $ \obj -> do
         else fail "invalid listed model"
     _ -> pure Nothing
 
-modelOptions :: Value -> Either Text [(Text, [EffortLevel])]
+modelOptions :: Value -> Either Text [(Text, Maybe [EffortLevel])]
 modelOptions raw =
   maybe (Left "ChatGPT returned an invalid model catalog.") Right $
     parseMaybe

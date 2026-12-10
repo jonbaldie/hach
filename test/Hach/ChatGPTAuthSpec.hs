@@ -112,7 +112,11 @@ spec = do
       modelOptions (object ["models" .= [object
         ["visibility" .= ("list" :: Text), "slug" .= ("available" :: Text)
         , "display_name" .= ("Available" :: Text), "supported_reasoning_levels" .= (False :: Bool)]]])
-        `shouldBe` Right [("available", [])]
+        `shouldBe` Right [("available", Nothing)]
+      modelOptions (object ["models" .= [object
+        ["visibility" .= ("list" :: Text), "slug" .= ("available" :: Text)
+        , "display_name" .= ("Available" :: Text), "supported_reasoning_levels" .= ([] :: [Value])]]])
+        `shouldBe` Right [("available", Just [])]
       modelCatalog (object ["models" .= [object ["visibility" .= ("list" :: Text)]]])
         `shouldSatisfy` isLeft
 
