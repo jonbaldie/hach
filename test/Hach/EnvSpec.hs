@@ -20,22 +20,22 @@ spec :: Spec
 spec = do
   describe "resolveEffortLevel" $ do
     it "defaults to medium when unset" $ do
-      resolveEffortLevel defaultSettings `shouldBe` Right (Just EffortMedium)
+      resolveEffortLevel InterfaceOpenRouter defaultSettings `shouldBe` Right (Just EffortMedium)
 
     it "leaves effort to the provider when configured as auto" $ do
-      resolveEffortLevel defaultSettings { setEffortLevel = Just "  AUTO  " }
+      resolveEffortLevel InterfaceOpenRouter defaultSettings { setEffortLevel = Just "  AUTO  " }
         `shouldBe` Right Nothing
 
     it "accepts a supported configured effort" $ do
-      resolveEffortLevel defaultSettings { setEffortLevel = Just "high" }
+      resolveEffortLevel InterfaceOpenRouter defaultSettings { setEffortLevel = Just "high" }
         `shouldBe` Right (Just EffortHigh)
 
     it "normalizes case and surrounding whitespace" $ do
-      resolveEffortLevel defaultSettings { setEffortLevel = Just "  HIGH  " }
+      resolveEffortLevel InterfaceOpenRouter defaultSettings { setEffortLevel = Just "  HIGH  " }
         `shouldBe` Right (Just EffortHigh)
 
     it "rejects unsupported values with a clear error" $ do
-      case resolveEffortLevel defaultSettings { setEffortLevel = Just "turbo" } of
+      case resolveEffortLevel InterfaceOpenRouter defaultSettings { setEffortLevel = Just "turbo" } of
         Left err -> do
           err `shouldContain` "Unsupported effort_level: turbo"
           err `shouldContain` "high"

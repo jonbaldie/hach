@@ -66,12 +66,12 @@ inferenceCapabilitiesSpec = describe "Inference interface and capabilities" $ do
     interfaceName InterfaceAntigravity `shouldBe` "antigravity"
     interfaceLabel InterfaceAntigravity `shouldBe` "Antigravity (Google AI subscription)"
     case parseInferenceInterface "unknown" of
-      Left err -> err `shouldContain` "Supported providers: openrouter, openai-compatible, chatgpt, antigravity, xai."
+      Left err -> err `shouldContain` "Supported providers: openrouter, openai-compatible, opencode-go, chatgpt, antigravity, xai."
       Right ok -> expectationFailure ("Expected Left, got " <> show ok)
 
   it "accepts only the fixed agy endpoint without an API key" $ do
     mkInferenceConnection InterfaceAntigravity antigravityEndpoint Nothing
-      `shouldBe` Right (InferenceConnection InterfaceAntigravity "agy acp --stdio" Nothing)
+      `shouldBe` Right (InferenceConnection InterfaceAntigravity "agy acp --stdio" Nothing Nothing)
     mkInferenceConnection InterfaceAntigravity "https://example.com" Nothing `shouldSatisfy` isLeft
     mkInferenceConnection InterfaceAntigravity antigravityEndpoint (Just "secret") `shouldSatisfy` isLeft
 
@@ -828,6 +828,7 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
             [ ("HACH_AGY_BIN", agyBin)
             , ("FAKE_AGY_LOG", logFile)
             , ("OPENROUTER_API_KEY", "billing-canary")
+            , ("OPENCODE_API_KEY", "go-billing-canary")
             ]
 
       res1 <- runHach (hachRun ws ["--no-tui", "--provider", "antigravity", "--permission-mode", "dontAsk", "run task"])
@@ -1220,6 +1221,7 @@ fakeAgyPython = unlines
   , ""
   , "log_path = os.environ.get('FAKE_AGY_LOG')"
   , "mode = os.environ.get('FAKE_AGY_MODE', 'normal')"
+  , "assert 'OPENCODE_API_KEY' not in os.environ, 'Go credential reached agy'"
   , ""
   , "def log(msg):"
   , "    if log_path:"

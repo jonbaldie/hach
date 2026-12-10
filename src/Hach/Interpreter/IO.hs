@@ -108,6 +108,7 @@ data IOEnv = IOEnv
   , ioCurrentWorktree  :: !(IORef (Maybe FilePath))
   , ioVerbose          :: !Bool
   , ioPerms            :: !PermissionRuntime
+  , ioSessionId         :: !Text
   , ioEffortLevel       :: !(Maybe EffortLevel)
   , ioUsageTelemetry    :: !(Maybe UsageTelemetrySink)
   , ioTelemetryEpoch    :: !(Maybe Int)
@@ -125,6 +126,7 @@ newIOEnv apiKey = newIOEnvWithPermissions defaultIOEnvPermissions (openRouterCon
 newIOEnvWithPermissions
   :: IOEnvPermissions -> InferenceConnection -> Text -> FilePath -> Bool -> IO IOEnv
 newIOEnvWithPermissions perms conn model workspace verbose = do
+  sessionId <- Sessions.generateSessionId
   mgr <- newInferenceManager
   replay <- newIORef Nothing
   modeRef <- newIORef (iopInitialMode perms)
@@ -144,6 +146,7 @@ newIOEnvWithPermissions perms conn model workspace verbose = do
     , ioCurrentWorktree   = wtRef
     , ioVerbose           = verbose
     , ioPerms             = PermissionRuntime modeRef modeBeforePlanRef (iopRules perms) (iopHooks perms)
+    , ioSessionId         = sessionId
     , ioEffortLevel       = Nothing
     , ioUsageTelemetry    = Nothing
     , ioTelemetryEpoch    = Nothing
@@ -478,10 +481,10 @@ evaluateGoalIO env condition transcript = do
                 <> "Based on the conversation transcript above, has the following stopping condition been satisfied? Answer based on transcript evidence only.\nCondition: "
                 <> condition
               request = ChatRequest model [SystemMsg evaluatorSystemPrompt, UserMsg prompt] [] Nothing
-                (case maybe (Just EffortMedium) (either (const Nothing) Just . parseEffortLevel) effort of
+                (case maybe (defaultInferenceEffort (icInterface conn)) (either (const Nothing) Just . parseEffortLevel) effort of
                    Just e | e /= EffortNone -> Just e
                    _ -> Nothing)
-          response <- sendInferenceWithMaxTokens 512 (ioManager env) conn request
+          response <- sendInferenceWithMaxTokens 512 (ioManager env) conn { icSessionId = Just (ioSessionId env) } request
           pure $! case response of
             Left (err, usage) -> GoalEvaluatorError err usage
             Right AssistantResponse{..} -> case respContent of
@@ -594,8 +597,10 @@ sessionInference retry IOEnv{..} req@ChatRequest{..}
       case result of
         Right (answer, next) -> writeIORef ioPlanReplay (Just next) >> pure (Right answer)
         Left (err, _) -> pure (Left err)
-  | not (null retry) = sendInteractiveInference retry ioManager ioConnection req
-  | otherwise = sendInference ioManager ioConnection req
+  | not (null retry) = sendInteractiveInference retry ioManager sessionConnection req
+  | otherwise = sendInference ioManager sessionConnection req
+  where
+    sessionConnection = ioConnection { icSessionId = Just ioSessionId }
 
 -- | Concrete IO algebra interpreting agent instructions against the configured inference endpoint and OS.
 ioAlgebra :: IOEnv -> AgentAlgebra IO

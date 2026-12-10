@@ -350,10 +350,10 @@ validateChatGPTPlanModels opts conn model
         failConfigurationFor opts "Model not available for this ChatGPT plan. Run hach auth models chatgpt."
       pure (Just available)
 
-resolveStartupEffort :: CliOptions -> Settings -> IO (Maybe EffortLevel)
-resolveStartupEffort opts settings = case optEffort opts of
+resolveStartupEffort :: CliOptions -> InferenceInterface -> Settings -> IO (Maybe EffortLevel)
+resolveStartupEffort opts iface settings = case optEffort opts of
   Just override -> pure override
-  Nothing -> either (failConfigurationFor opts . ("Configuration error: " <>)) pure (resolveEffortLevel settings)
+  Nothing -> either (failConfigurationFor opts . ("Configuration error: " <>)) pure (resolveEffortLevel iface settings)
 
 ensureTuiTerminals :: IO ()
 ensureTuiTerminals =
@@ -375,7 +375,8 @@ initializeStartupIOEnv opts@CliOptions{..} SessionBootstrap{..} EnvConfig{..} pe
   ioEnv0 <- either (const (failConfigurationFor opts (T.unpack httpClientInitializationError))) pure ioEnvResult
   mTelemetrySink <- mapM newUsageTelemetrySink (resolveUsageLog optUsageLog envSettings)
   let ioEnv = ioEnv0
-        { ioEffortLevel = effort
+        { ioSessionId = sbSessionId
+        , ioEffortLevel = effort
         , ioWorkingDirs = workingDirs
         , ioToolProfile = fromMaybe Slimline optToolProfile
         , ioUsageTelemetry = mTelemetrySink
@@ -395,7 +396,7 @@ buildRuntimeContext opts@CliOptions{..} intent bs@SessionBootstrap{..} = do
   validateHeadlessGoalCapability opts caps sbHeadlessTurn
   settingDirs <- resolveStartupSettingDirs opts sbWorktreeConfig envSettings
   planModels <- validateChatGPTPlanModels opts envConnection envModel
-  effort <- resolveStartupEffort opts envSettings
+  effort <- resolveStartupEffort opts (icInterface envConnection) envSettings
   when (intent == IntentTui) ensureTuiTerminals
   let perms = defaultIOEnvPermissions
         { iopInitialMode = resolvePermissionMode optPermissionMode optDangerouslySkipPerms envSettings

@@ -1,0 +1,215 @@
+{
+  "catalogs": [
+    [
+      "compatible.test",
+      "/v1/models",
+      "Bearer other-key"
+    ],
+    [
+      "opencode.ai",
+      "/inference/go/v1/models",
+      "Bearer fixture-go-token"
+    ]
+  ],
+  "errors": {
+    "custom_url": "Configuration error: --base-url cannot be used with OpenCode Go.\nRun hach --help for the inference configuration options.",
+    "invalid_key": "Configuration error: OPENCODE_API_KEY is invalid: the API key contains a line break.\nRun hach --help for the inference configuration options.",
+    "missing_key": "Configuration error: OPENCODE_API_KEY is required for OpenCode Go.\nRun hach --help for the inference configuration options.",
+    "redirect": "OpenCode Go API error (HTTP 307): redirect refused; inference requests are never redirected. Check the base URL.",
+    "remote_401": "OpenCode Go API error (HTTP 401): bad credential [REDACTED]"
+  },
+  "requests": [
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "muse-ember-1.1-free",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": "session-1",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "muse-ember-1.1-free",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user",
+        "assistant",
+        "tool"
+      ],
+      "session": "session-1",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "muse-ember-1.1-free",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user"
+      ],
+      "session": "session-1",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer fixture-dotenv-key",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "muse-ember-1.1-free",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": "session-2",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "muse-ember-1.1-free",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": "session-3",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "max",
+      "host": "opencode.ai",
+      "model": "fixture-model",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": "session-4",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "fixture-model",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": "session-5",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "fixture-model",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": "session-6",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "fixture-model",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": "session-7",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer other-key",
+      "effort": "medium",
+      "host": "compatible.test",
+      "model": "other-model",
+      "path": "/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": null,
+      "user_agent": null
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "muse-ember-1.1-free",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": "session-8",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "muse-ember-1.1-free",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": "session-8",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "muse-ember-1.1-free",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user"
+      ],
+      "session": "session-9",
+      "user_agent": "hach/<version>"
+    },
+    {
+      "authorization": "Bearer other-key",
+      "effort": "omitted",
+      "host": "compatible.test",
+      "model": "fixture-model",
+      "path": "/v1/chat/completions",
+      "roles": [
+        "user",
+        "assistant",
+        "user"
+      ],
+      "session": null,
+      "user_agent": null
+    },
+    {
+      "authorization": "Bearer fixture-go-token",
+      "effort": "omitted",
+      "host": "opencode.ai",
+      "model": "muse-ember-1.1-free",
+      "path": "/inference/go/openai/v1/chat/completions",
+      "roles": [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user"
+      ],
+      "session": "session-9",
+      "user_agent": "hach/<version>"
+    }
+  ]
+}

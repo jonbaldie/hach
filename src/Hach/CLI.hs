@@ -385,6 +385,8 @@ cliHelpText = unlines $
   , "  Provider  --provider, HACH_PROVIDER, or llm_provider; openrouter by default."
   , "  openrouter         saved login or OPENROUTER_API_KEY, model OPENROUTER_MODEL;"
   , "                     API root --base-url, else https://openrouter.ai/api/v1."
+  , "  opencode-go        key OPENCODE_API_KEY, default model muse-ember-1.1-free;"
+  , "                     fixed Go endpoint, model-default reasoning effort."
   , "  openai-compatible  key OPENAI_API_KEY (optional), model OPENAI_MODEL;"
   , "                     API root --base-url, OPENAI_BASE_URL, or llm_base_url,"
   , "                     else https://api.openai.com/v1."
@@ -548,7 +550,7 @@ cliFlagSpecs =
       (nonEmptyTextFlag True (\v o -> o { optModel = Just v }))
   , CliFlagSpec
       (CliFlag ["--provider"] (Just "PROVIDER")
-        "Inference provider: openrouter (default), openai-compatible, chatgpt, antigravity, or xai")
+        "Inference provider: openrouter (default), openai-compatible, opencode-go, chatgpt, antigravity, or xai")
       (nonEmptyTextFlag True (\v o -> o { optProvider = Just v }))
   , CliFlagSpec
       (CliFlag ["--base-url"] (Just "URL")

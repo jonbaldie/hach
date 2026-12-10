@@ -737,10 +737,12 @@ httpErrorPrefixes :: [Text]
 httpErrorPrefixes =
   [ "openrouter api error (http "
   , "openai-compatible api error (http "
+  , "opencode go api error (http "
   , "chatgpt (http "
   , "http "
   , "openrouter api error:"
   , "openai-compatible api error:"
+  , "opencode go api error:"
   ]
 
 extractExplicitHttpStatuses :: Text -> [Text]

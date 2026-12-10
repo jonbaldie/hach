@@ -608,7 +608,7 @@ resolveRouteEnv runtime old (ModelTarget iface model)
       Left _ -> pure (Left ("Configure " <> interfaceName iface <> " before selecting its models."))
   where
     current = routeEnv old
-    launch = rtEnv runtime
+    launch = (rtEnv runtime) { ioSessionId = ioSessionId current }
 
 discoverModels :: TuiRuntime -> Int -> IO ()
 discoverModels runtime@TuiRuntime{..} generation = do
@@ -911,11 +911,16 @@ rotateTuiSession destination sessionSlotRef routeRef prevState = do
   route <- readIORef routeRef
   let env = routeEnv route
   writeIORef (ioPlanReplay env) Nothing
+  writeIORef routeRef (routeForSession newSid route)
   result <- rotateRouteSession route
   writeIORef sessionSlotRef
     (TuiSessionSlot newSid Nothing (tsIncurredSpendUsd prevState)
       (ioConnection env, ioModel env, fromRight Nothing result))
   pure (either Just (const Nothing) result)
+
+routeForSession :: Text -> TuiRoute -> TuiRoute
+routeForSession sid (HachRoute env prompt) = HachRoute env { ioSessionId = sid } prompt
+routeForSession sid (ExternalRoute env agent pending) = ExternalRoute env { ioSessionId = sid } agent pending
 
 rotateRouteSession :: TuiRoute -> IO (Either Text (Maybe Text))
 rotateRouteSession HachRoute{} = pure (Right Nothing)
