@@ -1,7 +1,8 @@
 {-# LANGUAGE BangPatterns #-}
 
 module Hach.Inference.Retry
-  ( withInferenceResponse
+  ( isSocketReset
+  , withInferenceResponse
   , withInferenceResponseCounting
   ) where
 
@@ -15,6 +16,7 @@ import Network.HTTP.Client
   , Response, responseBody, responseStatus, withResponse )
 import Network.HTTP.Types (statusIsSuccessful)
 import Network.TLS (TLSException(HandshakeFailed), TLSError(Error_Misc))
+import System.IO.Error (ioeGetLocation, isResourceVanishedError)
 import System.Timeout (timeout)
 
 data RetryDecision
@@ -78,7 +80,7 @@ isRetryableFailure = \case
   ConnectionFailure{} -> True
   NoResponseDataReceived -> True
   ConnectionClosed -> True
-  InternalException cause -> isTlsHandshakeReset cause
+  InternalException cause -> isSocketReset cause || isTlsHandshakeReset cause
   other -> isTruncatedResponseFailure other
 
 isTruncatedResponseFailure :: HttpExceptionContent -> Bool
@@ -88,6 +90,12 @@ isTruncatedResponseFailure = \case
   -- http-client also reports this for EOF inside a chunk.
   InvalidChunkHeaders -> True
   _ -> False
+
+-- http-client wraps socket errors after the TLS handshake in InternalException.
+isSocketReset :: SomeException -> Bool
+isSocketReset cause = case fromException cause of
+  Just err -> isResourceVanishedError err && ioeGetLocation err `elem` ["Network.Socket.recvBuf", "Network.Socket.sendBuf"]
+  Nothing -> False
 
 -- tls erases the socket IOException inside HandshakeFailed. Match only a
 -- reset while receiving the handshake, never a certificate or protocol error.
