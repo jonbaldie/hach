@@ -583,6 +583,20 @@ spec = describe "TUI on a pseudo-terminal" $ do
           contents replacement `shouldContain` ["the-original-work"]
           contents replacement `shouldSatisfy` any (T.isInfixOf "Stop hook is now active with condition: \"replacement condition\"")
 
+  forM_ [ ([], "0/96k (0%)", "0/96,000 capacity (0%)")
+        , (["--autocompact", "128k"], "0/128k (0%)", "0/128,000 capacity (0%)")
+        ] $ \(args, header, capacity) ->
+    it ("shows the resolved autocompact budget without model metadata: " ++ show args) $
+      withSandbox $ \ws -> withInferenceFixture [] $ \fx -> do
+        writeWorkspaceFile ws ".hach/settings.json" "{\"auto_compact_limit\":96000}"
+        let provider = ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"]
+        withTui ws [] (provider ++ args) $ \tui -> do
+          awaitText tui "ses:"
+          screen <- screenText tui
+          screen `shouldSatisfy` (("ctx: " ++ header) `isInfixOf`)
+          submit tui "/cost"
+          awaitText tui capacity
+
   it "reports the cost and cached tokens the endpoint returns, without estimating" $
     withSandbox $ \ws ->
       withInferenceFixture
