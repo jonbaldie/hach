@@ -53,7 +53,9 @@ spec = describe "TUI on a pseudo-terminal" $ do
           withTui ws overrides (flags <> args) $ \tui -> do
             submit tui "/cost reset"
             awaitText tui "Session token usage reset to 0."
-            (reportsMouse <$> readIORef (tuiOutput tui)) `shouldReturn` expected
+            bytes <- readIORef (tuiOutput tui)
+            reportsMouse bytes `shouldBe` expected
+            ("\ESC[?1006h" `BS.isInfixOf` bytes) `shouldBe` expected
     it "requests positioned wheel reports by default" $ check [] True
     it "leaves native selection available with --no-mouse" $ check ["--no-mouse"] False
     forM_ ["alacritty", "alacritty-direct", "foot", "foot-direct"] $ \term ->

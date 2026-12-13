@@ -212,7 +212,10 @@ vtyToUserKey = \case
   Vty.EvPaste bytes -> Just . KeyPaste . cleanPaste $ decodeUtf8With lenientDecode bytes
   Vty.EvKey key mods -> vtyKeyToUserKey key mods
   Vty.EvMouseDown _ _ button _ -> wheelKey button
-  _ -> Nothing
+  Vty.EvMouseUp{} -> Nothing
+  Vty.EvResize{} -> Nothing
+  Vty.EvLostFocus -> Nothing
+  Vty.EvGainedFocus -> Nothing
 
 -- The tty swaps CR and LF (see buildTuiVty), so pasted CRLF arrives as LFCR.
 cleanPaste :: Text -> Text
@@ -227,7 +230,8 @@ brickToUserKey state event = case event of
   VtyEvent (Vty.EvMouseDown _ _ button _) -> wheel False button
   VtyEvent other -> vtyToUserKey other
   MouseDown name button _ _ -> wheel (name == VpTranscript) button
-  _ -> Nothing
+  MouseUp{} -> Nothing
+  AppEvent{} -> Nothing
   where
     wheel overTranscript button
       | tsMouseReporting state && (overTranscript || hasOverlay state) = wheelKey button
