@@ -21,6 +21,7 @@ module Hach.ShellOutput
   , needsCapturedShellSpill
   , formatShellResult
   , formatCapturedShellResult
+  , formatPartialOutput
   , spillShellOutput
   , spillCapturedShellOutput
   ) where
@@ -258,8 +259,10 @@ formatCapturedShellResult codeInt outS errS mLogPath =
       renderSummary codeInt outS errS True mLogPath
 
 renderSavedOutputLine :: Bool -> Maybe FilePath -> [Text]
-renderSavedOutputLine False (Just path) = ["Full output saved to: " <> T.pack path]
-renderSavedOutputLine True  (Just path) = ["Captured output saved to: " <> T.pack path]
+renderSavedOutputLine truncated (Just path) =
+  [ (if truncated then "Captured" else "Full") <> " output saved to: " <> T.pack path
+  , "Temporary file: may expire before this session resumes. Use the excerpt if unavailable."
+  ]
 renderSavedOutputLine True  Nothing     = ["Captured output could not be saved to disk."]
 renderSavedOutputLine False Nothing     = []
 
@@ -288,6 +291,13 @@ renderStreamExcerpts remaining outS errS =
     nonEmpty ->
       let perStreamBudget = max 200 (remaining `div` length nonEmpty)
       in T.concat [renderCapturedStreamExcerpt label stream perStreamBudget | (label, stream) <- nonEmpty]
+
+formatPartialOutput :: CapturedStream -> CapturedStream -> Text
+formatPartialOutput outS errS
+  | isStreamEmpty outS && isStreamEmpty errS = ""
+  | otherwise = "\nPartial output (the command may have made changes):\n"
+      <> T.unlines (maybeToList (renderDiscardNotice outS errS))
+      <> renderStreamExcerpts shellSummaryMaxChars outS errS
 
 renderSummary :: Int -> CapturedStream -> CapturedStream -> Bool -> Maybe FilePath -> Text
 renderSummary codeInt outS errS truncated mLogPath =
