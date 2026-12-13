@@ -150,11 +150,12 @@ import Hach.Paths
   )
 import Hach.ProcessGroup (installForegroundSignalHandler, withForegroundProcess)
 import Hach.ShellOutput
-  ( CapturedStream
+  ( BoundedCapture
   , appendBoundedChunk
   , emptyBoundedCapture
   , finalizeBoundedCapture
   , formatCapturedShellResult
+  , formatPartialOutput
   , needsCapturedShellSpill
   , shellCaptureHeadBytes
   , shellCaptureTailBytes
@@ -184,7 +185,7 @@ import Hach.Version (userAgent)
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Concurrent.Async (wait, withAsync)
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import Hach.Exception (trySync)
 import Data.Aeson
   ( FromJSON(..), (.:), (.:?), (.!=), object, (.=)
@@ -195,6 +196,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BSL
 import Data.Either (fromRight)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
 import Data.List (find)
 import Data.Maybe (isNothing)
@@ -300,10 +302,14 @@ replaceFileContentToolDef = ToolDef
       ]
   }
 
+-- Sessions saved before spill files were labelled still receive current tool definitions.
+shellLogGuidance :: Text
+shellLogGuidance = " Saved logs may expire."
+
 runCommandToolDef :: ToolDef
 runCommandToolDef = ToolDef
   { toolName = "run_command"
-  , toolDescription = "Execute a shell command inside the workspace directory, capturing stdout, stderr, and exit code."
+  , toolDescription = "Execute a shell command inside the workspace directory, capturing stdout, stderr, and exit code." <> shellLogGuidance
   , toolParameters = object
       [ "type" .= ("object" :: Text)
       , "properties" .= object
@@ -397,7 +403,7 @@ editToolDef = ToolDef
 bashToolDef :: ToolDef
 bashToolDef = ToolDef
   { toolName = "Bash"
-  , toolDescription = "Execute a shell command inside the workspace directory."
+  , toolDescription = "Execute a shell command inside the workspace directory." <> shellLogGuidance
   , toolParameters = object
       [ "type" .= ("object" :: Text)
       , "properties" .= object
@@ -670,7 +676,7 @@ endConversationToolDef = ToolDef
 
 toolsForProfile :: ToolProfile -> [ToolDef]
 toolsForProfile StandardTools = allToolDefs
-toolsForProfile Slimline = [ToolDef "bash" "Run Bash in the workspace." $ object
+toolsForProfile Slimline = [ToolDef "bash" ("Workspace Bash." <> shellLogGuidance) $ object
   [ "type" .= ("object" :: Text)
   , "properties" .= object ["command" .= object ["type" .= ("string" :: Text)]]
   , "required" .= (["command"] :: [Text])
@@ -1316,16 +1322,16 @@ executeReplaceFileContent ws (ReplaceFileContentArgs path oldContent newContent)
 shellReadChunkBytes :: Int
 shellReadChunkBytes = 8192
 
-readBoundedStream :: Int -> Int -> Handle -> IO CapturedStream
-readBoundedStream headCap tailCap h = go (emptyBoundedCapture headCap tailCap)
+-- Each reader owns one buffer. The caller can still read it after timeout
+-- cancels and joins both readers, even when a pipe never reached EOF.
+readBoundedStream :: IORef BoundedCapture -> Handle -> IO ()
+readBoundedStream buffer h = go
   where
-    go !acc = do
+    go = do
       chunk <- BS.hGetSome h shellReadChunkBytes
-      if BS.null chunk
-        then pure (finalizeBoundedCapture acc)
-        else
-          let !acc' = appendBoundedChunk chunk acc
-          in go acc'
+      unless (BS.null chunk) $ do
+        modifyIORef' buffer (appendBoundedChunk chunk)
+        go
 
 writeExecOutput :: Handle -> Text -> IO Bool
 writeExecOutput dst txt
@@ -1355,9 +1361,9 @@ runForegroundShellWith
   -> FilePath
   -> Text
   -> Maybe Int
-  -> (Handle -> IO a)
-  -> (Handle -> IO b)
-  -> IO (Either Text (ExitCode, a, b))
+  -> (Handle -> IO ())
+  -> (Handle -> IO ())
+  -> IO (Either Text ExitCode)
 runForegroundShellWith launch root cmd mTimeout drainOut drainErr = do
   let secs = maybe 60 (max 1) mTimeout
       sh = (launch (T.unpack cmd))
@@ -1371,14 +1377,14 @@ runForegroundShellWith launch root cmd mTimeout drainOut drainErr = do
     Left ex -> pure $ Left ("Process execution failed: " <> T.pack (show ex))
     Right Nothing ->
       pure $ Left ("Command timed out after " <> T.pack (show secs) <> " seconds: " <> cmd)
-    Right (Just triple) -> pure $ Right triple
+    Right (Just code) -> pure $ Right code
 
 runGroupWithTimeout
   :: Int
   -> CreateProcess
-  -> (Handle -> IO a)
-  -> (Handle -> IO b)
-  -> IO (Maybe (ExitCode, a, b))
+  -> (Handle -> IO ())
+  -> (Handle -> IO ())
+  -> IO (Maybe ExitCode)
 runGroupWithTimeout micros cp drainOut drainErr =
   withForegroundProcess cp $ \killGroup (mIn, mOut, mErr, ph) -> do
     let collect = case (mIn, mOut, mErr) of
@@ -1388,10 +1394,9 @@ runGroupWithTimeout micros cp drainOut drainErr =
               withAsync (drainErr hErr) $ \errA -> do
                 -- Drain the pipes before waiting: 'waitForProcess' is a blocking
                 -- foreign call the timeout cannot always interrupt.
-                out <- wait outA
-                err <- wait errA
-                code <- waitForProcess ph
-                pure (code, out, err)
+                wait outA
+                wait errA
+                waitForProcess ph
           _ -> ioError (userError "runForegroundShellWith: process pipes were not created")
     result <- timeout micros collect
     when (isNothing result) killGroup
@@ -1402,11 +1407,16 @@ executeRunCommand = executeCommandWith shell
 
 executeCommandWith :: (String -> CreateProcess) -> FilePath -> RunCommandArgs -> IO ToolResult
 executeCommandWith launch root (RunCommandArgs cmd mTimeout) = do
-  let drain = readBoundedStream shellCaptureHeadBytes shellCaptureTailBytes
-  outcome <- runForegroundShellWith launch root cmd mTimeout drain drain
+  let newBuffer = newIORef (emptyBoundedCapture shellCaptureHeadBytes shellCaptureTailBytes)
+  out <- newBuffer
+  err <- newBuffer
+  outcome <- runForegroundShellWith launch root cmd mTimeout
+    (readBoundedStream out) (readBoundedStream err)
+  outStream <- finalizeBoundedCapture <$> readIORef out
+  errStream <- finalizeBoundedCapture <$> readIORef err
   case outcome of
-    Left err -> pure $ ToolError err
-    Right (exitCode, outStream, errStream) -> do
+    Left failure -> pure $ ToolError (failure <> formatPartialOutput outStream errStream)
+    Right exitCode -> do
       let codeInt = case exitCode of
             ExitSuccess   -> 0
             ExitFailure c -> c
@@ -1430,7 +1440,7 @@ runExecCommand root mTimeout cmd outHandle errHandle = do
     Left err -> do
       _ <- writeExecOutput errHandle (err <> "\n")
       pure (ExitFailure 1)
-    Right (code, (), ()) -> pure code
+    Right code -> pure code
 
 executeListDir :: Workspace -> ListDirArgs -> IO ToolResult
 executeListDir ws (ListDirArgs path) = do
