@@ -19,7 +19,7 @@ import Foreign.Ptr (castPtr)
 import GHC.Clock (getMonotonicTime)
 import qualified Graphics.Vty as Vty
 import qualified Graphics.Vty.Platform.Unix as VtyUnix
-import Graphics.Vty.Platform.Unix.Settings (defaultSettings)
+import Graphics.Vty.Platform.Unix.Settings (defaultSettings, settingTermName)
 import Hach.Exception (trySync)
 import Hach.TUI.Theme
   ( Rgb
@@ -43,7 +43,7 @@ buildTuiVty mouseEnabled = mask_ $ do
   validateTerminalCapabilities term
   directITerm <- isDirectITerm term
   original <- getTerminalAttributes stdInput
-  vty <- initVtyWithInlcr (buildVtyConfig directITerm) original
+  vty <- initVtyWithInlcr term (buildVtyConfig directITerm) original
   configureOutputModes mouseEnabled directITerm original vty
 
 buildTuiVtyWithTheme :: Bool -> Maybe Text -> IO (Vty.Vty, ThemeResolution)
@@ -54,7 +54,7 @@ buildTuiVtyWithTheme mouseEnabled mSetting = do
   original <- getTerminalAttributes stdInput
   resolved <- resolveStartupTheme mSetting term original
   vty <- mask_ $ do
-    rawVty <- initVtyWithInlcr (buildVtyConfig directITerm) original
+    rawVty <- initVtyWithInlcr term (buildVtyConfig directITerm) original
     configureOutputModes mouseEnabled directITerm original rawVty
   pure (vty, resolved)
 
@@ -131,6 +131,9 @@ probeOsc11Background original =
 resolveTermName :: IO String
 resolveTermName =
   lookupEnv "TERM" >>= \case
+    -- Vty selects its mouse-capable backend by TERM prefix. Use Alacritty's
+    -- xterm-compatible fallback for Vty only, not for child processes.
+    Just "alacritty" -> pure "xterm-256color"
     Just name | not (null name) -> pure name
     _ -> fail "TERM is not set"
 
@@ -169,12 +172,12 @@ setTtyAttrs attrs = setTerminalAttributes stdInput attrs Immediately
 -- before it snapshots the tty: Return becomes LF (Vty Enter), Ctrl+J CR.
 -- defaultSettings changes stdin buffering, so the RTS must snapshot the
 -- original tty before we set INLCR.
-initVtyWithInlcr :: Vty.VtyUserConfig -> TerminalAttributes -> IO Vty.Vty
-initVtyWithInlcr config original =
+initVtyWithInlcr :: String -> Vty.VtyUserConfig -> TerminalAttributes -> IO Vty.Vty
+initVtyWithInlcr term config original =
   (do
     settings <- defaultSettings
     setTtyAttrs (withMode original MapLFtoCR)
-    VtyUnix.mkVtyWithSettings config settings)
+    VtyUnix.mkVtyWithSettings config settings { settingTermName = term })
     `onException` setTtyAttrs original
 
 configureOutputModes :: Bool -> Bool -> TerminalAttributes -> Vty.Vty -> IO Vty.Vty

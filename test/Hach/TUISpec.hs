@@ -1246,13 +1246,14 @@ spec = do
           brickToUserKey enabled (VtyEvent (Vty.EvMouseDown 1 1 button [])) `shouldBe` Nothing
           brickToUserKey enabled (MouseUp VpTranscript (Just button) loc) `shouldBe` Nothing
           brickToUserKey baseState (down VpTranscript button) `shouldBe` Nothing
-        forM_ [Vty.BLeft, Vty.BMiddle, Vty.BRight] $ \button ->
+        forM_ [Vty.BLeft, Vty.BMiddle, Vty.BRight, Vty.BScrollLeft, Vty.BScrollRight] $ \button ->
           brickToUserKey enabled (down VpTranscript button) `shouldBe` Nothing
 
       it "keeps modal wheel scrolling out of the transcript" $ do
         let help = baseState { tsMouseReporting = True, tsShowHelp = True }
-            event = MouseDown VpTranscript Vty.BScrollDown [] (Location (1, 1))
-        fmap (snd . flip updateTui help . EvUserKey) (brickToUserKey help event) `shouldBe` Just [ActionScrollHelp 3]
+            events = [ MouseDown name Vty.BScrollDown [] (Location (1, 1)) | name <- [VpHelp, VpTranscript] ]
+        forM_ (VtyEvent (Vty.EvMouseDown 1 1 Vty.BScrollDown []) : events) $ \event ->
+          fmap (snd . flip updateTui help . EvUserKey) (brickToUserKey help event) `shouldBe` Just [ActionScrollHelp 3]
 
       it "converts mouse scroll wheel up to KeyScrollUp" $ do
         vtyToUserKey (Vty.EvMouseDown 10 10 Vty.BScrollUp []) `shouldBe` Just KeyScrollUp

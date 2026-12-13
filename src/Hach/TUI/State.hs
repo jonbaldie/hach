@@ -4,6 +4,7 @@
 module Hach.TUI.State
   ( updateTui
   , handleUserKey
+  , hasOverlay
   , handleAgentEvent
   , applyProjectInitializationResult
   , applySlashCommandResult
@@ -688,11 +689,18 @@ handleEscKey state@TuiState{..}
   | otherwise = (state, [])
 
 handleOverlayOrFocusKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
-handleOverlayOrFocusKey key state@TuiState{..}
-  | Just prompt <- tsPendingAsk = handlePermissionKey key prompt state
-  | Just picker <- tsPicker = handlePicker key picker state
-  | tsShowHelp = handleHelpKey key state
-  | otherwise = handleUnaskedKey key state
+handleOverlayOrFocusKey key state =
+  fromMaybe handleUnaskedKey (overlayHandler state) key state
+
+hasOverlay :: TuiState -> Bool
+hasOverlay = isJust . overlayHandler
+
+overlayHandler :: TuiState -> Maybe (UserKey -> TuiState -> (TuiState, [TuiAction]))
+overlayHandler TuiState{..}
+  | Just prompt <- tsPendingAsk = Just (`handlePermissionKey` prompt)
+  | Just picker <- tsPicker = Just (`handlePicker` picker)
+  | tsShowHelp = Just handleHelpKey
+  | otherwise = Nothing
 
 handleHelpKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
 handleHelpKey key state = case key of

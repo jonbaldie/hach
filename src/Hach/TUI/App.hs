@@ -229,15 +229,18 @@ brickToUserKey state event = case event of
   MouseDown name button _ _ -> wheel (name == VpTranscript) button
   _ -> Nothing
   where
-    modal = tsShowHelp state || isJust (tsPendingAsk state) || isJust (tsPicker state)
     wheel overTranscript button
-      | tsMouseReporting state && (overTranscript || modal) = wheelKey button
+      | tsMouseReporting state && (overTranscript || hasOverlay state) = wheelKey button
       | otherwise = Nothing
 
 wheelKey :: Vty.Button -> Maybe UserKey
 wheelKey Vty.BScrollUp = Just KeyScrollUp
 wheelKey Vty.BScrollDown = Just KeyScrollDown
-wheelKey _ = Nothing
+wheelKey Vty.BLeft = Nothing
+wheelKey Vty.BMiddle = Nothing
+wheelKey Vty.BRight = Nothing
+wheelKey Vty.BScrollLeft = Nothing
+wheelKey Vty.BScrollRight = Nothing
 
 data PendingAsk = PendingAsk
   { paId     :: !Int
