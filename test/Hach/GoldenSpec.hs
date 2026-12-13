@@ -768,7 +768,9 @@ renderGoalUnrecoverableGolden =
 
 spec :: Spec
 spec = describe "Golden behavior pins" $ do
-  it "pins wheel routing with prompt focus" $ assertGolden "tui-wheel" renderWheelGolden
+  it "pins wheel routing with prompt focus" $ do
+    installWideGlyphWidths
+    assertGolden "tui-wheel" renderWheelGolden
 
   it "pins CLI help, option parsing, permission modes, and provider validation" $ do
     validCliParseCases `shouldSatisfy` all (isRight . parseCliArgs)

@@ -56,9 +56,10 @@ spec = describe "TUI on a pseudo-terminal" $ do
             (reportsMouse <$> readIORef (tuiOutput tui)) `shouldReturn` expected
     it "requests positioned wheel reports by default" $ check [] True
     it "leaves native selection available with --no-mouse" $ check ["--no-mouse"] False
-    it "enables reporting on Alacritty unless disabled" $ do
-      checkEnv [("TERM", "alacritty")] [] True
-      checkEnv [("TERM", "alacritty")] ["--no-mouse"] False
+    forM_ ["alacritty", "alacritty-direct", "foot", "foot-direct"] $ \term ->
+      it ("enables reporting on " <> term <> " unless disabled") $ do
+        checkEnv [("TERM", term)] [] True
+        checkEnv [("TERM", term)] ["--no-mouse"] False
     it "supports explicit mouse capture" $ check ["--mouse"] True
     it "keeps --no-mouse as an explicit override" $ check ["--mouse", "--no-mouse"] False
     it "lets a later --mouse opt back in" $ check ["--no-mouse", "--mouse"] True

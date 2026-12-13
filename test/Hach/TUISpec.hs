@@ -51,6 +51,7 @@ import Hach.Types
   , AgentConfig(..)
   , AgentEvent(..)
   , AssistantResponse(..)
+  , EffortLevel(..)
   , GoalEvaluation(..)
   , GoalState(..)
   , GoalStatus(..)
@@ -1254,6 +1255,18 @@ spec = do
             events = [ MouseDown name Vty.BScrollDown [] (Location (1, 1)) | name <- [VpHelp, VpTranscript] ]
         forM_ (VtyEvent (Vty.EvMouseDown 1 1 Vty.BScrollDown []) : events) $ \event ->
           fmap (snd . flip updateTui help . EvUserKey) (brickToUserKey help event) `shouldBe` Just [ActionScrollHelp 3]
+
+      it "routes raw and tagged reports to the approval or picker, never the transcript" $ do
+        let enabled = baseState { tsMouseReporting = True }
+            approval = enabled { tsPendingAsk = Just (PermissionPrompt 7 "run_command" "{}" "approval") }
+            picker = enabled { tsPicker = Just (PickEffort 0), tsEffortChoices = [EffortLow] }
+            raw = VtyEvent (Vty.EvMouseDown 1 1 Vty.BScrollDown [])
+            over name = MouseDown name Vty.BScrollDown [] (Location (1, 1))
+            route state event = fmap (flip updateTui state . EvUserKey) (brickToUserKey state event)
+        forM_ [raw, over (VpApproval 7), over VpTranscript] $ \event ->
+          route approval event `shouldBe` Just (approval, [ActionScrollPermission 7 3])
+        forM_ [raw, over VpTranscript] $ \event ->
+          route picker event `shouldBe` Just (picker { tsPicker = Just (PickEffort 1) }, [])
 
       it "converts mouse scroll wheel up to KeyScrollUp" $ do
         vtyToUserKey (Vty.EvMouseDown 10 10 Vty.BScrollUp []) `shouldBe` Just KeyScrollUp

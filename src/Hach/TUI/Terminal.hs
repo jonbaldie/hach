@@ -131,9 +131,9 @@ probeOsc11Background original =
 resolveTermName :: IO String
 resolveTermName =
   lookupEnv "TERM" >>= \case
-    -- Vty selects its mouse-capable backend by TERM prefix. Use Alacritty's
-    -- xterm-compatible fallback for Vty only, not for child processes.
-    Just "alacritty" -> pure "xterm-256color"
+    -- Vty selects its mouse-capable backend by TERM prefix. These terminals
+    -- support xterm mouse reports; keep the original TERM for subprocesses.
+    Just name | name `elem` ["alacritty", "alacritty-direct", "foot", "foot-direct"] -> pure "xterm-256color"
     Just name | not (null name) -> pure name
     _ -> fail "TERM is not set"
 
