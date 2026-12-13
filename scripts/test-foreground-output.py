@@ -75,7 +75,7 @@ def check(binary, root):
                 assert submit('--continue', profile=profile) == legacy, 'rewrote historical tool results'
                 tools = [t['function'] for t in server.requests[-1]['tools']]
                 description, = [t['description'] for t in tools if t['name'] == name]
-                assert 'temporary' in description and 'expired' in description, 'missing legacy log guidance'
+                assert 'logs' in description and 'expire' in description, 'missing legacy log guidance'
             print('PASS: both tool profiles explain expired logs without changing legacy results')
         finally:
             server.shutdown()

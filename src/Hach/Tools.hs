@@ -304,7 +304,7 @@ replaceFileContentToolDef = ToolDef
 
 -- Sessions saved before spill files were labelled still receive current tool definitions.
 shellLogGuidance :: Text
-shellLogGuidance = " Saved shell logs are temporary and may have expired. Use the excerpt if unavailable."
+shellLogGuidance = " Saved logs may expire."
 
 runCommandToolDef :: ToolDef
 runCommandToolDef = ToolDef
@@ -676,7 +676,7 @@ endConversationToolDef = ToolDef
 
 toolsForProfile :: ToolProfile -> [ToolDef]
 toolsForProfile StandardTools = allToolDefs
-toolsForProfile Slimline = [ToolDef "bash" ("Run Bash in the workspace." <> shellLogGuidance) $ object
+toolsForProfile Slimline = [ToolDef "bash" ("Workspace Bash." <> shellLogGuidance) $ object
   [ "type" .= ("object" :: Text)
   , "properties" .= object ["command" .= object ["type" .= ("string" :: Text)]]
   , "required" .= (["command"] :: [Text])
