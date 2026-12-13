@@ -302,10 +302,14 @@ replaceFileContentToolDef = ToolDef
       ]
   }
 
+-- Sessions saved before spill files were labelled still receive current tool definitions.
+shellLogGuidance :: Text
+shellLogGuidance = " Saved shell logs are temporary and may have expired. Use the excerpt if unavailable."
+
 runCommandToolDef :: ToolDef
 runCommandToolDef = ToolDef
   { toolName = "run_command"
-  , toolDescription = "Execute a shell command inside the workspace directory, capturing stdout, stderr, and exit code."
+  , toolDescription = "Execute a shell command inside the workspace directory, capturing stdout, stderr, and exit code." <> shellLogGuidance
   , toolParameters = object
       [ "type" .= ("object" :: Text)
       , "properties" .= object
@@ -399,7 +403,7 @@ editToolDef = ToolDef
 bashToolDef :: ToolDef
 bashToolDef = ToolDef
   { toolName = "Bash"
-  , toolDescription = "Execute a shell command inside the workspace directory."
+  , toolDescription = "Execute a shell command inside the workspace directory." <> shellLogGuidance
   , toolParameters = object
       [ "type" .= ("object" :: Text)
       , "properties" .= object
@@ -672,7 +676,7 @@ endConversationToolDef = ToolDef
 
 toolsForProfile :: ToolProfile -> [ToolDef]
 toolsForProfile StandardTools = allToolDefs
-toolsForProfile Slimline = [ToolDef "bash" "Run Bash in the workspace." $ object
+toolsForProfile Slimline = [ToolDef "bash" ("Run Bash in the workspace." <> shellLogGuidance) $ object
   [ "type" .= ("object" :: Text)
   , "properties" .= object ["command" .= object ["type" .= ("string" :: Text)]]
   , "required" .= (["command"] :: [Text])
