@@ -67,6 +67,7 @@ module Hach.TUI.Types
   , tsTools
   , tsHistoryScroll
   , tuiModelContextLimit
+  , tuiContextBudget
   , UsageStatus(..)
   , tuiModelTarget
   , tuiModelChoices
@@ -575,6 +576,7 @@ data TuiState = TuiState
   , tsCostPolicy         :: !CostPolicy
     -- ^ How @/cost@ treats cost the endpoint did not report. Non-secret; set
     -- from the connection at launch, not guessed from the model name.
+  , tsAutoCompactLimit   :: !(Maybe Int)
   , tsModelLimits        :: !(Map Text Int)
   , tsProvider           :: !InferenceInterface
   , tsEffort             :: !(Maybe EffortLevel)
@@ -611,6 +613,9 @@ tuiEffortChoices state = Nothing : map Just (nub (tsEffortChoices state ++ adver
 tuiModelContextLimit :: TuiState -> Maybe Int
 tuiModelContextLimit state =
   modelContextLimit (tsModelLimits state) (tsModelName state)
+
+tuiContextBudget :: TuiState -> Maybe Int
+tuiContextBudget state = tsAutoCompactLimit state <|> tuiModelContextLimit state
 
 -- | Project tool cards from the transcript for the Tool Activity pane.
 tsTools :: TuiState -> [ToolCard]
@@ -670,6 +675,7 @@ initialTuiState model maxTurns = TuiState
   , tsDetectedTheme      = Nothing
   , tsProjectInstructions = Nothing
   , tsCostPolicy         = CostReportedOnly
+  , tsAutoCompactLimit   = Nothing
   , tsModelLimits        = Map.empty
   , tsProvider           = InterfaceOpenRouter
   , tsEffort             = Nothing

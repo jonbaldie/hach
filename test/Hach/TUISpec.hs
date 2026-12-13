@@ -1454,6 +1454,21 @@ spec = do
         contextSaturationPercent (-50) 128000 `shouldBe` 0
         contextSaturationPercent 50 0 `shouldBe` 0
 
+      forM_ [ (Just 128000, 64000, "64k/128k (50%)", "64,000/128,000 capacity (50%)")
+            , (Just 128000, 115200, "115.2k/128k (90%)", "115,200/128,000 capacity (90%)")
+            , (Just 128000, 140000, "140k/128k (100%)", "140,000/128,000 capacity (100%)")
+            , (Nothing, 64000, "64k/1.0M (6%)", "64,000/1,048,576 capacity (6%)")
+            ] $ \(limit, tokens, header, capacity) ->
+        it ("renders matching header and /cost budgets: " ++ T.unpack header) $ do
+          let state = baseState
+                { tsModelLimits = Map.singleton (tsModelName baseState) 1048576
+                , tsAutoCompactLimit = limit
+                , tsContextTokens = tokens
+                }
+              (report, _) = updateTui (EvSubmit "/cost") state
+          take 2 (renderTestRows state (120, 24)) `shouldSatisfy` any (T.isInfixOf ("ctx: " <> header))
+          [m | DiNotice m <- tsHistory report] `shouldSatisfy` any (T.isInfixOf capacity)
+
       it "displays unknown context limit and no fabricated saturation percentage when metadata is absent" $ do
         let s0 = baseState { tsContextTokens = 150, tsModelLimits = Map.empty }
             (s1, _) = updateTui (EvSubmit "/cost") s0

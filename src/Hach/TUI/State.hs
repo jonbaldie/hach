@@ -317,7 +317,7 @@ formatApiCostLine Nothing CostReportedOnly =
 -- | Format a comprehensive cost and token breakdown report.
 formatCostReport :: TuiState -> T.Text
 formatCostReport state@TuiState{..} =
-  formatContextCostLine tsContextTokens (tuiModelContextLimit state) tsTokenUsage
+  formatContextCostLine tsContextTokens (tuiContextBudget state) tsTokenUsage
     <> "\n" <> formatSessionCostLine tsDisplayedSessionTokens
     <> formatApiCostLine (stuTotalCost tsDisplayedSessionTokens) tsCostPolicy
 
