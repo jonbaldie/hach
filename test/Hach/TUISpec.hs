@@ -45,7 +45,7 @@ import Hach.Tools (TaskCreateArgs(..), allToolDefs, executeTaskCreate, executeTa
 import Hach.TUI.Models (SessionPicker(..), ModelTarget(..))
 import Hach.TUI.State
 import Hach.TUI.Types
-import Hach.TUI.UI (drawUI, formatCompactLimit, formatToolTarget, formatTokens, renderMaxTurns, tuiAttrMap)
+import Hach.TUI.UI (Name(..), drawUI, formatCompactLimit, formatToolTarget, formatTokens, renderMaxTurns, tuiAttrMap)
 import Hach.Types
   ( ToolProfile(..)
   , AgentConfig(..)
@@ -1213,15 +1213,46 @@ spec = do
       it "scrolls on Brick mouse events over a viewport in either focus mode" $ do
         forM_ [FocusInput, FocusTranscript] $ \focusArea ->
           forM_ [(Vty.BScrollUp, -2), (Vty.BScrollDown, 2)] $ \(button, delta) -> do
-            let event = MouseDown () button [] (Location (8, 67)) :: BrickEvent () ()
-                initial = baseState { tsFocus = focusArea, tsInputBuffer = "my draft" }
-            case brickToUserKey event of
+            let event = MouseDown VpTranscript button [] (Location (8, 67))
+                initial = baseState { tsFocus = focusArea, tsInputBuffer = "my draft", tsMouseReporting = True }
+            case brickToUserKey initial event of
               Nothing -> expectationFailure "Brick wheel event was dropped"
               Just key -> do
                 let (scrolled, actions) = updateTui (EvUserKey key) initial
                 actions `shouldBe` [ActionScrollTranscript delta]
                 tsFocus scrolled `shouldBe` focusArea
                 inputText scrolled `shouldBe` "my draft"
+
+      it "preserves a recalled prompt, its caret and the saved draft across both wheel directions" $ do
+        let start = baseState { tsPromptHistory = Seq.singleton "past", tsInputBuffer = "draft", tsMouseReporting = True }
+            recalled = pressKeys start [KeyLeft, KeyUp, KeyLeft]
+            scroll state button = case brickToUserKey state (MouseDown VpTranscript button [] (Location (0, 0))) of
+              Nothing -> expectationFailure "lost wheel at viewport origin" >> pure state
+              Just key -> pure (pressKeys state [key])
+        up <- scroll recalled Vty.BScrollUp
+        down <- scroll up Vty.BScrollDown
+        forM_ [up, down] $ \state -> do
+          tsPromptHistoryIndex state `shouldBe` Just 0
+          inputText (pressKeys state [KeyChar '!']) `shouldBe` "pas!t"
+          inputText (pressKeys state [KeyDown, KeyChar '!']) `shouldBe` "draf!t"
+
+      it "ignores off-transcript wheel reports, releases, other buttons and disabled reporting" $ do
+        let enabled = baseState { tsMouseReporting = True }
+            loc = Location (2, 3)
+            down name button = MouseDown name button [] loc
+        forM_ [Vty.BScrollUp, Vty.BScrollDown] $ \button -> do
+          forM_ [VpInput, LatestButton, VpHelp, VpApproval 1, ModelSearch] $ \name ->
+            brickToUserKey enabled (down name button) `shouldBe` Nothing
+          brickToUserKey enabled (VtyEvent (Vty.EvMouseDown 1 1 button [])) `shouldBe` Nothing
+          brickToUserKey enabled (MouseUp VpTranscript (Just button) loc) `shouldBe` Nothing
+          brickToUserKey baseState (down VpTranscript button) `shouldBe` Nothing
+        forM_ [Vty.BLeft, Vty.BMiddle, Vty.BRight] $ \button ->
+          brickToUserKey enabled (down VpTranscript button) `shouldBe` Nothing
+
+      it "keeps modal wheel scrolling out of the transcript" $ do
+        let help = baseState { tsMouseReporting = True, tsShowHelp = True }
+            event = MouseDown VpTranscript Vty.BScrollDown [] (Location (1, 1))
+        fmap (snd . flip updateTui help . EvUserKey) (brickToUserKey help event) `shouldBe` Just [ActionScrollHelp 3]
 
       it "converts mouse scroll wheel up to KeyScrollUp" $ do
         vtyToUserKey (Vty.EvMouseDown 10 10 Vty.BScrollUp []) `shouldBe` Just KeyScrollUp

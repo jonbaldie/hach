@@ -2,6 +2,8 @@
 
 Hach is a terminal coding assistant written in Haskell. Start it in a project directory and ask a question about the code, or ask it to make a change. The transcript shows which files it reads, which tools it calls, and what they return.
 
+Scroll with the wheel over the transcript while typing in the prompt. Mouse reporting is on by default. For native drag-to-copy, use your terminal’s selection modifier or start `hach --no-mouse` and scroll with Page Up / Page Down.
+
 ## Run your first session
 
 **Upgrading from 0.1.26 or earlier?** [Move your permission rules and hooks](#configuration) before installing. Hach no longer reads them from `.claude` or `.agents` settings.

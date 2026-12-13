@@ -211,8 +211,7 @@ vtyToUserKey :: Vty.Event -> Maybe UserKey
 vtyToUserKey = \case
   Vty.EvPaste bytes -> Just . KeyPaste . cleanPaste $ decodeUtf8With lenientDecode bytes
   Vty.EvKey key mods -> vtyKeyToUserKey key mods
-  Vty.EvMouseDown _ _ Vty.BScrollUp _ -> Just KeyScrollUp
-  Vty.EvMouseDown _ _ Vty.BScrollDown _ -> Just KeyScrollDown
+  Vty.EvMouseDown _ _ button _ -> wheelKey button
   _ -> Nothing
 
 -- The tty swaps CR and LF (see buildTuiVty), so pasted CRLF arrives as LFCR.
@@ -221,14 +220,24 @@ cleanPaste = T.filter (\c -> c == '\n' || c == '\t' || not (isControl c))
            . T.replace "\r" "\n"
            . T.replace "\n\r" "\n"
 
--- | Brick wraps wheel input over viewports in 'MouseDown', while input
--- outside those regions remains a raw 'VtyEvent'. Handle both forms.
-brickToUserKey :: BrickEvent n e -> Maybe UserKey
-brickToUserKey = \case
-  VtyEvent event -> vtyToUserKey event
-  MouseDown _ Vty.BScrollUp _ _ -> Just KeyScrollUp
-  MouseDown _ Vty.BScrollDown _ _ -> Just KeyScrollDown
+-- Brick hit-tests viewports. Raw reports outside them have no transcript
+-- target, but a modal owns wheel input across the screen.
+brickToUserKey :: TuiState -> BrickEvent Name e -> Maybe UserKey
+brickToUserKey state event = case event of
+  VtyEvent (Vty.EvMouseDown _ _ button _) -> wheel False button
+  VtyEvent other -> vtyToUserKey other
+  MouseDown name button _ _ -> wheel (name == VpTranscript) button
   _ -> Nothing
+  where
+    modal = tsShowHelp state || isJust (tsPendingAsk state) || isJust (tsPicker state)
+    wheel overTranscript button
+      | tsMouseReporting state && (overTranscript || modal) = wheelKey button
+      | otherwise = Nothing
+
+wheelKey :: Vty.Button -> Maybe UserKey
+wheelKey Vty.BScrollUp = Just KeyScrollUp
+wheelKey Vty.BScrollDown = Just KeyScrollDown
+wheelKey _ = Nothing
 
 data PendingAsk = PendingAsk
   { paId     :: !Int
@@ -1495,7 +1504,9 @@ handleBrickEvent runtime = \case
   AppEvent event -> dispatchTuiEvent runtime event
   MouseDown LatestButton Vty.BLeft [] _ -> dispatchTuiEvent runtime (EvUserKey KeyLatest)
   VtyEvent (Vty.EvResize cols height) -> handleResizeEvent cols height
-  event -> mapM_ (dispatchTuiEvent runtime . EvUserKey) (brickToUserKey event)
+  event -> do
+    state <- get
+    mapM_ (dispatchTuiEvent runtime . EvUserKey) (brickToUserKey state event)
 
 handleResizeEvent :: Int -> Int -> EventM Name TuiState ()
 handleResizeEvent cols height = do

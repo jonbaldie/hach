@@ -2,6 +2,7 @@
 
 module Hach.GoldenSpec (spec, assertGolden) where
 
+import Brick.Types (BrickEvent(..), Location(..))
 import Brick.AttrMap (AttrMap)
 import qualified Brick.Main as M
 import qualified Data.Aeson as Aeson
@@ -55,7 +56,7 @@ import Hach.Inference
   )
 import Hach.Permissions (evalPermissionForAuthorityPaths, matchRule)
 import Hach.Settings (defaultSettings)
-import Hach.TUI.App (messagesToTranscriptItems, transcriptToMessages)
+import Hach.TUI.App (brickToUserKey, messagesToTranscriptItems, transcriptToMessages)
 import Hach.TUI.State (updateTui)
 import Hach.TUI.Theme
   ( Rgb (..)
@@ -77,7 +78,7 @@ import Hach.TUI.Types
   , promptBuffer
   , transcriptFromList
   )
-import Hach.TUI.UI (drawUI, installWideGlyphWidths, tuiAttrMap)
+import Hach.TUI.UI (Name(..), drawUI, installWideGlyphWidths, tuiAttrMap)
 import Hach.Types
   ( AgentEvent (..)
   , AssistantResponse (..)
@@ -597,6 +598,17 @@ typeAndSubmit txt st =
       (nextSt, actions) = updateTui (EvUserKey KeyEnter) typed
    in (nextSt, map (T.pack . show) actions)
 
+renderWheelGolden :: T.Text
+renderWheelGolden = T.unlines
+  [ label <> ": " <> T.pack (show (tsFocus next, tsTranscriptScrollMode next, actions))
+  | (label, event) <- [("up", wheel Vty.BScrollUp), ("down", wheel Vty.BScrollDown),
+                       ("outside", VtyEvent (Vty.EvMouseDown 0 0 Vty.BScrollUp []))]
+  , let (next, actions) = maybe (draft, []) (\key -> updateTui (EvUserKey key) draft) (brickToUserKey draft event)
+  ]
+  where
+    draft = (initialTuiState "model" Nothing) { tsMouseReporting = True, tsInputBuffer = "my draft" }
+    wheel button = MouseDown VpTranscript button [] (Location (5, 4))
+
 renderTuiGolden :: T.Text
 renderTuiGolden =
   T.unlines
@@ -741,6 +753,8 @@ renderGoalUnrecoverableGolden =
 
 spec :: Spec
 spec = describe "Golden behavior pins" $ do
+  it "pins wheel routing with prompt focus" $ assertGolden "tui-wheel" renderWheelGolden
+
   it "pins CLI help, option parsing, permission modes, and provider validation" $ do
     validCliParseCases `shouldSatisfy` all (isRight . parseCliArgs)
     invalidCliParseCases `shouldSatisfy` all (isLeft . parseCliArgs)

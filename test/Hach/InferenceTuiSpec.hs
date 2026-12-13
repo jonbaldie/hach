@@ -53,8 +53,9 @@ spec = describe "TUI on a pseudo-terminal" $ do
             submit tui "/cost reset"
             awaitText tui "Session token usage reset to 0."
             (reportsMouse <$> readIORef (tuiOutput tui)) `shouldReturn` expected
-    it "leaves native selection available by default" $ check [] False
-    it "captures the mouse only when requested" $ check ["--mouse"] True
+    it "requests positioned wheel reports by default" $ check [] True
+    it "leaves native selection available with --no-mouse" $ check ["--no-mouse"] False
+    it "supports explicit mouse capture" $ check ["--mouse"] True
     it "keeps --no-mouse as an explicit override" $ check ["--mouse", "--no-mouse"] False
     it "lets a later --mouse opt back in" $ check ["--no-mouse", "--mouse"] True
 
