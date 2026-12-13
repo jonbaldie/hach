@@ -258,6 +258,9 @@ class Plan:
         return reply(request)
 
 
+RESET_SOCKET = object()
+
+
 @dataclass
 class CutBody:
     status: int
@@ -341,6 +344,10 @@ class Endpoint(BaseHTTPRequestHandler):
             if (method, path) == ("POST", "/v1/responses"):
                 reply = plan.respond(json.loads(self.body()))
                 if reply is None:  # Close the HTTP/1.0 connection without sending headers.
+                    return
+                if reply is RESET_SOCKET:
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.close_connection = True
                     return
                 if isinstance(reply, CutBody):
                     self.protocol_version = "HTTP/1.1"
@@ -776,7 +783,7 @@ def exercise(plan, workspace, bin_dir):
             subprocess.run([*tmux, "kill-server"], **tui)
 
     delta = b'data: {"type":"response.output_text.delta","delta":"unfinished"}\n\n'
-    drops = [None, CutBody(200, delta), CutBody(200, delta, len(delta) + 100),
+    drops = [None, RESET_SOCKET, CutBody(200, delta), CutBody(200, delta, len(delta) + 100),
              CutBody(200, b"100\r\n" + delta, chunked=True)]
     for drop in drops:
         interrupted = []
@@ -806,6 +813,9 @@ def exercise(plan, workspace, bin_dir):
     check((workspace / "tool-runs").read_text().splitlines() == ["run"] * (len(drops) + 1),
           "TLS reset replayed a completed tool")
     print("PASS ChatGPT TUI recovers from a TLS handshake reset without a user bump", flush=True)
+
+    pane = tui_turn([lambda _: (400, {"error": {"message": plan.error_canary}})], b"ChatGPT (HTTP 400)")
+    check(b"retrying" not in pane and plan.error_canary.encode() not in pane, "retried or exposed a 400")
 
     pane = tui_turn([lambda _: CutBody(401, b'{', 500)], b"ChatGPT (HTTP 401)")
     check(b"Connection interrupted; retrying" not in pane, "retried after an HTTP rejection")

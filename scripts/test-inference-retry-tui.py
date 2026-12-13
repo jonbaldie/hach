@@ -38,12 +38,15 @@ class Fixture(BaseHTTPRequestHandler):
             return
         body = self.rfile.read(int(self.headers["Content-Length"]))
         self.server.attempts.append((time.monotonic(), body))
-        if self.server.mode == "http-error":
+        if self.server.mode == "socket-reset" and len(self.server.attempts) < 4:
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.close_connection = True
+        elif self.server.mode == "http-error":
             self.reply({"error": {"message": "Fixture rejected request"}}, 401)
         elif self.server.mode == "tls-reset":
             self.reply({"choices": [{"message": {"role": "assistant", "content": "Recovered after TLS reset."},
                                      "finish_reason": "stop"}]})
-        elif self.server.mode == "recover" and len(self.server.attempts) == 4:
+        elif self.server.mode in ("recover", "socket-reset") and len(self.server.attempts) == 4:
             self.reply({"id": "fixture", "choices": [{"message": {"role": "assistant",
                          "content": "Recovered on retry three."}, "finish_reason": "stop"}]})
         else:
@@ -88,7 +91,7 @@ class TLSServer(ThreadingHTTPServer):
 
 def journey(binary, provider, mode):
     bad_cert = mode == "untrusted-certificate"
-    use_tls = bad_cert or mode == "tls-reset"
+    use_tls = bad_cert or mode in ("tls-reset", "socket-reset")
     server_type = TLSServer if use_tls else ThreadingHTTPServer
     with tempfile.TemporaryDirectory(prefix="hach-retry-") as home, \
             server_type(("127.0.0.1", 0), Fixture) as server:
@@ -102,7 +105,7 @@ def journey(binary, provider, mode):
                if key in os.environ}
         env.update(HOME=home, XDG_CACHE_HOME=home, GHCRTS="-N2", TERM="xterm-256color",
                    OPENROUTER_API_KEY="fixture")
-        if mode == "tls-reset":
+        if use_tls and not bad_cert:
             env["SSL_CERT_FILE"] = cert
         workspace = Path(home) / "workspace"
         workspace.mkdir()
@@ -131,7 +134,7 @@ def journey(binary, provider, mode):
             wait("Prompt (Active)")
             if use_tls:
                 previous = server.handshakes
-                server.reset_next = not bad_cert
+                server.reset_next = mode == "tls-reset"
             tmux("send-keys", "-l", "Retry this fixture request.")
             tmux("send-keys", "Enter")
             if mode == "cancel":
@@ -152,7 +155,7 @@ def journey(binary, provider, mode):
                 pane = wait("Fixture rejected request")
                 assert "retrying in" not in pane and len(server.attempts) == 1, pane
             else:
-                pane = wait("Recovered on retry three." if mode == "recover" else "NoResponseDataReceived")
+                pane = wait("Recovered on retry three." if mode != "exhaust" else "NoResponseDataReceived")
                 assert len(server.attempts) == 4, pane
                 assert len({body for _, body in server.attempts}) == 1, "pending request changed"
                 times = [stamp for stamp, _ in server.attempts]
@@ -180,5 +183,5 @@ if __name__ == "__main__":
                  "On macOS use a Homebrew or python.org Python instead of /usr/bin/python3.")
     binary = str(Path(shutil.which(sys.argv[1])).resolve())
     for provider in ("openrouter", "openai-compatible"):
-        for mode in ("recover", "exhaust", "cancel", "http-error", "untrusted-certificate", "tls-reset"):
+        for mode in ("recover", "exhaust", "cancel", "http-error", "untrusted-certificate", "tls-reset", "socket-reset"):
             journey(binary, provider, mode)
