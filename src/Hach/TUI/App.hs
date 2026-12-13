@@ -388,7 +388,6 @@ data TuiRuntime = TuiRuntime
   , rtModelPolicy :: !(ProviderCapabilities -> Either String ())
   , rtAppendPrompt :: !(Maybe Text)
   , rtBudget :: !(Maybe Double)
-  , rtAutoCompactLimit :: !(Maybe Int)
   , rtSaveGoal :: !(Maybe Text -> IO ())
   , rtSaveSession :: !(TuiState -> IO ())
   , rtPersistSession :: !(TuiState -> IO ())
@@ -1013,6 +1012,7 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
         , tsTheme = mTheme
         , tsProjectInstructions = instructions
         , tsCostPolicy = connectionCostPolicy (ioConnection ioEnv)
+        , tsAutoCompactLimit = mAutoCompactLimit
         , tsModelLimits = modelLimits
         , tsProvider = iface
         , tsEffort = ioEffortLevel ioEnv
@@ -1023,7 +1023,7 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
         }
       (restoredState, readyState) = applyStartupNotices now mRestoredCondition caps baseState
       runtime = TuiRuntime eventChan workerVar checkpointRef ioEnv routeRef catalogProbe modelPolicy mAppendPrompt
-        mMaxBudgetUsd mAutoCompactLimit
+        mMaxBudgetUsd
         (saveTuiGoalSlot destination sessionSlotRef)
         (saveTuiSessionSlot destination sessionSlotRef checkpointRunSession)
         (saveTuiSessionSlot destination sessionSlotRef saveRunSession)
@@ -1161,7 +1161,7 @@ runHachAgentWorker TuiRuntime{..} state runEnv systemPrompt expand prompt post d
       Left err -> finish Nothing (EvError err)
       Right finalPrompt -> do
         let config = (goalAgentConfig runEnv systemPrompt (tsMaxTurns state) rtBudget)
-              { cfgAutoCompactLimit = rtAutoCompactLimit }
+              { cfgAutoCompactLimit = tsAutoCompactLimit state }
             priorHistory = tsConversation state
         case goal of
           Nothing -> runAgentWorker (ioToolProfile runEnv) algebra config finalPrompt priorHistory finish

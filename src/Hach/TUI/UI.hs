@@ -316,7 +316,7 @@ renderHeader state@TuiState{..} = Widget Greedy Fixed $ do
                 <+> withAttr turnAttr (fixedHeaderField turnWidth (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
                 <+> divider
                 <+> renderTokensDisplay contextWidth sessionWidth tsContextTokens (stuTotalTokens tsDisplayedSessionTokens)
-                      (tuiModelContextLimit state) tsUsageStatus
+                      (tuiContextBudget state) tsUsageStatus
   render $ if width < metricsWidth + 1
            then identity <+> withAttr statusAttr (txt (elideDisplay (width - displayWidth prefix) statusText))
            else if inline then top <+> divider <+> metrics
