@@ -22,6 +22,7 @@ import Network.HTTP.Client
 import Network.HTTP.Types (status502)
 import Network.Socket (SockAddr(SockAddrInet), SocketType(Stream), bind, close, socket, socketPort, tupleToHostAddress, Family(AF_INET))
 import Network.TLS (TLSException(HandshakeFailed), TLSError(Error_Certificate, Error_Misc))
+import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import Test.Hspec
 
 spec :: Spec
@@ -126,6 +127,14 @@ spec = describe "ChatGPT plan Responses transport" $ do
       msg `shouldSatisfy` T.isInfixOf "after 3 retries"
       msg `shouldNotSatisfy` T.isInfixOf "secret-proxy-pass"
       msg `shouldNotSatisfy` T.isInfixOf "sk-secret-123"
+
+    it "distinguishes socket interruptions from unrelated resource failures" $ do
+      let failure location = HttpExceptionRequest defaultRequest (InternalException (SomeException
+            (mkIOError resourceVanishedErrorType location Nothing (Just "private-detail"))))
+      responsesTransportError 3 (failure "Network.Socket.recvBuf") `shouldBe`
+        "Could not complete the connection to ChatGPT. Socket connection interrupted (after 3 retries)."
+      responsesTransportError 0 (failure "file-write") `shouldBe`
+        "Could not complete the connection to ChatGPT. Internal transport error (not retried)."
 
     it "distinguishes TLS handshake reset from non-retryable TLS certificate failures without leaking raw details" $ do
       let resetCause = SomeException (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)"))
