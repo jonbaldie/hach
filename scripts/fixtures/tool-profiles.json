@@ -46,7 +46,7 @@
           "ExitPlanMode",
           "EndConversation"
         ],
-        "tool_definitions_sha256": "0687a6b0bf6732093d6547f7b6147f5fe57c05fb417968691d2fe527575d198a"
+        "tool_definitions_sha256": "c166e6785a91c7e30cc89a6ad62aa0e724e0b8076f22f3c63c7aaae010f227f8"
       }
     ],
     "stderr": "",
@@ -69,7 +69,7 @@
         "tools": [
           "bash"
         ],
-        "tool_definitions_sha256": "27aecde13d1928d5595d4f99bfb5e89689069def2bbcd9478ec05c4eff0d5e61"
+        "tool_definitions_sha256": "8bce20d847a6e05b0b86cefdb18a7bee55b0a38de5d2897ae2c123e2b2eb7c2d"
       }
     ],
     "stderr": "",
