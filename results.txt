@@ -1,0 +1,13 @@
+FAIL default launch enables TUI mouse input
+PASS Tab returns to Prompt with the draft and latest output intact
+FAIL wheel-up over Prompt leaves the transcript and draft in place
+FAIL wheel-up over Transcript reveals earlier output while Prompt stays active
+PASS wheel-down over Transcript restores the latest output and draft
+PASS typing after wheel scrolling extends the draft in Prompt
+--- candidate ---
+PASS default launch enables TUI mouse input
+PASS Tab returns to Prompt with the draft and latest output intact
+PASS wheel-up over Prompt leaves the transcript and draft in place
+PASS wheel-up over Transcript reveals earlier output while Prompt stays active
+PASS wheel-down over Transcript restores the latest output and draft
+PASS typing after wheel scrolling extends the draft in Prompt
