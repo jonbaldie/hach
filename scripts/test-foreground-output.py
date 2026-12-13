@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check bounded run_command capture and a closed --exec diagnostic pipe."""
+"""Check shell timeout snapshots, temporary spill files on resume, and --exec diagnostics."""
 import json
 import os
 from importlib import import_module
@@ -11,6 +11,18 @@ import threading
 from http.server import ThreadingHTTPServer
 
 wire = import_module('test-autocompact')
+
+
+def legacy_session(root):
+    # Older Hach versions saved summaries without a lifetime notice.
+    transcript, = (root / '.hach' / 'sessions').glob('*/*.jsonl')
+    records = [json.loads(line) for line in transcript.read_text().splitlines()]
+    for record in records:
+        if record.get('tool_call_id') in ('report', 'temporary'):
+            record['content'] = ''.join(line for line in record['content'].splitlines(keepends=True)
+                                        if not line.startswith('Temporary file:'))
+    transcript.write_text(''.join(json.dumps(record) + '\n' for record in records))
+    return {r['tool_call_id']: r['content'] for r in records if r['role'] == 'tool'}
 
 
 def check(binary, root):
@@ -27,8 +39,8 @@ def check(binary, root):
             'name': 'run_command', 'arguments': json.dumps(args)}}
 
     with ThreadingHTTPServer(('127.0.0.1', 0), wire.Endpoint) as server:
-        def submit(*args):
-            run = subprocess.run([binary, '-p', '--extended', '--provider', 'openai-compatible',
+        def submit(*args, profile='--extended'):
+            run = subprocess.run([binary, '-p', profile, '--provider', 'openai-compatible',
                                   '--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'fixture',
                                   '--permission-mode', 'bypassPermissions', *args, 'Read the report.'],
                                  cwd=workspace, env=env, capture_output=True, text=True, timeout=10)
@@ -40,9 +52,9 @@ def check(binary, root):
         calls = [command('report', command='cat report.txt; printf "report warning\\n" >&2; exit 4'),
                  command('temporary', command='head -n 200 report.txt'),
                  command('timeout', command='echo ran >> runs; cat report.txt; cat warning >&2; sleep 5', timeout=1)]
-        (workspace / 'warning').write_text('PARTIAL-STDERR\n')
-        server.replies = [({'role': 'assistant', 'content': None, 'tool_calls': calls}, None),
-                          wire.answer('Report checked.'), wire.answer('Report checked.')]
+        (workspace / 'warning').write_text('PARTIAL-STDERR\nFull output saved to: not-a-log\n')
+        server.replies = [({'role': 'assistant', 'content': None, 'tool_calls': calls}, None)]
+        server.replies.extend(wire.answer('Report checked.') for _ in range(4))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -56,6 +68,15 @@ def check(binary, root):
                     saved = path.read_bytes()
                 path.unlink()
             resumed = submit('--continue')
+            legacy = legacy_session(root)
+            assert 'Temporary file:' not in legacy['report']
+            assert 'Full output saved to: not-a-log' in legacy['timeout']
+            for profile, name in [('--extended', 'run_command'), ('--slimline', 'bash')]:
+                assert submit('--continue', profile=profile) == legacy, 'rewrote historical tool results'
+                tools = [t['function'] for t in server.requests[-1]['tools']]
+                description, = [t['description'] for t in tools if t['name'] == name]
+                assert 'temporary' in description and 'expired' in description, 'missing legacy log guidance'
+            print('PASS: both tool profiles explain expired logs without changing legacy results')
         finally:
             server.shutdown()
             thread.join()
@@ -63,7 +84,6 @@ def check(binary, root):
     discarded = len(report) - 512 * 1024
     notice = f'Output capture limit reached: discarded {discarded} bytes from STDOUT'
     assert notice in output and 'Exit Code: 4' in output, 'Missing truncation notice or exit status'
-    path, = [line.split(': ', 1)[1] for line in output.splitlines() if line.startswith('Captured output saved to: ')]
     assert 'Full output saved to:' not in output
     assert len(saved) < len(report) and b'OMITTED-MIDDLE' not in saved
     for marker in (b'REPORT-START', b'REPORT-END', b'report warning'):
