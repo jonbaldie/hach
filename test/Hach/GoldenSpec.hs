@@ -607,7 +607,6 @@ renderWheelGolden = T.intercalate "\n"
   , "=== WHEEL DOWN ===", frame restored
   ]
   where
-    -- Five two-row notices plus four dividers overflow the viewport by one notch.
     frame state = renderTuiFrame state (80, 18)
     draft = (initialTuiState "model" Nothing)
       { tsMouseReporting = True, tsInputBuffer = "my draft"
