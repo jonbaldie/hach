@@ -48,13 +48,21 @@ spec = describe "TUI on a pseudo-terminal" $ do
     let args = ["--provider", "openai-compatible", "--base-url", "http://127.0.0.1:1/v1", "--model", "tui-model"]
         reportsMouse bytes = any (`BS.isInfixOf` bytes)
           ["\ESC[?9h", "\ESC[?1000h", "\ESC[?1002h", "\ESC[?1003h"]
-        check flags expected = withSandbox $ \ws ->
-          withTui ws [] (flags <> args) $ \tui -> do
+        check = checkEnv []
+        checkEnv overrides flags expected = withSandbox $ \ws ->
+          withTui ws overrides (flags <> args) $ \tui -> do
             submit tui "/cost reset"
             awaitText tui "Session token usage reset to 0."
-            (reportsMouse <$> readIORef (tuiOutput tui)) `shouldReturn` expected
-    it "leaves native selection available by default" $ check [] False
-    it "captures the mouse only when requested" $ check ["--mouse"] True
+            bytes <- readIORef (tuiOutput tui)
+            reportsMouse bytes `shouldBe` expected
+            ("\ESC[?1006h" `BS.isInfixOf` bytes) `shouldBe` expected
+    it "requests positioned wheel reports by default" $ check [] True
+    it "leaves native selection available with --no-mouse" $ check ["--no-mouse"] False
+    forM_ ["alacritty", "alacritty-direct", "foot", "foot-direct"] $ \term ->
+      it ("enables reporting on " <> term <> " unless disabled") $ do
+        checkEnv [("TERM", term)] [] True
+        checkEnv [("TERM", term)] ["--no-mouse"] False
+    it "supports explicit mouse capture" $ check ["--mouse"] True
     it "keeps --no-mouse as an explicit override" $ check ["--mouse", "--no-mouse"] False
     it "lets a later --mouse opt back in" $ check ["--no-mouse", "--mouse"] True
 
@@ -764,7 +772,8 @@ data TuiEnding = QuitTui | AlreadyQuitTui | KillTui
 withTuiEnding :: TuiEnding -> FilePath -> [(String, String)] -> [String] -> (Tui -> IO a) -> IO a
 withTuiEnding ending ws extraEnv args action = do
   executable <- hachExecutable
-  environment <- sandboxEnvironment ws (("TERM", "xterm-256color") : extraEnv)
+  let terminalEnv = [("TERM", "xterm-256color") | lookup "TERM" extraEnv == Nothing] <> extraEnv
+  environment <- sandboxEnvironment ws terminalEnv
   (master, slave) <- openPseudoTerminal
   masterH <- fdToHandle master
   slaveH <- fdToHandle slave

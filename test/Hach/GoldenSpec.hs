@@ -2,6 +2,7 @@
 
 module Hach.GoldenSpec (spec, assertGolden) where
 
+import Brick.Types (BrickEvent(..), Location(..))
 import Brick.AttrMap (AttrMap)
 import qualified Brick.Main as M
 import qualified Data.Aeson as Aeson
@@ -55,8 +56,8 @@ import Hach.Inference
   )
 import Hach.Permissions (evalPermissionForAuthorityPaths, matchRule)
 import Hach.Settings (defaultSettings)
-import Hach.TUI.App (messagesToTranscriptItems, transcriptToMessages)
-import Hach.TUI.State (updateTui)
+import Hach.TUI.App (brickToUserKey, messagesToTranscriptItems, transcriptToMessages)
+import Hach.TUI.State (resolveTranscriptScroll, updateTui)
 import Hach.TUI.Theme
   ( Rgb (..)
   , ThemePolarity (..)
@@ -69,6 +70,8 @@ import Hach.TUI.Types
   , ToolCard (..)
   , ToolLifecycle (..)
   , TranscriptItem (..)
+  , TranscriptViewport (..)
+  , TuiAction (ActionScrollTranscript)
   , TuiEvent (..)
   , TuiState (..)
   , TuiStatus (..)
@@ -77,7 +80,7 @@ import Hach.TUI.Types
   , promptBuffer
   , transcriptFromList
   )
-import Hach.TUI.UI (drawUI, installWideGlyphWidths, tuiAttrMap)
+import Hach.TUI.UI (Name(..), drawUI, installWideGlyphWidths, tuiAttrMap)
 import Hach.Types
   ( AgentEvent (..)
   , AssistantResponse (..)
@@ -597,6 +600,29 @@ typeAndSubmit txt st =
       (nextSt, actions) = updateTui (EvUserKey KeyEnter) typed
    in (nextSt, map (T.pack . show) actions)
 
+renderWheelGolden :: T.Text
+renderWheelGolden = T.intercalate "\n"
+  [ "=== PROMPT AT TAIL ===", frame draft
+  , "=== WHEEL UP ===", frame above
+  , "=== WHEEL DOWN ===", frame restored
+  ]
+  where
+    frame state = renderTuiFrame state (80, 18)
+    draft = (initialTuiState "model" Nothing)
+      { tsMouseReporting = True, tsInputBuffer = "my draft"
+      , tsTranscript = transcriptFromList (map TiNotice ["first", "second", "third", "fourth", "latest"])
+      }
+    above = wheel draft Vty.BScrollUp (TranscriptViewport 2 12 14 True)
+    restored = wheel above Vty.BScrollDown (TranscriptViewport 0 11 14 True)
+    wheel state button viewport =
+      let event = MouseDown VpTranscript button [] (Location (5, 4))
+      in case brickToUserKey state event of
+        Nothing -> state
+        Just key -> case updateTui (EvUserKey key) state of
+          (next, [ActionScrollTranscript delta]) ->
+            fst (resolveTranscriptScroll (Just viewport) delta (tsTranscriptScrollMode state) next)
+          _ -> state
+
 renderTuiGolden :: T.Text
 renderTuiGolden =
   T.unlines
@@ -741,6 +767,10 @@ renderGoalUnrecoverableGolden =
 
 spec :: Spec
 spec = describe "Golden behavior pins" $ do
+  it "pins wheel routing with prompt focus" $ do
+    installWideGlyphWidths
+    assertGolden "tui-wheel" renderWheelGolden
+
   it "pins CLI help, option parsing, permission modes, and provider validation" $ do
     validCliParseCases `shouldSatisfy` all (isRight . parseCliArgs)
     invalidCliParseCases `shouldSatisfy` all (isLeft . parseCliArgs)

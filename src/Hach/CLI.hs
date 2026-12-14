@@ -104,7 +104,7 @@ defaultCliOptions = CliOptions
   , optBaseUrl              = Nothing
   , optPrompt               = Nothing
   , optToolProfile          = Nothing
-  , optMouse                = False
+  , optMouse                = True
   , optNoTui                = False
   , optPrint                = False
   , optOutputFormat         = OutputText
@@ -563,10 +563,10 @@ cliFlagSpecs =
       (CliFlag ["--slimline"] Nothing "Alias for the default Bash-only tool set; read project instructions on demand")
       (SwitchFlag (\o -> o { optToolProfile = Just Slimline }))
   , CliFlagSpec
-      (CliFlag ["--mouse"] Nothing "Enable TUI mouse controls for wheel and click")
+      (CliFlag ["--mouse"] Nothing "Enable TUI mouse controls for wheel and click (default)")
       (SwitchFlag (\o -> o { optMouse = True }))
   , CliFlagSpec
-      (CliFlag ["--no-mouse"] Nothing "Use native terminal text selection (default)")
+      (CliFlag ["--no-mouse"] Nothing "Disable mouse controls for native text selection")
       (SwitchFlag (\o -> o { optMouse = False }))
   , CliFlagSpec
       (CliFlag ["--no-tui"] Nothing "Run the agent headless instead of the terminal UI")

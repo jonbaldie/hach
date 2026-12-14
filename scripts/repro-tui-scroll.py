@@ -229,8 +229,9 @@ class Terminal:
         self.type(text)
         self.key("Enter")
 
-    def wheel(self, up, count=1):
-        event = b"\x1b[<64;40;10M" if up else b"\x1b[<65;40;10M"
+    def wheel(self, up, count=1, *, row=10):
+        button = 64 if up else 65
+        event = f"\x1b[<{button};40;{row}M".encode()
         self.tmux("send-keys", "-H", *(f"{byte:02x}" for byte in event * count))
 
     def after_keys(self):
@@ -395,6 +396,47 @@ class Suite:
             terminal.submit("/status")
             pane = terminal.wait(lambda p: p.bottom(STATUS), "new output after clicking Latest")
             self.check("click resumes following future output", "↓ Latest" not in pane.text, pane)
+
+        self.default_mouse(terminal)
+
+    def default_mouse(self, terminal):
+        with terminal.open():
+            marker = self.seed(terminal, "DEFAULT MOUSE")
+            draft = "draft before wheel"
+            terminal.type(draft)
+            before = terminal.wait(lambda p: any(draft in row for row in p.prompt), "the mouse-test draft")
+            self.check("default launch enables TUI mouse input",
+                       terminal.tmux("display-message", "-p", "#{mouse_any_flag}").strip() == "1", before)
+
+            terminal.key("Tab")
+            terminal.wait(lambda p: TRANSCRIPT in p.text, "Transcript to gain focus for the mouse test")
+            terminal.key("Tab")
+            bottom = terminal.wait(lambda p: PROMPT in p.text, "Tab to return focus to Prompt")
+            self.check("Tab returns to Prompt with the draft and latest output intact",
+                       bottom.prompt == before.prompt and bottom.bottom(marker), bottom)
+
+            terminal.wheel(up=True, row=bottom.prompt_row + 2)
+            over_prompt = terminal.after_keys()
+            self.check("wheel-up over Prompt leaves the transcript and draft in place",
+                       over_prompt.transcript == bottom.transcript and over_prompt.prompt == before.prompt
+                       and PROMPT in over_prompt.text, over_prompt)
+
+            terminal.wheel(up=True, count=5)
+            above = terminal.after_keys()
+            self.check("wheel-up over Transcript reveals earlier output while Prompt stays active",
+                       above.history_rows() != over_prompt.history_rows() and not above.shows(marker)
+                       and "↓ Latest" in above.text and above.prompt == before.prompt and PROMPT in above.text, above)
+
+            terminal.wheel(up=False, count=6)
+            restored = terminal.after_keys()
+            self.check("wheel-down over Transcript restores the latest output and draft",
+                       restored.transcript == bottom.transcript and restored.prompt == before.prompt
+                       and PROMPT in restored.text, restored)
+
+            edited = draft + " still editable"
+            terminal.type(" still editable")
+            pane = terminal.wait(lambda p: any(edited in row for row in p.prompt), "typing to extend the draft")
+            self.check("typing after wheel scrolling extends the draft in Prompt", PROMPT in pane.text, pane)
 
     def already_at_bottom(self, terminal):
         with terminal.open("--mouse"):
