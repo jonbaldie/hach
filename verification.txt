@@ -1,0 +1,15 @@
+HEADLESS REPLAY WITH --continue
+
+PASS prior review, assistant claim, sibling result and focus retained
+PASS primary call and result retained on the next turn and after --continue
+PASS Critic did not receive either in-flight call
+
+FULL HSPEC
+1857 examples, 0 failures, 1 pending
+Test suite hach-test: PASS
+
+STATIC GATES
+PASS: No bare SomeException try/catch/handle found in src/ or app/ (all use Hach.Exception.trySync)
+PASS: wideGlyphs (1 wide glyph(s)) matches Unicode East_Asian_Width in src/Hach/TUI/UI.hs
+Scanned 58 production Haskell files, 2655 functions/methods. Violations (CC > 10 or NPath > 200): 0
+HLint: zero errors
