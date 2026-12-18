@@ -620,6 +620,71 @@ spec = describe "TUI on a pseudo-terminal" $ do
             screen `shouldNotSatisfy` ("Estimated Cost" `isInfixOf`)
             screen `shouldNotSatisfy` ("not reported by the endpoint" `isInfixOf`)
             length <$> fixtureRequests fx `shouldReturn` 1
+  it "restores cumulative Critic usage on resume and preserves an explicit cost reset (Issue #565)" $
+    withSandbox $ \ws -> do
+      let billed cost = Just (usage 20 5 (Just cost))
+          initialTotals = "Session Cumulative: 75 tokens (60 prompt, 15 completion, 25 critic ($0.0200))"
+      withInferenceFixture
+        [ toolCallCompletion [toolCall "review" "critic" (object ["focus" .= ("Check the unit" :: Text)])] (billed 0.01)
+        , completionWith "Critic advice" (billed 0.02)
+        , completionWith "first-reviewed-answer" (billed 0.01)
+        , completionWith "resumed-reviewed-answer" (billed 0.01)
+        ] $ \fx -> do
+          let args = ["--extended", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"]
+              resumedArgs = args ++ ["--continue", "--max-budget-usd", "0.02"]
+          withTui ws [] args $ \tui -> do
+            submit tui "check the calculation with the critic"
+            awaitText tui "first-reviewed-answer"
+            submit tui "/cost"
+            awaitText tui initialTotals
+            awaitText tui "Reported API Cost: $0.0400"
+          withTui ws [] resumedArgs $ \tui -> do
+            submit tui "/cost"
+            awaitText tui initialTotals
+            awaitText tui "Reported API Cost: $0.0400"
+            length <$> fixtureRequests fx `shouldReturn` 3
+            submit tui "continue the calculation"
+            awaitText tui "resumed-reviewed-answer"
+            submit tui "/cost"
+            awaitText tui "Session Cumulative: 100 tokens (80 prompt, 20 completion, 25 critic ($0.0200))"
+            awaitText tui "Reported API Cost: $0.0500"
+            submit tui "/cost reset"
+            awaitText tui "Session token usage reset to 0."
+          withTui ws [] resumedArgs $ \tui -> do
+            submit tui "/cost"
+            awaitText tui "Session Cumulative: 0 tokens (0 prompt, 0 completion)"
+            awaitText tui "API Cost: not reported by the endpoint"
+          length <$> fixtureRequests fx `shouldReturn` 4
+          dir <- sandboxSessionsDir ws
+          [info] <- listSessions dir
+          siCostUsd info `shouldSatisfy` (\amount -> abs (amount - 0.05) < 1e-9)
+
+  it "carries reported usage between headless and interactive resumes (Issue #565)" $
+    withSandbox $ \ws ->
+      withInferenceFixture
+        [ completionWith "headless-first-answer" (Just (usage 10 2 (Just 0.01)))
+        , completionWith "interactive-answer" (Just (usage 20 4 (Just 0.02)))
+        , completionWith "headless-follow-up" (Just (usage 30 6 (Just 0.03)))
+        ] $ \fx -> do
+          let args = ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"]
+          first <- runHach (hachRun ws (args ++ ["--print", "start headless"]))
+          hrExit first `shouldBe` ExitSuccess
+          withTui ws [] (args ++ ["--continue"]) $ \tui -> do
+            submit tui "/cost"
+            awaitText tui "Session Cumulative: 12 tokens (10 prompt, 2 completion)"
+            awaitText tui "Reported API Cost: $0.0100"
+            submit tui "continue interactively"
+            awaitText tui "interactive-answer"
+            submit tui "/cost"
+            awaitText tui "Session Cumulative: 36 tokens (30 prompt, 6 completion)"
+            awaitText tui "Reported API Cost: $0.0300"
+          lastRun <- runHach (hachRun ws (args ++ ["--continue", "--print", "finish headless"]))
+          hrExit lastRun `shouldBe` ExitSuccess
+          withTui ws [] (args ++ ["--continue"]) $ \tui -> do
+            submit tui "/cost"
+            awaitText tui "Session Cumulative: 72 tokens (60 prompt, 12 completion)"
+            awaitText tui "Reported API Cost: $0.0600"
+          length <$> fixtureRequests fx `shouldReturn` 3
   it "reports cost as not reported when the endpoint returns no usage at all" $
     withSandbox $ \ws ->
       withInferenceFixture
