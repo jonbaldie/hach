@@ -1,4 +1,4 @@
-Hach Critic | Darwin arm64 | 4b7dbf2db1f2c9ea7bd9e10d3689fe1b4efeafcf
+Hach Critic | Darwin arm64 | bf1c7c79d6a8cb924d6c708d01555cae508ae207
 CLI smoke test with a synthetic OpenAI-compatible loopback provider
 PASS  primary -> primary -> primary   |   one review, no tools
 PASS  primary -> reviewer -> primary   |   one review, no tools
@@ -19,5 +19,29 @@ Hach.Critic
         unifies custom-endpoint OpenRouter TUI startup limits with live Critic resolution and never revives omitted context metadata [✔]
         restores cached effort constraints before validating a timed-out provider-switch probe [✔]
 
-Finished in 2.3536 seconds
+Finished in 2.1837 seconds
 8 examples, 0 failures
+
+CLI profile goldens (default, slimline, extended)
+test_profile_goldens (__main__.ToolProfiles.test_profile_goldens) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.700s
+
+OK
+
+Full Hspec suite
+        # PENDING: Creating a differently owned directory requires root
+1851 examples, 0 failures, 1 pending
+
+Scanned 58 production Haskell files, 2652 functions/methods. Violations (CC > 10 or NPath > 200): 0
+PASS four visible cards select 3 complete tool pairs, cost notice=False
+PASS four visible cards select 2 complete tool pairs, cost notice=True
+PASS reused tool IDs on the wire: hook=True, identical excerpt edges=False
+PASS reused tool IDs on the wire: hook=False, identical excerpt edges=True
+judge saw receipt: yes; restored goal: yes; resumed agent has receipt: True
+judge: resumed with exact transcript and no duplicated evidence or spend; compaction=False
+after tool: resumed with exact transcript and no duplicated evidence or spend; compaction=False
+after not-met: resumed with exact transcript and no duplicated evidence or spend; compaction=False
+after not-met: resumed with exact transcript and no duplicated evidence or spend; compaction=True
+PASS resumed wire roles and content match except elapsed time, with and without compaction
