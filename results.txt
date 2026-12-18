@@ -1,0 +1,24 @@
+Baseline v0.1.48.0
+before-resume Session Cumulative: 75 tokens (60 prompt, 15 completion, 25 critic ($0.0200)) Reported API Cost: $0.0400 ❯ Type a task prompt…
+PASS first run displays all 75 reported tokens and $0.04
+PASS saved first run reports $0.04
+on-resume Session Cumulative: 0 tokens (0 prompt, 0 completion) API Cost: not reported by the endpoint (no estimate is made) ❯ Type a task prompt…
+OBSERVED resume keeps previously visible session cost and token totals
+after-resume Session Cumulative: 25 tokens (20 prompt, 5 completion) Reported API Cost: $0.0100 ❯ Type a task prompt…
+OBSERVED resumed cumulative display includes prior review and new request
+PASS saved session identity and billed cost still correct
+PASS exactly four requests including one tool-free review
+
+Candidate 478782f
+before-resume Session Cumulative: 75 tokens (60 prompt, 15 completion, 25 critic ($0.0200)) Reported API Cost: $0.0400 ❯ Type a task prompt…
+PASS first run displays all 75 reported tokens and $0.04
+PASS saved first run reports $0.04
+on-resume Session Cumulative: 75 tokens (60 prompt, 15 completion, 25 critic ($0.0200)) Reported API Cost: $0.0400 ❯ Type a task prompt…
+PASS resume keeps previously visible session cost and token totals
+after-resume Session Cumulative: 100 tokens (80 prompt, 20 completion, 25 critic ($0.0200)) Reported API Cost: $0.0500 ❯ Type a task prompt…
+PASS resumed cumulative display includes prior review and new request
+PASS saved session identity and billed cost still correct
+PASS exactly four requests including one tool-free review
+
+Focused PTY tests on the unmodified release: 2 examples, 2 failures
+Independent source and regression review: PASS
