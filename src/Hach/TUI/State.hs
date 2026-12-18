@@ -803,6 +803,7 @@ handleGlobalKey key state@TuiState{..} = case key of
 
 handleEscKey :: TuiState -> (TuiState, [TuiAction])
 handleEscKey state@TuiState{..}
+  | isJust tsGoalTrustPrompt = declineGoalTrust state
   | isJust tsPicker = (state { tsPicker = Nothing }, [])
   | tsShowHelp && isNothing tsPendingAsk = (state { tsShowHelp = False }, [])
   | isBusy tsStatus = (interruptRun (StatusError "Turn cancelled by user.") state, [ActionCancelAgent])
@@ -818,9 +819,19 @@ hasOverlay = isJust . overlayHandler
 overlayHandler :: TuiState -> Maybe (UserKey -> TuiState -> (TuiState, [TuiAction]))
 overlayHandler TuiState{..}
   | Just prompt <- tsPendingAsk = Just (`handlePermissionKey` prompt)
+  | Just prompt <- tsGoalTrustPrompt = Just (`handleGoalTrustKey` prompt)
   | Just picker <- tsPicker = Just (`handlePicker` picker)
   | tsShowHelp = Just handleHelpKey
   | otherwise = Nothing
+
+handleGoalTrustKey :: UserKey -> GoalTrustPrompt -> TuiState -> (TuiState, [TuiAction])
+handleGoalTrustKey key prompt state = case key of
+  KeyChar c | c `elem` ['y', 'Y'] -> (state, [ActionApproveGoalTrust prompt])
+            | c `elem` ['n', 'N'] -> declineGoalTrust state
+  _ -> (state, [])
+
+declineGoalTrust :: TuiState -> (TuiState, [TuiAction])
+declineGoalTrust state = (appendNotice "Workspace trust declined." state { tsGoalTrustPrompt = Nothing }, [])
 
 handleHelpKey :: UserKey -> TuiState -> (TuiState, [TuiAction])
 handleHelpKey key state = case key of

@@ -3,6 +3,7 @@
 
 module Hach.TUI.UI
   ( drawUI
+  , canDisplayGoalTrust
   , tuiAttrMap
   , formatTokens
   , formatCompactLimit
@@ -20,6 +21,7 @@ module Hach.TUI.UI
   , installWideGlyphWidths
   ) where
 
+import Hach.GoalTrust (goalWorkspacePath)
 import Hach.Logout (logoutLabel)
 import qualified Data.List.NonEmpty as NonEmpty
 import Hach.Inference (ProviderCapabilities(..), interfaceName)
@@ -129,6 +131,7 @@ drawUI :: TuiState -> [Widget Name]
 drawUI state@TuiState{..} =
   case tsPendingAsk of
     Just prompt -> [permissionOverlay (pcToolOwner tsProviderCaps) prompt, baseLayout state]
+    Nothing | Just prompt <- tsGoalTrustPrompt -> [goalTrustOverlay prompt, baseLayout state]
     Nothing | Just picker <- tsPicker -> [pickerOverlay state picker, baseLayout state]
     Nothing | tsShowHelp -> [helpOverlay, baseLayout state]
     Nothing -> [baseLayout state]
@@ -765,6 +768,32 @@ renderFooter goal = Widget Greedy Fixed $ do
       shortcutWidget (key, desc) = withAttr shortcutKeyAttr (txt key) <+> withAttr dimAttr (txt (" " <> desc))
   render $ hCenter $ hBox $ intersperse (withAttr dimAttr (txt separator)) $
     badgeWidget ++ map shortcutWidget shortcuts
+
+goalTrustTitle :: Text
+goalTrustTitle = " Trust this workspace for /goal? "
+
+goalTrustRows :: Int -> GoalTrustPrompt -> [Text]
+goalTrustRows width prompt =
+  wrapWords width "Review the configuration in this directory first."
+    ++ wrapToDisplayWidth width (T.pack (show (goalWorkspacePath (gtpWorkspace prompt))))
+    ++ wrapWords width "Approval is saved for this directory."
+    ++ [elideDisplay width ("Goal: " <> T.pack (show (gtpCondition prompt))), ""]
+    ++ wrapWords width "y trust and continue    n / Esc cancel"
+
+canDisplayGoalTrust :: (Int, Int) -> GoalTrustPrompt -> Bool
+canDisplayGoalTrust (width, height) prompt =
+  width >= displayWidth goalTrustTitle + 4 && height >= length (goalTrustRows (width - 4) prompt) + 2
+
+goalTrustOverlay :: GoalTrustPrompt -> Widget Name
+goalTrustOverlay prompt = Widget Greedy Greedy $ do
+  ctx <- getContext
+  let width = ctx ^. availWidthL
+      height = ctx ^. availHeightL
+  render $ centerLayer $ if canDisplayGoalTrust (width, height) prompt
+    then withBorderStyle unicodeBold $ withAttr activeBorderAttr $
+      borderWithLabel (withAttr brandAttr (txt goalTrustTitle)) $ padLeftRight 1 $
+        vBox (map txt (goalTrustRows (width - 4) prompt))
+    else withAttr noticeAttr (txtWrap "Enlarge the terminal to review workspace trust. Esc cancels.")
 
 -- Keep the transcript's compact task target, but show what approval will run.
 formatApprovalTarget :: Text -> Text -> Text

@@ -1,6 +1,10 @@
 module Hach.GoalTrust
   ( GoalTrustChange(..)
+  , GoalWorkspace
+  , canonicalGoalWorkspace
+  , goalWorkspacePath
   , changeGoalTrust
+  , changeGoalTrustAt
   , hasSavedGoalTrust
   ) where
 
@@ -12,7 +16,7 @@ import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
 import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
-import System.Directory (canonicalizePath, getCurrentDirectory, getHomeDirectory)
+import System.Directory (canonicalizePath, doesDirectoryExist, getCurrentDirectory, getHomeDirectory)
 import System.FilePath ((</>), addTrailingPathSeparator, dropTrailingPathSeparator, isAbsolute, normalise, takeDirectory)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError, tryIOError)
 import qualified System.Posix.Directory as Posix
@@ -26,9 +30,27 @@ import System.Posix.User (getEffectiveUserID)
 
 data GoalTrustChange = TrustWorkspace | UntrustWorkspace
 
+newtype GoalWorkspace = GoalWorkspace FilePath
+  deriving (Eq, Show)
+
+goalWorkspacePath :: GoalWorkspace -> FilePath
+goalWorkspacePath (GoalWorkspace path) = path
+
+canonicalGoalWorkspace :: FilePath -> IO GoalWorkspace
+canonicalGoalWorkspace path = do
+  canonical <- canonicalizePath path
+  present <- doesDirectoryExist canonical
+  unless present (ioError (userError ("Workspace is not a directory: " <> show path)))
+  pure (GoalWorkspace canonical)
+
 changeGoalTrust :: GoalTrustChange -> IO FilePath
 changeGoalTrust change = do
-  workspace <- getCurrentDirectory >>= canonicalizePath
+  workspace <- getCurrentDirectory >>= canonicalGoalWorkspace
+  changeGoalTrustAt change workspace
+  pure (goalWorkspacePath workspace)
+
+changeGoalTrustAt :: GoalTrustChange -> GoalWorkspace -> IO ()
+changeGoalTrustAt change (GoalWorkspace workspace) = do
   (uid, store) <- goalTrustStore workspace
   marker <- goalTrustMarker store workspace
   case change of
@@ -45,11 +67,9 @@ changeGoalTrust change = do
       when present $ do
         approved <- privateEntry uid isMarker "marker" marker
         when approved (ignoreWhen isDoesNotExistError (removeLink marker))
-  pure workspace
 
--- The workspace supplied by the goal gate has already been canonicalized.
-hasSavedGoalTrust :: FilePath -> IO Bool
-hasSavedGoalTrust workspace = do
+hasSavedGoalTrust :: GoalWorkspace -> IO Bool
+hasSavedGoalTrust (GoalWorkspace workspace) = do
   (uid, store) <- goalTrustStore workspace
   present <- privateEntry uid isDirectory "store" store
   if present

@@ -17,12 +17,15 @@ module Hach.Settings
   , loadLayeredSettings
   , loadLayeredSettingsWithUser
   , loadUserSettings
+  , GoalAvailability(..)
+  , goalAvailability
+  , goalUnavailableReason
   , goalUnavailable
   , goalUnavailableWithManagedFile
   ) where
 
 import Hach.Types
-import Hach.GoalTrust (hasSavedGoalTrust)
+import Hach.GoalTrust (GoalWorkspace, canonicalGoalWorkspace, goalWorkspacePath, hasSavedGoalTrust)
 import Hach.Inference
   ( InferenceInterface
   , NormalizedBaseUrl
@@ -53,7 +56,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import GHC.Generics (Generic)
-import System.Directory (canonicalizePath, doesDirectoryExist, getHomeDirectory, listDirectory)
+import System.Directory (canonicalizePath, getHomeDirectory, listDirectory)
 import System.Environment (lookupEnv)
 import System.FilePath ((</>), takeDirectory, takeExtension, takeFileName)
 import System.Info (os)
@@ -303,41 +306,56 @@ loadLayeredSettingsWithUser workspace = do
         in (userSet, workspaceSet, mergedSet)
   pure (combine <$> userLayer <*> sequence sanitizedProject)
 
+data GoalAvailability
+  = GoalAvailable
+  | GoalNeedsTrust !GoalWorkspace
+  | GoalUnavailable !Text
+
+goalUnavailableReason :: GoalAvailability -> Maybe Text
+goalUnavailableReason = \case
+  GoalAvailable -> Nothing
+  GoalUnavailable reason -> Just reason
+  GoalNeedsTrust _ -> Just $
+    "/goal is only available in trusted workspaces. Review this directory first. "
+      <> "From a trusted shell in this directory, run `hach goal trust`, then restart using your usual launch command. "
+      <> "Launcher decisions in HACH_GOAL_TRUST take precedence."
+
+goalAvailability :: FilePath -> IO GoalAvailability
+goalAvailability = goalAvailabilityWithManagedFile managedSettingsPath
+
 goalUnavailable :: FilePath -> IO (Maybe Text)
-goalUnavailable = goalUnavailableWithManagedFile managedSettingsPath
+goalUnavailable workspace = goalUnavailableReason <$> goalAvailability workspace
 
 -- | The same gate with an explicit managed policy file for trusted callers.
 -- The CLI uses only the platform path; there is no environment or project override.
 goalUnavailableWithManagedFile :: FilePath -> FilePath -> IO (Maybe Text)
-goalUnavailableWithManagedFile managedFile workspace = do
+goalUnavailableWithManagedFile managedFile workspace =
+  goalUnavailableReason <$> goalAvailabilityWithManagedFile managedFile workspace
+
+goalAvailabilityWithManagedFile :: FilePath -> FilePath -> IO GoalAvailability
+goalAvailabilityWithManagedFile managedFile workspace = do
   result <- tryIOError $ do
     managed <- readManagedHookPolicy managedFile
     if hooksRestricted managed
-      then pure (Just hooksGate)
+      then pure hooksGate
       else do
         home <- getHomeDirectory
         userDisabled <- layerDisablesHooks (userSettingsFile home)
-        if userDisabled
-          then pure (Just hooksGate)
-          else do
-            canonical <- canonicalizePath workspace
-            isDirectory <- doesDirectoryExist canonical
-            unless isDirectory $
-              ioError (userError ("Workspace is not a directory: " <> show workspace))
-            canonicalHome <- canonicalizePath home
-            extraLocal <- checkoutLocalSettings canonical canonicalHome
-            trusted <- isGoalWorkspaceTrusted canonical canonicalHome extraLocal
-            if not trusted
-              then pure (Just trustGate)
-              else do
-                disabled <- orM (map layerDisablesHooks (projectSettingsFiles canonical ++ extraLocal))
-                pure (if disabled then Just hooksGate else Nothing)
-  pure $ either (Just . ("/goal could not verify settings or workspace trust: " <>) . T.pack . show) id result
+        if userDisabled then pure hooksGate else checkWorkspace home
+  pure $ either (GoalUnavailable . ("/goal could not verify settings or workspace trust: " <>) . T.pack . show) id result
   where
-    hooksGate = "/goal can't run while hooks are restricted (disableAllHooks or allowManagedHooksOnly is set in settings or by policy)."
-    trustGate = "/goal is only available in trusted workspaces. Review this directory first. "
-      <> "From a trusted shell in this directory, run `hach goal trust`, then restart using your usual launch command. "
-      <> "Launcher decisions in HACH_GOAL_TRUST take precedence."
+    hooksGate = GoalUnavailable "/goal can't run while hooks are restricted (disableAllHooks or allowManagedHooksOnly is set in settings or by policy)."
+    checkWorkspace home = do
+      canonical <- canonicalGoalWorkspace workspace
+      canonicalHome <- canonicalizePath home
+      let path = goalWorkspacePath canonical
+      extraLocal <- checkoutLocalSettings path canonicalHome
+      goalWorkspaceTrust canonical canonicalHome extraLocal >>= \case
+        GoalTrustDenied -> pure (GoalUnavailable "/goal is only available in trusted workspaces. HACH_GOAL_TRUST denies this workspace.")
+        GoalTrustMissing -> pure (GoalNeedsTrust canonical)
+        GoalTrusted -> do
+          disabled <- orM (map layerDisablesHooks (projectSettingsFiles path ++ extraLocal))
+          pure (if disabled then hooksGate else GoalAvailable)
 
 checkoutLocalSettings :: FilePath -> FilePath -> IO [FilePath]
 checkoutLocalSettings workspace home = do
@@ -439,23 +457,28 @@ ifPresent action = do
   result <- tryJust (\err -> if isDoesNotExistError err then Just () else Nothing) action
   pure (either (const Nothing) Just result)
 
-isGoalWorkspaceTrusted :: FilePath -> FilePath -> [FilePath] -> IO Bool
-isGoalWorkspaceTrusted workspace home extraLocal = do
+data GoalWorkspaceTrust = GoalTrusted | GoalTrustMissing | GoalTrustDenied
+
+goalWorkspaceTrust :: GoalWorkspace -> FilePath -> [FilePath] -> IO GoalWorkspaceTrust
+goalWorkspaceTrust workspace home extraLocal = do
   raw <- lookupEnv "HACH_GOAL_TRUST"
   decisions <- case raw of
     Nothing -> pure Map.empty
     Just value -> either (const invalidTrust) pure (Aeson.eitherDecodeStrict (TE.encodeUtf8 (T.pack value)))
-  case asum (map (`Map.lookup` decisions) (ancestorDirectories workspace)) of
-    Just decision -> pure decision
+  case asum (map (`Map.lookup` decisions) ancestors) of
+    Just True -> pure GoalTrusted
+    Just False -> pure GoalTrustDenied
     Nothing -> do
       requiresTrust <- orM
-        [ hasProjectConfig workspace
+        [ hasProjectConfig path
         , pure (not (null extraLocal))
         , orM [pathExists (dir </> ".agents" </> "skills") | dir <- takeWhile (/= home) ancestors]
         ]
-      if requiresTrust then hasSavedGoalTrust workspace else pure True
+      trusted <- if requiresTrust then hasSavedGoalTrust workspace else pure True
+      pure (if trusted then GoalTrusted else GoalTrustMissing)
   where
-    ancestors = ancestorDirectories workspace
+    path = goalWorkspacePath workspace
+    ancestors = ancestorDirectories path
     invalidTrust = ioError (userError "HACH_GOAL_TRUST must be a JSON object mapping workspace paths to booleans")
     hasProjectConfig dir
       | dir == home = pure False
