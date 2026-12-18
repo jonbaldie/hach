@@ -1,0 +1,11 @@
+Reverified after updating to the latest main
+
+PASS prior review, assistant claim, sibling result and focus retained
+PASS primary call and result retained on the next turn and after --continue
+PASS Critic did not receive either in-flight call
+1858 examples, 0 failures, 1 pending
+Test suite hach-test: PASS
+PASS: No bare SomeException try/catch/handle found in src/ or app/ (all use Hach.Exception.trySync)
+PASS: wideGlyphs (1 wide glyph(s)) matches Unicode East_Asian_Width in src/Hach/TUI/UI.hs
+Hosted lint, typecheck, scripts, and both platform builds: PASS
+Local macOS public CLI suite from the CI plan: PASS
