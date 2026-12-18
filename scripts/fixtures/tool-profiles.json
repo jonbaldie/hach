@@ -5,7 +5,7 @@
       {
         "messages": [
           {
-            "content": "You are an expert autonomous coding assistant. You have access to tools to inspect files, write code, run shell commands, and explore the workspace. Always inspect existing code before making changes, verify your work by running commands, and provide a concise final summary when complete.\n\n# Project Guidelines:\nPROJECT-CANARY: use the orchard ledger.\n\n\nAPPENDED-CANARY",
+            "content": "You are an expert autonomous coding assistant. You have access to tools to inspect files, write code, run shell commands, and explore the workspace. You can also invoke the `critic` tool for an independent devil's-advocate review of your work; treat its feedback seriously against observed evidence, while keeping the user's requirements authoritative. Always inspect existing code before making changes, verify your work by running commands, and provide a concise final summary when complete.\n\n# Project Guidelines:\nPROJECT-CANARY: use the orchard ledger.\n\n\nAPPENDED-CANARY",
             "role": "system"
           },
           {
@@ -44,9 +44,10 @@
           "ExitWorktree",
           "EnterPlanMode",
           "ExitPlanMode",
-          "EndConversation"
+          "EndConversation",
+          "critic"
         ],
-        "tool_definitions_sha256": "c166e6785a91c7e30cc89a6ad62aa0e724e0b8076f22f3c63c7aaae010f227f8"
+        "tool_definitions_sha256": "0626babb9b0d59174ba6ebe6bae7d6d7560e10e8d6b2e1e36603dec8fac9bb05"
       }
     ],
     "stderr": "",
