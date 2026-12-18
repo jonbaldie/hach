@@ -659,8 +659,8 @@ executeToolTurn :: TurnContext -> AssistantResponse -> [ToolCall] -> Pico -> Age
 executeToolTurn ctx resp calls spent' = do
   let usage = respUsage resp
       asstMsg = AssistantMsg (respContent resp) calls
-      baseTranscript = tcCriticHistory ctx ++ [asstMsg]
-  (toolMsgs, newOutcomes, spent'') <- runToolCalls (tcConfig ctx) (tcTools ctx) baseTranscript spent' calls
+  (toolMsgs, newOutcomes, spent'') <-
+    runToolCalls (tcConfig ctx) (tcTools ctx) (tcCriticHistory ctx) (respContent resp) spent' calls
   let additions = asstMsg : toolMsgs
       observation = observePromptSuccess (isJust (tcUncompacted ctx)) usage newOutcomes asstMsg toolMsgs
   updatedHistory <- compactHistory (tcConfig ctx) usage (tcHistory ctx ++ additions)
@@ -676,17 +676,21 @@ runToolCalls
   :: AgentConfig
   -> [ToolDef]
   -> [Message]
+  -> Maybe Text
   -> Pico
   -> [ToolCall]
   -> AgentProgram ([Message], [ToolCallOutcome], Pico)
-runToolCalls cfg tools baseTranscript = go [] []
+runToolCalls cfg tools history content = go [] []
   where
-    go revMsgs revOutcomes currentSpent [] =
-      pure (reverse revMsgs, reverse revOutcomes, currentSpent)
-    go revMsgs revOutcomes currentSpent (call : rest) = do
-      let transcript = baseTranscript ++ reverse revMsgs
+    go revCompleted revOutcomes currentSpent [] =
+      pure (map snd (reverse revCompleted), reverse revOutcomes, currentSpent)
+    go revCompleted revOutcomes currentSpent (call : rest) = do
+      let (earlierCalls, earlierResults) = unzip (reverse revCompleted)
+          siblings = earlierCalls ++ rest
+          assistant = [AssistantMsg content siblings | isJust content || not (null siblings)]
+          transcript = history ++ assistant ++ earlierResults
       ToolExecResult msg outcome callSpent <- executeSingleToolCall cfg tools transcript currentSpent call
-      go (msg : revMsgs) (outcome : revOutcomes) (currentSpent + callSpent) rest
+      go ((call, msg) : revCompleted) (outcome : revOutcomes) (currentSpent + callSpent) rest
 
 executeSingleToolCall :: AgentConfig -> [ToolDef] -> [Message] -> Pico -> ToolCall -> AgentProgram ToolExecResult
 executeSingleToolCall cfg tools transcript currentSpent call = do
