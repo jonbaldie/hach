@@ -494,9 +494,9 @@ evaluateGoalIOWithTimeout timeoutMicros env condition transcript = do
 runGoalEvaluation :: IORef [GoalEvalAttemptUsage] -> IOEnv -> Text -> [Message] -> IO GoalEvaluation
 runGoalEvaluation attemptsRef env condition transcript = do
   writeIORef (ioLastGoalEvalTarget env) Nothing
-  modelOverride <- nonBlankEnv "ANTHROPIC_DEFAULT_HAIKU_MODEL"
-  provider <- fmap T.toLower <$> nonBlankEnv "CLAUDE_CODE_GOAL_PROVIDER"
-  effort <- nonBlankEnv "CLAUDE_CODE_GOAL_REASONING_EFFORT"
+  modelOverride <- nonBlankEnv "HACH_GOAL_EVALUATOR_MODEL"
+  provider <- fmap T.toLower <$> nonBlankEnv "HACH_GOAL_EVALUATOR_PROVIDER"
+  effort <- nonBlankEnv "HACH_GOAL_EVALUATOR_EFFORT"
   evaluatorTarget env modelOverride provider >>= \case
     Left err -> pure (GoalEvaluatorError err Nothing)
     Right target@(conn, model, _) -> do

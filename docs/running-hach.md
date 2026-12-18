@@ -94,6 +94,21 @@ You can also set `HACH_CRITIC_PROVIDER`, `HACH_CRITIC_MODEL`, `HACH_CRITIC_EFFOR
 
 Choose a provider you trust with the conversation. The transcript can include prompts and tool output from before compaction, subject to the [review limits](adr/0004-critic-tool-single-shot-review.md). Reported review costs count toward `--max-budget-usd`.
 
+## Configure `/goal`
+
+Set these variables in the shell that starts Hach, not in the workspace's `.env` file. Hach ignores the old names.
+
+| Variable | Replaces | What it controls |
+| --- | --- | --- |
+| `HACH_GOAL_EVALUATOR_PROVIDER` | `CLAUDE_CODE_GOAL_PROVIDER` | Provider that checks whether the goal is met. |
+| `HACH_GOAL_EVALUATOR_MODEL` | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | Model that checks the goal. |
+| `HACH_GOAL_EVALUATOR_EFFORT` | `CLAUDE_CODE_GOAL_REASONING_EFFORT` | Reasoning effort for the check. |
+| `HACH_GOAL_NO_PROGRESS_LIMIT` | `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` | Consecutive turns without tool use before Hach pauses an unmet goal. The default is 8. Set `0` to disable this pause. |
+
+The evaluator receives the conversation transcript. Choose a provider you trust with that data. ChatGPT sessions always use the session provider and model for goal checks.
+
+[Workspace approval](goal-trust.md) still uses `HACH_GOAL_TRUST`.
+
 ## Long sessions and scripts
 
 - `hach --no-tui "TASK"` runs without the terminal UI. `hach --print "TASK"` prints the final answer; add `--output-format json` for JSON.

@@ -1282,7 +1282,7 @@ goalSpec = describe "goal evaluation" $ do
       writeSettings ws $ object ["effort_level" .= ("high" :: Text)]
       root <- canonicalizePath ws
       let trust = LBC.unpack (Aeson.encode (object [Key.fromString root .= True]))
-      result <- runWith ws [("HACH_GOAL_TRUST", trust), ("CLAUDE_CODE_GOAL_REASONING_EFFORT", "none")]
+      result <- runWith ws [("HACH_GOAL_TRUST", trust), ("HACH_GOAL_EVALUATOR_EFFORT", "none")]
         (compatible fx <> ["/goal verify the receipt"])
       hrExit result `shouldBe` ExitSuccess
       map (field ["reasoning_effort"]) <$> fixtureRequests fx `shouldReturn` [Just (String "high"), Nothing]
@@ -1356,7 +1356,7 @@ goalSpec = describe "goal evaluation" $ do
     withSandbox $ \ws -> withInferenceFixture
       [completion "first answer", evaluatorReply "not_yet_met" "missing a receipt",
        completion "receipt ABC", evaluatorReply "met" "receipt ABC"] $ \fx -> do
-        let cli = runWith ws [("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP", "1")] . (compatible fx <>)
+        let cli = runWith ws [("HACH_GOAL_NO_PROGRESS_LIMIT", "1")] . (compatible fx <>)
         paused <- cli ["/goal present the receipt"]
         hrExit paused `shouldNotBe` ExitSuccess
         hrStderr paused `shouldSatisfy` ("Goal paused after 1 turns" `isInfixOf`)
@@ -2093,18 +2093,37 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
         root <- canonicalizePath ws
         let trust = LBC.unpack (Aeson.encode (object [Key.fromString root .= True]))
             defaults = ("HACH_GOAL_TRUST", trust)
-              : [("ANTHROPIC_DEFAULT_HAIKU_MODEL", "typo-model") | lookup "ANTHROPIC_DEFAULT_HAIKU_MODEL" extra == Nothing]
+              : [("HACH_GOAL_EVALUATOR_MODEL", "typo-model") | lookup "HACH_GOAL_EVALUATOR_MODEL" extra == Nothing]
         runWith ws (extra <> defaults)
           (args <> ["/goal finish"])
       achieved = evaluatorReply "met" "receipt observed"
       models fx = map (field ["model"]) <$> fixtureRequests fx
 
   let router fx = ["--print", "--provider", "openrouter", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "session-model"]
+  it "ignores legacy goal overrides and keeps the transcript on the session provider" $
+    withSandbox $ \ws -> withInferenceFixture
+      [completion "working", evaluatorReply "not_yet_met" "missing receipt", completion "receipt", achieved] $ \session ->
+      withInferenceFixture [] $ \judge -> do
+        writeWorkspaceFile ws "cache/openrouter-models.json" "{\"session-model\":8192,\"other-model\":8192}"
+        result <- runWith ws
+          [ ("OPENROUTER_API_KEY", "session-key"), ("HACH_CACHE_DIR", ws </> "cache")
+          , ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl judge))
+          , ("CLAUDE_CODE_GOAL_PROVIDER", "openai-compatible")
+          , ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "other-model")
+          , ("CLAUDE_CODE_GOAL_REASONING_EFFORT", "high")
+          , ("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP", "1")
+          ] (router session <> ["/goal finish"])
+        hrExit result `shouldBe` ExitSuccess
+        shouldHaveNoRequests judge
+        requests <- fixtureRequests session
+        map (field ["model"]) requests `shouldBe` replicate 4 (Just (String "session-model"))
+        map (field ["reasoning", "effort"]) requests `shouldBe` replicate 4 (Just (String "medium"))
+
   it "uses the session model immediately on an OpenRouter catalog miss" $
     withSandbox $ \ws -> withInferenceFixture [completion "receipt", achieved] $ \fx -> do
       writeWorkspaceFile ws "cache/openrouter-models.json" "{\"session-model\":8192}"
       result <- runGoal ws (router fx)
-        [("CLAUDE_CODE_GOAL_PROVIDER", "openrouter"), ("OPENROUTER_API_KEY", "session-key"), ("HACH_CACHE_DIR", ws </> "cache")]
+        [("HACH_GOAL_EVALUATOR_PROVIDER", "openrouter"), ("OPENROUTER_API_KEY", "session-key"), ("HACH_CACHE_DIR", ws </> "cache")]
       hrExit result `shouldBe` ExitSuccess
       models fx `shouldReturn` replicate 2 (Just (String "session-model"))
 
@@ -2112,7 +2131,7 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
     withSandbox $ \ws -> withInferenceFixture
       [completion "receipt", reply 200 "{\"data\":[{\"id\":\"vendor/typo-model\",\"context_length\":8192}]}", achieved] $ \fx -> do
         result <- runGoal ws (router fx)
-          [("CLAUDE_CODE_GOAL_PROVIDER", "openrouter"), ("OPENROUTER_API_KEY", "session-key"), ("HACH_CACHE_DIR", ws </> "cache")]
+          [("HACH_GOAL_EVALUATOR_PROVIDER", "openrouter"), ("OPENROUTER_API_KEY", "session-key"), ("HACH_CACHE_DIR", ws </> "cache")]
         hrExit result `shouldBe` ExitSuccess
         requests <- fixtureRequests fx
         map crPath requests `shouldBe` ["/v1/chat/completions", "/v1/models", "/v1/chat/completions"]
@@ -2122,7 +2141,7 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
     withSandbox $ \ws -> withInferenceFixture [completion "receipt", achieved] $ \session ->
       withInferenceFixture [reply 404 "model 'typo-model' not found"] $ \judge -> do
         result <- runGoal ws (router session)
-          [("CLAUDE_CODE_GOAL_PROVIDER", "openai-compatible"), ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl judge))
+          [("HACH_GOAL_EVALUATOR_PROVIDER", "openai-compatible"), ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl judge))
           , ("OPENROUTER_API_KEY", "session-key"), ("HACH_CACHE_DIR", ws </> "cache")]
         hrExit result `shouldBe` ExitSuccess
         hrStderr result `shouldSatisfy` ("Evaluator: receipt observed" `isInfixOf`)
@@ -2134,7 +2153,7 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
   it "recognizes a compatible model_not_found error object without a message" $
     withSandbox $ \ws -> withInferenceFixture
       [completion "receipt", reply 404 "{\"error\":{\"code\":\"model_not_found\"}}", achieved] $ \fx -> do
-        result <- runGoal ws (compatible fx) [("CLAUDE_CODE_GOAL_PROVIDER", "openai-compatible")]
+        result <- runGoal ws (compatible fx) [("HACH_GOAL_EVALUATOR_PROVIDER", "openai-compatible")]
         hrExit result `shouldBe` ExitSuccess
         models fx `shouldReturn` map (Just . String) ["local-model", "typo-model", "local-model"]
 
@@ -2142,7 +2161,7 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
         , (500, "model not found")] $ \(status, detail) ->
     it ("does not retry an evaluator override on " <> show status <> " " <> LBC.unpack detail) $
       withSandbox $ \ws -> withInferenceFixture [completion "receipt", reply status detail] $ \fx -> do
-        result <- runGoal ws (compatible fx) [("CLAUDE_CODE_GOAL_PROVIDER", "openai-compatible")]
+        result <- runGoal ws (compatible fx) [("HACH_GOAL_EVALUATOR_PROVIDER", "openai-compatible")]
         hrExit result `shouldNotBe` ExitSuccess
         hrStderr result `shouldSatisfy` (LBC.unpack detail `isInfixOf`)
         models fx `shouldReturn` map (Just . String) ["local-model", "typo-model"]
@@ -2150,9 +2169,9 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
   it "routes a ChatGPT goal provider override off the local compatible session" $
     withSandbox $ \ws -> withInferenceFixture [completion "receipt"] $ \fx -> do
       result <- runGoal ws (compatible fx)
-        [ ("CLAUDE_CODE_GOAL_PROVIDER", "chatgpt")
-        , ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "gpt-6.1-terra")
-        , ("CLAUDE_CODE_GOAL_REASONING_EFFORT", "medium")
+        [ ("HACH_GOAL_EVALUATOR_PROVIDER", "chatgpt")
+        , ("HACH_GOAL_EVALUATOR_MODEL", "gpt-6.1-terra")
+        , ("HACH_GOAL_EVALUATOR_EFFORT", "medium")
         ]
       hrExit result `shouldNotBe` ExitSuccess
       hrStderr result `shouldSatisfy` ("ChatGPT" `isInfixOf`)
