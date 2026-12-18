@@ -1,0 +1,23 @@
+Hach Critic | Darwin arm64 | 4b7dbf2db1f2c9ea7bd9e10d3689fe1b4efeafcf
+CLI smoke test with a synthetic OpenAI-compatible loopback provider
+PASS  primary -> primary -> primary   |   one review, no tools
+PASS  primary -> reviewer -> primary   |   one review, no tools
+PASS  Original file path and command preserved
+PASS  Feedback identified as independent advice
+
+cabal test hach:test:hach-test --test-option=--match --test-option='Critic credentials, budget, and session lifecycle'
+Hach.Critic
+  Hach.Critic
+    Saturation and QuickCheck properties
+      Critic credentials, budget, and session lifecycle
+        preserves paths and commands containing a short local key while masking credential echoes [✔]
+        redacts JSON-escaped credentials across OpenAI-compatible, ChatGPT Responses replay, Critic focus/transcript, and goal evaluator [✔]
+        rejects credential-contaminated catalog entries across OpenRouter cache and ChatGPT selection and prioritizes real IDs over canonical_slug [✔]
+        parses exact pico-dollar budgets and rejects huge exponents safely without OOM [✔]
+        preserves admitted prompts across >4 visible items, /compact, interruption, save, resume, and Critic consultation [✔]
+        refreshes active ChatGPT plan during normal /model discovery and fails closed locally when Critic model B is retired [✔]
+        unifies custom-endpoint OpenRouter TUI startup limits with live Critic resolution and never revives omitted context metadata [✔]
+        restores cached effort constraints before validating a timed-out provider-switch probe [✔]
+
+Finished in 2.3536 seconds
+8 examples, 0 failures
