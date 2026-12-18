@@ -4,6 +4,9 @@
 
 module Hach.Settings
   ( Settings(..)
+  , CriticSettings(..)
+  , emptyCriticSettings
+  , mergeCriticSettings
   , SettingsError(..)
   , renderSettingsError
   , defaultSettings
@@ -12,6 +15,7 @@ module Hach.Settings
   , mergeSettings
   , loadSettingsFromFile
   , loadLayeredSettings
+  , loadLayeredSettingsWithUser
   , loadUserSettings
   , goalUnavailable
   , goalUnavailableWithManagedFile
@@ -19,7 +23,14 @@ module Hach.Settings
 
 import Hach.Types
 import Hach.GoalTrust (hasSavedGoalTrust)
-import Hach.Inference (chatCompletionsEndpoint, parseInferenceInterface)
+import Hach.Inference
+  ( InferenceInterface
+  , NormalizedBaseUrl
+  , interfaceName
+  , normalizedBaseUrlRoot
+  , parseInferenceInterface
+  , parseNormalizedBaseUrl
+  )
 import Control.Applicative ((<|>))
 import Control.Exception (tryJust)
 import Control.Monad (unless, (>=>))
@@ -31,9 +42,10 @@ import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (Parser, explicitParseFieldMaybe, parseEither)
 import qualified Data.ByteString as BS
 import Data.Char (isUpper)
+import Data.Fixed (Pico)
 import Data.Foldable (asum)
 import Data.List (sortOn)
-import Data.Maybe (catMaybes, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -49,12 +61,56 @@ import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (fileOwner, getFileStatus, getSymbolicLinkStatus, isRegularFile)
 import System.Posix.User (getEffectiveUserID)
 
+data CriticSettings = CriticSettings
+  { csProvider    :: !(Maybe InferenceInterface)
+  , csModel       :: !(Maybe Text)
+  , csEffortLevel :: !(Maybe (Maybe EffortLevel))
+  , csBaseUrl     :: !(Maybe NormalizedBaseUrl)
+  } deriving (Show, Eq, Generic)
+
+emptyCriticSettings :: CriticSettings
+emptyCriticSettings = CriticSettings Nothing Nothing Nothing Nothing
+
+mergeCriticSettings :: CriticSettings -> CriticSettings -> CriticSettings
+mergeCriticSettings earlier later = CriticSettings
+  { csProvider    = csProvider later <|> csProvider earlier
+  , csModel       = csModel later <|> csModel earlier
+  , csEffortLevel = csEffortLevel later <|> csEffortLevel earlier
+  , csBaseUrl     = csBaseUrl later <|> csBaseUrl earlier
+  }
+
+instance ToJSON CriticSettings where
+  toJSON CriticSettings{..} = object
+    [ "provider"     .= fmap interfaceName csProvider
+    , "model"        .= csModel
+    , "effort_level" .= fmap (maybe ("auto" :: Text) effortLevelName) csEffortLevel
+    , "base_url"     .= fmap normalizedBaseUrlRoot csBaseUrl
+    ]
+
+instance FromJSON CriticSettings where
+  parseJSON = withObject "CriticSettings" $ \o ->
+    CriticSettings
+      <$> explicitParseFieldMaybe (parsedSettingsText parseInferenceInterface) o "provider"
+      <*> explicitParseFieldMaybe (parsedSettingsText requireNonBlankModel) o "model"
+      <*> explicitParseFieldMaybe (parsedSettingsText parseSessionEffortLevel) o "effort_level"
+      <*> explicitParseFieldMaybe (parsedSettingsText parseNormalizedBaseUrl) o "base_url"
+    where
+      requireNonBlankModel raw
+        | T.null (T.strip raw) = Left "critic.model must not be blank."
+        | otherwise = Right (T.strip raw)
+
+parsedSettingsText :: (Text -> Either String a) -> Aeson.Value -> Parser a
+parsedSettingsText parse = parseJSON >=> either fail pure . parse
+
+checkedSettingsText :: (Text -> Either String a) -> Aeson.Value -> Parser Text
+checkedSettingsText check = parsedSettingsText (\raw -> raw <$ check raw)
+
 -- | Global, project, and local settings record.
 data Settings = Settings
   { setModel            :: !(Maybe Text)
   , setFallbackModel    :: !(Maybe Text)
   , setEffortLevel      :: !(Maybe Text)
-  , setMaxBudgetUsd     :: !(Maybe Double)
+  , setMaxBudgetUsd     :: !(Maybe Pico)
   , setPermissionMode   :: !(Maybe PermissionMode)
   , setPermissionRules  :: ![PermissionRule]
   , setHooks            :: !(Map HookEvent [HookHandler])
@@ -67,13 +123,12 @@ data Settings = Settings
   , setAutoCompactLimit :: !(Maybe Int)
   , setUsageLog         :: !(Maybe FilePath)
   , setLlmProvider      :: !(Maybe Text)
-  , setLlmBaseUrl       :: !(Maybe Text)
+  , setLlmBaseUrl       :: !(Maybe NormalizedBaseUrl)
+  , setCritic           :: !CriticSettings
   } deriving (Show, Eq, Generic)
 
-finiteNonNegativeUsd :: Double -> Maybe Double
-finiteNonNegativeUsd d
-  | d >= 0 && not (isNaN d) && not (isInfinite d) = Just d
-  | otherwise = Nothing
+finiteNonNegativeUsd :: Pico -> Maybe Pico
+finiteNonNegativeUsd = nonNegativeUsdPico
 
 -- | Sensible initial empty settings.
 defaultSettings :: Settings
@@ -95,6 +150,7 @@ defaultSettings = Settings
   , setUsageLog         = Nothing
   , setLlmProvider      = Nothing
   , setLlmBaseUrl       = Nothing
+  , setCritic           = emptyCriticSettings
   }
 
 instance ToJSON Settings where
@@ -115,16 +171,17 @@ instance ToJSON Settings where
     , "auto_compact_limit"  .= setAutoCompactLimit
     , "usage_log"           .= setUsageLog
     , "llm_provider"        .= setLlmProvider
-    , "llm_base_url"        .= setLlmBaseUrl
+    , "llm_base_url"        .= fmap normalizedBaseUrlRoot setLlmBaseUrl
+    , "critic"              .= setCritic
     ]
 
 instance FromJSON Settings where
   parseJSON = withObject "Settings" $ \o ->
     Settings
       <$> o .:? "model"
-      <*> explicitParseFieldMaybe (checkedText rejectFallbackModel) o "fallback_model"
-      <*> explicitParseFieldMaybe (checkedText parseSessionEffortLevel) o "effort_level"
-      <*> o .:? "max_budget_usd"
+      <*> explicitParseFieldMaybe (checkedSettingsText rejectFallbackModel) o "fallback_model"
+      <*> explicitParseFieldMaybe (checkedSettingsText parseSessionEffortLevel) o "effort_level"
+      <*> explicitParseFieldMaybe parseSettingsBudget o "max_budget_usd"
       <*> o .:? "permission_mode"
       <*> o .:? "permission_rules" .!= []
       <*> (explicitParseFieldMaybe parseHooks o "hooks" .!= Map.empty)
@@ -136,13 +193,15 @@ instance FromJSON Settings where
       <*> o .:? "output_style"
       <*> o .:? "auto_compact_limit"
       <*> o .:? "usage_log"
-      <*> explicitParseFieldMaybe (checkedText parseInferenceInterface) o "llm_provider"
-      <*> explicitParseFieldMaybe (checkedText chatCompletionsEndpoint) o "llm_base_url"
+      <*> explicitParseFieldMaybe (checkedSettingsText parseInferenceInterface) o "llm_provider"
+      <*> explicitParseFieldMaybe (parsedSettingsText parseNormalizedBaseUrl) o "llm_base_url"
+      <*> o .:? "critic" .!= emptyCriticSettings
     where
-      checkedText check = parseJSON >=> \raw -> either fail (const (pure raw)) (check raw)
       rejectFallbackModel raw
         | T.null raw = Right ()
         | otherwise = Left "fallback_model is not supported. Remove it or use an empty string."
+      parseSettingsBudget val =
+        maybe (fail "max_budget_usd must be a finite decimal number") pure (parseJsonSignedUsdPico val)
 
 -- | Parse an explicit session effort. Auto leaves the choice to the provider.
 parseSessionEffortLevel :: Text -> Either String (Maybe EffortLevel)
@@ -183,6 +242,7 @@ mergeSettings earlier later = Settings
   , setUsageLog         = setUsageLog later <|> setUsageLog earlier
   , setLlmProvider      = setLlmProvider later <|> setLlmProvider earlier
   , setLlmBaseUrl       = setLlmBaseUrl later <|> setLlmBaseUrl earlier
+  , setCritic           = mergeCriticSettings (setCritic earlier) (setCritic later)
   }
 
 -- | Order-preserving unique: first occurrence wins, O(n log n).
@@ -227,14 +287,21 @@ loadUserSettings = do
   fmap (maybe defaultSettings id) <$> loadSettingsFromFile (userSettingsFile home)
 
 loadLayeredSettings :: FilePath -> IO (Either SettingsError Settings)
-loadLayeredSettings workspace = do
+loadLayeredSettings workspace = fmap (\(_, _, merged) -> merged) <$> loadLayeredSettingsWithUser workspace
+
+loadLayeredSettingsWithUser :: FilePath -> IO (Either SettingsError (Settings, Settings, Settings))
+loadLayeredSettingsWithUser workspace = do
   home <- getHomeDirectory
   userLayer <- loadSettingsFromFile (userSettingsFile home)
   projectLayers <- traverse loadSettingsFromFile (projectSettingsFiles workspace)
   let stripProjectOnly s = s { setUsageLog = Nothing }
       sanitizedProject = map (fmap (fmap stripProjectOnly)) projectLayers
-      layers = userLayer : sanitizedProject
-  pure (foldl mergeSettings defaultSettings . catMaybes <$> sequence layers)
+      combine userM projMs =
+        let userSet = fromMaybe defaultSettings userM
+            workspaceSet = foldl mergeSettings defaultSettings (catMaybes projMs)
+            mergedSet = mergeSettings userSet workspaceSet
+        in (userSet, workspaceSet, mergedSet)
+  pure (combine <$> userLayer <*> sequence sanitizedProject)
 
 goalUnavailable :: FilePath -> IO (Maybe Text)
 goalUnavailable = goalUnavailableWithManagedFile managedSettingsPath

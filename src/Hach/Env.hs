@@ -5,6 +5,8 @@
 module Hach.Env
   ( EnvConfig(..)
   , StartupConfig
+  , StartupEnvSnapshot(..)
+  , snapshotPrimaryTrust
   , EnvError(..)
   , renderEnvError
   , parseEnvContent
@@ -24,7 +26,8 @@ module Hach.Env
   , resolveConfigWith
   , resolveConfigWithSettings
   , resolveEnvConfig
-  , resolveEnvConfigWithSettings
+  , resolveEnvConfigSnapshot
+  , resolveStartupCriticWithTrust
   , resolveTuiModelConfig
   , loadEnvConfig
   , loadProjectInstructions
@@ -35,6 +38,15 @@ module Hach.Env
   ) where
 
 import Hach.CredentialStore (readStartupContextBytes)
+import Hach.Critic
+  ( CriticFlags
+  , CriticResolveCtx(..)
+  , CriticResolvedStartup
+  , PrimaryTrust
+  , criticEnvNames
+  , resolveCriticConfigWith
+  , resolvePrimaryTrust
+  )
 import Hach.OpenRouterAuth (savedOpenRouterKey)
 import Hach.Memory (loadProjectInstructions, loadProjectInstructionsFile)
 import Hach.Settings
@@ -42,7 +54,7 @@ import Hach.Settings
   , SettingsError
   , defaultSettings
   , finiteNonNegativeUsd
-  , loadLayeredSettings
+  , loadLayeredSettingsWithUser
   , loadUserSettings
   , parseSessionEffortLevel
   , renderSettingsError
@@ -54,11 +66,14 @@ import Hach.Inference
   , antigravityEndpoint
   , xaiEndpoint
   , mkInferenceConnection
+  , mkNormalizedInferenceConnection
   , defaultInferenceEffort
   , openAIBaseUrl
+  , openAINormalizedBaseUrl
   , openCodeGoBaseUrl
   , openRouterBaseUrl
   , parseInferenceInterface
+  , parseNormalizedBaseUrl
   )
 import Hach.Types
   ( ToolProfile(..)
@@ -73,6 +88,7 @@ import Data.List (isPrefixOf)
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Traversable (for)
 import Data.Char (isSpace)
+import Data.Fixed (Pico)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -91,6 +107,25 @@ data EnvConfig model = EnvConfig
   , envSettings :: !Settings
   } deriving (Show, Eq)
 
+data StartupEnvSnapshot = StartupEnvSnapshot
+  { sesProcessEnv        :: !(Map Text Text)
+  , sesDotEnv            :: !(Map Text Text)
+  , sesUserSettings      :: !Settings
+  , sesWorkspaceSettings :: !Settings
+  } deriving (Eq)
+
+instance Show StartupEnvSnapshot where
+  show StartupEnvSnapshot{..} =
+    "StartupEnvSnapshot {processEnvEntries = " <> show (Map.size sesProcessEnv)
+      <> ", dotEnvEntries = " <> show (Map.size sesDotEnv)
+      <> ", settings = <redacted>}"
+
+snapshotPrimaryTrust :: InferenceFlags -> InferenceInterface -> StartupEnvSnapshot -> PrimaryTrust
+snapshotPrimaryTrust primaryFlags primaryIface StartupEnvSnapshot{..} =
+  resolvePrimaryTrust
+    (flagProvider primaryFlags) (flagBaseUrl primaryFlags)
+    primaryIface sesProcessEnv sesDotEnv sesUserSettings sesWorkspaceSettings
+
 -- | Effective permission mode for a run. Precedence:
 -- @--dangerously-skip-permissions@ > @--permission-mode@ flag > layered
 -- settings > 'ModeDefault'.
@@ -106,9 +141,9 @@ resolvePermissionMode mFlag skipPerms settings
 -- | Spending ceiling for a run. The CLI flag overrides settings.json.
 -- Non-finite or negative settings values are ignored.
 resolveMaxBudgetUsd
-  :: Maybe Double
+  :: Maybe Pico
   -> Settings
-  -> Maybe Double
+  -> Maybe Pico
 resolveMaxBudgetUsd mFlag settings =
   mFlag <|> (setMaxBudgetUsd settings >>= finiteNonNegativeUsd)
 
@@ -172,7 +207,9 @@ parseLineTwoModel rawLines =
   where
     cleanVal = T.dropAround (\c -> c == '"' || c == '\'' || isSpace c)
     stripExport s = fromMaybe s (T.stripPrefix "export " s)
-    notModels = ["HACH_PROVIDER", "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENCODE_API_KEY"]
+    notModels =
+      [ "HACH_PROVIDER", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENCODE_API_KEY" ]
+        ++ criticEnvNames
 
 -- | Parse key-value pairs from .env content, respecting comments and quotes.
 parseEnvContent :: Text -> Map Text Text
@@ -287,17 +324,15 @@ resolveExternalAgentConfig iface label endpoint ctx@InferenceContext{..} = do
 
 resolveOpenAICompatibleConfig :: InferenceContext -> Either String StartupConfig
 resolveOpenAICompatibleConfig ctx@InferenceContext{..} = do
-  let baseUrl = fromMaybe openAIBaseUrl
-        (flagBaseUrl ctxFlags
-          <|> Map.lookup "OPENAI_BASE_URL" ctxProcessEnv
-          <|> Map.lookup "OPENAI_BASE_URL" ctxDotEnv
-          <|> setLlmBaseUrl ctxSettings)
-      mKey = lookupNonBlank "OPENAI_API_KEY" ctx
+  nbu <- case flagBaseUrl ctxFlags <|> Map.lookup "OPENAI_BASE_URL" ctxProcessEnv <|> Map.lookup "OPENAI_BASE_URL" ctxDotEnv of
+    Just raw -> parseNormalizedBaseUrl raw
+    Nothing  -> Right (fromMaybe openAINormalizedBaseUrl (setLlmBaseUrl ctxSettings))
+  let mKey = lookupNonBlank "OPENAI_API_KEY" ctx
       mModel = (flagModel ctxFlags >>= nonBlankText)
         <|> lookupNonBlank "OPENAI_MODEL" ctx
         <|> (setModel ctxSettings >>= nonBlankText)
   if mKey == Nothing && mModel == Nothing then Left compatibleModelMissing else pure ()
-  conn <- mkKeyedConnection "OPENAI_API_KEY" InterfaceOpenAICompatible baseUrl mKey
+  conn <- mkNormalizedInferenceConnection "OPENAI_API_KEY" InterfaceOpenAICompatible nbu mKey
   pure (EnvConfig conn mModel ctxSettings)
   where
     compatibleModelMissing =
@@ -405,23 +440,24 @@ resolveEnvConfig
   -> Maybe FilePath   -- ^ Optional path to .env file
   -> IO (Either EnvError StartupConfig)
 resolveEnvConfig flags mDotEnvPath =
-  resolveEnvConfigWith flags mDotEnvPath (loadLayeredSettings ".")
+  fmap fst <$> resolveEnvConfigSnapshot flags mDotEnvPath Nothing
 
--- | Resolve configuration using settings already loaded for startup.
-resolveEnvConfigWithSettings :: InferenceFlags -> Maybe FilePath -> Settings -> IO (Either EnvError StartupConfig)
-resolveEnvConfigWithSettings flags mDotEnvPath settings =
-  resolveEnvConfigWith flags mDotEnvPath (pure (Right settings))
-
-resolveEnvConfigWith
-  :: InferenceFlags -> Maybe FilePath -> IO (Either SettingsError Settings) -> IO (Either EnvError StartupConfig)
-resolveEnvConfigWith flags mDotEnvPath loadSettings = runExceptT $ do
+resolveEnvConfigSnapshot
+  :: InferenceFlags
+  -> Maybe FilePath
+  -> Maybe (Settings, Settings, Settings)
+  -> IO (Either EnvError (StartupConfig, StartupEnvSnapshot))
+resolveEnvConfigSnapshot flags mDotEnvPath mPreloadedSettings = runExceptT $ do
   content <- case mDotEnvPath of
     Nothing -> pure Nothing
     Just path -> ExceptT (first (EnvDotEnvInvalid path . ioeGetErrorString) <$> tryIOError (readDotEnv path))
-  settings <- ExceptT (first EnvSettingsInvalid <$> loadSettings)
+  (userSettings, workspaceSettings, layeredSettings) <-
+    ExceptT (first EnvSettingsInvalid <$> maybe (loadLayeredSettingsWithUser ".") (pure . Right) mPreloadedSettings)
   ExceptT $ do
-    processEnv <- readInferenceEnv
-    first EnvConfigUnresolved <$> resolveStoredInferenceConfig flags processEnv content settings
+    processEnv <- readEnvVars (inferenceEnvNames ++ criticEnvNames)
+    let snapshot = StartupEnvSnapshot processEnv (maybe Map.empty parseEnvContent content) userSettings workspaceSettings
+    fmap (, snapshot) . first EnvConfigUnresolved
+      <$> resolveStoredInferenceConfig flags processEnv content layeredSettings
 
 -- An alternate catalog must not send process or saved credentials to an
 -- endpoint supplied by the workspace. The startup connection is reused as-is.
@@ -441,8 +477,34 @@ resolveTuiModelConfig iface model = do
         || (T.strip <$> Map.lookup "HACH_PROVIDER" env) == Just "openai-compatible"
         || (T.strip <$> setLlmProvider settings) == Just "openai-compatible"
 
+resolveStartupCriticWithTrust
+  :: PrimaryTrust
+  -> CriticFlags
+  -> InferenceInterface
+  -> Maybe Text
+  -> Maybe EffortLevel
+  -> StartupEnvSnapshot
+  -> IO (Either EnvError CriticResolvedStartup)
+resolveStartupCriticWithTrust primaryTrust flags primaryIface mPrimaryModel primaryEffort StartupEnvSnapshot{..} =
+  first EnvConfigUnresolved
+    <$> resolveCriticConfigWith (first T.unpack <$> savedOpenRouterKey)
+          CriticResolveCtx
+            { crcFlags = flags
+            , crcPrimaryIface = primaryIface
+            , crcPrimaryTrust = primaryTrust
+            , crcPrimaryModel = mPrimaryModel
+            , crcPrimaryEffort = primaryEffort
+            , crcProcessEnv = sesProcessEnv
+            , crcDotEnv = sesDotEnv
+            , crcUserSettings = sesUserSettings
+            , crcWorkspaceSettings = sesWorkspaceSettings
+            }
+
 readInferenceEnv :: IO (Map Text Text)
-readInferenceEnv = fmap (Map.fromList . catMaybes) . for inferenceEnvNames $ \name ->
+readInferenceEnv = readEnvVars inferenceEnvNames
+
+readEnvVars :: [Text] -> IO (Map Text Text)
+readEnvVars names = fmap (Map.fromList . catMaybes) . for names $ \name ->
   fmap ((,) name . T.pack) <$> lookupEnv (T.unpack name)
 
 readDotEnv :: FilePath -> IO (Maybe Text)
@@ -467,6 +529,8 @@ buildSystemPrompt mProjectGuidelines =
   let basePrompt =
         "You are an expert autonomous coding assistant. You have access to tools " <>
         "to inspect files, write code, run shell commands, and explore the workspace. " <>
+        "You can also invoke the `critic` tool for an independent devil's-advocate review of your work; " <>
+        "treat its feedback seriously against observed evidence, while keeping the user's requirements authoritative. " <>
         "Always inspect existing code before making changes, verify your work by running commands, " <>
         "and provide a concise final summary when complete."
   in case mProjectGuidelines of

@@ -1431,7 +1431,8 @@ cliModuleSpec = do
           , "-r", "--resume", "--session-id", "--effort", "--max-turns", "--max-budget-usd", "--autocompact"
           , "--append-system-prompt", "--add-dir", "-w", "--worktree"
           , "--init", "--exec", "--exec-timeout", "--permission-mode"
-          , "--dangerously-skip-permissions", "--provider", "--base-url", "--usage-log", "--"
+          , "--dangerously-skip-permissions", "--provider", "--base-url", "--usage-log"
+          , "--critic-provider", "--critic-model", "--critic-effort", "--critic-base-url", "--"
           ]
         documentedFlags = concatMap cliFlagNames cliFlags
 

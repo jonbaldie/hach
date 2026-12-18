@@ -11,6 +11,7 @@ module Hach.Interpreter.Pure
 import Hach.Core
 import Hach.Tools
 import Hach.Types
+import Data.Bifunctor (first)
 import Data.List (find)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -27,6 +28,7 @@ data MockEnv = MockEnv
   , mockEvents            :: ![AgentEvent]
   , mockGoalEvaluations   :: ![Text -> [Message] -> GoalEvaluation]
   , mockGoalEvaluationUsages :: ![Maybe TokenUsage]
+  , mockCriticResults     :: ![Maybe Text -> [Message] -> CriticResult]
   , mockPermissions       :: !(Text -> Text -> Bool)
   , mockHooks             :: !(HookEvent -> Text -> HookResult)
   , mockHookCalls         :: ![(HookEvent, Text)]  -- ^ Hook dispatches, oldest first
@@ -50,6 +52,7 @@ emptyMockEnv = MockEnv
   , mockEvents          = []
   , mockGoalEvaluations = []
   , mockGoalEvaluationUsages = []
+  , mockCriticResults   = []
   , mockPermissions     = \_ _ -> True
   , mockHooks           = \_ _ -> HookResult Nothing Nothing Nothing Nothing
   , mockHookCalls       = []
@@ -104,6 +107,7 @@ pureAlgebra = AgentAlgebra
   , interpMonotonicTime    = pure 0
   , interpGoalAttached     = pure True
   , interpEvaluate         = pureEvaluateGoal
+  , interpConsultCritic    = pureConsultCritic
   , interpCheckPermission  = purePermission
   , interpRunHook          = pureHook
   , interpSaveSession      = pureSaveSession
@@ -125,13 +129,13 @@ pureAlgebra = AgentAlgebra
   , interpResolveImport    = pureReadMockFile
   }
 
-purePrompt :: [Message] -> [ToolDef] -> PureM (Either Text AssistantResponse)
+purePrompt :: [Message] -> [ToolDef] -> PureM (Either (Text, Maybe TokenUsage) AssistantResponse)
 purePrompt msgs tools = do
   env <- getEnv
   case mockLLMSteps env of
     (stepFn : rest) -> do
       putEnv env { mockLLMSteps = rest }
-      pure (stepFn msgs tools)
+      pure (first (, Nothing) (stepFn msgs tools))
     [] ->
       pure (Right (AssistantResponse (Just "Mock finished.") [] Nothing))
 
@@ -250,6 +254,16 @@ attachEvaluationUsage :: Maybe TokenUsage -> GoalEvaluation -> GoalEvaluation
 attachEvaluationUsage Nothing evalRes = evalRes
 attachEvaluationUsage mUsage (GoalEvaluatorError err _) = GoalEvaluatorError err mUsage
 attachEvaluationUsage mUsage (GoalEvaluation verdict reason _) = GoalEvaluation verdict reason mUsage
+
+pureConsultCritic :: Maybe Text -> [Message] -> PureM CriticResult
+pureConsultCritic mFocus msgs = do
+  env <- getEnv
+  case mockCriticResults env of
+    (criticFn : rest) -> do
+      putEnv env { mockCriticResults = rest }
+      pure (criticFn mFocus msgs)
+    [] ->
+      pure (CriticUnavailable "No mock critic results configured.")
 
 purePermission :: Text -> Text -> PureM (Maybe PermissionDenial)
 purePermission tool args = do

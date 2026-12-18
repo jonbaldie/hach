@@ -37,7 +37,7 @@ import Hach.ExecutableFixture
 import Hach.InferenceFixture
 import Hach.Interpreter.IO (ioAlgebra, newIOEnv)
 import Hach.Sessions (listSessions, loadSession)
-import Hach.TUI.App (goalAgentConfig, runLiveGoal)
+import Hach.TUI.App (goalAgentConfig, runLiveGoalWithCriticHistory)
 import Hach.TUI.State (activateGoal, updateTui)
 import Hach.TUI.Types (RunState(..), TuiAction(..), TuiEvent(..), TuiStatus(..), WorkerEvent(..), activeTuiGoal, initialTuiState, tsConversation, tsRunState, tsStatus)
 import Hach.Types (AgentEvent(..), AssistantResponse(..), GoalEvaluation(..), GoalVerdict(..), HookEvent(..), Message(..), ToolProfile(..), defaultHookResult, initialGoalState, siCostUsd, siId, siModel, siProvider, siTurns)
@@ -520,7 +520,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
             actions `shouldBe` [ActionDetachGoal]
             atomically (writeTVar detached True)
           post event = case event of
-            WorkerCheckpoint history | not late, GoalGuidanceMsg{} : _ <- reverse history -> do
+            WorkerCheckpoint history _ | not late, GoalGuidanceMsg{} : _ <- reverse history -> do
               clear
               dispatch event
               tsConversation <$> readIORef state `shouldReturn` init history
@@ -537,8 +537,8 @@ spec = describe "TUI on a pseudo-terminal" $ do
                   _ -> pure ()
                 dispatch (WorkerAgent event)
             }
-      runLiveGoal StandardTools post detached algebra (goalAgentConfig env "sys" (Just 2) Nothing)
-        2 (initialGoalState condition) "original task" []
+      runLiveGoalWithCriticHistory StandardTools post detached algebra (goalAgentConfig env "sys" (Just 2) Nothing)
+        2 (initialGoalState condition) "original task" [] []
       readIORef prompts `shouldReturn` [[SystemMsg "sys", UserMsg "original task"]]
       readIORef hooks `shouldReturn` [HookStop, HookUserPromptSubmit]
       finished <- readIORef state

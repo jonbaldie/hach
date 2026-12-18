@@ -1,9 +1,17 @@
-{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 
 module Hach.Interpreter.IO
   ( IOEnv(..)
+  , ModelCatalogEndpoint
+  , ModelCatalog
+  , catalogEntriesFor
+  , endpointCatalogLoaded
+  , endpointCatalogEntries
+  , lookupModelCatalog
+  , replaceEndpointCatalog
+  , readIOModelCatalog
+  , replaceIOModelCatalog
   , IOEnvPermissions(..)
   , initializeProjectWorkspace
   , defaultIOEnvPermissions
@@ -21,11 +29,19 @@ module Hach.Interpreter.IO
   , runIO
   , evaluatorSystemPrompt
   , parseGoalEvaluation
+  , evaluateGoalIOWithTimeout
   , chatRequestFor
   , sessionInference
   ) where
 
 import Hach.Core
+import Hach.Critic
+  ( CriticPlan(..)
+  , ResolvedCritic(..)
+  , consultCriticWith
+  , renderTranscriptForReview
+  , resolveLiveCriticWithCatalog
+  )
 import Hach.ChatGPT.Responses (ResponsesReplay, sendChatGPTResponsesWithRetry)
 import Hach.Env (EnvConfig(envConnection, envModel), InferenceFlags(..), StartupConfig, inferenceEnvNames, noInferenceFlags, readDotEnv, resolveStoredInferenceConfig)
 import qualified Hach.Git as Git
@@ -49,7 +65,6 @@ import Control.Monad (when)
 import qualified Data.Aeson as Aeson
 import Data.Aeson ((.:), (.:?))
 import qualified Data.Aeson.Types as AesonTypes
-import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isAlphaNum, isAscii)
 import Data.Either (fromRight)
 import Data.Foldable (forM_)
@@ -57,7 +72,7 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find, nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -108,8 +123,11 @@ data IOEnv = IOEnv
   , ioCurrentWorktree  :: !(IORef (Maybe FilePath))
   , ioVerbose          :: !Bool
   , ioPerms            :: !PermissionRuntime
-  , ioSessionId         :: !Text
-  , ioEffortLevel       :: !(Maybe EffortLevel)
+  , ioSessionId          :: !Text
+  , ioEffortLevel        :: !(Maybe EffortLevel)
+  , ioImplicitEffort     :: !(Maybe EffortLevel)
+  , ioModelCatalogRef    :: !(IORef ModelCatalog)
+  , ioCriticPlan         :: !CriticPlan
   , ioUsageTelemetry    :: !(Maybe UsageTelemetrySink)
   , ioTelemetryEpoch    :: !(Maybe Int)
   , ioLastGoalEvalTarget :: !(IORef (Maybe (Text, Text)))
@@ -133,6 +151,7 @@ newIOEnvWithPermissions perms conn model workspace verbose = do
   modeBeforePlanRef <- newIORef Nothing
   wsRef <- newIORef workspace
   wtRef <- newIORef Nothing
+  catalogRef <- newIORef Map.empty
   goalEvalTargetRef <- newIORef Nothing
   pure IOEnv
     { ioManager           = mgr
@@ -146,8 +165,11 @@ newIOEnvWithPermissions perms conn model workspace verbose = do
     , ioCurrentWorktree   = wtRef
     , ioVerbose           = verbose
     , ioPerms             = PermissionRuntime modeRef modeBeforePlanRef (iopRules perms) (iopHooks perms)
-    , ioSessionId         = sessionId
-    , ioEffortLevel       = Nothing
+    , ioSessionId          = sessionId
+    , ioEffortLevel        = Nothing
+    , ioImplicitEffort     = Nothing
+    , ioModelCatalogRef    = catalogRef
+    , ioCriticPlan         = CriticInheritPrimary Nothing Nothing
     , ioUsageTelemetry    = Nothing
     , ioTelemetryEpoch    = Nothing
     , ioLastGoalEvalTarget = goalEvalTargetRef
@@ -204,6 +226,14 @@ currentIOWorkspaceScope env =
 currentIOWorktree :: IOEnv -> IO (Maybe FilePath)
 currentIOWorktree = readIORef . ioCurrentWorktree
 
+readIOModelCatalog :: IOEnv -> IO ModelCatalog
+readIOModelCatalog = readIORef . ioModelCatalogRef
+
+replaceIOModelCatalog :: IOEnv -> InferenceInterface -> Text -> [ModelInfo] -> IO ()
+replaceIOModelCatalog env iface endpoint entries =
+  atomicModifyIORef' (ioModelCatalogRef env) $ \catalog ->
+    (replaceEndpointCatalog iface endpoint entries catalog, ())
+
 data RenderedEvent
   = RenderSilent
   | RenderVerboseLines ![Text]
@@ -243,6 +273,8 @@ renderTurnEvent = \case
     RenderNotice msg
   LLMResponse mContent calls mUsage ->
     RenderVerboseLines (formatLLMResponseLines mContent calls mUsage)
+  PrimaryErrorUsage usage ->
+    RenderVerboseLines [formatPrimaryErrorUsageLine usage]
   PartialResponse delta ->
     RenderVerboseChunk delta
   ContextCompacted ->
@@ -273,6 +305,12 @@ formatLLMResponseLines mContent calls mUsage =
     callLines =
       ["<- Assistant requested " <> showText (length calls) <> " tool call(s)" | not (null calls)]
 
+formatPrimaryErrorUsageLine :: TokenUsage -> Text
+formatPrimaryErrorUsageLine TokenUsage{..} =
+  "\n[Primary Error Usage] " <> showText tuPromptTokens <> " prompt, "
+    <> showText tuCompletionTokens <> " completion, "
+    <> showText tuTotalTokens <> " total tokens"
+
 renderToolEvent :: ToolEvent -> RenderedEvent
 renderToolEvent = \case
   ToolCallDelta delta ->
@@ -283,6 +321,15 @@ renderToolEvent = \case
     RenderVerboseLines (formatToolResultLines name res)
   PostToolContext _ ->
     RenderSilent
+  CriticUsageEv prov model usage ->
+    RenderVerboseLines [formatCriticUsageLine prov model usage]
+
+formatCriticUsageLine :: Text -> Text -> TokenUsage -> Text
+formatCriticUsageLine prov model TokenUsage{..} =
+  "\n[Critic Usage (" <> prov <> "/" <> model <> ")] "
+    <> showText tuPromptTokens <> " prompt, "
+    <> showText tuCompletionTokens <> " completion, "
+    <> showText tuTotalTokens <> " total tokens"
 
 formatToolResultLines :: Text -> ToolResult -> [Text]
 formatToolResultLines name (ToolSuccess out) =
@@ -298,7 +345,7 @@ renderGoalEvent = \case
     RenderNotice ("Goal set: " <> cond)
   GoalEvaluatedEv _ _ ->
     RenderSilent
-  GoalEvaluationUsageEv usage ->
+  GoalEvaluationUsageEv _ usage ->
     RenderVerboseLines [formatGoalEvalUsageLine usage]
   GoalAchievedEv _ ->
     RenderSilent
@@ -308,7 +355,7 @@ renderGoalEvent = \case
     RenderSilent
   GoalBlockedEv _ ->
     RenderSilent
-  GoalCheckpointEv _ _ _ ->
+  GoalCheckpointEv _ _ _ _ ->
     RenderSilent
   GoalUpdatedEv _ ->
     RenderSilent
@@ -335,6 +382,10 @@ renderSessionPolicyEvent = \case
     RenderSilent
   HookTriggeredEv hook msg ->
     RenderVerboseLines ["\n[Hook " <> hook <> "] " <> msg]
+  PromptAdmittedEv _ ->
+    RenderSilent
+  PromptDeniedEv ->
+    RenderSilent
   SessionSavedEv sid ->
     RenderVerboseLines ["\n[Session Saved] " <> sid]
   NotificationSentEv msg ->
@@ -358,143 +409,176 @@ evaluatorSystemPrompt = T.intercalate "\n"
 parseGoalEvaluation :: Text -> GoalEvaluation
 parseGoalEvaluation = parseEvaluatorReply Nothing Nothing
 
+parsePlainEvaluatorVerdict :: Maybe Text -> Maybe TokenUsage -> Text -> Maybe GoalEvaluation
+parsePlainEvaluatorVerdict key usage content =
+  let (word, _) = T.span isWord (T.stripStart content)
+      cleaned = T.strip (redactCredential key content)
+  in case T.toLower word of
+       "yes" -> Just (GoalEvaluation GoalMet cleaned usage)
+       "no"  -> Just (GoalEvaluation GoalNotYetMet cleaned usage)
+       _     -> Nothing
+  where
+    isWord c = isAscii c && (isAlphaNum c || c == '_')
+
+parseEvaluatorJsonVerdict :: Maybe Text -> Maybe TokenUsage -> Aeson.Object -> AesonTypes.Parser GoalEvaluation
+parseEvaluatorJsonVerdict key usage o = do
+  ok <- o .: "ok"
+  reason <- o .:? "reason"
+  impossible <- o .:? "impossible"
+  let verdict | ok = GoalMet
+              | impossible == Just (Aeson.Bool True) = GoalImpossible
+              | otherwise = GoalNotYetMet
+      explanation = case reason of
+        Just (Aeson.String reasonText) -> T.strip (redactCredential key reasonText)
+        _ -> ""
+  pure (GoalEvaluation verdict explanation usage)
+
 parseEvaluatorReply :: Maybe Text -> Maybe TokenUsage -> Text -> GoalEvaluation
 parseEvaluatorReply key usage content =
   fromMaybe unreadable $ case T.breakOn "{" content of
     (_, rest) | T.null rest ->
-      let (word, _) = T.span isWord (T.stripStart content)
-      in case T.toLower word of
-        "yes" -> Just (evaluation GoalMet (T.strip content))
-        "no" -> Just (evaluation GoalNotYetMet (T.strip content))
-        _ -> Nothing
+      parsePlainEvaluatorVerdict key usage content
     (_, rest) ->
       Aeson.decodeStrict (TE.encodeUtf8 (fst (T.breakOnEnd "}" rest)))
-        >>= AesonTypes.parseMaybe (Aeson.withObject "goal verdict" parseVerdict)
+        >>= AesonTypes.parseMaybe (Aeson.withObject "goal verdict" (parseEvaluatorJsonVerdict key usage)) . redactJsonValue key
   where
-    isWord c = isAscii c && (isAlphaNum c || c == '_')
-    parseVerdict o = do
-      ok <- o .: "ok"
-      reason <- o .:? "reason"
-      impossible <- o .:? "impossible"
-      let verdict | ok = GoalMet
-                  | impossible == Just (Aeson.Bool True) = GoalImpossible
-                  | otherwise = GoalNotYetMet
-          explanation = case reason of
-            Just (Aeson.String reasonText) -> T.strip reasonText
-            _ -> ""
-      pure (evaluation verdict explanation)
-    evaluation verdict reason = GoalEvaluation verdict reason usage
     unreadable = GoalEvaluatorError
       ("unreadable verdict: " <> T.take 200 (diagnosticExcerpt key content)) usage
 
-renderGoalTranscript :: Int -> [Message] -> Text
-renderGoalTranscript budget messages =
-  case reverse (mapMaybe (fmap (truncateGoalText 6000) . renderGoalMessage) messages) of
-    [] -> ""
-    newest : rest
-      | goalLength newest > budget -> takeGoalChars budget newest
-      | otherwise -> T.intercalate "\n\n" (keepGoalTranscriptBlocks (budget - goalLength newest) [newest] rest)
+inheritedCriticEffort :: CriticPlan -> Maybe EffortLevel -> Maybe EffortLevel -> Maybe EffortLevel
+inheritedCriticEffort plan liveEffort implicit = case plan of
+  CriticInheritPrimary mModelOverride mEffortOverride
+    | isJust mModelOverride && isNothing mEffortOverride -> liveEffort <|> implicit
+    | otherwise -> liveEffort
+  CriticExplicitTarget{} -> liveEffort
 
-keepGoalTranscriptBlocks :: Int -> [Text] -> [Text] -> [Text]
-keepGoalTranscriptBlocks _ kept [] = kept
-keepGoalTranscriptBlocks remaining kept (block : older)
-  | cost <= remaining = keepGoalTranscriptBlocks (remaining - cost) (block : kept) older
-  | otherwise = "[earlier transcript omitted]" : kept
-  where
-    cost = goalLength block + 2
+consultCriticIO :: IOEnv -> Maybe Text -> [Message] -> IO CriticResult
+consultCriticIO env mFocus transcript = do
+  catalog <- readIOModelCatalog env
+  let effectiveEffort = inheritedCriticEffort (ioCriticPlan env) (ioEffortLevel env) (ioImplicitEffort env)
+  case resolveLiveCriticWithCatalog catalog (ioCriticPlan env) (ioConnection env) (ioModel env) effectiveEffort of
+    Left err -> pure (CriticUnavailable err)
+    Right resolved -> do
+      let conn = (rcConnection resolved) { icSessionId = Just (ioSessionId env) }
+      contextWindow <- resolveCriticContextWindow env conn catalog resolved
+      consultCriticWith (ioManager env) resolved { rcConnection = conn } (2 * contextWindow) mFocus transcript
 
-renderGoalMessage :: Message -> Maybe Text
-renderGoalMessage = \case
-  SystemMsg _ -> Nothing
-  UserMsg text -> Just ("User: " <> text)
-  GoalGuidanceMsg guidance -> Just ("Goal evaluator: " <> guidance)
-  GoalNoticeMsg notice -> Just ("Goal evaluator: " <> notice)
-  AssistantMsg content calls ->
-    Just ("Assistant: " <> T.intercalate "\n" (maybeToList content ++ map renderGoalToolCall calls))
-  ToolMsg _ name text ->
-    Just ("Tool result (" <> displayGoalToolName name <> "): " <> text)
-  ToolOutcomeMsg outcome _ name text ->
-    Just (goalToolOutcomeLabel outcome <> " (" <> displayGoalToolName name <> "): " <> text)
-
-displayGoalToolName :: Text -> Text
-displayGoalToolName name
-  | T.null name = "tool"
-  | otherwise = name
-
-goalToolOutcomeLabel :: ToolOutcome -> Text
-goalToolOutcomeLabel = \case
-  ToolOutcomeError -> "Tool error"
-  ToolOutcomeDenied -> "Tool denied"
-  ToolOutcomeCancelled -> "Tool cancelled"
-
-renderGoalToolCall :: ToolCall -> Text
-renderGoalToolCall call =
-  let raw = callArgsRaw call
-      args = case parseCallArgs call of
-        Right value -> TE.decodeUtf8 (LBS.toStrict (Aeson.encode value))
-        Left _ -> raw
-  in "[tool call " <> functionName call <> "(" <> truncateGoalText 400 args <> ")]"
-
-truncateGoalText :: Int -> Text -> Text
-truncateGoalText limit text
-  | extra <= 0 = text
-  | otherwise = takeGoalChars limit text <> "... [truncated " <> T.pack (show extra) <> " chars]"
-  where extra = goalLength text - limit
-
-takeGoalChars :: Int -> Text -> Text
-takeGoalChars limit text = T.take (go limit 0 text) text
-  where
-    go remaining !count rest = case T.uncons rest of
-      Just (c, tailText) | let width = if c > '\xffff' then 2 else 1, remaining >= width ->
-        go (remaining - width) (count + 1) tailText
-      _ -> count
+resolveCriticContextWindow :: IOEnv -> InferenceConnection -> ModelCatalog -> ResolvedCritic -> IO Int
+resolveCriticContextWindow env conn catalog resolved =
+  case rcContextWindow resolved of
+    Just n | n > 0 -> pure (min n (maxBound `div` 2))
+    _
+      | endpointCatalogLoaded conn catalog ->
+          pure (evaluatorContextWindow Nothing (rcModel resolved))
+      | icInterface conn == InterfaceOpenRouter
+      , icEndpoint conn == normalizedBaseUrlEndpoint openRouterNormalizedBaseUrl -> do
+          limits <- loadEvaluatorModelLimits env conn Nothing
+          pure (evaluatorContextWindow limits (rcModel resolved))
+      | otherwise -> pure (evaluatorContextWindow Nothing (rcModel resolved))
 
 evaluateGoalIO :: IOEnv -> Text -> [Message] -> IO GoalEvaluation
-evaluateGoalIO env condition transcript = do
-  result <- race (threadDelay (timeoutSeconds * 1000000)) evaluate
-  pure $ case result of
-    Left () -> GoalEvaluatorError ("timed out after " <> T.pack (show timeoutSeconds) <> " seconds") Nothing
-    Right evaluation -> evaluation
-  where
-    timeoutSeconds = 30
-    evaluate = do
-      writeIORef (ioLastGoalEvalTarget env) Nothing
-      modelOverride <- nonBlankEnv "ANTHROPIC_DEFAULT_HAIKU_MODEL"
-      provider <- fmap T.toLower <$> nonBlankEnv "CLAUDE_CODE_GOAL_PROVIDER"
-      effort <- nonBlankEnv "CLAUDE_CODE_GOAL_REASONING_EFFORT"
-      evaluatorTarget env modelOverride provider >>= \case
-        Left err -> pure (GoalEvaluatorError err Nothing)
-        Right target@(conn, model, _) -> do
-          result <- ask effort target
-          case result of
-            GoalEvaluatorError err _
-              | icInterface conn == InterfaceOpenAICompatible
-              , conn /= ioConnection env || model /= ioModel env
-              , missingCompatibleModel model err -> selectEvaluatorTarget env (ioConnection env) Nothing >>= ask effort
-            _ -> pure result
+evaluateGoalIO = evaluateGoalIOWithTimeout (30 * 1000000)
 
-    ask effort (conn, model, contextWindow) =
-      if T.null (T.strip model)
-        then pure (GoalEvaluatorError "no model to run on" Nothing)
-        else do
-          writeIORef (ioLastGoalEvalTarget env) (Just (interfaceName (icInterface conn), model))
-          let history = renderGoalTranscript (2 * contextWindow) transcript
-              prompt = "<transcript>\n" <> history <> "\n</transcript>\n\n"
-                <> "Based on the conversation transcript above, has the following stopping condition been satisfied? Answer based on transcript evidence only.\nCondition: "
-                <> condition
-              request = ChatRequest model [SystemMsg evaluatorSystemPrompt, UserMsg prompt] [] Nothing
-                (case maybe (defaultInferenceEffort (icInterface conn)) (either (const Nothing) Just . parseEffortLevel) effort of
-                   Just e | e /= EffortNone -> Just e
-                   _ -> Nothing)
-          response <- sendInferenceWithMaxTokens 512 (ioManager env) conn { icSessionId = Just (ioSessionId env) } request
-          pure $! case response of
+evaluateGoalIOWithTimeout :: Int -> IOEnv -> Text -> [Message] -> IO GoalEvaluation
+evaluateGoalIOWithTimeout timeoutMicros env condition transcript = do
+  attemptsRef <- newIORef []
+  result <- race (threadDelay (max 1 timeoutMicros)) (runGoalEvaluation attemptsRef env condition transcript)
+  case result of
+    Left () -> do
+      recorded <- reverse <$> readIORef attemptsRef
+      let totalUsage = foldl' combineTokenUsage Nothing (map (Just . geauUsage) recorded)
+          timeoutSecs = max 1 (timeoutMicros `div` 1000000)
+      pure (GoalEvaluatorErrorData ("timed out after " <> T.pack (show timeoutSecs) <> " seconds") totalUsage recorded)
+    Right evaluation -> pure evaluation
+
+runGoalEvaluation :: IORef [GoalEvalAttemptUsage] -> IOEnv -> Text -> [Message] -> IO GoalEvaluation
+runGoalEvaluation attemptsRef env condition transcript = do
+  writeIORef (ioLastGoalEvalTarget env) Nothing
+  modelOverride <- nonBlankEnv "ANTHROPIC_DEFAULT_HAIKU_MODEL"
+  provider <- fmap T.toLower <$> nonBlankEnv "CLAUDE_CODE_GOAL_PROVIDER"
+  effort <- nonBlankEnv "CLAUDE_CODE_GOAL_REASONING_EFFORT"
+  evaluatorTarget env modelOverride provider >>= \case
+    Left err -> pure (GoalEvaluatorError err Nothing)
+    Right target@(conn, model, _) -> do
+      let ask = askEvaluatorTarget attemptsRef env condition transcript
+      result <- ask effort target
+      maybeRetryCompatibleGoal env effort conn model result ask
+
+evaluatorRequestEffort :: InferenceInterface -> Maybe Text -> Maybe EffortLevel
+evaluatorRequestEffort iface effort =
+  case maybe (defaultInferenceEffort iface) (either (const Nothing) Just . parseEffortLevel) effort of
+    Just e | e /= EffortNone -> Just e
+    _ -> Nothing
+
+attachGoalAttempt :: Text -> Text -> GoalEvaluation -> GoalEvaluation
+attachGoalAttempt prov model = \case
+  GoalEvaluationData v r u _ ->
+    GoalEvaluationData v r u (maybe [] (pure . GoalEvalAttemptUsage prov model) u)
+  GoalEvaluatorErrorData err u _ ->
+    GoalEvaluatorErrorData err u (maybe [] (pure . GoalEvalAttemptUsage prov model) u)
+
+askEvaluatorTarget
+  :: IORef [GoalEvalAttemptUsage]
+  -> IOEnv -> Text -> [Message] -> Maybe Text -> (InferenceConnection, Text, Int)
+  -> IO GoalEvaluation
+askEvaluatorTarget attemptsRef env condition transcript effort (conn, model, contextWindow)
+  | T.null (T.strip model) = pure (GoalEvaluatorError "no model to run on" Nothing)
+  | otherwise = do
+      let prov = interfaceName (icInterface conn)
+      writeIORef (ioLastGoalEvalTarget env) (Just (prov, model))
+      let history = renderTranscriptForReview (2 * contextWindow) transcript
+          prompt = "<transcript>\n" <> history <> "\n</transcript>\n\n"
+            <> "Based on the conversation transcript above, has the following stopping condition been satisfied? Answer based on transcript evidence only.\nCondition: "
+            <> condition
+          request = ChatRequest model [SystemMsg evaluatorSystemPrompt, UserMsg prompt] [] Nothing
+            (evaluatorRequestEffort (icInterface conn) effort)
+      response <- sendInferenceWithMaxTokens 512 (ioManager env) conn { icSessionId = Just (ioSessionId env) } request
+      let rawEval = case response of
             Left (err, usage) -> GoalEvaluatorError err usage
             Right AssistantResponse{..} -> case respContent of
               Just text | not (T.null (T.strip text)) -> parseEvaluatorReply (icApiKey conn) respUsage text
               _ -> GoalEvaluatorError "empty evaluator response" respUsage
+          attributed = attachGoalAttempt prov model rawEval
+      forM_ (goalEvaluationAttempts attributed) $ \attempt ->
+        atomicModifyIORef' attemptsRef (\acc -> (attempt : acc, ()))
+      pure $! attributed
 
--- Compatible endpoints have no local model catalog. Only a model-specific
--- rejection counts as a lookup miss; a missing route or failed run does not.
+hasReportedCost :: Maybe TokenUsage -> Bool
+hasReportedCost mUsage = maybe False (> 0) (mUsage >>= tuCost)
+
+goalEvalUsageOf :: GoalEvaluation -> Maybe TokenUsage
+goalEvalUsageOf (GoalEvaluation _ _ u) = u
+goalEvalUsageOf (GoalEvaluatorError _ u) = u
+
+prependGoalEvaluationUsage :: GoalEvaluation -> GoalEvaluation -> GoalEvaluation
+prependGoalEvaluationUsage firstEval secondEval =
+  let combinedUsage = combineTokenUsage (goalEvalUsageOf firstEval) (goalEvalUsageOf secondEval)
+      combinedAttempts = goalEvaluationAttempts firstEval ++ goalEvaluationAttempts secondEval
+  in case secondEval of
+       GoalEvaluationData verdict reason _ _ ->
+         GoalEvaluationData verdict reason combinedUsage combinedAttempts
+       GoalEvaluatorErrorData err _ _ ->
+         GoalEvaluatorErrorData err combinedUsage combinedAttempts
+
+shouldRetryCompatibleGoal :: IOEnv -> InferenceConnection -> Text -> GoalEvaluation -> Bool
+shouldRetryCompatibleGoal env conn model = \case
+  GoalEvaluatorError err mUsage ->
+    icInterface conn == InterfaceOpenAICompatible
+      && (conn /= ioConnection env || model /= ioModel env)
+      && missingCompatibleModel model err
+      && not (hasReportedCost mUsage)
+  GoalEvaluation{} -> False
+
+maybeRetryCompatibleGoal
+  :: IOEnv -> Maybe Text -> InferenceConnection -> Text -> GoalEvaluation
+  -> (Maybe Text -> (InferenceConnection, Text, Int) -> IO GoalEvaluation)
+  -> IO GoalEvaluation
+maybeRetryCompatibleGoal env effort conn model result ask
+  | shouldRetryCompatibleGoal env conn model result = do
+      retryResult <- selectEvaluatorTarget env (ioConnection env) Nothing >>= ask effort
+      pure (prependGoalEvaluationUsage result retryResult)
+  | otherwise = pure result
+
 missingCompatibleModel :: Text -> Text -> Bool
 missingCompatibleModel model err = any matches ["400", "404", "422"]
   where
@@ -561,7 +645,7 @@ loadEvaluatorModelLimits
   :: IOEnv -> InferenceConnection -> Maybe Text -> IO (Maybe (Map Text Int))
 loadEvaluatorModelLimits env conn requested = case icInterface conn of
   InterfaceOpenRouter -> do
-    cached <- openRouterCacheFilePath >>= maybe (pure Nothing) loadOpenRouterModelsCache
+    cached <- openRouterCacheFilePath >>= maybe (pure Nothing) (loadOpenRouterModelsCacheFor (icApiKey conn))
     case (cached, requested) of
       -- Isolate the metadata helper's catch-all offline fallback so a
       -- cancelled lookup never goes on to issue a completion request.
@@ -570,7 +654,7 @@ loadEvaluatorModelLimits env conn requested = case icInterface conn of
   _ -> pure Nothing
 
 evaluatorContextWindow :: Maybe (Map Text Int) -> Text -> Int
-evaluatorContextWindow limits model = case limits >>= Map.lookup model of
+evaluatorContextWindow limits model = case limits >>= (`modelContextLimit` model) of
   Just n | n > 0 -> min n (maxBound `div` 2)
   _ -> 200000
 
@@ -598,16 +682,17 @@ findCachedModel name ids =
     needle = T.toLower name
 
 -- The goal evaluator has its own transcript and never replaces the tool loop's replay state.
-sessionInference :: [IO Bool] -> IOEnv -> ChatRequest -> IO (Either Text AssistantResponse)
+sessionInference
+  :: [IO Bool] -> IOEnv -> ChatRequest -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
 sessionInference retry IOEnv{..} req@ChatRequest{..}
   | icInterface ioConnection == InterfaceChatGPT = do
       prior <- readIORef ioPlanReplay
       result <- sendChatGPTResponsesWithRetry retry prior ioManager reqModel reqMessages reqTools reqToolChoice reqEffort
       case result of
         Right (answer, next) -> writeIORef ioPlanReplay (Just next) >> pure (Right answer)
-        Left (err, _) -> pure (Left err)
-  | not (null retry) = sendInteractiveInference retry ioManager sessionConnection req
-  | otherwise = sendInference ioManager sessionConnection req
+        Left failure -> pure (Left failure)
+  | not (null retry) = sendInteractiveInferenceWithUsage retry ioManager sessionConnection req
+  | otherwise = sendInferenceWithUsage ioManager sessionConnection req
   where
     sessionConnection = ioConnection { icSessionId = Just ioSessionId }
 
@@ -637,6 +722,7 @@ ioAlgebraWithAsyncHookFailure logger asyncHookFailure env = AgentAlgebra
   , interpTool             = ioToolHandler logger env
   , interpLog              = ioLogHandler logger env
   , interpEvaluate         = evaluateGoalIO env
+  , interpConsultCritic    = consultCriticIO env
   , interpGoalAttached     = pure True
   , interpMonotonicTime    = getMonotonicTime
   , interpCheckPermission  = ioPermissionHandler env
@@ -664,7 +750,7 @@ ioAlgebraWithAsyncHookFailure logger asyncHookFailure env = AgentAlgebra
   , interpResolveImport    = ioResolveImportHandler env
   }
 
-ioPromptHandler :: IOEnv -> [Message] -> [ToolDef] -> IO (Either Text AssistantResponse)
+ioPromptHandler :: IOEnv -> [Message] -> [ToolDef] -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
 ioPromptHandler env msgs tools =
   sessionInference [] env (chatRequestFor env msgs tools (Just "auto"))
 
@@ -738,6 +824,8 @@ recordIOUsageTelemetry env ev sink = do
     (ioTelemetryEpoch env) provider model ev
 
 resolveTelemetryTarget :: IOEnv -> AgentEvent -> IO (Text, Text)
+resolveTelemetryTarget _ (EvCriticUsage provider model _) = pure (provider, model)
+resolveTelemetryTarget _ (EvGoalEvaluationAttemptUsage provider model _) = pure (provider, model)
 resolveTelemetryTarget env (EvGoalEvaluationUsage _) = do
   mTarget <- atomicModifyIORef' (ioLastGoalEvalTarget env) (Nothing,)
   pure (fromMaybe (interfaceName (icInterface (ioConnection env)), ioModel env) mTarget)

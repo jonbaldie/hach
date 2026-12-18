@@ -14,7 +14,9 @@ module Hach.TUI.Types
   , ToolCard(ToolCardData, ToolCard, tcId, tcName, tcArgs, tcLifecycle, tcExpanded, tcContext, tcPendingRun)
   , toolCardModelOutput
   , PermissionPrompt(..)
-  , TranscriptItem(..)
+  , TranscriptItem(TiUserData, TiUser, TiAssistant, TiSystem, TiNotice, TiToolCard)
+  , userItemModelText
+  , isNoticeItem
   , Transcript(..)
   , emptyTranscript
   , transcriptNull
@@ -26,6 +28,7 @@ module Hach.TUI.Types
   , transcriptLast
   , transcriptLastAssistant
   , appendTranscript
+  , transcriptAdmitUserPrompt
   , transcriptSlice
   , selectManualTranscript
   , transcriptToggleTool
@@ -46,18 +49,24 @@ module Hach.TUI.Types
 
     -- * State
   , TuiState(..)
+  , ActiveCriticAssistant(..)
+  , ActiveCriticTurn(..)
+  , emptyActiveCriticTurn
+  , startActiveCriticTurn
   , ThemePolarity(..)
   , ThemeSource(..)
   , ThemeDetectionSource(..)
   , ThemeResolution(..)
   , applyThemeResolution
   , RunState(..)
+  , runStateGeneration
   , TranscriptScrollMode(..)
   , TranscriptViewport(..)
   , TranscriptWindow(..)
   , TranscriptWindowOrigin(..)
   , TranscriptScrollEffect(..)
   , activeTuiGoal
+  , persistedTuiGoal
   , initialTuiState
   , promptCompletion
   , promptBuffer
@@ -126,7 +135,7 @@ import Hach.Skills (SkillCatalog, inputSlashCompletion)
 import Hach.TUI.Models
 import Hach.TUI.Prompt (PromptBuffer, promptBuffer, promptText, caretFromEnd, leftCharsReversed)
 import Hach.TUI.Theme (ThemeDetectionSource(..), ThemePolarity(..), ThemeResolution(..), ThemeSource(..))
-import Hach.Types (AgentEvent, EffortLevel, GoalState(..), GoalStatus(..), Message, PermissionMode (..), SessionTokenUsage, TokenUsage, ToolResult, initialSessionTokenUsage, modelContextLimit, toolResultToText)
+import Hach.Types (AgentEvent, EffortLevel, GoalState(..), GoalStatus(..), Message(..), PermissionMode (..), SessionTokenUsage, TokenUsage, ToolCall, ToolResult, initialSessionTokenUsage, modelContextLimit, toolResultToText)
 import Control.Applicative ((<|>))
 import Data.Foldable (toList)
 import Data.List (find, nub)
@@ -219,12 +228,29 @@ toolCardModelOutput ToolCardData{..} = tcContext <|> case tcLifecycle of
 
 -- | Screen element representing a single chronological entry in the transcript.
 data TranscriptItem
-  = TiUser !Text
+  = TiUserData !Text !(Maybe Text)
   | TiAssistant !Text
   | TiSystem !Text
   | TiNotice !Text
   | TiToolCard !ToolCard
   deriving (Show, Eq)
+
+pattern TiUser :: Text -> TranscriptItem
+pattern TiUser u <- TiUserData u _
+  where TiUser u = TiUserData u Nothing
+
+{-# COMPLETE TiUser, TiAssistant, TiSystem, TiNotice, TiToolCard #-}
+
+userItemModelText :: TranscriptItem -> Maybe Text
+userItemModelText (TiUserData visible mAdmitted) = Just (fromMaybe visible mAdmitted)
+userItemModelText _ = Nothing
+
+isNoticeItem :: TranscriptItem -> Bool
+isNoticeItem TiNotice{}    = True
+isNoticeItem TiUserData{}  = False
+isNoticeItem TiAssistant{} = False
+isNoticeItem TiSystem{}    = False
+isNoticeItem TiToolCard{}  = False
 
 type DialogueItem = TranscriptItem
 type ToolItem = ToolCard
@@ -332,6 +358,25 @@ appendTranscript items tr0 =
           _ -> tr { trItems = items' }
       updated = foldl' step tr0 items
   in updated { trVersion = trVersion tr0 + 1 }
+
+transcriptAdmitUserPrompt :: Maybe Int -> Text -> Transcript -> Transcript
+transcriptAdmitUserPrompt Nothing _ tr = tr
+transcriptAdmitUserPrompt (Just minIdx) effectivePrompt tr@Transcript{..}
+  | T.null effectivePrompt = tr
+  | otherwise = go (Seq.length trItems - 1)
+  where
+    go idx
+      | idx < minIdx = tr
+      | otherwise = case Seq.lookup idx trItems of
+          Nothing -> tr
+          Just (TiNotice _) -> go (idx - 1)
+          Just (TiUserData visible _) ->
+            let mAdmitted = if effectivePrompt == visible then Nothing else Just effectivePrompt
+            in tr
+                 { trItems = Seq.update idx (TiUserData visible mAdmitted) trItems
+                 , trVersion = trVersion + 1
+                 }
+          Just _ -> tr
 
 -- | O(log N + (end - start)) slice of @(itemIndex, item)@ for @[start .. end)@.
 transcriptSlice :: Int -> Int -> Transcript -> [(Int, TranscriptItem)]
@@ -496,6 +541,28 @@ transcriptCancelUnresolved tr@Transcript{..}
 data RunState = RunIdle !Int | RunActive !Int
   deriving (Show, Eq)
 
+runStateGeneration :: RunState -> Int
+runStateGeneration (RunIdle n)   = n
+runStateGeneration (RunActive n) = n
+
+data ActiveCriticAssistant = ActiveCriticAssistant
+  { acaContent      :: !(Maybe Text)
+  , acaAllCalls     :: ![ToolCall]
+  , acaPendingCalls :: ![ToolCall]
+  , acaResultsRev   :: ![Message]
+  } deriving (Show, Eq)
+
+data ActiveCriticTurn = ActiveCriticTurn
+  { actCompletedRev :: ![Message]
+  , actCurrent      :: !(Maybe ActiveCriticAssistant)
+  } deriving (Show, Eq)
+
+emptyActiveCriticTurn :: ActiveCriticTurn
+emptyActiveCriticTurn = ActiveCriticTurn [] Nothing
+
+startActiveCriticTurn :: Text -> ActiveCriticTurn
+startActiveCriticTurn prompt = ActiveCriticTurn [UserMsg prompt] Nothing
+
 data TranscriptScrollMode = FollowTail | BrowseHistory | FollowSelectedTool
   deriving (Show, Eq)
 
@@ -530,9 +597,14 @@ data TuiState = TuiState
   , tsTranscript         :: !Transcript
   , tsConversation       :: ![Message]
     -- ^ Canonical Core history for model calls and session persistence.
+  , tsCriticHistory      :: ![Message]
+    -- ^ Uncompacted Core history preserved across compaction for Critic review, reset on session clear (/clear, /new, or unfocused c).
   , tsSessionEpoch       :: !Int
     -- ^ Incremented on @/clear@ (or unfocused @c@) so the TUI runtime rotates
     -- to a fresh session id instead of overwriting the previous saved session.
+  , tsSessionFirstRunId  :: !Int
+    -- ^ Lowest worker generation belonging to the current session; queued
+    -- billing events from earlier cleared sessions are ignored.
   , tsManualCompactions  :: !Int
     -- ^ Incremented when @/compact@ rewrites @tsConversation@ so telemetry can record it.
   , tsIncurredSpendUsd   :: !Double
@@ -558,13 +630,16 @@ data TuiState = TuiState
   , tsUsageStatus        :: !UsageStatus
   , tsSkills             :: !SkillCatalog
   , tsGoalState          :: !(Maybe GoalState)
+  , tsPendingGoalPrev    :: !(Maybe (Maybe GoalState))
   , tsLastAchievedGoal   :: !(Maybe GoalState)
   , tsRunState           :: !RunState
   , tsRunTranscriptStart :: !(Maybe Int)
     -- ^ Transcript index where the active run began, so interrupting before
     -- the worker commits can preserve the cancelled turn in 'tsConversation'.
+  , tsActiveCriticTurn   :: !(Maybe ActiveCriticTurn)
   , tsRunUsesGoal        :: !Bool
   , tsQueuedGoal         :: !Bool
+  , tsPromptAdmitted     :: !Bool
   , tsPermissionMode     :: !PermissionMode
   , tsPendingAsk         :: !(Maybe PermissionPrompt)
   , tsTheme              :: !(Maybe Text)
@@ -591,10 +666,18 @@ data TuiState = TuiState
     -- ^ Model metadata context limits.
   } deriving (Show, Eq)
 
+activeGoalOnly :: GoalState -> Maybe GoalState
+activeGoalOnly goal
+  | gsStatus goal == GoalActive = Just goal
+  | otherwise                   = Nothing
+
 activeTuiGoal :: TuiState -> Maybe GoalState
-activeTuiGoal state = case tsGoalState state of
-  Just goal | gsStatus goal == GoalActive -> Just goal
-  _ -> Nothing
+activeTuiGoal state = tsGoalState state >>= activeGoalOnly
+
+persistedTuiGoal :: TuiState -> Maybe Text
+persistedTuiGoal state = case tsPendingGoalPrev state of
+  Just mPrior -> gsCondition <$> (mPrior >>= activeGoalOnly)
+  Nothing     -> gsCondition <$> activeTuiGoal state
 
 tuiModelTarget :: TuiState -> ModelTarget
 tuiModelTarget state = ModelTarget (tsProvider state) (tsModelName state)
@@ -641,7 +724,9 @@ initialTuiState model maxTurns = TuiState
   , tsInputBuffer        = ""
   , tsTranscript         = emptyTranscript
   , tsConversation       = []
+  , tsCriticHistory      = []
   , tsSessionEpoch       = 0
+  , tsSessionFirstRunId  = 1
   , tsManualCompactions  = 0
   , tsIncurredSpendUsd   = 0
   , tsTranscriptScroll   = 0
@@ -662,11 +747,14 @@ initialTuiState model maxTurns = TuiState
   , tsUsageStatus        = UsageVerified
   , tsSkills             = Map.empty
   , tsGoalState          = Nothing
+  , tsPendingGoalPrev    = Nothing
   , tsLastAchievedGoal   = Nothing
   , tsRunState           = RunIdle 0
   , tsRunTranscriptStart = Nothing
+  , tsActiveCriticTurn   = Nothing
   , tsRunUsesGoal        = False
   , tsQueuedGoal         = False
+  , tsPromptAdmitted     = True
   , tsPermissionMode     = ModeDefault
   , tsPendingAsk         = Nothing
   , tsTheme              = Nothing
@@ -753,11 +841,11 @@ data TuiEvent
 
 data WorkerEvent
   = WorkerAgent !AgentEvent
-  | WorkerCheckpoint ![Message]
+  | WorkerCheckpoint ![Message] ![Message]
   | WorkerCheckpointWritten
-  | WorkerGoalResolved !GoalState ![Message] ![AgentEvent]
-  | WorkerFinished !(Maybe [Message]) !AgentEvent
-  | WorkerGoalFinished ![AgentEvent] !(Maybe [Message]) !AgentEvent
+  | WorkerGoalResolved !GoalState ![Message] ![Message] ![AgentEvent]
+  | WorkerFinished !(Maybe ([Message], [Message])) !AgentEvent
+  | WorkerGoalFinished ![AgentEvent] !(Maybe ([Message], [Message])) !AgentEvent
   deriving (Show, Eq)
 
 -- | Outcome of an IO-backed slash command, reported back into the transcript.

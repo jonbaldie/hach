@@ -37,6 +37,7 @@ module Hach.Tools
   , taskStopToolDef
   , askUserQuestionToolDef
   , endConversationToolDef
+  , criticToolDef
 
     -- * Argument Parsing
   , ReadFileArgs(..)
@@ -64,6 +65,7 @@ module Hach.Tools
   , TaskUpdateArgs(..)
   , TaskStopArgs(..)
   , AskUserQuestionArgs(..)
+  , CriticArgs(..)
 
     -- * Capability Registry
     , resolveTool
@@ -101,6 +103,7 @@ module Hach.Tools
   , parseTaskUpdateArgs
   , parseTaskStopArgs
   , parseAskUserQuestionArgs
+  , parseCriticArgs
 
     -- * Output Truncation
   , truncateToolOutput
@@ -185,7 +188,7 @@ import Hach.Version (userAgent)
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Concurrent.Async (wait, withAsync)
-import Control.Monad (unless, when)
+import Control.Monad (unless, when, (>=>))
 import Hach.Exception (trySync)
 import Data.Aeson
   ( FromJSON(..), (.:), (.:?), (.!=), object, (.=)
@@ -674,6 +677,21 @@ endConversationToolDef = ToolDef
   , toolParameters = object [ "type" .= ("object" :: Text), "properties" .= object [] ]
   }
 
+criticToolDef :: ToolDef
+criticToolDef = ToolDef
+  { toolName = "critic"
+  , toolDescription = "Consult an independent single-shot Critic over the current session transcript for devil's-advocate feedback on claims, assumptions, edge cases, and gaps."
+  , toolParameters = object
+      [ "type" .= ("object" :: Text)
+      , "properties" .= object
+          [ "focus" .= object
+              [ "type" .= ("string" :: Text)
+              , "description" .= ("Optional area or question for the Critic to scrutinize" :: Text)
+              ]
+          ]
+      ]
+  }
+
 toolsForProfile :: ToolProfile -> [ToolDef]
 toolsForProfile StandardTools = allToolDefs
 toolsForProfile Slimline = [ToolDef "bash" ("Workspace Bash." <> shellLogGuidance) $ object
@@ -970,6 +988,13 @@ instance FromJSON AskUserQuestionArgs where
     askQuestionOptions <- o .:? "options" .!= []
     pure AskUserQuestionArgs{..}
 
+newtype CriticArgs = CriticArgs { criticFocus :: Maybe Text }
+  deriving (Show, Eq)
+
+instance FromJSON CriticArgs where
+  parseJSON = Aeson.withObject "CriticArgs" $ \o ->
+    CriticArgs <$> o .:? "focus"
+
 parseEditArgs :: ToolCall -> Either String EditArgs
 parseEditArgs = parseArgsWith
 
@@ -1024,6 +1049,9 @@ parseTaskStopArgs = parseArgsWith
 parseAskUserQuestionArgs :: ToolCall -> Either String AskUserQuestionArgs
 parseAskUserQuestionArgs = parseArgsWith
 
+parseCriticArgs :: ToolCall -> Either String CriticArgs
+parseCriticArgs = parseArgsWith
+
 --------------------------------------------------------------------------------
 -- Unified Tool Capability Registry
 --------------------------------------------------------------------------------
@@ -1076,12 +1104,15 @@ toolRegistry =
   , registration "EnterPlanMode" ["EnterPlanMode", "enter_plan_mode"] AuthorityInteraction [enterPlanModeToolDef] (noArgs (const (Right ()))) noTarget (const (const (pure (ToolSuccess "Entered plan mode. The agent is now in read-only planning mode."))))
   , registration "ExitPlanMode" ["ExitPlanMode", "exit_plan_mode"] AuthorityInteraction [exitPlanModeToolDef] (noArgs (const (Right ()))) noTarget (const (const (pure (ToolSuccess "Exited plan mode."))))
   , registration "EndConversation" ["EndConversation", "end_conversation"] AuthorityInteraction [endConversationToolDef] (noArgs (const (Right ()))) noTarget (\_ _ -> pure (ToolError "Ending the conversation via this tool is not implemented."))
+  , registration "critic" ["critic"] AuthorityRead [criticToolDef] (optionalTarget parseCriticArgs criticFocus) noTarget (\_ _ -> pure (ToolError "critic tool requires an active session transcript."))
   ]
   where
     subagentsUnavailable = pure (ToolError "Subagents are not implemented.")
     registration canonical aliases authority definitions resolver partial executor =
       ToolRegistration canonical aliases authority definitions (fmap ((,) authority) . resolver) partial executor
     target parser get call = fmap (Just . get) (parsed parser call)
+    optionalTarget parser get call = fmap (get >=> nonBlankTarget) (parsed parser call)
+    nonBlankTarget t = let stripped = T.strip t in if T.null stripped then Nothing else Just stripped
     noArgs parser call = case parser call of
       Right _ -> case parseCallArgs call of
         Right (Aeson.Object _) -> Right Nothing

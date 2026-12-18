@@ -11,12 +11,33 @@ module Hach.Types
   , Message(..)
   , AssistantResponse(..)
   , parseCallArgs
+  , redactCredential
+  , redactJsonValue
+  , redactJsonText
+  , redactAssistantResponse
   , TokenUsage(..)
   , mkTokenUsage
+  , safeAddInt
+  , combineTokenUsage
+  , parseExactUsdPico
+  , parseJsonUsdPico
+  , parseJsonSignedUsdPico
+  , nonNegativeUsdPico
+  , picoToUsdDouble
+  , RawUsageFields(..)
+  , emptyRawUsageFields
+  , mergeRawUsageFields
+  , parseRawUsageFields
+  , extractObjectRawUsage
+  , finalizeRawUsageFields
+  , parseResilientTokenUsage
+  , extractObjectUsage
   , SessionTokenUsage(..)
   , initialSessionTokenUsage
   , addUsageToSession
+  , addCriticUsageToSession
   , validModelId
+  , dedupFirstBy
   , modelContextLimit
   , contextSaturationPercent
 
@@ -25,10 +46,22 @@ module Hach.Types
   , ToolDef(..)
   , ToolResult(..)
   , toolResultToText
+  , CriticResult(..)
 
     -- * Goal Evaluation
   , GoalVerdict(..)
-  , GoalEvaluation(..)
+  , GoalEvalAttemptUsage(..)
+  , GoalEvaluation
+      ( GoalEvaluationData
+      , GoalEvaluatorErrorData
+      , GoalEvaluation
+      , GoalEvaluatorError
+      , geVerdict
+      , geReason
+      , geUsage
+      , geAttemptUsages
+      )
+  , goalEvaluationAttempts
   , GoalStatus(..)
   , goalStatusName
   , GoalState(..)
@@ -73,11 +106,13 @@ module Hach.Types
       , EvPromptingLLM
       , EvInferenceRetry
       , EvLLMResponse
+      , EvPrimaryErrorUsage
       , EvPartialResponse
       , EvToolCallDelta
       , EvToolCall
       , EvToolResult
       , EvPostToolContext
+      , EvCriticUsage
       , EvContextCompacted
       , EvTurnComplete
       , EvDone
@@ -86,17 +121,21 @@ module Hach.Types
       , EvGoalSet
       , EvGoalEvaluated
       , EvGoalEvaluationUsage
+      , EvGoalEvaluationAttemptUsage
       , EvGoalAchieved
       , EvGoalFailed
       , EvGoalCleared
       , EvGoalBlocked
       , EvGoalCheckpoint
+      , EvGoalCheckpointWithCritic
       , EvGoalUpdated
       , EvGoalMessage
       , EvPermissionDenied
       , EvPermissionAsk
       , EvPermissionModeChanged
       , EvHookTriggered
+      , EvPromptAdmitted
+      , EvPromptDenied
       , EvSessionSaved
       , EvNotificationSent
       )
@@ -151,18 +190,24 @@ module Hach.Types
   ) where
 
 import Control.Applicative ((<|>))
+import Control.Monad (guard)
 import Data.Aeson
   ( FromJSON(..), ToJSON(..), FromJSONKey(..), ToJSONKey(..), Value, object, withObject, (.:), (.:?), (.!=), (.=)
   )
 import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (FromJSONKeyFunction(..), Parser, parseMaybe, toJSONKeyText)
 import qualified Data.ByteString.Lazy as LBS
-import Data.Char (GeneralCategory(Format), generalCategory, isAlphaNum, isControl, isDigit, isSpace)
+import Data.Char (GeneralCategory(Format), generalCategory, isAlphaNum, isControl, isDigit, isSpace, ord)
+import Data.Fixed (Fixed(..), Pico)
 import Data.Foldable (find, toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Ratio ((%))
 import Data.Semigroup (Sum(..))
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -213,6 +258,75 @@ encodeJsonText = TE.decodeUtf8 . LBS.toStrict . Aeson.encode
 -- | Safely parse raw JSON string arguments into an Aeson 'Value'.
 parseCallArgs :: ToolCall -> Either String Value
 parseCallArgs tc = Aeson.eitherDecodeStrict (TE.encodeUtf8 (callArgsRaw tc))
+
+redactCredential :: Maybe Text -> Text -> Text
+redactCredential (Just cred) value | not (T.null cred) = T.replace cred "[REDACTED]" value
+redactCredential _ value = value
+
+-- Short placeholder keys can also be ordinary command words and path components.
+redactResponseText :: Maybe Text -> Text -> Text
+redactResponseText key@(Just cred) value
+  | not (T.null cred), T.length cred < 8 =
+      T.replace ("Bearer " <> cred) "Bearer [REDACTED]"
+        (T.replace ("bearer " <> cred) "bearer [REDACTED]" value)
+  | otherwise = redactCredential key value
+redactResponseText Nothing value = value
+
+redactJsonValue :: Maybe Text -> Value -> Value
+redactJsonValue Nothing value = value
+redactJsonValue (Just cred) value | T.null cred = value
+redactJsonValue mCred value = redactJsonValueDepth 8 mCred value
+
+redactJsonValueDepth :: Int -> Maybe Text -> Value -> Value
+redactJsonValueDepth depth mCred
+  | depth <= 0 = redactLeaf
+  | otherwise = \case
+      Aeson.String txt -> Aeson.String (redactJsonTextDepth (depth - 1) mCred txt)
+      Aeson.Array arr -> Aeson.Array (fmap (redactJsonValueDepth (depth - 1) mCred) arr)
+      Aeson.Object obj ->
+        Aeson.Object $ KM.fromList
+          [ (Key.fromText (redactJsonTextDepth (depth - 1) mCred (Key.toText k)), redactJsonValueDepth (depth - 1) mCred v)
+          | (k, v) <- KM.toList obj
+          ]
+      other -> other
+  where
+    redactLeaf (Aeson.String txt) = Aeson.String (redactResponseText mCred txt)
+    redactLeaf other = other
+
+redactJsonText :: Maybe Text -> Text -> Text
+redactJsonText Nothing value = value
+redactJsonText (Just cred) value | T.null cred = value
+redactJsonText mCred value = redactJsonTextDepth 8 mCred value
+
+redactJsonTextDepth :: Int -> Maybe Text -> Text -> Text
+redactJsonTextDepth depth mCred value
+  | depth <= 0 = literal
+  | otherwise = case Aeson.decodeStrict (TE.encodeUtf8 literal) of
+      Just decoded@(Aeson.Object _) -> redactDecoded depth mCred literal decoded
+      Just decoded@(Aeson.Array _)  -> redactDecoded depth mCred literal decoded
+      Just decoded@(Aeson.String _) -> redactDecoded depth mCred literal decoded
+      _                             -> literal
+  where
+    literal = redactResponseText mCred value
+
+redactDecoded :: Int -> Maybe Text -> Text -> Value -> Text
+redactDecoded depth mCred original decoded =
+  let redacted = redactJsonValueDepth (depth - 1) mCred decoded
+  in if redacted == decoded
+       then original
+       else encodeJsonText redacted
+
+redactAssistantResponse :: Maybe Text -> AssistantResponse -> AssistantResponse
+redactAssistantResponse mCred resp = resp
+  { respContent = fmap (redactJsonText mCred) (respContent resp)
+  , respToolCalls = map redactCall (respToolCalls resp)
+  }
+  where
+    redactCall tc = tc
+      { callId = redactJsonText mCred (callId tc)
+      , functionName = redactJsonText mCred (functionName tc)
+      , callArgsRaw = redactJsonText mCred (callArgsRaw tc)
+      }
 
 -- | Non-success outcome attached to a saved tool result message so resumed
 -- transcripts render errors, denials, and cancellations faithfully while
@@ -327,7 +441,7 @@ data TokenUsage = TokenUsage
   , tuCompletionTokens :: !Int
   , tuTotalTokens      :: !Int
   , tuCachedTokens     :: !Int
-  , tuCost             :: !(Maybe Double)
+  , tuCost             :: !(Maybe Pico)
   } deriving (Show, Eq, Generic)
 
 -- | Smart constructor for simple token usage without cache or cost.
@@ -342,57 +456,213 @@ instance ToJSON TokenUsage where
     , "cached_tokens"     .= tuCachedTokens
     ] ++ maybe [] (\c -> ["cost" .= c]) tuCost
 
-firstJustM :: Monad m => [m (Maybe a)] -> m (Maybe a)
-firstJustM [] = pure Nothing
-firstJustM (act : rest) = act >>= maybe (firstJustM rest) (pure . Just)
+picoToUsdDouble :: Pico -> Double
+picoToUsdDouble = realToFrac
 
-parseCachedTokens :: Aeson.Object -> Parser Int
-parseCachedTokens o = do
-  mDetails <- o .:? "prompt_tokens_details"
-  cachedFromDetails <- case mDetails of
-    Just (Aeson.Object d) -> d .:? "cached_tokens" .!= 0
-    _                     -> pure 0
-  cachedDirect <- o .:? "cached_tokens" .!= 0
-  cachedRead <- o .:? "cache_read_input_tokens" .!= 0
-  pure (max cachedFromDetails (max cachedDirect cachedRead))
+nonNegativeUsdPico :: Pico -> Maybe Pico
+nonNegativeUsdPico val
+  | val >= 0  = Just val
+  | otherwise = Nothing
 
-parseUpstreamCost :: Aeson.Object -> Parser (Maybe Double)
-parseUpstreamCost cd = firstJustM
-  [ cd .:? "upstream_inference_cost"
-  , do
-      mPromptCost <- cd .:? "upstream_inference_prompt_cost"
-      mCompCost   <- cd .:? "upstream_inference_completions_cost"
-      pure (getSum <$> (fmap Sum mPromptCost <> fmap Sum mCompCost))
-  ]
+isAsciiDigit :: Char -> Bool
+isAsciiDigit c = c >= '0' && c <= '9'
 
-parseCostDetails :: Aeson.Object -> Parser (Maybe Double)
-parseCostDetails o = do
-  mDetailsObj <- o .:? "cost_details"
-  case mDetailsObj of
-    Just (Aeson.Object cd) -> parseUpstreamCost cd
-    _                      -> pure Nothing
+parseDigitsInteger :: Text -> Integer
+parseDigitsInteger = T.foldl' (\acc c -> acc * 10 + toInteger (ord c - ord '0')) 0
 
-parseTokenCost :: Aeson.Object -> Parser (Maybe Double)
-parseTokenCost o = firstJustM
-  [ o .:? "total_cost"
-  , o .:? "cost"
-  , parseCostDetails o
-  ]
+parseMantissaParts :: Text -> Maybe (Text, Int)
+parseMantissaParts mant = do
+  guard (T.length mant <= 1024)
+  let (intPart, fracRest) = T.break (== '.') mant
+  guard (not (T.null intPart) && T.all isAsciiDigit intPart)
+  fracPart <- case T.uncons fracRest of
+    Nothing -> Just ""
+    Just ('.', rest) -> rest <$ guard (not (T.null rest) && T.all isAsciiDigit rest)
+    Just _ -> Nothing
+  let sigDigits = T.dropWhile (== '0') (intPart <> fracPart)
+  guard (T.length sigDigits <= 1000)
+  pure (sigDigits, T.length fracPart)
+
+parseBoundedExponent :: Text -> Maybe Integer
+parseBoundedExponent expPart = case T.uncons expPart of
+  Nothing -> Just 0
+  Just (eChar, rest) | eChar == 'e' || eChar == 'E' -> do
+    let (sign, digits) = case T.uncons rest of
+          Just ('+', d) -> (1 :: Integer, d)
+          Just ('-', d) -> (-1, d)
+          _             -> (1, rest)
+    guard (not (T.null digits) && T.all isAsciiDigit digits)
+    let sigExp = T.dropWhile (== '0') digits
+    guard (T.length sigExp <= 6)
+    let val = sign * parseDigitsInteger sigExp
+    guard (abs val <= 308)
+    pure val
+  Just _ -> Nothing
+
+scaleDigitsToPico :: Text -> Int -> Integer -> Maybe Pico
+scaleDigitsToPico sigDigits fracLen expVal
+  | T.null sigDigits = Just 0
+  | sigLen + netExp > 18 = Nothing
+  | picoExp >= 0 = Just (MkFixed (parseDigitsInteger sigDigits * (10 ^ picoExp)))
+  | shift > sigLen + 1 = Just 0
+  | otherwise = Just (MkFixed (round (parseDigitsInteger sigDigits % (10 ^ shift))))
+  where
+    sigLen = toInteger (T.length sigDigits)
+    netExp = expVal - toInteger fracLen
+    picoExp = netExp + 12
+    shift = negate picoExp
+
+parseExactUsdPico :: Text -> Maybe Pico
+parseExactUsdPico raw = do
+  let trimmed = T.strip raw
+  guard (not (T.null trimmed))
+  let (mantPart, expPart) = T.break (\c -> c == 'e' || c == 'E') trimmed
+  (sigDigits, fracLen) <- parseMantissaParts mantPart
+  expVal <- parseBoundedExponent expPart
+  scaleDigitsToPico sigDigits fracLen expVal
+
+parseJsonUsdPico :: Value -> Maybe Pico
+parseJsonUsdPico v@(Aeson.Number _) =
+  parseExactUsdPico (TE.decodeUtf8 (LBS.toStrict (Aeson.encode v)))
+parseJsonUsdPico _ = Nothing
+
+parseJsonSignedUsdPico :: Value -> Maybe Pico
+parseJsonSignedUsdPico v@(Aeson.Number _) =
+  let raw = TE.decodeUtf8 (LBS.toStrict (Aeson.encode v))
+  in case T.stripPrefix "-" raw of
+       Just pos -> negate <$> parseExactUsdPico pos
+       Nothing  -> parseExactUsdPico raw
+parseJsonSignedUsdPico _ = Nothing
+
+lookupNamedCost :: Aeson.Key -> Aeson.Object -> Maybe Pico
+lookupNamedCost k o = KM.lookup k o >>= parseJsonUsdPico
+
+lookupUpstreamCost :: Aeson.Object -> Maybe Pico
+lookupUpstreamCost cd =
+  (KM.lookup "upstream_inference_cost" cd >>= parseJsonUsdPico)
+    <|> (getSum <$> (fmap Sum mPromptCost <> fmap Sum mCompCost) >>= nonNegativeUsdPico)
+  where
+    mPromptCost = KM.lookup "upstream_inference_prompt_cost" cd >>= parseJsonUsdPico
+    mCompCost = KM.lookup "upstream_inference_completions_cost" cd >>= parseJsonUsdPico
+
+lookupCostDetails :: Aeson.Object -> Maybe Pico
+lookupCostDetails o = case KM.lookup "cost_details" o of
+  Just (Aeson.Object cd) -> lookupUpstreamCost cd
+  _                      -> Nothing
+
+validNonNegativeInt :: Int -> Maybe Int
+validNonNegativeInt val
+  | val >= 0  = Just val
+  | otherwise = Nothing
+
+safeAddInt :: Int -> Int -> Int
+safeAddInt a b =
+  let total = toInteger (max 0 a) + toInteger (max 0 b)
+      upper = toInteger (maxBound :: Int)
+  in fromInteger (min upper total)
+
+combineTokenUsage :: Maybe TokenUsage -> Maybe TokenUsage -> Maybe TokenUsage
+combineTokenUsage Nothing second = second
+combineTokenUsage first Nothing = first
+combineTokenUsage (Just a) (Just b) = Just TokenUsage
+  { tuPromptTokens     = safeAddInt (tuPromptTokens a) (tuPromptTokens b)
+  , tuCompletionTokens = safeAddInt (tuCompletionTokens a) (tuCompletionTokens b)
+  , tuTotalTokens      = safeAddInt (tuTotalTokens a) (tuTotalTokens b)
+  , tuCachedTokens     = safeAddInt (tuCachedTokens a) (tuCachedTokens b)
+  , tuCost             = addOptionalCost (tuCost a) (tuCost b)
+  }
+
+lookupIntField :: Aeson.Key -> Aeson.Object -> Maybe Int
+lookupIntField k o = parseMaybe (.: k) o >>= validNonNegativeInt
+
+lookupNestedIntField :: Aeson.Key -> Aeson.Key -> Aeson.Object -> Maybe Int
+lookupNestedIntField outer inner o =
+  parseMaybe (.: outer) o >>= lookupIntField inner
+
+data RawUsageFields = RawUsageFields
+  { rufPrompt      :: !(Maybe Int)
+  , rufCompletion  :: !(Maybe Int)
+  , rufTotal       :: !(Maybe Int)
+  , rufCached      :: !(Maybe Int)
+  , rufTotalCost   :: !(Maybe Pico)
+  , rufCost        :: !(Maybe Pico)
+  , rufDetailsCost :: !(Maybe Pico)
+  } deriving (Show, Eq)
+
+emptyRawUsageFields :: RawUsageFields
+emptyRawUsageFields = RawUsageFields Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+
+mergeRawUsageFields :: RawUsageFields -> RawUsageFields -> RawUsageFields
+mergeRawUsageFields a b = RawUsageFields
+  { rufPrompt      = rufPrompt a <|> rufPrompt b
+  , rufCompletion  = rufCompletion a <|> rufCompletion b
+  , rufTotal       = rufTotal a <|> rufTotal b
+  , rufCached      = rufCached a <|> rufCached b
+  , rufTotalCost   = rufTotalCost a <|> rufTotalCost b
+  , rufCost        = rufCost a <|> rufCost b
+  , rufDetailsCost = rufDetailsCost a <|> rufDetailsCost b
+  }
+
+parseRawUsageFields :: Aeson.Object -> RawUsageFields
+parseRawUsageFields o = RawUsageFields
+  { rufPrompt      = lookupIntField "prompt_tokens" o <|> lookupIntField "input_tokens" o
+  , rufCompletion  = lookupIntField "completion_tokens" o <|> lookupIntField "output_tokens" o
+  , rufTotal       = lookupIntField "total_tokens" o
+  , rufCached      = case cachedCandidates of
+      [] -> Nothing
+      cs -> Just (foldl' max 0 cs)
+  , rufTotalCost   = lookupNamedCost "total_cost" o
+  , rufCost        = lookupNamedCost "cost" o
+  , rufDetailsCost = lookupCostDetails o
+  }
+  where
+    cachedCandidates = catMaybes
+      [ lookupNestedIntField "prompt_tokens_details" "cached_tokens" o
+      , lookupNestedIntField "input_tokens_details" "cached_tokens" o
+      , lookupIntField "cached_tokens" o
+      , lookupIntField "cache_read_input_tokens" o
+      ]
+
+extractObjectRawUsage :: Aeson.Object -> RawUsageFields
+extractObjectRawUsage o =
+  let nested = maybe emptyRawUsageFields parseRawUsageFields (parseMaybe (.: "usage") o)
+      rootCost = emptyRawUsageFields
+        { rufTotalCost = lookupNamedCost "total_cost" o
+        , rufCost = lookupNamedCost "cost" o
+        , rufDetailsCost = lookupCostDetails o
+        }
+  in mergeRawUsageFields nested rootCost
+
+finalizeRawUsageFields :: RawUsageFields -> Maybe TokenUsage
+finalizeRawUsageFields RawUsageFields{..}
+  | hasSignal =
+      let p = fromMaybe 0 rufPrompt
+          c = fromMaybe 0 rufCompletion
+          t = fromMaybe (safeAddInt p c) rufTotal
+          cached = fromMaybe 0 rufCached
+          cost = rufTotalCost <|> rufCost <|> rufDetailsCost
+      in Just (TokenUsage p c t cached cost)
+  | otherwise = Nothing
+  where
+    hasSignal = any id
+      [ isJust rufPrompt
+      , isJust rufCompletion
+      , isJust rufTotal
+      , isJust rufCached
+      , isJust rufTotalCost
+      , isJust rufCost
+      , isJust rufDetailsCost
+      ]
+
+parseResilientTokenUsage :: Aeson.Object -> Maybe TokenUsage
+parseResilientTokenUsage = finalizeRawUsageFields . parseRawUsageFields
+
+extractObjectUsage :: Aeson.Object -> Maybe TokenUsage
+extractObjectUsage = finalizeRawUsageFields . extractObjectRawUsage
 
 instance FromJSON TokenUsage where
-  parseJSON = withObject "TokenUsage" $ \o -> do
-    p <- o .:? "prompt_tokens"     .!= 0
-    c <- o .:? "completion_tokens" .!= 0
-    t <- o .:? "total_tokens"      .!= (p + c)
-    cached <- parseCachedTokens o
-    costVal <- parseTokenCost o
-    pure TokenUsage
-      { tuPromptTokens     = p
-      , tuCompletionTokens = c
-      , tuTotalTokens      = t
-      , tuCachedTokens     = cached
-      , tuCost             = costVal
-      }
+  parseJSON = withObject "TokenUsage" $ \o ->
+    pure (fromMaybe (TokenUsage 0 0 0 0 Nothing) (parseResilientTokenUsage o))
 
 -- | Cumulative session token usage across multiple turns and operations.
 data SessionTokenUsage = SessionTokenUsage
@@ -401,7 +671,9 @@ data SessionTokenUsage = SessionTokenUsage
   , stuTotalTokens      :: !Int
   , stuCachedTokens     :: !Int
   , stuEvaluationTokens :: !Int
-  , stuTotalCost        :: !(Maybe Double)
+  , stuCriticTokens     :: !Int
+  , stuCriticCost       :: !(Maybe Pico)
+  , stuTotalCost        :: !(Maybe Pico)
   } deriving (Show, Eq, Generic)
 
 instance ToJSON SessionTokenUsage where
@@ -411,47 +683,86 @@ instance ToJSON SessionTokenUsage where
     , "total_tokens"      .= stuTotalTokens
     , "cached_tokens"     .= stuCachedTokens
     , "evaluation_tokens" .= stuEvaluationTokens
-    ] ++ maybe [] (\c -> ["total_cost" .= c]) stuTotalCost
+    , "critic_tokens"     .= stuCriticTokens
+    ] ++ maybe [] (\c -> ["critic_cost" .= c]) stuCriticCost
+      ++ maybe [] (\c -> ["total_cost" .= c]) stuTotalCost
+
+parseNonNegativeIntField :: Aeson.Object -> Aeson.Key -> Parser Int
+parseNonNegativeIntField o key = do
+  val <- o .:? key .!= 0
+  if val >= 0
+    then pure val
+    else fail (show key <> " must be non-negative")
+
+parseOptionalNonNegativeCostField :: Aeson.Object -> Aeson.Key -> Parser (Maybe Pico)
+parseOptionalNonNegativeCostField o key = case KM.lookup key o of
+  Nothing -> pure Nothing
+  Just Aeson.Null -> pure Nothing
+  Just val -> case parseJsonUsdPico val of
+    Just ok -> pure (Just ok)
+    Nothing -> fail (show key <> " must be finite and non-negative")
 
 instance FromJSON SessionTokenUsage where
   parseJSON = withObject "SessionTokenUsage" $ \o ->
     SessionTokenUsage
-      <$> o .:? "prompt_tokens"     .!= 0
-      <*> o .:? "completion_tokens" .!= 0
-      <*> o .:? "total_tokens"      .!= 0
-      <*> o .:? "cached_tokens"     .!= 0
-      <*> o .:? "evaluation_tokens" .!= 0
-      <*> o .:? "total_cost"
+      <$> parseNonNegativeIntField o "prompt_tokens"
+      <*> parseNonNegativeIntField o "completion_tokens"
+      <*> parseNonNegativeIntField o "total_tokens"
+      <*> parseNonNegativeIntField o "cached_tokens"
+      <*> parseNonNegativeIntField o "evaluation_tokens"
+      <*> parseNonNegativeIntField o "critic_tokens"
+      <*> parseOptionalNonNegativeCostField o "critic_cost"
+      <*> parseOptionalNonNegativeCostField o "total_cost"
 
 -- | Clean initial session usage.
 initialSessionTokenUsage :: SessionTokenUsage
-initialSessionTokenUsage = SessionTokenUsage 0 0 0 0 0 Nothing
+initialSessionTokenUsage = SessionTokenUsage 0 0 0 0 0 0 Nothing Nothing
 
 -- | Accumulate turn usage into session totals.
 addUsageToSession :: TokenUsage -> Bool -> SessionTokenUsage -> SessionTokenUsage
 addUsageToSession u isEval s =
-  let promptInc = tuPromptTokens u
-      compInc   = tuCompletionTokens u
-      totalInc  = tuTotalTokens u
-      cacheInc  = tuCachedTokens u
-      evalInc   = if isEval then totalInc else 0
-      costInc   = case (stuTotalCost s, tuCost u) of
-                    (Just c1, Just c2) -> Just (c1 + c2)
-                    (Just c1, Nothing) -> Just c1
-                    (Nothing, Just c2) -> Just c2
-                    (Nothing, Nothing) -> Nothing
-  in s
-       { stuPromptTokens     = stuPromptTokens s + promptInc
-       , stuCompletionTokens = stuCompletionTokens s + compInc
-       , stuTotalTokens      = stuTotalTokens s + totalInc
-       , stuCachedTokens     = stuCachedTokens s + cacheInc
-       , stuEvaluationTokens = stuEvaluationTokens s + evalInc
-       , stuTotalCost        = costInc
+  let base = addBaseUsage u s
+  in if isEval
+       then base { stuEvaluationTokens = safeAddInt (stuEvaluationTokens base) (tuTotalTokens u) }
+       else base
+
+addCriticUsageToSession :: TokenUsage -> SessionTokenUsage -> SessionTokenUsage
+addCriticUsageToSession u s =
+  let base = addBaseUsage u s
+  in base
+       { stuCriticTokens = safeAddInt (stuCriticTokens base) (tuTotalTokens u)
+       , stuCriticCost   = addOptionalCost (stuCriticCost base) (tuCost u)
        }
+
+addOptionalCost :: Maybe Pico -> Maybe Pico -> Maybe Pico
+addOptionalCost (Just c1) (Just c2) = Just (c1 + c2)
+addOptionalCost (Just c1) Nothing   = Just c1
+addOptionalCost Nothing   (Just c2) = Just c2
+addOptionalCost Nothing   Nothing   = Nothing
+
+addBaseUsage :: TokenUsage -> SessionTokenUsage -> SessionTokenUsage
+addBaseUsage u s =
+  s
+    { stuPromptTokens     = safeAddInt (stuPromptTokens s) (tuPromptTokens u)
+    , stuCompletionTokens = safeAddInt (stuCompletionTokens s) (tuCompletionTokens u)
+    , stuTotalTokens      = safeAddInt (stuTotalTokens s) (tuTotalTokens u)
+    , stuCachedTokens     = safeAddInt (stuCachedTokens s) (tuCachedTokens u)
+    , stuTotalCost        = addOptionalCost (stuTotalCost s) (tuCost u)
+    }
 
 validModelId :: Text -> Bool
 validModelId model = not (T.null model) && T.length model <= 200
   && not (T.any (\c -> isSpace c || isControl c || generalCategory c == Format) model)
+
+dedupFirstBy :: Ord k => (a -> k) -> [a] -> [a]
+dedupFirstBy keyOf = go Set.empty
+  where
+    go _ [] = []
+    go seen (entry : rest)
+      | Set.member key seen = go seen rest
+      | otherwise = entry : go (Set.insert key seen) rest
+      where
+        key = keyOf entry
 
 -- | Resolve a model's context limit from metadata, supporting exact IDs and aliases.
 -- Returns 'Nothing' when metadata is missing or the model is not found.
@@ -489,7 +800,7 @@ instance FromJSON AssistantResponse where
     AssistantResponse
       <$> (o .:? "content" >>= parseOptionalContent)
       <*> (o .:? "tool_calls" .!= [])
-      <*> o .:? "usage"
+      <*> pure (parseMaybe (.: "usage") o >>= parseResilientTokenUsage)
 
 data ToolProfile = StandardTools | Slimline deriving (Eq, Show)
 
@@ -541,6 +852,22 @@ toolResultToText :: ToolResult -> Text
 toolResultToText (ToolSuccess t) = t
 toolResultToText (ToolError err) = "Error: " <> err
 
+data CriticResult
+  = CriticFeedback
+      { crText     :: !Text
+      , crProvider :: !Text
+      , crModel    :: !Text
+      , crUsage    :: !(Maybe TokenUsage)
+      }
+  | CriticRequestFailed
+      { crfError    :: !Text
+      , crfProvider :: !Text
+      , crfModel    :: !Text
+      , crfUsage    :: !(Maybe TokenUsage)
+      }
+  | CriticUnavailable !Text
+  deriving (Show, Eq)
+
 -- | Verdict returned by the goal evaluator LLM.
 data GoalVerdict
   = GoalMet
@@ -562,14 +889,35 @@ instance FromJSON GoalVerdict where
       "impossible"   -> pure GoalImpossible
       other          -> fail ("Unknown goal verdict: " <> show other)
 
+data GoalEvalAttemptUsage = GoalEvalAttemptUsage
+  { geauProvider :: !Text
+  , geauModel    :: !Text
+  , geauUsage    :: !TokenUsage
+  } deriving (Show, Eq, Generic)
+
 data GoalEvaluation
-  = GoalEvaluation
-    { geVerdict :: !GoalVerdict
-    , geReason  :: !Text
-    , geUsage   :: !(Maybe TokenUsage)
-    }
-  | GoalEvaluatorError !Text !(Maybe TokenUsage)
+  = GoalEvaluationData
+      { geVerdict       :: !GoalVerdict
+      , geReason        :: !Text
+      , geUsage         :: !(Maybe TokenUsage)
+      , geAttemptUsages :: ![GoalEvalAttemptUsage]
+      }
+  | GoalEvaluatorErrorData !Text !(Maybe TokenUsage) ![GoalEvalAttemptUsage]
   deriving (Show, Eq, Generic)
+
+pattern GoalEvaluation :: GoalVerdict -> Text -> Maybe TokenUsage -> GoalEvaluation
+pattern GoalEvaluation v r u <- GoalEvaluationData v r u _
+  where GoalEvaluation v r u = GoalEvaluationData v r u []
+
+pattern GoalEvaluatorError :: Text -> Maybe TokenUsage -> GoalEvaluation
+pattern GoalEvaluatorError err u <- GoalEvaluatorErrorData err u _
+  where GoalEvaluatorError err u = GoalEvaluatorErrorData err u []
+
+{-# COMPLETE GoalEvaluation, GoalEvaluatorError #-}
+
+goalEvaluationAttempts :: GoalEvaluation -> [GoalEvalAttemptUsage]
+goalEvaluationAttempts (GoalEvaluationData _ _ _ attempts) = attempts
+goalEvaluationAttempts (GoalEvaluatorErrorData _ _ attempts) = attempts
 
 instance FromJSON GoalEvaluation where
   parseJSON = withObject "GoalEvaluation" $ \o ->
@@ -893,7 +1241,7 @@ data AgentConfig = AgentConfig
   -- | Maximum number of agent turns. 'Nothing' means unlimited.
   , cfgMaxTurns     :: !(Maybe Int)
   -- | Spending ceiling in USD. 'Nothing' means unlimited.
-  , cfgMaxBudgetUsd :: !(Maybe Double)
+  , cfgMaxBudgetUsd :: !(Maybe Pico)
   -- | Response context token threshold for compaction. 'Nothing' disables it.
   , cfgAutoCompactLimit :: !(Maybe Int)
   } deriving (Show, Eq)
@@ -902,7 +1250,7 @@ data AgentConfig = AgentConfig
 data AgentResult
   = AgentCompleted !Text
   | AgentMaxTurnsReached !Int
-  | AgentBudgetExceeded !Double !Double
+  | AgentBudgetExceeded !Pico !Pico
   | AgentFailed !Text
   deriving (Show, Eq)
 
@@ -911,6 +1259,7 @@ data TurnEvent
   | PromptingLLM !Int
   | InferenceRetry !Text
   | LLMResponse !(Maybe Text) ![ToolCall] !(Maybe TokenUsage)
+  | PrimaryErrorUsage !TokenUsage
   | PartialResponse !Text
   | ContextCompacted
   | TurnComplete !Int
@@ -922,17 +1271,18 @@ data ToolEvent
   | ToolCallStarted !Text !Text
   | ToolCallResult !Text !ToolResult
   | PostToolContext !Text
+  | CriticUsageEv !Text !Text !TokenUsage
   deriving (Show, Eq)
 
 data GoalEvent
   = GoalSetEv !Text
   | GoalEvaluatedEv !GoalVerdict !Text
-  | GoalEvaluationUsageEv !TokenUsage
+  | GoalEvaluationUsageEv !(Maybe (Text, Text)) !TokenUsage
   | GoalAchievedEv !Text
   | GoalFailedEv !Text !Text
   | GoalClearedEv !Text
   | GoalBlockedEv !Text
-  | GoalCheckpointEv !GoalState ![Message] !Double
+  | GoalCheckpointEv !GoalState ![Message] ![Message] !Double
   | GoalUpdatedEv !GoalState
   | GoalMessageEv !Text
   deriving (Show, Eq)
@@ -944,6 +1294,8 @@ data SessionPolicyEvent
   | PermissionAskEv !Int !Text !Text !Text
   | PermissionModeChangedEv !PermissionMode
   | HookTriggeredEv !Text !Text
+  | PromptAdmittedEv !Text
+  | PromptDeniedEv
   | SessionSavedEv !Text
   | NotificationSentEv !Text
   deriving (Show, Eq)
@@ -981,6 +1333,7 @@ showsPrecTurnEvent p = \case
   PromptingLLM n          -> showCon1 "EvPromptingLLM" n p
   InferenceRetry msg      -> showCon1 "EvInferenceRetry" msg p
   LLMResponse c t u       -> showCon3 "EvLLMResponse" c t u p
+  PrimaryErrorUsage u     -> showCon1 "EvPrimaryErrorUsage" u p
   PartialResponse d       -> showCon1 "EvPartialResponse" d p
   ContextCompacted        -> showString "EvContextCompacted"
   TurnComplete n          -> showCon1 "EvTurnComplete" n p
@@ -992,17 +1345,22 @@ showsPrecToolEvent p = \case
   ToolCallStarted n a     -> showCon2 "EvToolCall" n a p
   ToolCallResult n r      -> showCon2 "EvToolResult" n r p
   PostToolContext ctx     -> showCon1 "EvPostToolContext" ctx p
+  CriticUsageEv prov m u  -> showCon3 "EvCriticUsage" prov m u p
+
+showsPrecGoalEvalUsage :: Int -> Maybe (Text, Text) -> TokenUsage -> ShowS
+showsPrecGoalEvalUsage p Nothing u = showCon1 "EvGoalEvaluationUsage" u p
+showsPrecGoalEvalUsage p (Just (prov, model)) u = showCon3 "EvGoalEvaluationAttemptUsage" prov model u p
 
 showsPrecGoalEvent :: Int -> GoalEvent -> ShowS
 showsPrecGoalEvent p = \case
-  GoalSetEv c             -> showCon1 "EvGoalSet" c p
-  GoalEvaluatedEv v r     -> showCon2 "EvGoalEvaluated" v r p
-  GoalEvaluationUsageEv u -> showCon1 "EvGoalEvaluationUsage" u p
-  GoalAchievedEv c        -> showCon1 "EvGoalAchieved" c p
+  GoalSetEv c                -> showCon1 "EvGoalSet" c p
+  GoalEvaluatedEv v r        -> showCon2 "EvGoalEvaluated" v r p
+  GoalEvaluationUsageEv mt u -> showsPrecGoalEvalUsage p mt u
+  GoalAchievedEv c           -> showCon1 "EvGoalAchieved" c p
   GoalFailedEv c r        -> showCon2 "EvGoalFailed" c r p
   GoalClearedEv c         -> showCon1 "EvGoalCleared" c p
   GoalBlockedEv c         -> showCon1 "EvGoalBlocked" c p
-  GoalCheckpointEv g h s  -> showCon3 "EvGoalCheckpoint" g h s p
+  GoalCheckpointEv g h ch s -> showCon4 "EvGoalCheckpointWithCritic" g h ch s p
   GoalUpdatedEv g         -> showCon1 "EvGoalUpdated" g p
   GoalMessageEv m         -> showCon1 "EvGoalMessage" m p
 
@@ -1014,6 +1372,8 @@ showsPrecSessionPolicyEvent p = \case
   PermissionAskEv i t a r -> showCon4 "EvPermissionAsk" i t a r p
   PermissionModeChangedEv m -> showCon1 "EvPermissionModeChanged" m p
   HookTriggeredEv h m     -> showCon2 "EvHookTriggered" h m p
+  PromptAdmittedEv prompt -> showCon1 "EvPromptAdmitted" prompt p
+  PromptDeniedEv          -> showString "EvPromptDenied"
   SessionSavedEv s        -> showCon1 "EvSessionSaved" s p
   NotificationSentEv m    -> showCon1 "EvNotificationSent" m p
 
@@ -1036,6 +1396,9 @@ pattern EvInferenceRetry msg = TurnEv (InferenceRetry msg)
 pattern EvLLMResponse :: Maybe Text -> [ToolCall] -> Maybe TokenUsage -> AgentEvent
 pattern EvLLMResponse mContent calls mUsage = TurnEv (LLMResponse mContent calls mUsage)
 
+pattern EvPrimaryErrorUsage :: TokenUsage -> AgentEvent
+pattern EvPrimaryErrorUsage usage = TurnEv (PrimaryErrorUsage usage)
+
 pattern EvPartialResponse :: Text -> AgentEvent
 pattern EvPartialResponse delta = TurnEv (PartialResponse delta)
 
@@ -1050,6 +1413,9 @@ pattern EvToolResult name res = ToolEv (ToolCallResult name res)
 
 pattern EvPostToolContext :: Text -> AgentEvent
 pattern EvPostToolContext ctx = ToolEv (PostToolContext ctx)
+
+pattern EvCriticUsage :: Text -> Text -> TokenUsage -> AgentEvent
+pattern EvCriticUsage provider model usage = ToolEv (CriticUsageEv provider model usage)
 
 pattern EvContextCompacted :: AgentEvent
 pattern EvContextCompacted = TurnEv ContextCompacted
@@ -1073,7 +1439,11 @@ pattern EvGoalEvaluated :: GoalVerdict -> Text -> AgentEvent
 pattern EvGoalEvaluated verdict reason = GoalEv (GoalEvaluatedEv verdict reason)
 
 pattern EvGoalEvaluationUsage :: TokenUsage -> AgentEvent
-pattern EvGoalEvaluationUsage usage = GoalEv (GoalEvaluationUsageEv usage)
+pattern EvGoalEvaluationUsage usage <- GoalEv (GoalEvaluationUsageEv _ usage)
+  where EvGoalEvaluationUsage usage = GoalEv (GoalEvaluationUsageEv Nothing usage)
+
+pattern EvGoalEvaluationAttemptUsage :: Text -> Text -> TokenUsage -> AgentEvent
+pattern EvGoalEvaluationAttemptUsage provider model usage = GoalEv (GoalEvaluationUsageEv (Just (provider, model)) usage)
 
 pattern EvGoalAchieved :: Text -> AgentEvent
 pattern EvGoalAchieved cond = GoalEv (GoalAchievedEv cond)
@@ -1088,7 +1458,11 @@ pattern EvGoalBlocked :: Text -> AgentEvent
 pattern EvGoalBlocked cond = GoalEv (GoalBlockedEv cond)
 
 pattern EvGoalCheckpoint :: GoalState -> [Message] -> Double -> AgentEvent
-pattern EvGoalCheckpoint gs hist spent = GoalEv (GoalCheckpointEv gs hist spent)
+pattern EvGoalCheckpoint gs hist spent <- GoalEv (GoalCheckpointEv gs hist _ spent)
+  where EvGoalCheckpoint gs hist spent = GoalEv (GoalCheckpointEv gs hist hist spent)
+
+pattern EvGoalCheckpointWithCritic :: GoalState -> [Message] -> [Message] -> Double -> AgentEvent
+pattern EvGoalCheckpointWithCritic gs hist criticHist spent = GoalEv (GoalCheckpointEv gs hist criticHist spent)
 
 pattern EvGoalUpdated :: GoalState -> AgentEvent
 pattern EvGoalUpdated gs = GoalEv (GoalUpdatedEv gs)
@@ -1108,6 +1482,12 @@ pattern EvPermissionModeChanged mode = SessionPolicyEv (PermissionModeChangedEv 
 pattern EvHookTriggered :: Text -> Text -> AgentEvent
 pattern EvHookTriggered hook msg = SessionPolicyEv (HookTriggeredEv hook msg)
 
+pattern EvPromptAdmitted :: Text -> AgentEvent
+pattern EvPromptAdmitted prompt = SessionPolicyEv (PromptAdmittedEv prompt)
+
+pattern EvPromptDenied :: AgentEvent
+pattern EvPromptDenied = SessionPolicyEv PromptDeniedEv
+
 pattern EvSessionSaved :: Text -> AgentEvent
 pattern EvSessionSaved sid = SessionPolicyEv (SessionSavedEv sid)
 
@@ -1115,14 +1495,14 @@ pattern EvNotificationSent :: Text -> AgentEvent
 pattern EvNotificationSent msg = SessionPolicyEv (NotificationSentEv msg)
 
 {-# COMPLETE
-  EvTurnStart, EvPromptingLLM, EvInferenceRetry, EvLLMResponse, EvPartialResponse,
-  EvToolCallDelta, EvToolCall, EvToolResult, EvPostToolContext,
+  EvTurnStart, EvPromptingLLM, EvInferenceRetry, EvLLMResponse, EvPrimaryErrorUsage, EvPartialResponse,
+  EvToolCallDelta, EvToolCall, EvToolResult, EvPostToolContext, EvCriticUsage,
   EvContextCompacted, EvTurnComplete, EvDone,
   EvWarning, EvError,
   EvGoalSet, EvGoalEvaluated, EvGoalEvaluationUsage, EvGoalAchieved, EvGoalFailed,
   EvGoalCleared, EvGoalBlocked, EvGoalCheckpoint, EvGoalUpdated, EvGoalMessage,
   EvPermissionDenied, EvPermissionAsk, EvPermissionModeChanged,
-  EvHookTriggered, EvSessionSaved, EvNotificationSent
+  EvHookTriggered, EvPromptAdmitted, EvPromptDenied, EvSessionSaved, EvNotificationSent
   #-}
 
 --------------------------------------------------------------------------------

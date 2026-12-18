@@ -13,6 +13,7 @@ import qualified Hach.AntigravitySpec as AntigravitySpec
 import qualified Hach.ChatGPTAuthSpec as ChatGPTAuthSpec
 import qualified Hach.ChatGPTResponsesSpec as ChatGPTResponsesSpec
 import qualified Hach.CoreSpec as CoreSpec
+import qualified Hach.CriticSpec as CriticSpec
 import qualified Hach.EnvSpec as EnvSpec
 import qualified Hach.InferenceSpec as InferenceSpec
 import qualified Hach.InferenceCliSpec as InferenceCliSpec
@@ -79,6 +80,7 @@ specs =
   [ ("Hach.ExecutableFixtureSpec", describe "Hach.ExecutableFixture" ExecutableFixtureSpec.spec)
   , ("Hach.EnvSpec", describe "Hach.Env" EnvSpec.spec)
   , ("Hach.CoreSpec", describe "Hach.Core" CoreSpec.spec)
+  , ("Hach.CriticSpec", describe "Hach.Critic" CriticSpec.spec)
   , ("Hach.ToolsSpec", describe "Hach.Tools" ToolsSpec.spec)
   , ("Hach.AntigravitySpec", describe "Antigravity ACP" AntigravitySpec.spec)
   , ("Hach.ChatGPTAuthSpec", describe "ChatGPT authentication" ChatGPTAuthSpec.spec)

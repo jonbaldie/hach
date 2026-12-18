@@ -5,7 +5,9 @@ module Hach.ChatGPT.Protocol
   , authorizationCallback
   , issuer
   , modelCatalog
+  , modelCatalogWithCredential
   , modelOptions
+  , modelOptionsWithCredential
   , pkceChallenge
   , planScopes
   , resource
@@ -37,7 +39,7 @@ import Data.Time (UTCTime)
 import Data.Time.Clock.POSIX (POSIXTime, posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.Time.Format.ISO8601 (iso8601ParseM)
 import GHC.Generics (Generic)
-import Hach.Types (EffortLevel, parseEffortLevel)
+import Hach.Types (EffortLevel, dedupFirstBy, parseEffortLevel, redactCredential)
 import Network.HTTP.Types.URI (Query, parseQuery)
 
 issuer, resource :: Text
@@ -198,7 +200,10 @@ validBearer token = not (T.null content) && T.length token <= 16384
   where (content, padding) = T.breakOn "=" token
 
 modelCatalog :: Value -> Either Text [Text]
-modelCatalog = fmap (map fst) . modelOptions
+modelCatalog = modelCatalogWithCredential Nothing
+
+modelCatalogWithCredential :: Maybe Text -> Value -> Either Text [Text]
+modelCatalogWithCredential mCred = fmap (map fst) . modelOptionsWithCredential mCred
 
 validModelField :: Text -> Bool
 validModelField value = not (T.null (T.strip value)) && T.length value <= 200
@@ -215,24 +220,33 @@ parseSupportedEfforts obj =
         either (const Nothing) Just (parseEffortLevel rawLevel)
   in mapMaybe parseEntry <$> entries
 
-parseCatalogModel :: Value -> Parser (Maybe (Text, Maybe [EffortLevel]))
-parseCatalogModel = withObject "model" $ \obj -> do
+parseCatalogModel :: Maybe Text -> Value -> Parser (Maybe (Text, Maybe [EffortLevel]))
+parseCatalogModel mCred = withObject "model" $ \obj -> do
   visibility <- obj .:? "visibility"
   case (visibility :: Maybe Text) of
     Just "list" -> do
       slug <- obj .: "slug"
       label <- obj .: "display_name"
-      if validModelSlug slug && validModelField label
+      if validModelSlug slug
+        && validModelField label
+        && redactCredential mCred slug == slug
+        && redactCredential mCred label == label
         then pure (Just (slug, parseSupportedEfforts obj))
         else fail "invalid listed model"
     _ -> pure Nothing
 
 modelOptions :: Value -> Either Text [(Text, Maybe [EffortLevel])]
-modelOptions raw =
-  maybe (Left "ChatGPT returned an invalid model catalog.") Right $
+modelOptions = modelOptionsWithCredential Nothing
+
+modelOptionsWithCredential :: Maybe Text -> Value -> Either Text [(Text, Maybe [EffortLevel])]
+modelOptionsWithCredential mCred raw =
+  maybe (Left "ChatGPT returned an invalid model catalog.") (Right . dedupModelOptions) $
     parseMaybe
-      (withObject "model catalog" (\obj -> mapMaybe (join . parseMaybe parseCatalogModel) <$> obj .: "models"))
+      (withObject "model catalog" (\obj -> mapMaybe (join . parseMaybe (parseCatalogModel mCred)) <$> obj .: "models"))
       raw
+
+dedupModelOptions :: [(Text, Maybe [EffortLevel])] -> [(Text, Maybe [EffortLevel])]
+dedupModelOptions = dedupFirstBy (T.strip . fst)
 
 data DecodedJwt = DecodedJwt
   { jwtHeader :: !Value

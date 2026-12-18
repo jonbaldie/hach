@@ -13,6 +13,7 @@ import Hach.Types
 
 import qualified Data.Aeson as Aeson
 import Data.Char (toLower, toUpper)
+import Data.Fixed (Fixed(..), Pico)
 import Data.List (intercalate, nub)
 import Data.Maybe (maybeToList)
 import qualified Data.Text as T
@@ -136,18 +137,13 @@ spec = describe "High-level regression laws" $ do
                    === nub combined
 
   describe "resolveMaxBudgetUsd" $ do
-    it "keeps the CLI ceiling, including a negative or infinite one" $
+    it "keeps the CLI ceiling over any settings ceiling" $
       forAll genFlagBudget $ \flag ->
         forAll genMaybeBudget $ \settingsBudget ->
           resolveMaxBudgetUsd (Just flag) (defaultSettings { setMaxBudgetUsd = settingsBudget })
             === Just flag
 
-    it "keeps a NaN CLI ceiling instead of the settings value" $
-      forAll genMaybeBudget $ \settingsBudget ->
-        fmap isNaN (resolveMaxBudgetUsd (Just (0 / 0)) (defaultSettings { setMaxBudgetUsd = settingsBudget }))
-          === Just True
-
-    it "drops a negative or non-finite settings ceiling and keeps a finite non-negative one" $
+    it "drops a negative settings ceiling and keeps a non-negative one" $
       forAll genRejectedBudget $ \bad ->
         forAll genNonNegBudget $ \good ->
           ( resolveMaxBudgetUsd Nothing (defaultSettings { setMaxBudgetUsd = Just bad })
@@ -238,7 +234,7 @@ genUsage = do
   cost <- oneof [pure Nothing, Just . fromIntegral <$> choose (0 :: Int, 30)]
   pure (TokenUsage prompt completion totalTokens cached cost)
 
-combineCosts :: Maybe Double -> Maybe Double -> Maybe Double
+combineCosts :: Maybe Pico -> Maybe Pico -> Maybe Pico
 combineCosts Nothing Nothing = Nothing
 combineCosts (Just a) Nothing = Just a
 combineCosts Nothing (Just b) = Just b
@@ -300,25 +296,20 @@ genPathSegments =
 genDirs :: Gen [FilePath]
 genDirs = resize 4 $ listOf $ elements ["", " \t", "/tmp/a", "/tmp/b", "docs", "/srv/shared"]
 
-genFinite :: Gen Double
-genFinite = suchThat arbitrary (\d -> not (isNaN d) && not (isInfinite d))
+genPicoBudget :: Gen Pico
+genPicoBudget = MkFixed <$> choose (-100000000000000, 100000000000000)
 
-genFlagBudget :: Gen Double
-genFlagBudget = oneof [genFinite, pure (1 / 0), pure ((-1) / 0)]
+genFlagBudget :: Gen Pico
+genFlagBudget = genPicoBudget
 
-genNonNegBudget :: Gen Double
-genNonNegBudget = suchThat genFinite (>= 0)
+genNonNegBudget :: Gen Pico
+genNonNegBudget = MkFixed <$> choose (0, 100000000000000)
 
-genRejectedBudget :: Gen Double
-genRejectedBudget = oneof
-  [ suchThat (negate . abs <$> genFinite) (< 0)
-  , pure (1 / 0)
-  , pure ((-1) / 0)
-  , pure (0 / 0)
-  ]
+genRejectedBudget :: Gen Pico
+genRejectedBudget = MkFixed <$> choose (-100000000000000, -1)
 
-genMaybeBudget :: Gen (Maybe Double)
-genMaybeBudget = oneof [pure Nothing, Just <$> arbitrary]
+genMaybeBudget :: Gen (Maybe Pico)
+genMaybeBudget = oneof [pure Nothing, Just <$> genPicoBudget]
 
 genHay :: Gen T.Text
 genHay = do

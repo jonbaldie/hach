@@ -18,11 +18,23 @@ module Hach.TUI.State
 
 import Hach.Core (preToolHookFailureMessage)
 import Hach.GoalCommand (GoalCommand(..), parseGoalCommand)
-import Hach.Inference (CostPolicy(..), InferenceInterface, ModelInfo(..), ProviderCapabilities(..), interfaceName)
+import Hach.Inference (CostPolicy(..), InferenceInterface, ProviderCapabilities(..), interfaceName)
 import Hach.Logout (LogoutProvider)
 import Hach.Memory (ProjectInitializationResult(..))
 import Hach.Skills (parseSkillInvocations, skillName)
-import Hach.TUI.Conversation (commitInterruptedTurn, compactVisibleConversation)
+import Hach.TUI.Conversation
+  ( commitInterruptedCriticTurn
+  , commitInterruptedTurn
+  , compactVisibleConversation
+  , criticAdmitPrompt
+  , criticAttachPostToolContext
+  , criticRecordAgentDone
+  , criticRecordLlmResponse
+  , criticRecordPermissionDenied
+  , criticRecordStreamingPartial
+  , criticRecordToolResult
+  , demoteUnadmittedPrompt
+  )
 import Hach.TUI.Grapheme (graphemes)
 import Hach.TUI.Models
 import Hach.TUI.Prompt (PromptBuffer, caretFromEnd, editAtCaret, leftCharsReversed, moveCaretTo, promptLength, promptWidth, resizePrompt, rightChars, wrapPrompt)
@@ -45,6 +57,7 @@ import Hach.Types
   , ToolCall(..)
   , ToolExecutionOwner(..)
   , addUsageToSession
+  , addCriticUsageToSession
   , contextSaturationPercent
   , effortLevelName
   , goalKickoff
@@ -54,10 +67,12 @@ import Hach.Types
   , initialGoalState
   , initialSessionTokenUsage
   , permissionModeName
+  , picoToUsdDouble
   , PermissionMode(..)
   )
 import Control.Applicative ((<|>))
 import Data.Char (isAlphaNum)
+import Data.Fixed (Pico)
 import qualified Data.Foldable as Foldable
 import Data.List (findIndex)
 import qualified Data.List.NonEmpty as NonEmpty
@@ -149,13 +164,16 @@ handleConversationSync messages state
   | tsCancelRequested state = state
   | otherwise = state
       { tsConversation = messages
+      , tsCriticHistory = messages
       , tsRunTranscriptStart = Nothing
+      , tsActiveCriticTurn = Nothing
       , tsTranscript = maybe (tsTranscript state) (`transcriptCommitToolContexts` tsTranscript state)
           (workerGeneration (tsRunState state))
       }
 
 handleWorkerEvent :: Int -> WorkerEvent -> TuiState -> (TuiState, [TuiAction])
 handleWorkerEvent runId workerEvent state
+  | runId < tsSessionFirstRunId state = (state, [])
   | tsRunState state == RunActive runId = handleActiveWorkerEvent runId workerEvent state
   | otherwise = (handleStaleWorkerEvent workerEvent state, [])
 
@@ -172,34 +190,40 @@ handleActiveWorkerEvent :: Int -> WorkerEvent -> TuiState -> (TuiState, [TuiActi
 handleActiveWorkerEvent runId workerEvent state = case workerEvent of
   WorkerAgent agentEv ->
     (applyWorkerEvent agentEv (recordBilledUsage agentEv state), [])
-  WorkerCheckpoint messages ->
-    (applyWorkerCheckpoint runId messages state, [])
+  WorkerCheckpoint messages criticMessages ->
+    (applyWorkerCheckpoint runId messages criticMessages state, [])
   WorkerCheckpointWritten ->
     (state, [])
-  WorkerGoalResolved goal history goalEvents ->
-    (applyWorkerGoalResolved runId goal history goalEvents state, [])
-  WorkerFinished messages terminal ->
-    finishRun runId [] messages terminal state
-  WorkerGoalFinished goalEvents messages terminal ->
-    finishRun runId goalEvents messages terminal state
+  WorkerGoalResolved goal history criticHistory goalEvents ->
+    (applyWorkerGoalResolved runId goal history criticHistory goalEvents state, [])
+  WorkerFinished mHistories terminal ->
+    finishRun runId [] mHistories terminal state
+  WorkerGoalFinished goalEvents mHistories terminal ->
+    finishRun runId goalEvents mHistories terminal state
 
-applyWorkerCheckpoint :: Int -> [Message] -> TuiState -> TuiState
-applyWorkerCheckpoint runId messages state
-  | not (tsRunUsesGoal state), GoalGuidanceMsg{} : _ <- reverse messages = state
-  | otherwise = state
-      { tsConversation = messages
-      , tsRunTranscriptStart = Just (transcriptLength (tsTranscript state))
-      , tsTranscript = transcriptCommitToolContexts runId (tsTranscript state)
-      }
+applyWorkerCheckpoint :: Int -> [Message] -> [Message] -> TuiState -> TuiState
+applyWorkerCheckpoint runId messages criticMessages state
+  | not (tsRunUsesGoal state), msg : _ <- reverse messages, isGoalGuidanceMessage msg = state
+  | otherwise =
+      let nextStart = transcriptLength (tsTranscript state)
+      in (admitPrompt state)
+           { tsConversation = messages
+           , tsCriticHistory = criticMessages
+           , tsRunTranscriptStart = Just nextStart
+           , tsActiveCriticTurn = Just emptyActiveCriticTurn
+           , tsTranscript = transcriptCommitToolContexts runId (tsTranscript state)
+           }
 
-applyWorkerGoalResolved :: Int -> GoalState -> [Message] -> [AgentEvent] -> TuiState -> TuiState
-applyWorkerGoalResolved runId goal history goalEvents state
+applyWorkerGoalResolved :: Int -> GoalState -> [Message] -> [Message] -> [AgentEvent] -> TuiState -> TuiState
+applyWorkerGoalResolved runId goal history criticHistory goalEvents state
   | not (tsRunUsesGoal state) = state
   | otherwise =
-      let resolved = foldl (flip applyWorkerEvent) state (goalEvents ++ [EvGoalUpdated goal])
+      let resolved = foldl (flip applyWorkerEvent) (admitPrompt state) (goalEvents ++ [EvGoalUpdated goal])
       in resolved
            { tsConversation = history
+           , tsCriticHistory = criticHistory
            , tsRunTranscriptStart = Nothing
+           , tsActiveCriticTurn = Nothing
            , tsTranscript = transcriptCommitToolContexts runId (tsTranscript resolved)
            }
 
@@ -208,13 +232,13 @@ handleProviderModels generation iface catalog state
   | generation /= tsCatalogGeneration state = state
   | otherwise = updated { tsPicker = reselectPickerModel state updated (tsPicker state) }
   where
-    limits = Map.fromList [(miId m, n) | m <- providerModels catalog, Just n <- [miContext m]]
+    prevCatalog = Map.lookup iface (tsModelCatalogs state)
+    merged = mergeProviderCatalog prevCatalog catalog
+    sameEndpoint = fmap pmEndpoint prevCatalog == Just (pmEndpoint merged)
     updated = state
-      { tsModelCatalogs = Map.insert iface catalog (tsModelCatalogs state)
+      { tsModelCatalogs = Map.insert iface merged (tsModelCatalogs state)
       , tsModelLimits =
-          if iface == tsProvider state
-            then Map.union limits (tsModelLimits state)
-            else tsModelLimits state
+          updateProviderModelLimits (iface == tsProvider state) sameEndpoint catalog merged (tsModelLimits state)
       }
 
 reselectPickerModel :: TuiState -> TuiState -> Maybe SessionPicker -> Maybe SessionPicker
@@ -241,16 +265,21 @@ applyWorkerEvent event state = case event of
   EvGoalMessage{} | not (tsRunUsesGoal state) -> state
   _ -> handleAgentEvent event state
 
-finishRun :: Int -> [AgentEvent] -> Maybe [Message] -> AgentEvent -> TuiState -> (TuiState, [TuiAction])
-finishRun runId goalEvents messages terminal state =
+finishRun :: Int -> [AgentEvent] -> Maybe ([Message], [Message]) -> AgentEvent -> TuiState -> (TuiState, [TuiAction])
+finishRun runId goalEvents mHistories terminal state =
   let reported = foldl (flip applyWorkerEvent) state goalEvents
-      ended = handleAgentEvent terminal reported
+      ended0 = handleAgentEvent terminal reported
+      ended = if tsPromptAdmitted ended0 then ended0 else revertBlockedPrompt ended0
+      (nextConv, nextCritic) = fromMaybe (tsConversation state, tsCriticHistory state) mHistories
       finished = ended
         { tsRunState = RunIdle runId
         , tsRunUsesGoal = False
+        , tsPromptAdmitted = True
         , tsRunTranscriptStart = Nothing
-        , tsConversation = fromMaybe (tsConversation state) messages
-        , tsTranscript = case messages of
+        , tsActiveCriticTurn = Nothing
+        , tsConversation = nextConv
+        , tsCriticHistory = nextCritic
+        , tsTranscript = case mHistories of
             Just _ -> transcriptCommitToolContexts runId (tsTranscript ended)
             Nothing -> tsTranscript ended
         }
@@ -264,13 +293,15 @@ finishRun runId goalEvents messages terminal state =
 -- or its output is discarded.
 recordBilledUsage :: AgentEvent -> TuiState -> TuiState
 recordBilledUsage event state = case event of
-  EvLLMResponse _ _ (Just u) -> addUsage u False
-  EvGoalEvaluationUsage u    -> addUsage u True
+  EvLLMResponse _ _ (Just u) -> addWith (addUsageToSession u False) u
+  EvPrimaryErrorUsage u      -> addWith (addUsageToSession u False) u
+  EvGoalEvaluationUsage u    -> addWith (addUsageToSession u True) u
+  EvCriticUsage _ _ u        -> addWith (addCriticUsageToSession u) u
   _                          -> state
   where
-    addUsage u isEval = state
-      { tsDisplayedSessionTokens = addUsageToSession u isEval (tsDisplayedSessionTokens state)
-      , tsIncurredSpendUsd       = tsIncurredSpendUsd state + fromMaybe 0 (tuCost u)
+    addWith update u = state
+      { tsDisplayedSessionTokens = update (tsDisplayedSessionTokens state)
+      , tsIncurredSpendUsd       = tsIncurredSpendUsd state + maybe 0 picoToUsdDouble (tuCost u)
       }
 
 -- | Whether the agent harness is currently busy running an inference turn or tool.
@@ -295,7 +326,7 @@ formatContextCostLine contextTokens mLimit mUsage =
   in case mUsage of
     Just TokenUsage{..} ->
       let cachePart = if tuCachedTokens > 0 then ", " <> formatTokens tuCachedTokens <> " cached" else ""
-          costPart = maybe "" (\c -> ", $" <> T.pack (printf "%.4f" c)) tuCost
+          costPart = maybe "" (\c -> ", $" <> T.pack (printf "%.4f" (picoToUsdDouble c))) tuCost
       in "Tokens: " <> formatTokens contextTokens <> " in context window (" <>
          formatTokens tuPromptTokens <> " prompt" <> cachePart <> ", " <>
          formatTokens tuCompletionTokens <> " completion" <> costPart <> ")" <> capacityPart
@@ -304,14 +335,26 @@ formatContextCostLine contextTokens mLimit mUsage =
 
 formatSessionCostLine :: SessionTokenUsage -> T.Text
 formatSessionCostLine stu =
-  let cachePart = if stuCachedTokens stu > 0 then ", " <> formatTokens (stuCachedTokens stu) <> " cached" else ""
-      evalPart = if stuEvaluationTokens stu > 0 then ", " <> formatTokens (stuEvaluationTokens stu) <> " goal-eval" else ""
+  let optPart n label = if n > 0 then ", " <> formatTokens n <> " " <> label else ""
+      cachePart = optPart (stuCachedTokens stu) "cached"
+      evalPart = optPart (stuEvaluationTokens stu) "goal-eval"
+      criticPart = formatCriticCostPart stu
   in "Session Cumulative: " <> formatTokens (stuTotalTokens stu) <> " tokens (" <>
      formatTokens (stuPromptTokens stu) <> " prompt" <> cachePart <> ", " <>
-     formatTokens (stuCompletionTokens stu) <> " completion" <> evalPart <> ")"
+     formatTokens (stuCompletionTokens stu) <> " completion" <> evalPart <> criticPart <> ")"
 
-formatApiCostLine :: Maybe Double -> CostPolicy -> T.Text
-formatApiCostLine (Just c) _ = "\nReported API Cost: $" <> T.pack (printf "%.4f" c)
+formatCriticCostPart :: SessionTokenUsage -> T.Text
+formatCriticCostPart stu = case (stuCriticTokens stu > 0, stuCriticCost stu) of
+  (True, Just c) | c > 0 ->
+    ", " <> formatTokens (stuCriticTokens stu) <> " critic ($" <> T.pack (printf "%.4f" (picoToUsdDouble c)) <> ")"
+  (True, _) ->
+    ", " <> formatTokens (stuCriticTokens stu) <> " critic"
+  (False, Just c) | c > 0 ->
+    ", critic ($" <> T.pack (printf "%.4f" (picoToUsdDouble c)) <> ")"
+  (False, _) -> ""
+
+formatApiCostLine :: Maybe Pico -> CostPolicy -> T.Text
+formatApiCostLine (Just c) _ = "\nReported API Cost: $" <> T.pack (printf "%.4f" (picoToUsdDouble c))
 formatApiCostLine Nothing CostReportedOnly =
   "\nAPI Cost: not reported by the endpoint (no estimate is made)"
 
@@ -336,31 +379,41 @@ rememberPrompt prompt state = state
   , tsPromptDraft = ""
   }
 
+initialPromptAdmitted :: TuiState -> Bool
+initialPromptAdmitted state = case pcToolOwner (tsProviderCaps state) of
+  HachOwnedTools       -> False
+  ExternalAgentTools{} -> True
+
+settlePriorRun :: TuiState -> TuiState
+settlePriorRun state = case tsRunState state of
+  RunIdle _ -> state { tsTranscript = transcriptCancelUnresolved (tsTranscript state) }
+  RunActive _
+    | tsPromptAdmitted state -> commitActiveTurnOnInterrupt state
+    | otherwise -> revertBlockedPrompt state
+
 startRun :: [TranscriptItem] -> T.Text -> TuiState -> (TuiState, [TuiAction])
 startRun items prompt state =
-  let baseTranscript = transcriptCancelUnresolved (tsTranscript state)
-      baseConversation = case tsRunState state of
-        RunActive _ -> commitInterruptedTurn (tsRunTranscriptStart state) baseTranscript (tsConversation state)
-        RunIdle _ -> tsConversation state
+  let settled = settlePriorRun state
+      baseTranscript = tsTranscript settled
       runStart = transcriptLength baseTranscript
-  in ( state { tsRunState = RunActive (generation + 1)
-             , tsRunTranscriptStart = Just runStart
-             , tsRunUsesGoal = isJust (activeTuiGoal state)
-             , tsQueuedGoal = False
-             , tsTranscript = appendTranscript items baseTranscript
-             , tsConversation = baseConversation
-             , tsTranscriptScrollMode = FollowTail
-             , tsStatus = StatusThinking
-             , tsCancelRequested = False
-             , tsPendingAsk = Nothing
-             , tsStreamingReply = Nothing
-             }
+  in ( settled
+         { tsRunState = RunActive (generation + 1)
+         , tsRunTranscriptStart = Just runStart
+         , tsActiveCriticTurn = Just (startActiveCriticTurn prompt)
+         , tsRunUsesGoal = isJust (activeTuiGoal settled)
+         , tsQueuedGoal = False
+         , tsPromptAdmitted = initialPromptAdmitted settled
+         , tsTranscript = appendTranscript items baseTranscript
+         , tsTranscriptScrollMode = FollowTail
+         , tsStatus = StatusThinking
+         , tsCancelRequested = False
+         , tsPendingAsk = Nothing
+         , tsStreamingReply = Nothing
+         }
      , [ActionRunAgent prompt]
      )
   where
-    generation = case tsRunState state of
-      RunIdle n -> n
-      RunActive n -> n
+    generation = runStateGeneration (tsRunState state)
 
 workerGeneration :: RunState -> Maybe Int
 workerGeneration (RunActive n) = Just n
@@ -370,16 +423,51 @@ stopRun :: RunState -> RunState
 stopRun (RunActive n) = RunIdle n
 stopRun idle = idle
 
+isGoalGuidanceMessage :: Message -> Bool
+isGoalGuidanceMessage = \case
+  GoalGuidanceMsg{} -> True
+  SystemMsg{}       -> False
+  UserMsg{}         -> False
+  GoalNoticeMsg{}   -> False
+  AssistantMsg{}    -> False
+  ToolMsg{}         -> False
+  ToolOutcomeMsg{}  -> False
+
+dropTrailingGoalGuidance :: [Message] -> [Message]
+dropTrailingGoalGuidance msgs = case reverse msgs of
+  msg : rest | isGoalGuidanceMessage msg -> reverse rest
+  _ -> msgs
+
 -- A detached worker's proposed next prompt is no longer part of the session.
 retireGoalPrompt :: TuiState -> TuiState
-retireGoalPrompt state | GoalGuidanceMsg{} : rest <- reverse (tsConversation state) =
-  state { tsConversation = reverse rest }
 retireGoalPrompt state = state
+  { tsConversation = dropTrailingGoalGuidance (tsConversation state)
+  , tsCriticHistory = dropTrailingGoalGuidance (tsCriticHistory state)
+  }
+
+confirmPendingGoal :: TuiState -> TuiState
+confirmPendingGoal state
+  | tsRunUsesGoal state = state { tsPendingGoalPrev = Nothing }
+  | otherwise = state
+
+admitPrompt :: TuiState -> TuiState
+admitPrompt state = (confirmPendingGoal state) { tsPromptAdmitted = True }
+
+admitPromptWith :: T.Text -> TuiState -> TuiState
+admitPromptWith effectivePrompt state =
+  (admitPrompt state)
+    { tsTranscript = transcriptAdmitUserPrompt (tsRunTranscriptStart state) effectivePrompt (tsTranscript state)
+    , tsActiveCriticTurn = fmap (criticAdmitPrompt effectivePrompt) (tsActiveCriticTurn state)
+    }
 
 activateGoal :: Double -> T.Text -> TuiState -> (TuiState, [TuiAction])
 activateGoal now condition state =
-  let activated = appendNotice ("Goal set: " <> condition)
-        (retireGoalPrompt state) { tsGoalState = Just (goalStateAt now (initialGoalState condition)) }
+  let prevGoal = fromMaybe (tsGoalState state) (tsPendingGoalPrev state)
+      activated = appendNotice ("Goal set: " <> condition)
+        (retireGoalPrompt state)
+          { tsGoalState = Just (goalStateAt now (initialGoalState condition))
+          , tsPendingGoalPrev = Just prevGoal
+          }
   in case tsRunState state of
     RunIdle _ -> startGoalRun condition activated
     RunActive _ -> (activated { tsRunUsesGoal = False, tsQueuedGoal = True }, [ActionDetachGoal])
@@ -472,13 +560,18 @@ resetConversationSession :: TuiState -> TuiState
 resetConversationSession state = state
   { tsTranscript = emptyTranscript
   , tsConversation = []
+  , tsCriticHistory = []
   , tsSessionEpoch = tsSessionEpoch state + 1
+  , tsSessionFirstRunId = runStateGeneration (tsRunState state) + 1
   , tsTranscriptScroll = 0
   , tsTranscriptScrollMode = FollowTail
   , tsSelectedToolIndex = 0
   , tsGoalState = Nothing
+  , tsPendingGoalPrev = Nothing
   , tsLastAchievedGoal = Nothing
   , tsRunTranscriptStart = Nothing
+  , tsActiveCriticTurn = Nothing
+  , tsPromptAdmitted = True
   , tsContextTokens = 0
   , tsTokenUsage = Nothing
   , tsUsageStatus = UsageVerified
@@ -512,14 +605,16 @@ cmdCostReset state =
 
 cmdCompact :: SlashHandler
 cmdCompact state
-  | pcSupportsCompaction (tsProviderCaps state) =
+  | not (pcSupportsCompaction (tsProviderCaps state)) =
+      cmdNotice ("Context compaction is managed by " <> providerRunnerLabel state <> " for this provider.") state
+  | not (tsPromptAdmitted state) =
+      cmdNotice "Wait for the pending prompt check to finish before compacting." state
+  | otherwise =
       let compacted = compactVisibleConversation state
           compactions
             | tsConversation compacted /= tsConversation state = tsManualCompactions compacted + 1
             | otherwise = tsManualCompactions compacted
       in (compacted { tsManualCompactions = compactions }, [])
-  | otherwise =
-      cmdNotice ("Context compaction is managed by " <> providerRunnerLabel state <> " for this provider.") state
 
 cmdQuit :: SlashHandler
 cmdQuit state = (state { tsShouldQuit = True }, [ActionQuit])
@@ -624,44 +719,75 @@ handleGoalCommand command state
       InvalidGoal notice -> cmdNotice notice state
       SetGoal condition -> (state, [ActionSetGoal condition])
 
+clearUnconfirmedGoal :: TuiState -> TuiState
+clearUnconfirmedGoal state =
+  let (restoredGoal, nextPending) = restoreUnconfirmedGoal state
+  in state
+       { tsGoalState = restoredGoal
+       , tsPendingGoalPrev = nextPending
+       , tsQueuedGoal = False
+       }
+
 submitUserPrompt :: T.Text -> SlashHandler
 submitUserPrompt trimmed state =
   let (_, invokedSkills) = parseSkillInvocations (tsSkills state) trimmed
       skillNotices = [DiNotice ("Activated skill: " <> skillName s) | s <- invokedSkills]
-  in startRun (DiUser trimmed : skillNotices) trimmed state
+  in startRun (DiUser trimmed : skillNotices) trimmed (clearUnconfirmedGoal state)
 
 clearGoal :: TuiState -> (TuiState, [TuiAction])
 clearGoal state = case activeTuiGoal state of
   Nothing -> (appendNotice "No goal set" state, [])
   Just goal ->
     let cleared = appendNotice ("Goal cleared: " <> gsCondition goal) (retireGoalPrompt state)
-          { tsGoalState = Nothing, tsRunUsesGoal = False, tsQueuedGoal = False }
+          { tsGoalState = Nothing, tsPendingGoalPrev = Nothing, tsRunUsesGoal = False, tsQueuedGoal = False }
     in (cleared, [ActionDetachGoal | tsRunUsesGoal state])
 
 leaveToolFollow :: TranscriptScrollMode -> TranscriptScrollMode
 leaveToolFollow FollowSelectedTool = BrowseHistory
 leaveToolFollow mode = mode
 
-interruptRun :: TuiStatus -> TuiState -> TuiState
-interruptRun status state =
-  let withPartial = case tsStreamingReply state of
-        Just partial | not (T.null (T.strip partial)) ->
-          appendTranscript [TiAssistant partial] (tsTranscript state)
-        _ -> tsTranscript state
-      cancelledTranscript = transcriptCancelUnresolved withPartial
+restoreUnconfirmedGoal :: TuiState -> (Maybe GoalState, Maybe (Maybe GoalState))
+restoreUnconfirmedGoal state = case tsPendingGoalPrev state of
+  Just priorGoal | tsRunUsesGoal state || tsQueuedGoal state -> (priorGoal, Nothing)
+  Nothing | tsQueuedGoal state -> (Nothing, Nothing)
+  other -> (tsGoalState state, other)
+
+commitActiveTurnOnInterrupt :: TuiState -> TuiState
+commitActiveTurnOnInterrupt state =
+  let partialItems = case tsStreamingReply state of
+        Just partial | not (T.null (T.strip partial)) -> [TiAssistant partial]
+        _ -> []
+      cancelledTranscript = transcriptCancelUnresolved (appendTranscript partialItems (tsTranscript state))
       committedConversation =
         commitInterruptedTurn (tsRunTranscriptStart state) cancelledTranscript (tsConversation state)
+      activeCritic = criticRecordStreamingPartial (tsStreamingReply state) <$> tsActiveCriticTurn state
+      committedCritic =
+        commitInterruptedCriticTurn activeCritic (tsCriticHistory state)
   in state
-       { tsRunState = stopRun (tsRunState state)
+       { tsTranscript = cancelledTranscript
+       , tsConversation = committedConversation
+       , tsCriticHistory = committedCritic
+       }
+
+interruptRun :: TuiStatus -> TuiState -> TuiState
+interruptRun status state =
+  let base = if tsPromptAdmitted state
+               then commitActiveTurnOnInterrupt state
+               else revertBlockedPrompt state
+      (restoredGoal, nextPending) = restoreUnconfirmedGoal base
+  in base
+       { tsRunState = stopRun (tsRunState base)
        , tsRunTranscriptStart = Nothing
+       , tsActiveCriticTurn = Nothing
+       , tsGoalState = restoredGoal
+       , tsPendingGoalPrev = nextPending
        , tsRunUsesGoal = False
        , tsQueuedGoal = False
+       , tsPromptAdmitted = True
        , tsCancelRequested = True
        , tsStatus = status
        , tsFocus = FocusInput
-       , tsTranscriptScrollMode = leaveToolFollow (tsTranscriptScrollMode state)
-       , tsTranscript = cancelledTranscript
-       , tsConversation = committedConversation
+       , tsTranscriptScrollMode = leaveToolFollow (tsTranscriptScrollMode base)
        , tsPendingAsk = Nothing
        , tsStreamingReply = Nothing
        }
@@ -891,8 +1017,9 @@ isTurnTranscriptEvent = \case
   TurnStart{}       -> False
   PromptingLLM{}    -> False
   InferenceRetry{}  -> True
-  LLMResponse{}     -> True
-  PartialResponse{} -> True
+  LLMResponse{}       -> True
+  PrimaryErrorUsage{} -> False
+  PartialResponse{}   -> True
   ContextCompacted  -> False
   TurnComplete{}    -> False
   TurnDone{}        -> True
@@ -903,6 +1030,7 @@ isToolTranscriptEvent = \case
   ToolCallStarted{} -> True
   ToolCallResult{}  -> True
   PostToolContext{} -> False
+  CriticUsageEv{}   -> False
 
 isGoalTranscriptEvent :: GoalEvent -> Bool
 isGoalTranscriptEvent = \case
@@ -925,6 +1053,8 @@ isSessionPolicyTranscriptEvent = \case
   PermissionAskEv{}         -> False
   PermissionModeChangedEv{} -> False
   HookTriggeredEv{}         -> True
+  PromptAdmittedEv{}        -> False
+  PromptDeniedEv            -> True
   SessionSavedEv{}          -> True
   NotificationSentEv{}      -> True
 
@@ -1197,15 +1327,16 @@ handleAgentEvent event state
 
 handleTurnEvent :: TurnEvent -> TuiState -> TuiState
 handleTurnEvent event state = case event of
-  TurnStart n -> state { tsCurrentTurn = n, tsStatus = StatusThinking }
-  PromptingLLM _ -> state { tsStatus = StatusThinking }
+  TurnStart n -> (admitPrompt state) { tsCurrentTurn = n, tsStatus = StatusThinking }
+  PromptingLLM _ -> (admitPrompt state) { tsStatus = StatusThinking }
   InferenceRetry message -> appendNotice message state
-  LLMResponse mContent calls mUsage -> applyLlmResponse mContent calls mUsage state
-  PartialResponse delta -> applyPartialResponse delta state
+  LLMResponse mContent calls mUsage -> applyLlmResponse mContent calls mUsage (admitPrompt state)
+  PrimaryErrorUsage{} -> state
+  PartialResponse delta -> applyPartialResponse delta (admitPrompt state)
   ContextCompacted ->
     state { tsTranscript = transcriptCompactToolContexts (workerGeneration (tsRunState state)) (tsTranscript state) }
   TurnComplete _ -> state
-  TurnDone ans -> applyAgentDone ans state
+  TurnDone ans -> applyAgentDone ans (admitPrompt state)
 
 mkPendingToolCard :: Maybe Int -> ToolCall -> TranscriptItem
 mkPendingToolCard runGen tc =
@@ -1222,12 +1353,13 @@ applyLlmResponse mContent calls mUsage state@TuiState{..} =
         Just u  -> (tuTotalTokens u, Just u, UsageVerified)
         Nothing -> (tsContextTokens, tsTokenUsage, UsageMissing)
   in state
-       { tsTranscript     = appendTranscript (textItems ++ cardItems) tsTranscript
-       , tsStatus         = newStatus
-       , tsContextTokens  = newContextTokens
-       , tsTokenUsage     = newUsage
-       , tsUsageStatus    = newUsageStatus
-       , tsStreamingReply = Nothing
+       { tsTranscript       = appendTranscript (textItems ++ cardItems) tsTranscript
+       , tsActiveCriticTurn = fmap (criticRecordLlmResponse mContent calls) tsActiveCriticTurn
+       , tsStatus           = newStatus
+       , tsContextTokens    = newContextTokens
+       , tsTokenUsage       = newUsage
+       , tsUsageStatus      = newUsageStatus
+       , tsStreamingReply   = Nothing
        }
 
 applyPartialResponse :: T.Text -> TuiState -> TuiState
@@ -1237,11 +1369,12 @@ applyPartialResponse delta state
 
 applyAgentDone :: T.Text -> TuiState -> TuiState
 applyAgentDone ans state@TuiState{..} =
-  let finalTranscript
-        | transcriptLastAssistant tsTranscript == Just ans = tsTranscript
-        | otherwise = appendTranscript [TiAssistant ans] tsTranscript
+  let appendDone tr
+        | transcriptLastAssistant tr == Just ans = tr
+        | otherwise = appendTranscript [TiAssistant ans] tr
   in state
-       { tsTranscript = finalTranscript
+       { tsTranscript = appendDone tsTranscript
+       , tsActiveCriticTurn = fmap (criticRecordAgentDone ans) tsActiveCriticTurn
        , tsStatus = StatusFinished
        , tsFocus = FocusInput
        , tsTranscriptScrollMode = leaveToolFollow tsTranscriptScrollMode
@@ -1253,13 +1386,18 @@ handleToolEvent :: ToolEvent -> TuiState -> TuiState
 handleToolEvent event state@TuiState{..} = case event of
   ToolCallDelta _ -> state
   ToolCallStarted name args -> applyToolCallStarted name args state
-  ToolCallResult _name res ->
+  ToolCallResult name res ->
     state
       { tsTranscript = transcriptUpdateFirstRunning res tsTranscript
+      , tsActiveCriticTurn = fmap (criticRecordToolResult name res) tsActiveCriticTurn
       , tsStatus = StatusThinking
       }
   PostToolContext context ->
-    state { tsTranscript = transcriptAttachPostToolContext context tsTranscript }
+    state
+      { tsTranscript = transcriptAttachPostToolContext context tsTranscript
+      , tsActiveCriticTurn = fmap (criticAttachPostToolContext context) tsActiveCriticTurn
+      }
+  CriticUsageEv{} -> state
 
 applyToolCallStarted :: T.Text -> T.Text -> TuiState -> TuiState
 applyToolCallStarted name args state@TuiState{..} =
@@ -1277,12 +1415,12 @@ handleGoalEvent :: GoalEvent -> TuiState -> TuiState
 handleGoalEvent event state = case event of
   GoalSetEv _ -> state
   GoalEvaluatedEv _ _ -> state
-  GoalEvaluationUsageEv _ -> state
+  GoalEvaluationUsageEv _ _ -> state
   GoalAchievedEv _ -> state
   GoalFailedEv _ _ -> state
   GoalClearedEv _ -> state
   GoalBlockedEv _ -> state
-  GoalCheckpointEv _ _ _ -> state
+  GoalCheckpointEv _ _ _ _ -> state
   GoalUpdatedEv goal -> applyGoalUpdated goal state
   GoalMessageEv message -> appendNotice message state
 
@@ -1290,12 +1428,30 @@ applyGoalUpdated :: GoalState -> TuiState -> TuiState
 applyGoalUpdated goal state = case activeTuiGoal state of
   Nothing -> state
   Just current ->
-    let updated = goal { gsElapsedSeconds = max (gsElapsedSeconds current) (gsElapsedSeconds goal) }
+    let confirmed = admitPrompt state
+        updated = goal { gsElapsedSeconds = max (gsElapsedSeconds current) (gsElapsedSeconds goal) }
     in case gsStatus goal of
-         GoalCleared  -> state { tsGoalState = Nothing }
-         GoalAchieved -> state { tsGoalState = Just updated, tsLastAchievedGoal = Just updated }
-         GoalActive   -> state { tsGoalState = Just updated }
-         GoalFailed   -> state { tsGoalState = Just updated }
+         GoalCleared  -> confirmed { tsGoalState = Nothing }
+         GoalAchieved -> confirmed { tsGoalState = Just updated, tsLastAchievedGoal = Just updated }
+         GoalActive   -> confirmed { tsGoalState = Just updated }
+         GoalFailed   -> confirmed { tsGoalState = Just updated }
+
+revertBlockedPrompt :: TuiState -> TuiState
+revertBlockedPrompt state =
+  let base = state
+        { tsTranscript = demoteUnadmittedPrompt (tsRunTranscriptStart state) (tsTranscript state)
+        , tsActiveCriticTurn = Nothing
+        , tsRunTranscriptStart = Nothing
+        , tsPromptAdmitted = False
+        }
+  in case tsPendingGoalPrev state of
+       Just priorGoal | tsRunUsesGoal state -> base
+         { tsGoalState = priorGoal
+         , tsPendingGoalPrev = Nothing
+         , tsRunUsesGoal = False
+         , tsQueuedGoal = False
+         }
+       _ -> base
 
 handleSessionPolicyEvent :: SessionPolicyEvent -> TuiState -> TuiState
 handleSessionPolicyEvent event state = case event of
@@ -1309,6 +1465,8 @@ handleSessionPolicyEvent event state = case event of
       }
   PermissionModeChangedEv mode -> state { tsPermissionMode = mode }
   HookTriggeredEv hook res -> appendNotice ("Hook triggered: " <> hook <> " -> " <> res) state
+  PromptAdmittedEv prompt -> admitPromptWith prompt state
+  PromptDeniedEv -> revertBlockedPrompt state
   SessionSavedEv path -> appendNotice ("Session saved to " <> path) state
   NotificationSentEv msg -> appendNotice ("Notification: " <> msg) state
 
@@ -1316,7 +1474,12 @@ applyPermissionDenied :: T.Text -> T.Text -> TuiState -> TuiState
 applyPermissionDenied tool reason state@TuiState{..} =
   let updatedTranscript = transcriptDenyRunning reason tsTranscript
       finalTranscript = appendTranscript [TiNotice ("Permission denied for " <> tool <> ": " <> reason)] updatedTranscript
-  in state { tsTranscript = finalTranscript, tsStatus = StatusThinking, tsPendingAsk = Nothing }
+  in state
+       { tsTranscript = finalTranscript
+       , tsActiveCriticTurn = fmap (criticRecordPermissionDenied tool reason) tsActiveCriticTurn
+       , tsStatus = StatusThinking
+       , tsPendingAsk = Nothing
+       }
 
 applyAgentError :: T.Text -> TuiState -> TuiState
 applyAgentError err state@TuiState{..} =

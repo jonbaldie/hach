@@ -1,13 +1,23 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE RecordWildCards #-}
 
 module Hach.TUI.Conversation
   ( messagesToTranscriptItems
   , transcriptItemsToMessages
   , compactVisibleConversation
+  , demoteUnadmittedPrompt
   , cancelledToolCallPlaceholder
   , cancelledTurnAssistantNotice
   , commitInterruptedTurn
+  , commitInterruptedCriticTurn
+  , criticAdmitPrompt
+  , criticRecordLlmResponse
+  , criticRecordToolResult
+  , criticRecordPermissionDenied
+  , criticAttachPostToolContext
+  , criticRecordAgentDone
+  , criticRecordStreamingPartial
   , acpHistoryContext
   ) where
 
@@ -19,6 +29,7 @@ import qualified Data.IntMap.Strict as IntMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, mapMaybe)
+import qualified Data.Sequence as Seq
 import qualified Data.Text.Encoding as TE
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -102,14 +113,10 @@ transcriptItemsToMessages :: [TranscriptItem] -> [Message]
 transcriptItemsToMessages =
   buildTurnMessages . collapseAdjacentTextItems . filter (not . isNoticeItem)
 
-isNoticeItem :: TranscriptItem -> Bool
-isNoticeItem (TiNotice _) = True
-isNoticeItem _ = False
-
 collapseAdjacentTextItems :: [TranscriptItem] -> [TranscriptItem]
 collapseAdjacentTextItems =
   collapseAdjacent (\case TiAssistant text -> Just text; _ -> Nothing) TiAssistant
-    . collapseAdjacent (\case TiUser text -> Just text; _ -> Nothing) TiUser
+    . collapseAdjacent userItemModelText TiUser
 
 takeToolCards :: [TranscriptItem] -> ([ToolCard], [TranscriptItem])
 takeToolCards (TiToolCard card : rest) =
@@ -135,7 +142,7 @@ buildTurnMessages (item : rest) = case item of
   TiToolCard card ->
     let (cards, remaining) = takeToolCards rest
     in assistantCardsToMessages Nothing (card : cards) ++ buildTurnMessages remaining
-  TiUser text -> UserMsg text : buildTurnMessages rest
+  TiUserData visible mAdmitted -> UserMsg (fromMaybe visible mAdmitted) : buildTurnMessages rest
   TiSystem text -> SystemMsg text : buildTurnMessages rest
   TiNotice _ -> buildTurnMessages rest
 
@@ -159,6 +166,36 @@ compactVisibleConversation state = state
     isSystem TiSystem{} = True
     isSystem _ = False
 
+data TrailingItemKind
+  = SkipNotice
+  | MatchUser !Text
+  | StopSearch
+
+classifyTrailingItem :: TranscriptItem -> TrailingItemKind
+classifyTrailingItem = \case
+  TiNotice{}    -> SkipNotice
+  TiUser prompt -> MatchUser prompt
+  TiAssistant{} -> StopSearch
+  TiSystem{}    -> StopSearch
+  TiToolCard{}  -> StopSearch
+
+demoteUnadmittedPrompt :: Maybe Int -> Transcript -> Transcript
+demoteUnadmittedPrompt Nothing tr = tr
+demoteUnadmittedPrompt (Just minIdx) tr@Transcript{..} = go (Seq.length trItems - 1)
+  where
+    go idx
+      | idx < minIdx = tr
+      | otherwise = case Seq.lookup idx trItems of
+          Nothing -> tr
+          Just item -> case classifyTrailingItem item of
+            SkipNotice -> go (idx - 1)
+            StopSearch -> tr
+            MatchUser prompt ->
+              tr
+                { trItems = Seq.update idx (TiNotice ("Blocked prompt: " <> prompt)) trItems
+                , trVersion = trVersion + 1
+                }
+
 -- | Assistant marker closing a user prompt cancelled before the model replied,
 -- so the cancelled prompt survives session cleaning and is not dropped as an
 -- unanswered trailing user turn.
@@ -171,12 +208,147 @@ cancelledTurnAssistantNotice = "[Turn cancelled by user.]"
 commitInterruptedTurn :: Maybe Int -> Transcript -> [Message] -> [Message]
 commitInterruptedTurn Nothing _ history = history
 commitInterruptedTurn (Just startIdx) transcript history =
-  let slice = map snd (transcriptSlice startIdx (transcriptLength transcript) transcript)
-      turnMessages = transcriptItemsToMessages slice
-      closedTurn = case reverse turnMessages of
-        UserMsg{} : _ -> turnMessages ++ [AssistantMsg (Just cancelledTurnAssistantNotice) []]
-        _ -> turnMessages
-  in if null closedTurn then history else history ++ closedTurn
+  commitTurnItems (map snd (transcriptSlice startIdx (transcriptLength transcript) transcript)) history
+
+cancelledCriticToolMessage :: Text
+cancelledCriticToolMessage = "Tool execution cancelled by user."
+
+prependFinalizedAssistantRev :: [Message] -> ActiveCriticAssistant -> [Message]
+prependFinalizedAssistantRev prevRev ActiveCriticAssistant{..} =
+  let cancelledRev =
+        reverse
+          [ ToolOutcomeMsg ToolOutcomeCancelled (callId c) (functionName c) cancelledCriticToolMessage
+          | c <- acaPendingCalls
+          ]
+  in cancelledRev ++ acaResultsRev ++ (AssistantMsg acaContent acaAllCalls : prevRev)
+
+finalizeActiveCriticTurnRev :: ActiveCriticTurn -> [Message]
+finalizeActiveCriticTurnRev ActiveCriticTurn{..} =
+  maybe actCompletedRev (prependFinalizedAssistantRev actCompletedRev) actCurrent
+
+nonBlankCriticText :: Maybe Text -> Maybe Text
+nonBlankCriticText mText = case mText of
+  Just t | not (T.null (T.strip t)) -> Just t
+  _ -> Nothing
+
+criticAdmitPrompt :: Text -> ActiveCriticTurn -> ActiveCriticTurn
+criticAdmitPrompt effectivePrompt turn
+  | T.null effectivePrompt = turn
+  | otherwise = case actCompletedRev turn of
+      UserMsg _ : rest -> turn { actCompletedRev = UserMsg effectivePrompt : rest }
+      _                -> turn
+
+criticRecordLlmResponse :: Maybe Text -> [ToolCall] -> ActiveCriticTurn -> ActiveCriticTurn
+criticRecordLlmResponse mText calls turn =
+  let completedRev = finalizeActiveCriticTurnRev turn
+      cleanText = nonBlankCriticText mText
+  in if null calls
+       then ActiveCriticTurn (maybe completedRev (\_ -> AssistantMsg cleanText [] : completedRev) cleanText) Nothing
+       else ActiveCriticTurn completedRev (Just (ActiveCriticAssistant cleanText calls calls []))
+
+recordCriticCallResult :: Text -> (Text -> Text -> Message) -> ActiveCriticTurn -> ActiveCriticTurn
+recordCriticCallResult fallbackName mkMsg turn = case actCurrent turn of
+  Nothing -> turn
+  Just aca@ActiveCriticAssistant{..} -> case acaPendingCalls of
+    [] -> turn
+    call : remaining ->
+      let name = if T.null (functionName call) then fallbackName else functionName call
+          msg = mkMsg (callId call) name
+      in turn
+           { actCurrent = Just aca
+               { acaPendingCalls = remaining
+               , acaResultsRev = msg : acaResultsRev
+               }
+           }
+
+criticRecordToolResult :: Text -> ToolResult -> ActiveCriticTurn -> ActiveCriticTurn
+criticRecordToolResult fallbackName res =
+  recordCriticCallResult fallbackName $ \cid name -> case res of
+    ToolSuccess out -> ToolMsg cid name out
+    ToolError _     -> ToolOutcomeMsg ToolOutcomeError cid name (toolResultToText res)
+
+criticRecordPermissionDenied :: Text -> Text -> ActiveCriticTurn -> ActiveCriticTurn
+criticRecordPermissionDenied fallbackName reason =
+  recordCriticCallResult fallbackName (\cid name -> ToolOutcomeMsg ToolOutcomeDenied cid name reason)
+
+criticAttachPostToolContext :: Text -> ActiveCriticTurn -> ActiveCriticTurn
+criticAttachPostToolContext context turn = case actCurrent turn of
+  Just aca@ActiveCriticAssistant{..} -> case replaceHeadToolContent context acaResultsRev of
+    Just updated -> turn { actCurrent = Just aca { acaResultsRev = updated } }
+    Nothing      -> attachCompletedToolContext context turn
+  Nothing -> attachCompletedToolContext context turn
+
+attachCompletedToolContext :: Text -> ActiveCriticTurn -> ActiveCriticTurn
+attachCompletedToolContext context turn = case replaceHeadToolContent context (actCompletedRev turn) of
+  Just updated -> turn { actCompletedRev = updated }
+  Nothing      -> turn
+
+replaceHeadToolContent :: Text -> [Message] -> Maybe [Message]
+replaceHeadToolContent _ [] = Nothing
+replaceHeadToolContent context (msg : rest) = (: rest) <$> replaceToolMessageContent context msg
+
+replaceToolMessageContent :: Text -> Message -> Maybe Message
+replaceToolMessageContent context = \case
+  ToolMsg cid name _                -> Just (ToolMsg cid name context)
+  ToolOutcomeMsg outcome cid name _ -> Just (ToolOutcomeMsg outcome cid name context)
+  SystemMsg{}                       -> Nothing
+  UserMsg{}                         -> Nothing
+  AssistantMsg{}                    -> Nothing
+  GoalGuidanceMsg{}                 -> Nothing
+  GoalNoticeMsg{}                   -> Nothing
+
+matchesFinalAssistantText :: Text -> Message -> Bool
+matchesFinalAssistantText ans = \case
+  AssistantMsg (Just t) [] -> t == ans
+  AssistantMsg{}           -> False
+  SystemMsg{}              -> False
+  UserMsg{}                -> False
+  ToolMsg{}                -> False
+  ToolOutcomeMsg{}         -> False
+  GoalGuidanceMsg{}        -> False
+  GoalNoticeMsg{}          -> False
+
+criticRecordAgentDone :: Text -> ActiveCriticTurn -> ActiveCriticTurn
+criticRecordAgentDone ans turn =
+  let completedRev = finalizeActiveCriticTurnRev turn
+      alreadyPresent = case completedRev of
+        lastMsg : _ -> matchesFinalAssistantText ans lastMsg
+        []          -> False
+      nextCompletedRev
+        | alreadyPresent || T.null (T.strip ans) = completedRev
+        | otherwise = AssistantMsg (Just ans) [] : completedRev
+  in ActiveCriticTurn nextCompletedRev Nothing
+
+criticRecordStreamingPartial :: Maybe Text -> ActiveCriticTurn -> ActiveCriticTurn
+criticRecordStreamingPartial mPartial turn = case nonBlankCriticText mPartial of
+  Just partial ->
+    ActiveCriticTurn (AssistantMsg (Just partial) [] : finalizeActiveCriticTurnRev turn) Nothing
+  Nothing -> turn
+
+endsWithUserMessage :: [Message] -> Bool
+endsWithUserMessage msgs = case reverse msgs of
+  []          -> False
+  lastMsg : _ -> isUserMessage lastMsg
+
+commitInterruptedCriticTurn :: Maybe ActiveCriticTurn -> [Message] -> [Message]
+commitInterruptedCriticTurn Nothing history = history
+commitInterruptedCriticTurn (Just active) history =
+  let turnRev = finalizeActiveCriticTurnRev active
+      closedTurnRev = case turnRev of
+        lastMsg : _ | isUserMessage lastMsg ->
+          AssistantMsg (Just cancelledTurnAssistantNotice) [] : turnRev
+        [] | endsWithUserMessage history ->
+          [AssistantMsg (Just cancelledTurnAssistantNotice) []]
+        _ -> turnRev
+  in history ++ reverse closedTurnRev
+
+commitTurnItems :: [TranscriptItem] -> [Message] -> [Message]
+commitTurnItems slice history =
+  let turnMessages = transcriptItemsToMessages slice
+      combined = history ++ turnMessages
+  in case reverse combined of
+       UserMsg{} : _ -> combined ++ [AssistantMsg (Just cancelledTurnAssistantNotice) []]
+       _             -> combined
 
 cardToToolCall :: ToolCard -> ToolCall
 cardToToolCall card = ToolCall
@@ -245,8 +417,14 @@ selectHistoryTurns budget turns = case newestFirst of
     newestFirst = [(turn, encodeJsonText (mapMaybe messageToHistoryRow turn)) | turn <- reverse turns]
 
 isUserMessage :: Message -> Bool
-isUserMessage UserMsg{} = True
-isUserMessage _ = False
+isUserMessage = \case
+  UserMsg{}         -> True
+  SystemMsg{}       -> False
+  AssistantMsg{}    -> False
+  ToolMsg{}         -> False
+  ToolOutcomeMsg{}  -> False
+  GoalGuidanceMsg{} -> False
+  GoalNoticeMsg{}   -> False
 
 splitHistoryTurns :: [Message] -> [[Message]]
 splitHistoryTurns [] = []

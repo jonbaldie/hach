@@ -18,7 +18,7 @@ module Hach.UsageTelemetry
   , resetPendingCompaction
   ) where
 
-import Hach.Types (AgentEvent(..), TokenUsage(..))
+import Hach.Types (AgentEvent(..), GoalEvent(..), TokenUsage(..), parseJsonUsdPico)
 import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar, readMVar)
 import Control.Exception (IOException, bracket, bracketOnError, catch)
 import Control.Monad (unless)
@@ -26,14 +26,16 @@ import Data.Aeson
   ( FromJSON(..)
   , ToJSON(..)
   , (.:)
-  , (.:?)
   , (.=)
   , object
   , withObject
   , withText
   )
 import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as LBS
+import Data.Fixed (Pico)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (getCurrentTime)
@@ -55,17 +57,20 @@ import System.Posix.User (getEffectiveUserID)
 data RequestCategory
   = CategoryMain
   | CategoryGoalEvaluator
+  | CategoryCritic
   deriving (Show, Eq)
 
 instance ToJSON RequestCategory where
   toJSON = \case
     CategoryMain          -> Aeson.String "main"
     CategoryGoalEvaluator -> Aeson.String "goal_evaluator"
+    CategoryCritic        -> Aeson.String "critic"
 
 instance FromJSON RequestCategory where
   parseJSON = withText "RequestCategory" $ \case
     "main"           -> pure CategoryMain
     "goal_evaluator" -> pure CategoryGoalEvaluator
+    "critic"         -> pure CategoryCritic
     other            -> fail ("Unknown RequestCategory: " <> show other)
 
 data CompactionSource
@@ -107,7 +112,7 @@ data UsageTelemetryRecord
       , utrUncachedInput    :: !Int
       , utrCompletionTokens :: !Int
       , utrTotalTokens      :: !Int
-      , utrCostUsd          :: !(Maybe Double)
+      , utrCostUsd          :: !(Maybe Pico)
       , utrAfterCompaction  :: !Bool
       }
   | TelemetryCompaction
@@ -161,7 +166,7 @@ instance FromJSON UsageTelemetryRecord where
           <*> o .: "uncached_input_tokens"
           <*> o .: "output_tokens"
           <*> o .: "total_tokens"
-          <*> o .:? "cost_usd"
+          <*> parseOptionalCostUsd o
           <*> o .: "after_compaction"
       "compaction" ->
         TelemetryCompaction
@@ -171,6 +176,11 @@ instance FromJSON UsageTelemetryRecord where
           <*> o .: "provider"
           <*> o .: "model"
       other -> fail ("Unknown UsageTelemetryRecord type: " <> show other)
+    where
+      parseOptionalCostUsd o = case KM.lookup "cost_usd" o of
+        Nothing -> pure Nothing
+        Just Aeson.Null -> pure Nothing
+        Just val -> maybe (fail "Invalid cost_usd") (pure . Just) (parseJsonUsdPico val)
 
 mkRequestRecord
   :: Text
@@ -211,8 +221,17 @@ stepTelemetryEvent timestampUtc provider model st = \case
     in (next, Just rec)
   EvLLMResponse _ _ Nothing ->
     (st { tsPendingCompaction = False }, Nothing)
-  EvGoalEvaluationUsage usage ->
-    let rec = mkRequestRecord timestampUtc (tsNextSeq st) CategoryGoalEvaluator provider model usage False
+  EvPrimaryErrorUsage usage ->
+    let rec = mkRequestRecord timestampUtc (tsNextSeq st) CategoryMain provider model usage (tsPendingCompaction st)
+        next = TelemetryState (tsNextSeq st + 1) False
+    in (next, Just rec)
+  GoalEv (GoalEvaluationUsageEv mTarget usage) ->
+    let (effProvider, effModel) = fromMaybe (provider, model) mTarget
+        rec = mkRequestRecord timestampUtc (tsNextSeq st) CategoryGoalEvaluator effProvider effModel usage False
+        next = st { tsNextSeq = tsNextSeq st + 1 }
+    in (next, Just rec)
+  EvCriticUsage criticProvider criticModel usage ->
+    let rec = mkRequestRecord timestampUtc (tsNextSeq st) CategoryCritic criticProvider criticModel usage False
         next = st { tsNextSeq = tsNextSeq st + 1 }
     in (next, Just rec)
   EvContextCompacted ->
@@ -266,7 +285,9 @@ recordTelemetryEventIf :: UsageTelemetrySink -> (Int -> Bool) -> Text -> Text ->
 recordTelemetryEventIf sink acceptEpoch provider model ev =
   case ev of
     EvLLMResponse{}         -> writeStep
+    EvPrimaryErrorUsage{}   -> writeStep
     EvGoalEvaluationUsage _ -> writeStep
+    EvCriticUsage{}         -> writeStep
     EvContextCompacted      -> writeStep
     _                       -> pure ()
   where

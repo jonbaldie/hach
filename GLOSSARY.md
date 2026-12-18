@@ -41,12 +41,16 @@ A transcript item representing an invoked tool call, tracking its identifier, pa
 _Avoid_: Tool item, activity card
 
 **Provider**:
-The inference service or agent runtime a run talks to: `openrouter` (the default), `openai-compatible`, `chatgpt`, or `antigravity`. Each provider has its own authentication, endpoint, and capability contract.
+The inference service or agent runtime a run talks to: `openrouter` (the default), `openai-compatible`, `opencode-go`, `chatgpt`, `antigravity`, or `xai`. Each provider has its own authentication, endpoint, and capability contract.
 _Avoid_: Backend, vendor
 
 **Inference Connection**:
-The resolved provider, API root, and optional API key or transport target that a run uses. It is chosen once at startup and does not change during the run. In code, the provider is the `InferenceInterface`.
+The resolved **Provider**, API root, and optional API key or transport target for a session role (the primary run or a **Critic**). Each role's connection is resolved independently and does not share credentials across **Providers**.
 _Avoid_: Client, endpoint config
+
+**Critic**:
+An independent reviewer that the main model can consult through the `critic` tool. Each call sends a bounded transcript to a fresh context and returns one text reply. The main model treats the reply as advice.
+_Avoid_: Reviewer, Judge, Verifier
 
 **Tool Execution Owner**:
 Whether tool calls in a run are executed by Hach's own `Free Monad Core` interpreter (`HachOwnedTools`) or delegated to an external agent (`ExternalAgentTools`). The owner determines which Hach-owned features (such as `/goal`, compaction, tool profiles, and local permission rules) apply.
