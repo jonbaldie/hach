@@ -1000,7 +1000,7 @@ evaluatorSpec = describe "goal evaluator" $ do
 
     it "fits the transcript to the resolved judge's cached window, with argument and result bounds" $
       Fixture.withSandbox $ \ws ->
-        withTestEnvs [("HACH_CACHE_DIR", Just ws), ("ANTHROPIC_DEFAULT_HAIKU_MODEL", Just "small-judge")] $
+        withTestEnvs [("HACH_CACHE_DIR", Just ws), ("HACH_GOAL_EVALUATOR_MODEL", Just "small-judge")] $
           Fixture.withInferenceFixture [Fixture.completion "No."] $ \fx -> do
             saveOpenRouterModelsCache (ws </> "openrouter-models.json") (Map.singleton "anthropic/small-judge" 3500)
             env <- evaluatorTestEnv InterfaceOpenRouter fx (Just "router-key") ws
@@ -1029,9 +1029,9 @@ evaluatorSpec = describe "goal evaluator" $ do
           withTestEnvs
             [ ("OPENAI_API_KEY", Just "judge-key")
             , ("OPENAI_BASE_URL", Just (T.unpack (Fixture.fixtureBaseUrl judgeFx)))
-            , ("ANTHROPIC_DEFAULT_HAIKU_MODEL", Just "  judge-model  ")
-            , ("CLAUDE_CODE_GOAL_REASONING_EFFORT", Just "  XHIGH ")
-            , ("CLAUDE_CODE_GOAL_PROVIDER", Just "  OpenAI-Compatible  ")
+            , ("HACH_GOAL_EVALUATOR_MODEL", Just "  judge-model  ")
+            , ("HACH_GOAL_EVALUATOR_EFFORT", Just "  XHIGH ")
+            , ("HACH_GOAL_EVALUATOR_PROVIDER", Just "  OpenAI-Compatible  ")
             ] $ do
               env <- evaluatorTestEnv InterfaceOpenRouter sessionFx (Just "session-key") "."
               interpEvaluate (ioAlgebra env) "done" [] `shouldReturn` GoalEvaluation GoalMet "Yes." Nothing
@@ -1043,7 +1043,7 @@ evaluatorSpec = describe "goal evaluator" $ do
 
     it "uses the session model when the requested provider is unknown" $
       Fixture.withInferenceFixture [Fixture.completion "Yes."] $ \fx ->
-        withTestEnvs [("CLAUDE_CODE_GOAL_PROVIDER", Just "unknown"), ("ANTHROPIC_DEFAULT_HAIKU_MODEL", Just "judge-model")] $ do
+        withTestEnvs [("HACH_GOAL_EVALUATOR_PROVIDER", Just "unknown"), ("HACH_GOAL_EVALUATOR_MODEL", Just "judge-model")] $ do
           env <- evaluatorTestEnv InterfaceOpenAICompatible fx (Just "session-key") "."
           interpEvaluate (ioAlgebra env) "done" [] `shouldReturn` GoalEvaluation GoalMet "Yes." Nothing
           request <- evaluatorTestRequest fx
@@ -1054,9 +1054,9 @@ evaluatorSpec = describe "goal evaluator" $ do
         Fixture.withSandbox $ \homeDir ->
           withTestEnvs
             [ ("HOME", Just homeDir)
-            , ("CLAUDE_CODE_GOAL_PROVIDER", Just "chatgpt")
-            , ("ANTHROPIC_DEFAULT_HAIKU_MODEL", Just "gpt-6.1-terra")
-            , ("CLAUDE_CODE_GOAL_REASONING_EFFORT", Just "medium")
+            , ("HACH_GOAL_EVALUATOR_PROVIDER", Just "chatgpt")
+            , ("HACH_GOAL_EVALUATOR_MODEL", Just "gpt-6.1-terra")
+            , ("HACH_GOAL_EVALUATOR_EFFORT", Just "medium")
             ] $ do
               env <- evaluatorTestEnv InterfaceOpenAICompatible sessionFx Nothing "."
               result <- interpEvaluate (ioAlgebra env) "done" []
@@ -1110,9 +1110,9 @@ evaluatorSpec = describe "goal evaluator" $ do
 
 withDefaultGoalEnv :: IO a -> IO a
 withDefaultGoalEnv = withTestEnvs
-  [ ("ANTHROPIC_DEFAULT_HAIKU_MODEL", Nothing)
-  , ("CLAUDE_CODE_GOAL_REASONING_EFFORT", Nothing)
-  , ("CLAUDE_CODE_GOAL_PROVIDER", Nothing)
+  [ ("HACH_GOAL_EVALUATOR_MODEL", Nothing)
+  , ("HACH_GOAL_EVALUATOR_EFFORT", Nothing)
+  , ("HACH_GOAL_EVALUATOR_PROVIDER", Nothing)
   ]
 
 withTestEnvs :: [(String, Maybe String)] -> IO a -> IO a

@@ -734,7 +734,7 @@ spec = do
       hookEvents endEnv `shouldBe` [HookUserPromptSubmit, HookStop]
 
   describe "goalBlockCap" $ do
-    let key = "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP"
+    let key = "HACH_GOAL_NO_PROGRESS_LIMIT"
         set = maybe (unsetEnv key) (setEnv key)
     it "defaults to eight and reads nonnegative integer overrides" $
       bracket (lookupEnv key) set $ \_ -> do

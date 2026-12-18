@@ -958,7 +958,7 @@ defaultBlockCap = 8
 -- | Zero disables the cap. Ignore invalid or negative overrides.
 goalBlockCap :: IO Int
 goalBlockCap = do
-  raw <- lookupEnv "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP"
+  raw <- lookupEnv "HACH_GOAL_NO_PROGRESS_LIMIT"
   pure $ fromMaybe defaultBlockCap $ do
     input <- T.strip . T.filter (/= '_') . T.pack <$> raw
     let number = fromMaybe input (T.stripPrefix "+" input)
