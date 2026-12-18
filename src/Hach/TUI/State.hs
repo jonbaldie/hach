@@ -56,8 +56,7 @@ import Hach.Types
   , TokenUsage(..)
   , ToolCall(..)
   , ToolExecutionOwner(..)
-  , addUsageToSession
-  , addCriticUsageToSession
+  , recordSessionUsage
   , contextSaturationPercent
   , effortLevelName
   , goalKickoff
@@ -292,16 +291,11 @@ finishRun runId goalEvents mHistories terminal state =
 -- cancel guard because a request is billed even when its run is interrupted
 -- or its output is discarded.
 recordBilledUsage :: AgentEvent -> TuiState -> TuiState
-recordBilledUsage event state = case event of
-  EvLLMResponse _ _ (Just u) -> addWith (addUsageToSession u False) u
-  EvPrimaryErrorUsage u      -> addWith (addUsageToSession u False) u
-  EvGoalEvaluationUsage u    -> addWith (addUsageToSession u True) u
-  EvCriticUsage _ _ u        -> addWith (addCriticUsageToSession u) u
-  _                          -> state
-  where
-    addWith update u = state
-      { tsDisplayedSessionTokens = update (tsDisplayedSessionTokens state)
-      , tsIncurredSpendUsd       = tsIncurredSpendUsd state + maybe 0 picoToUsdDouble (tuCost u)
+recordBilledUsage event state =
+  let (displayedUsage, spent) = recordSessionUsage event (tsDisplayedSessionTokens state)
+  in state
+      { tsDisplayedSessionTokens = displayedUsage
+      , tsIncurredSpendUsd       = tsIncurredSpendUsd state + spent
       }
 
 -- | Whether the agent harness is currently busy running an inference turn or tool.

@@ -1354,7 +1354,7 @@ criticTwinSpec = describe "Critic digital twins" $ do
         abs (finalSpent - 0.45) `shouldSatisfy` (< 1e-9)
 
         Right (dest, _) <- resolveSessionLoad workspace SessionNone
-        saved <- saveRunSession dest "sess-primary-err-spend" primaryConn "primary/m" Nothing finalSpent finalHistory
+        saved <- saveRunSession dest "sess-primary-err-spend" primaryConn "primary/m" Nothing finalSpent Nothing finalHistory
         saved `shouldBe` True
         reloaded <- loadWorkspaceSession workspace "sess-primary-err-spend"
         case reloaded of

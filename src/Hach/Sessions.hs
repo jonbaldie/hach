@@ -503,10 +503,11 @@ saveRunSession, checkpointRunSession
   -> Text
   -> Maybe SessionInfo
   -> Double          -- ^ reported spend of this run, in USD
+  -> Maybe SessionTokenUsage
   -> [Message]
   -> IO Bool
-saveRunSession dest sid connection model previous spend history =
-  checkpointRunSession dest sid connection model previous spend history `catchIOError` \err -> do
+saveRunSession dest sid connection model previous spend displayedUsage history =
+  checkpointRunSession dest sid connection model previous spend displayedUsage history `catchIOError` \err -> do
     hPutStrLn stderr ("Session save error: " <> show err)
     pure False
 
@@ -519,7 +520,7 @@ hasSavedGoalFile path = tryIOError (Posix.getSymbolicLinkStatus path) >>= \case
     | Posix.isRegularFile st && Posix.linkCount st == 1 -> pure True
     | otherwise -> ioError (userError "Unsafe saved goal file.")
 
-checkpointRunSession dest activeSid connection model mPrevInfo runSpendUsd finalHistory = do
+checkpointRunSession dest activeSid connection model mPrevInfo runSpendUsd displayedUsage finalHistory = do
   let cleanHistory = cleanHistoryForSession finalHistory
       totalTurns = length [() | AssistantMsg _ _ <- cleanHistory]
       totalCost = maybe 0.0 siCostUsd mPrevInfo + runSpendUsd
@@ -535,6 +536,7 @@ checkpointRunSession dest activeSid connection model mPrevInfo runSpendUsd final
             , siTurns     = totalTurns
             , siCostUsd   = totalCost
             , siProvider  = Just (interfaceName (icInterface connection))
+            , siDisplayedUsage = displayedUsage
             }
       writeSession (takeDirectory path) sessionInfo cleanHistory
       pure True

@@ -36,6 +36,7 @@ module Hach.Types
   , initialSessionTokenUsage
   , addUsageToSession
   , addCriticUsageToSession
+  , recordSessionUsage
   , validModelId
   , dedupFirstBy
   , modelContextLimit
@@ -159,6 +160,7 @@ module Hach.Types
     -- * Sessions
   , SessionId
   , SessionInfo(..)
+  , restoredSessionUsage
   , SessionEvent(..)
 
     -- * Hooks
@@ -733,6 +735,16 @@ addCriticUsageToSession u s =
        { stuCriticTokens = safeAddInt (stuCriticTokens base) (tuTotalTokens u)
        , stuCriticCost   = addOptionalCost (stuCriticCost base) (tuCost u)
        }
+
+recordSessionUsage :: AgentEvent -> SessionTokenUsage -> (SessionTokenUsage, Double)
+recordSessionUsage event usage = case event of
+  EvLLMResponse _ _ (Just u) -> addWith (addUsageToSession u False) u
+  EvPrimaryErrorUsage u      -> addWith (addUsageToSession u False) u
+  EvGoalEvaluationUsage u    -> addWith (addUsageToSession u True) u
+  EvCriticUsage _ _ u        -> addWith (addCriticUsageToSession u) u
+  _                          -> (usage, 0)
+  where
+    addWith update u = (update usage, maybe 0 picoToUsdDouble (tuCost u))
 
 addOptionalCost :: Maybe Pico -> Maybe Pico -> Maybe Pico
 addOptionalCost (Just c1) (Just c2) = Just (c1 + c2)
@@ -1673,17 +1685,18 @@ data SessionInfo = SessionInfo
   , siTurns     :: !Int
   , siCostUsd   :: !Double
   , siProvider  :: !(Maybe Text)
+  , siDisplayedUsage :: !(Maybe SessionTokenUsage)
   } deriving (Show, Eq, Generic)
 
 instance ToJSON SessionInfo where
-  toJSON SessionInfo{..} = object
+  toJSON SessionInfo{..} = object $
     [ "id" .= siId
     , "created_at" .= siCreatedAt
     , "model" .= siModel
     , "turns" .= siTurns
     , "cost_usd" .= siCostUsd
     , "provider" .= siProvider
-    ]
+    ] ++ maybe [] (\usage -> ["displayed_usage" .= usage]) siDisplayedUsage
 
 instance FromJSON SessionInfo where
   parseJSON = withObject "SessionInfo" $ \o ->
@@ -1694,6 +1707,16 @@ instance FromJSON SessionInfo where
       <*> o .:? "turns" .!= 0
       <*> o .:? "cost_usd" .!= 0.0
       <*> o .:? "provider"
+      <*> o .:? "displayed_usage"
+
+restoredSessionUsage :: Maybe SessionInfo -> SessionTokenUsage
+restoredSessionUsage Nothing = initialSessionTokenUsage
+restoredSessionUsage (Just info) =
+  fromMaybe legacyUsage (siDisplayedUsage info)
+  where
+    legacyUsage = initialSessionTokenUsage { stuTotalCost = do
+      guard (siCostUsd info > 0)
+      parseJsonUsdPico (toJSON (siCostUsd info)) }
 
 -- | Event item stored in session JSONL lines.
 data SessionEvent

@@ -73,7 +73,7 @@ import Control.Monad (forM_, unless, void, when)
 import Data.Char (isSpace)
 import Data.Either (fromRight)
 import Data.Fixed (Pico)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List ((\\), find)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
@@ -784,7 +784,8 @@ saveExternalTurnSession RuntimeContext{..} agent ioEnv' loadedExternal turnRes =
   let SessionBootstrap{..} = rcBootstrap
       priorHistory = maybe [] (cleanHistoryForSession . snd) loadedExternal
       fullHistory = priorHistory ++ map markAcpMessage (atrMessages turnRes)
-  saved <- saveRunSession sbDestination sbSessionId (envConnection rcEnvConfig) (ioModel ioEnv') (fst <$> sbLoadedSession) 0 fullHistory
+  saved <- saveRunSession sbDestination sbSessionId (envConnection rcEnvConfig) (ioModel ioEnv')
+    (fst <$> sbLoadedSession) 0 (sbLoadedSession >>= siDisplayedUsage . fst) fullHistory
   when (agent == AntigravityAgent && saved) $
     saveSessionAcpId sbDestination sbSessionId (atrSessionId turnRes)
       `catchIOError` \err -> hPutStrLn stderr ("ACP session sidecar save error: " <> show err)
@@ -873,26 +874,35 @@ runGoalCheckpointIO opts action =
   action `catchIOError` \err ->
     failConfigurationFor opts ("Goal checkpoint failed: " <> show err)
 
-saveHeadlessGoalCheckpoint :: RuntimeContext -> Double -> [Message] -> IO ()
-saveHeadlessGoalCheckpoint RuntimeContext{..} spent history =
+saveHeadlessGoalCheckpoint :: RuntimeContext -> SessionTokenUsage -> Double -> [Message] -> IO ()
+saveHeadlessGoalCheckpoint RuntimeContext{..} usage spent history =
   let SessionBootstrap{..} = rcBootstrap
       EnvConfig{..} = rcEnvConfig
   in runGoalCheckpointIO rcOptions $ void $
-       checkpointRunSession sbDestination sbSessionId envConnection envModel (fst <$> sbLoadedSession) spent history
+       checkpointRunSession sbDestination sbSessionId envConnection envModel
+         (fst <$> sbLoadedSession) spent (Just usage) history
 
 saveHeadlessGoalCondition :: RuntimeContext -> Maybe T.Text -> IO ()
 saveHeadlessGoalCondition RuntimeContext{..} condition =
   runGoalCheckpointIO rcOptions $
     saveSessionGoal (sbDestination rcBootstrap) (sbSessionId rcBootstrap) condition
 
-goalCheckpointLogger :: RuntimeContext -> Maybe T.Text -> IORef Bool -> AgentAlgebra IO -> AgentEvent -> IO ()
-goalCheckpointLogger rc mNewGoal checkpointed algebra = \case
+headlessUsageAlgebra :: IOEnv -> IORef SessionTokenUsage -> AgentAlgebra IO
+headlessUsageAlgebra env usageRef =
+  let algebra = ioAlgebra env
+  in algebra { interpLog = \event -> do
+       modifyIORef' usageRef (fst . recordSessionUsage event)
+       interpLog algebra event }
+
+goalCheckpointLogger :: RuntimeContext -> Maybe T.Text -> IORef Bool -> IORef SessionTokenUsage -> AgentAlgebra IO -> AgentEvent -> IO ()
+goalCheckpointLogger rc mNewGoal checkpointed usageRef algebra = \case
   ev@(EvPromptAdmitted _) -> do
     forM_ mNewGoal (saveHeadlessGoalCondition rc . Just)
     interpLog algebra ev
   EvGoalCheckpoint goal history spent -> do
     writeIORef checkpointed True
-    saveHeadlessGoalCheckpoint rc spent history
+    usage <- readIORef usageRef
+    saveHeadlessGoalCheckpoint rc usage spent history
     saveHeadlessGoalCondition rc (if gsStatus goal == GoalActive then Just (gsCondition goal) else Nothing)
   ev -> interpLog algebra ev
 
@@ -913,11 +923,13 @@ runHeadlessGoalTurn
 runHeadlessGoalTurn rc@RuntimeContext{..} mNewGoal initialHistory run = do
   cap <- goalBlockCap
   checkpointed <- newIORef False
-  let algebra = ioAlgebra rcIOEnv
+  usageRef <- newIORef (restoredSessionUsage (fst <$> sbLoadedSession rcBootstrap))
+  let algebra = headlessUsageAlgebra rcIOEnv usageRef
   (result, finalHistory, goalState, spentUsd) <-
-    foldAgentProgram algebra { interpLog = goalCheckpointLogger rc mNewGoal checkpointed algebra } (run cap initialHistory)
+    foldAgentProgram algebra { interpLog = goalCheckpointLogger rc mNewGoal checkpointed usageRef algebra } (run cap initialHistory)
   wasCheckpointed <- readIORef checkpointed
-  when (wasCheckpointed && gsStatus goalState == GoalActive) (saveHeadlessGoalCheckpoint rc spentUsd finalHistory)
+  usage <- readIORef usageRef
+  when (wasCheckpointed && gsStatus goalState == GoalActive) (saveHeadlessGoalCheckpoint rc usage spentUsd finalHistory)
   renderHeadlessGoalResult rcOptions goalState finalHistory result
   exitOnHeadlessFailureWith (Just goalState) result
 
@@ -927,8 +939,12 @@ runHeadlessStandardTurn RuntimeContext{..} agentConfig tools prompt initialHisto
       EnvConfig{..} = rcEnvConfig
   unless (optPrint rcOptions) $
     putStrLn ("\nStarting agent loop for task: " <> T.unpack prompt)
-  (result, finalHistory, spentUsd) <- runIO rcIOEnv (agentLoop agentConfig tools initialHistory)
-  _ <- saveRunSession sbDestination sbSessionId envConnection envModel (fst <$> sbLoadedSession) spentUsd finalHistory
+  usageRef <- newIORef (restoredSessionUsage (fst <$> sbLoadedSession))
+  (result, finalHistory, spentUsd) <-
+    foldAgentProgram (headlessUsageAlgebra rcIOEnv usageRef) (agentLoop agentConfig tools initialHistory)
+  usage <- readIORef usageRef
+  _ <- saveRunSession sbDestination sbSessionId envConnection envModel
+    (fst <$> sbLoadedSession) spentUsd (Just usage) finalHistory
   renderHeadlessResult rcOptions "Task successfully completed!" finalHistory result
   exitOnHeadlessFailure result
 
