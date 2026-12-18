@@ -1,0 +1,22 @@
+Hach /goal  |  Local CLI replay
+
+Before: legacy keys
+Requests (path, model, reasoning_effort): [('/session/v1/chat/completions', 'worker', None), ('/judge/v1/chat/completions', 'judge', 'high')]
+Goal set: show receipt
+Goal paused after 1 turns in a row without tool use; it stays set and evaluation resumes after your next prompt.
+PASS
+
+After: HACH_GOAL_* keys
+Requests (path, model, reasoning_effort): [('/session/v1/chat/completions', 'worker', None), ('/judge/v1/chat/completions', 'judge', 'high')]
+Goal set: show receipt
+Goal paused after 1 turns in a row without tool use; it stays set and evaluation resumes after your next prompt.
+PASS
+
+After: only legacy keys (expect the session model and the two-turn limit)
+Requests (path, model, reasoning_effort): [('/session/v1/chat/completions', 'worker', None), ('/session/v1/chat/completions', 'worker', None), ('/session/v1/chat/completions', 'worker', None), ('/session/v1/chat/completions', 'worker', None)]
+Goal set: show receipt
+Goal not yet met (turn 1 · 0s · 0 tokens): no receipt
+Goal: show receipt
+
+[Agent Error]: Maximum turns exceeded
+PASS
