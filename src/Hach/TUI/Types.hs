@@ -14,6 +14,7 @@ module Hach.TUI.Types
   , ToolCard(ToolCardData, ToolCard, tcId, tcName, tcArgs, tcLifecycle, tcExpanded, tcContext, tcPendingRun)
   , toolCardModelOutput
   , PermissionPrompt(..)
+  , GoalTrustPrompt(..)
   , TranscriptItem(TiUserData, TiUser, TiAssistant, TiSystem, TiNotice, TiToolCard)
   , userItemModelText
   , isNoticeItem
@@ -105,6 +106,7 @@ module Hach.TUI.Types
       , ActionReloadSkills
       , ActionRunAgent
       , ActionSetGoal
+      , ActionApproveGoalTrust
       , ActionKickoffGoal
       , ActionDetachGoal
       , ActionCancelAgent
@@ -135,6 +137,7 @@ import Hach.Skills (SkillCatalog, inputSlashCompletion)
 import Hach.TUI.Models
 import Hach.TUI.Prompt (PromptBuffer, promptBuffer, promptText, caretFromEnd, leftCharsReversed)
 import Hach.TUI.Theme (ThemeDetectionSource(..), ThemePolarity(..), ThemeResolution(..), ThemeSource(..))
+import Hach.GoalTrust (GoalWorkspace)
 import Hach.Types (AgentEvent, EffortLevel, GoalState(..), GoalStatus(..), Message(..), PermissionMode (..), SessionTokenUsage, TokenUsage, ToolCall, ToolResult, initialSessionTokenUsage, modelContextLimit, toolResultToText)
 import Control.Applicative ((<|>))
 import Data.Foldable (toList)
@@ -200,6 +203,11 @@ data PermissionPrompt = PermissionPrompt
   , ppTool   :: !Text
   , ppArgs   :: !Text
   , ppReason :: !Text
+  } deriving (Show, Eq)
+
+data GoalTrustPrompt = GoalTrustPrompt
+  { gtpWorkspace :: !GoalWorkspace
+  , gtpCondition :: !Text
   } deriving (Show, Eq)
 
 -- | Tool card record carried in the transcript.
@@ -642,6 +650,7 @@ data TuiState = TuiState
   , tsPromptAdmitted     :: !Bool
   , tsPermissionMode     :: !PermissionMode
   , tsPendingAsk         :: !(Maybe PermissionPrompt)
+  , tsGoalTrustPrompt    :: !(Maybe GoalTrustPrompt)
   , tsTheme              :: !(Maybe Text)
   , tsActiveTheme        :: !ThemePolarity
   , tsThemeSource        :: !ThemeSource
@@ -757,6 +766,7 @@ initialTuiState model maxTurns = TuiState
   , tsPromptAdmitted     = True
   , tsPermissionMode     = ModeDefault
   , tsPendingAsk         = Nothing
+  , tsGoalTrustPrompt    = Nothing
   , tsTheme              = Nothing
   , tsActiveTheme        = DarkTheme
   , tsThemeSource        = ThemeDefault
@@ -871,6 +881,7 @@ data WorkspaceAction
 data AgentAction
   = AgRunAgent !Text
   | AgSetGoal !Text
+  | AgApproveGoalTrust !GoalTrustPrompt
   | AgKickoffGoal !Text
   | AgDetachGoal
   | AgCancelAgent
@@ -925,6 +936,7 @@ showsPrecAgentAction :: Int -> AgentAction -> ShowS
 showsPrecAgentAction p = \case
   AgRunAgent prompt  -> showAct1 "ActionRunAgent" prompt p
   AgSetGoal cond     -> showAct1 "ActionSetGoal" cond p
+  AgApproveGoalTrust prompt -> showAct1 "ActionApproveGoalTrust" prompt p
   AgKickoffGoal text -> showAct1 "ActionKickoffGoal" text p
   AgDetachGoal       -> showString "ActionDetachGoal"
   AgCancelAgent      -> showString "ActionCancelAgent"
@@ -978,6 +990,9 @@ pattern ActionRunAgent prompt = AgentAct (AgRunAgent prompt)
 
 pattern ActionSetGoal :: Text -> TuiAction
 pattern ActionSetGoal condition = AgentAct (AgSetGoal condition)
+
+pattern ActionApproveGoalTrust :: GoalTrustPrompt -> TuiAction
+pattern ActionApproveGoalTrust prompt = AgentAct (AgApproveGoalTrust prompt)
 
 pattern ActionKickoffGoal :: Text -> TuiAction
 pattern ActionKickoffGoal prompt = AgentAct (AgKickoffGoal prompt)
@@ -1063,5 +1078,5 @@ builtinCommands =
 pattern ActionScrollHistory :: Int -> TuiAction
 pattern ActionScrollHistory delta = ActionScrollTranscript delta
 
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionDiscoverModels, ActionSelectModel, ActionToggleFavorite, ActionEffort, ActionListLogouts, ActionLogout #-}
-{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionDiscoverModels, ActionSelectModel, ActionToggleFavorite, ActionEffort, ActionListLogouts, ActionLogout #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionApproveGoalTrust, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollTranscript, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionDiscoverModels, ActionSelectModel, ActionToggleFavorite, ActionEffort, ActionListLogouts, ActionLogout #-}
+{-# COMPLETE ActionInitializeProject, ActionShowDiff, ActionListTasks, ActionCopyToClipboard, ActionReloadSkills, ActionRunAgent, ActionSetGoal, ActionApproveGoalTrust, ActionKickoffGoal, ActionDetachGoal, ActionCancelAgent, ActionQuit, ActionScrollHistory, ActionScrollPermission, ActionScrollHelp, ActionSetPermissionMode, ActionRespondPermission, ActionDiscoverModels, ActionSelectModel, ActionToggleFavorite, ActionEffort, ActionListLogouts, ActionLogout #-}

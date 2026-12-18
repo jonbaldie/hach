@@ -1,16 +1,14 @@
 # `/goal` trust and hook policy
 
-Hach refuses `/goal` if hook policy restricts it or if the workspace is untrusted. The check does not install Pi, read Pi's trust store, or prompt for trust. It does not change ordinary Hach hook execution, tool permissions, or settings loading.
+Hach checks workspace trust and hook policy before it runs `/goal`. Goal approval does not change ordinary hook execution, tool permissions, or settings loading. Hach does not use Pi's trust store.
 
 ## Approve a workspace
 
-Review the workspace configuration first. From a trusted shell in that workspace, run:
+When you enter `/goal <condition>` in an idle interactive session, Hach prompts if the workspace needs saved approval. Review the configuration in the directory shown. Press **y** to save approval and continue with the goal you entered. Press **n** or **Esc** to decline and stay in the session. The prompt cannot override a launcher denial or hook restrictions.
 
-```sh
-hach goal trust
-```
+For headless use, review the workspace configuration, then run `hach goal trust` from a trusted shell in that directory before starting Hach.
 
-Restart Hach with your usual provider, model, and other arguments. Saved approval covers the exact canonical current directory. Child directories, sibling directories, and linked worktrees need their own approval if their resources require it. A symlink to an approved directory resolves to the same workspace.
+Saved approval covers the exact canonical directory. Child directories, sibling directories, and linked worktrees need their own approval if their resources require it. A symlink to an approved directory resolves to the same workspace. If both the current directory and the launch directory need approval, Hach prompts for each one. Declining the second prompt does not undo the first approval.
 
 To remove saved approval, run `hach goal untrust` from the same directory. Both commands run before loading project configuration or contacting the model provider. Hach stores the approval in a private `~/.hach-goal-trust` directory outside the workspace and Git checkouts. It uses the launching process's absolute `HOME` and rejects symlinked or insecure storage. Review configuration changes before using `/goal` again.
 

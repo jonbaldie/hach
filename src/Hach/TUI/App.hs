@@ -71,6 +71,7 @@ import Hach.CLI (renderRunOutcome)
 import Hach.ChatGPT.Auth (chatGPTModelOptions)
 import Hach.Env (EnvConfig(..), loadProfilePrompt, resolveTuiModelConfig)
 import Hach.Git (getGitDiff)
+import Hach.GoalTrust (GoalTrustChange(TrustWorkspace), changeGoalTrustAt)
 import Hach.Inference
   ( InferenceConnection(icEndpoint, icInterface)
   , InferenceInterface(..)
@@ -103,7 +104,7 @@ import Hach.Sessions
   , clearSessionAcpId
   , saveSessionGoal
   )
-import Hach.Settings (goalUnavailable)
+import Hach.Settings (GoalAvailability(..), goalAvailability, goalUnavailableReason)
 import Hach.TUI.Conversation
   ( acpHistoryContext
   , cancelledToolCallPlaceholder
@@ -502,13 +503,19 @@ detachWorkerGoal runtime = atomically $ do
   worker <- readTVar (rtWorker runtime)
   forM_ worker $ \w -> writeTVar (workerGoalDetached w) True
 
-checkGoalAvailability :: IOEnv -> IO (Maybe Text)
+checkGoalAvailability :: IOEnv -> IO GoalAvailability
 checkGoalAvailability env = do
   workspace <- currentIOWorkspace env
-  blocked <- goalUnavailable workspace
-  case blocked of
-    Nothing | ioWorkspace env /= workspace -> goalUnavailable (ioWorkspace env)
-    _ -> pure blocked
+  current <- goalAvailability workspace
+  case current of
+    GoalUnavailable{} -> pure current
+    _ | ioWorkspace env /= workspace -> preferWorkspace current <$> goalAvailability (ioWorkspace env)
+      | otherwise -> pure current
+  where
+    preferWorkspace current startup = case (current, startup) of
+      (_, GoalUnavailable{}) -> startup
+      (GoalNeedsTrust{}, _) -> current
+      _ -> startup
 
 -- | Execute one side-effecting action requested by the pure reducer.
 runTuiAction :: TuiRuntime -> TranscriptScrollMode -> TuiAction -> EventM Name TuiState ()
@@ -541,6 +548,7 @@ runAgentAction runtime prevMode = \case
   AgRunAgent prompt -> startAgentWorker runtime True prompt
   AgKickoffGoal prompt -> startAgentWorker runtime False prompt
   AgSetGoal condition -> runSetGoalAction runtime prevMode condition
+  AgApproveGoalTrust prompt -> approveGoalTrust runtime prevMode prompt
 
 startAgentWorker :: TuiRuntime -> Bool -> Text -> EventM Name TuiState ()
 startAgentWorker runtime expand prompt = do
@@ -549,17 +557,44 @@ startAgentWorker runtime expand prompt = do
 
 runSetGoalAction :: TuiRuntime -> TranscriptScrollMode -> Text -> EventM Name TuiState ()
 runSetGoalAction runtime prevMode condition = do
-  blocked <- liftIO (checkGoalAvailability (rtEnv runtime))
-  case blocked of
-    Just reason -> modify (appendNotice reason)
-    Nothing -> do
-      now <- liftIO getMonotonicTime
-      (newState, actions) <- activateGoal now condition <$> get
-      liftIO $ do
-        when (ActionDetachGoal `elem` actions) (detachWorkerGoal runtime)
-        rtSaveSession runtime newState
-      put newState
-      forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime prevMode)
+  availability <- liftIO (currentRuntimeEnv runtime >>= checkGoalAvailability)
+  case availability of
+    GoalAvailable -> startSetGoal runtime prevMode condition
+    GoalUnavailable reason -> modify (appendNotice reason)
+    GoalNeedsTrust workspace -> requestGoalTrust (GoalTrustPrompt workspace condition)
+
+requestGoalTrust :: GoalTrustPrompt -> EventM Name TuiState ()
+requestGoalTrust prompt = modify $ \state -> case tsRunState state of
+  RunIdle _ -> state { tsGoalTrustPrompt = Just prompt }
+  RunActive _ -> appendNotice "Wait for the current turn to finish, then retry /goal to review workspace trust." state
+
+approveGoalTrust :: TuiRuntime -> TranscriptScrollMode -> GoalTrustPrompt -> EventM Name TuiState ()
+approveGoalTrust runtime prevMode prompt = do
+  vty <- getVtyHandle
+  bounds <- liftIO (Vty.displayBounds (Vty.outputIface vty))
+  when (canDisplayGoalTrust bounds prompt) $ do
+    modify (\state -> state { tsGoalTrustPrompt = Nothing })
+    current <- liftIO (currentRuntimeEnv runtime >>= checkGoalAvailability)
+    case current of
+      GoalNeedsTrust workspace | workspace == gtpWorkspace prompt -> do
+        saved <- liftIO (tryIOError (changeGoalTrustAt TrustWorkspace workspace))
+        case saved of
+          Left err -> modify (appendNotice ("Could not save workspace goal trust: " <> T.pack (show err)))
+          Right () -> do
+            modify (appendNotice "Workspace trust saved.")
+            runSetGoalAction runtime prevMode (gtpCondition prompt)
+      GoalUnavailable reason -> modify (appendNotice reason)
+      _ -> modify (appendNotice "Workspace trust changed. Retry /goal to check the workspace again.")
+
+startSetGoal :: TuiRuntime -> TranscriptScrollMode -> Text -> EventM Name TuiState ()
+startSetGoal runtime prevMode condition = do
+  now <- liftIO getMonotonicTime
+  (newState, actions) <- activateGoal now condition <$> get
+  liftIO $ do
+    when (ActionDetachGoal `elem` actions) (detachWorkerGoal runtime)
+    rtSaveSession runtime newState
+  put newState
+  forM_ (filter (/= ActionDetachGoal) actions) (runTuiAction runtime prevMode)
 
 runModelEffortAction :: TuiRuntime -> ModelEffortAction -> EventM Name TuiState ()
 runModelEffortAction runtime = \case
@@ -1286,7 +1321,9 @@ chooseTuiCursor :: TuiState -> [CursorLocation Name] -> Maybe (CursorLocation Na
 chooseTuiCursor state = case tsPicker state of
   Just PickModel{} -> showCursorNamed ModelSearch
   Just _ -> const Nothing
-  Nothing -> showFirstCursor state
+  Nothing
+    | isJust (tsGoalTrustPrompt state) -> const Nothing
+    | otherwise -> showFirstCursor state
 
 mkTuiApp :: TuiRuntime -> TuiState -> TuiState -> [TuiAction] -> App TuiState TuiEvent Name
 mkTuiApp runtime restoredState startingState initialActions = App
@@ -1514,7 +1551,7 @@ runHachAgentWorker
   -> (WorkerEvent -> IO ()) -> TVar Bool -> AgentAlgebra IO -> (Maybe ([Message], [Message]) -> AgentEvent -> IO ()) -> IO ()
 runHachAgentWorker TuiRuntime{..} state runEnv systemPrompt expand prompt post detached algebra finish = do
   let goal = activeTuiGoal state
-  blocked <- maybe (pure Nothing) (const (checkGoalAvailability runEnv)) goal
+  blocked <- maybe (pure Nothing) (const (goalUnavailableReason <$> checkGoalAvailability runEnv)) goal
   case blocked of
     Just reason -> finish Nothing (EvError reason)
     Nothing -> prepareWorkerPrompt runEnv expand prompt >>= \case

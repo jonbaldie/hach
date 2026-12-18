@@ -20,9 +20,9 @@ import Data.Maybe (isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Conc (atomically, newTVarIO, writeTVar)
-import System.Directory (createDirectory, listDirectory, removeDirectory, renameDirectory, removeFile)
+import System.Directory (createDirectory, createDirectoryLink, doesPathExist, listDirectory, removeDirectory, renameDirectory, removeFile)
 import System.Exit (ExitCode(..))
-import System.FilePath ((</>))
+import System.FilePath ((</>), takeDirectory)
 import System.IO (Handle, hClose, hFlush, hSetBinaryMode, hSetBuffering, BufferMode (..))
 import System.Posix.IO (fdToHandle)
 import System.Posix.Signals (sigKILL, signalProcess)
@@ -344,6 +344,119 @@ spec = describe "TUI on a pseudo-terminal" $ do
       withInferenceFixture [] $ \fx -> withTui ws goalEnv (goalArgs fx ++ ["--continue"]) $ \tui -> do
         awaitText tui "inventory counted"
         awaitText tui "Goal restored: finish inventory"
+
+  describe "interactive goal trust" $ do
+    it "declines without approving or sending a request, then starts the same goal on approval" $
+      withSandbox $ \ws -> do
+        writeWorkspaceFile ws ".hach/settings.json" "{}"
+        withInferenceFixture
+          [ completion "receipt filed"
+          , completion "{\"ok\":true,\"reason\":\"filing confirmed\"}"
+          ] $ \fx -> do
+            withTui ws [] (goalArgs fx) $ \tui -> do
+              submit tui "/goal leave this one unapproved"
+              awaitText tui "Trust this workspace for /goal?"
+              awaitText tui ws
+              sendKeys tui "\ESC[200~y\ESC[201~\r\ESC"
+              awaitText tui "Workspace trust declined."
+              submit tui "/goal"
+              awaitText tui "No goal set. Usage: /goal <condition>"
+              fixtureRequests fx `shouldReturn` []
+              doesPathExist (takeDirectory ws </> ".hach-goal-trust") `shouldReturn` False
+              submit tui "/goal file the receipt"
+              awaitText tui "Goal: \"file the receipt\""
+              sendKeys tui "y"
+              awaitText tui "Evaluator: filing confirmed"
+            [kickoff, _] <- fixtureRequests fx
+            lastUserPrompt kickoff `shouldSatisfy` maybe False (T.isInfixOf "condition: \"file the receipt\"")
+        withInferenceFixture
+          [ completion "second receipt filed"
+          , completion "{\"ok\":true,\"reason\":\"saved trust worked\"}"
+          ] $ \fx -> withTui ws [] (goalArgs fx) $ \tui -> do
+            submit tui "/goal file another receipt"
+            awaitText tui "Evaluator: saved trust worked"
+            screenText tui >>= (`shouldNotContain` "Trust this workspace for /goal?")
+
+    it "asks separately for the worktree and its launch directory" $
+      withSandbox $ \ws -> do
+        let git args = do
+              (code, _, err) <- readCreateProcessWithExitCode (proc "git" args) { cwd = Just ws } ""
+              unless (code == ExitSuccess) (expectationFailure err)
+        writeWorkspaceFile ws ".hach/settings.json" "{}"
+        git ["init", "--initial-branch=main"]
+        git ["add", ".hach/settings.json"]
+        git ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "fixture"]
+        withInferenceFixture
+          [ completion "receipt filed"
+          , completion "{\"ok\":true,\"reason\":\"both directories approved\"}"
+          ] $ \fx -> withTui ws [] (["--worktree", "receipt"] ++ goalArgs fx) $ \tui -> do
+            submit tui "/goal leave root unapproved"
+            awaitText tui (show (ws </> ".agents/worktrees/receipt"))
+            sendKeys tui "y"
+            awaitText tui (show ws)
+            sendKeys tui "n"
+            awaitText tui "Workspace trust declined."
+            fixtureRequests fx `shouldReturn` []
+            length <$> listDirectory (takeDirectory ws </> ".hach-goal-trust") `shouldReturn` 1
+            submit tui "/goal file the receipt"
+            awaitText tui "Goal: \"file the receipt\""
+            sendKeys tui "y"
+            awaitText tui "Evaluator: both directories approved"
+
+    it "does not offer to override a launcher denial or user hook restrictions" $
+      withSandbox $ \ws -> do
+        writeWorkspaceFile ws ".hach/settings.json" "{}"
+        withInferenceFixture [] $ \fx -> do
+          withTui ws [("HACH_GOAL_TRUST", "{\"/\":false}")] (goalArgs fx) $ \tui -> do
+            submit tui "/goal file the receipt"
+            awaitText tui "HACH_GOAL_TRUST"
+            screenText tui >>= (`shouldNotContain` "Trust this workspace for /goal?")
+          writeWorkspaceFile (takeDirectory ws) ".config/hach/settings.json" "{\"disableAllHooks\":true}"
+          withTui ws [] (goalArgs fx) $ \tui -> do
+            submit tui "/goal file the receipt"
+            awaitText tui "hooks are restricted"
+            screenText tui >>= (`shouldNotContain` "Trust this workspace for /goal?")
+          fixtureRequests fx `shouldReturn` []
+        doesPathExist (takeDirectory ws </> ".hach-goal-trust") `shouldReturn` False
+
+    it "rechecks project hook restrictions before starting an approved goal" $
+      withSandbox $ \ws -> do
+        writeWorkspaceFile ws ".hach/settings.json" "{\"disableAllHooks\":true}"
+        withInferenceFixture [] $ \fx -> withTui ws [] (goalArgs fx) $ \tui -> do
+          submit tui "/goal file the receipt"
+          awaitText tui "Trust this workspace for /goal?"
+          sendKeys tui "y"
+          awaitText tui "hooks are restricted"
+          fixtureRequests fx `shouldReturn` []
+          submit tui "/goal"
+          awaitText tui "No goal set. Usage: /goal <condition>"
+
+    it "does not approve a different workspace if the path changes while the prompt is open" $
+      withSandbox $ \ws -> do
+        writeWorkspaceFile ws ".hach/settings.json" "{}"
+        withInferenceFixture [] $ \fx -> withTui ws [] (goalArgs fx) $ \tui -> do
+          submit tui "/goal file the receipt"
+          awaitText tui "Trust this workspace for /goal?"
+          let moved = ws <> "-moved"
+          renameDirectory ws moved
+          createDirectoryLink moved ws
+          sendKeys tui "Y"
+          awaitText tui "Workspace trust changed."
+          fixtureRequests fx `shouldReturn` []
+          doesPathExist (takeDirectory ws </> ".hach-goal-trust") `shouldReturn` False
+
+    it "does not start a goal if the approval store becomes unsafe while the prompt is open" $
+      withSandbox $ \ws -> do
+        writeWorkspaceFile ws ".hach/settings.json" "{}"
+        withInferenceFixture [] $ \fx -> withTui ws [] (goalArgs fx) $ \tui -> do
+          submit tui "/goal file the receipt"
+          awaitText tui "Trust this workspace for /goal?"
+          writeWorkspaceFile (takeDirectory ws) ".hach-goal-trust" "not a trust directory"
+          sendKeys tui "y"
+          awaitText tui "Unsafe goal trust store"
+          fixtureRequests fx `shouldReturn` []
+          submit tui "/goal"
+          awaitText tui "No goal set. Usage: /goal <condition>"
 
   it "refuses an ordinary prompt for a saved goal after workspace trust is revoked" $
     withSandbox $ \ws -> do
