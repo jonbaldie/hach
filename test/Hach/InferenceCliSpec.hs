@@ -2194,6 +2194,8 @@ criticCliAcceptanceSpec = describe "Critic CLI acceptance" $ do
               field ["tools"] cReq `shouldBe` Nothing
               field ["tool_choice"] cReq `shouldBe` Nothing
               bodyText cReq `shouldSatisfy` T.isInfixOf "check boundary cases"
+              bodyText cReq `shouldNotSatisfy` T.isInfixOf "[tool call critic("
+              bodyText cReq `shouldNotSatisfy` T.isInfixOf "Assistant:"
             _ -> expectationFailure ("Expected GET /v1/models + 1 critic completion, got " <> show (length criticReqs))
           primaryReqs <- fixtureRequests primaryFx
           length primaryReqs `shouldBe` 2
@@ -2206,6 +2208,66 @@ criticCliAcceptanceSpec = describe "Critic CLI acceptance" $ do
                   body `shouldSatisfy` T.isInfixOf "Boundary case: handle empty input."
                 Nothing -> expectationFailure "Expected critic tool result in primary turn 2"
             _ -> expectationFailure ("Expected 2 primary requests, got " <> show (length primaryReqs))
+
+  it "keeps earlier reviews, assistant text, and sibling calls while omitting only the active Critic call" $
+    withSandbox $ \ws -> do
+      writeWorkspaceFile ws "before.txt" "Observed sibling evidence."
+      writeWorkspaceFile ws "after.txt" "Result from after the review."
+      let review cid scope = toolCall cid "critic" (object ["focus" .= (scope :: Text)])
+          readFileCall cid path = toolCall cid "read_file" (object ["path" .= (path :: Text)])
+      withInferenceFixture
+        [ toolCallCompletion [review "c_prior" "prior review"] Nothing
+        , replyJson 200 $ object ["choices" .=
+            [ object
+                [ "index" .= (0 :: Int)
+                , "message" .= object
+                    [ "role" .= ("assistant" :: Text)
+                    , "content" .= ("Claim to review." :: Text)
+                    , "tool_calls" .=
+                        [readFileCall "r_before" "before.txt", review "c_active" "active review", readFileCall "r_after" "after.txt"]
+                    ]
+                , "finish_reason" .= ("tool_calls" :: Text)
+                ]
+            ]]
+        , completion "Review complete."
+        ] $ \primaryFx ->
+        withInferenceFixture
+          [ replyJson 200 (object ["data" .= [object ["id" .= ("critic-m" :: Text)]]])
+          , completion "Earlier Critic evidence."
+          , completion "Current Critic result."
+          ] $ \criticFx -> do
+          result <- runWith ws [] $ compatible primaryFx <>
+            [ "--extended", "--permission-mode", "plan"
+            , "--critic-provider", "openai-compatible", "--critic-base-url", T.unpack (fixtureBaseUrl criticFx)
+            , "--critic-model", "critic-m", "Review the work"
+            ]
+          hrExit result `shouldBe` ExitSuccess
+          hrStdout result `shouldContain` "Review complete."
+          fixtureRequests criticFx >>= \case
+            [_, _, currentReview] -> do
+              let prompt = T.concat
+                    [ text
+                    | msg <- maybe [] arrayItems (field ["messages"] currentReview)
+                    , jsonAt ["role"] msg == Just (String "user")
+                    , Just (String text) <- [jsonAt ["content"] msg]
+                    ]
+              prompt `shouldSatisfy` T.isInfixOf "Claim to review."
+              prompt `shouldSatisfy` T.isInfixOf "[tool call critic({\"focus\":\"prior review\"})]"
+              prompt `shouldSatisfy` T.isInfixOf "Earlier Critic evidence."
+              prompt `shouldSatisfy` T.isInfixOf "[tool call read_file({\"path\":\"before.txt\"})]"
+              prompt `shouldSatisfy` T.isInfixOf "Observed sibling evidence."
+              prompt `shouldSatisfy` T.isInfixOf "[tool call read_file({\"path\":\"after.txt\"})]"
+              prompt `shouldNotSatisfy` T.isInfixOf "Result from after the review."
+              prompt `shouldSatisfy` T.isInfixOf "<focus>\nactive review\n</focus>"
+              prompt `shouldNotSatisfy` T.isInfixOf "[tool call critic({\"focus\":\"active review\"})]"
+            reqs -> expectationFailure ("Expected models request and two reviews, got " <> show (length reqs))
+          fixtureRequests primaryFx >>= \case
+            [_, _, followUp] -> do
+              let calls = concatMap (maybe [] arrayItems . jsonAt ["tool_calls"])
+                    (maybe [] arrayItems (field ["messages"] followUp))
+              map (jsonAt ["id"]) calls `shouldBe` map (Just . String) ["c_prior", "r_before", "c_active", "r_after"]
+              lookup "c_active" (toolResults followUp) `shouldSatisfy` maybe False (T.isInfixOf "Current Critic result.")
+            reqs -> expectationFailure ("Expected three primary requests, got " <> show (length reqs))
 
   it "isolates credentials across providers on the real binary (--provider openrouter + --critic-provider openai-compatible)" $
     withSandbox $ \ws ->
