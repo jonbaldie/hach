@@ -4584,8 +4584,8 @@ saturationSpec = describe "Saturation and QuickCheck properties" $ do
               (lookupEnv k <* maybe (unsetEnv k) (setEnv k) v)
               (maybe (unsetEnv k) (setEnv k))
               (const action)
-        withGoalEnv "ANTHROPIC_DEFAULT_HAIKU_MODEL" (Just "missing-haiku-model") $
-          withGoalEnv "CLAUDE_CODE_GOAL_PROVIDER" Nothing $ do
+        withGoalEnv "HACH_GOAL_EVALUATOR_MODEL" (Just "missing-haiku-model") $
+          withGoalEnv "HACH_GOAL_EVALUATOR_PROVIDER" Nothing $ do
             withInferenceFixture [billed404, fallbackOk] $ \fx -> do
               conn <- either fail pure (mkInferenceConnection InterfaceOpenAICompatible (fixtureBaseUrl fx) (Just "k-eval"))
               env <- newIOEnvWithPermissions defaultIOEnvPermissions conn "session-model" ws False
