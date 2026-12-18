@@ -1,0 +1,10 @@
+BASELINE — public CLI, loopback fixture
+PASS prior review, assistant claim, sibling result, focus and primary call/result retained
+FAIL Critic received its own in-flight call: [True, True]
+
+CANDIDATE — same public CLI replay
+PASS prior review, assistant claim, sibling result, focus and primary call/result retained
+PASS Critic did not receive either in-flight call
+
+BASELINE — focused Hspec
+9 examples, 2 failures
