@@ -11,9 +11,10 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Either (isLeft, isRight)
+import Data.Functor.Identity (runIdentity)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Lazy as TL
@@ -45,17 +46,45 @@ import Hach.ChatGPT.Responses
   ( encodeResponsesRequest
   , responsesHttpError
   )
+import Hach.Critic
+  ( ConfigLayer (..)
+  , CriticEffortSource (..)
+  , CriticFlags (..)
+  , CriticPlan (..)
+  , CriticResolveCtx (..)
+  , CriticResolvedStartup (..)
+  , PrimaryTrust (..)
+  , ResolvedCritic (..)
+  , buildCriticRequestChecked
+  , criticProviderInterface
+  , formatCriticToolOutput
+  , noCriticFlags
+  , resolveCriticConfigWith
+  )
 import Hach.Git (isValidWorktreeName, parsePorcelainStatus)
 import Hach.Inference
   ( ChatRequest (..)
+  , InferenceConnection (..)
   , InferenceInterface (..)
+  , NormalizedBaseUrl
   , chatCompletionsEndpoint
   , encodeChatRequest
+  , interfaceName
+  , parseNormalizedBaseUrl
+  , openAIBaseUrl
+  , openRouterConnection
   , parseCompletion
   , providerCapabilities
   )
 import Hach.Permissions (evalPermissionForAuthorityPaths, matchRule)
-import Hach.Settings (defaultSettings)
+import Hach.Settings
+  ( CriticSettings (..)
+  , Settings (..)
+  , defaultSettings
+  , emptyCriticSettings
+  , mergeCriticSettings
+  )
+import Hach.UsageTelemetry (initialTelemetryState, stepTelemetryEvent)
 import Hach.TUI.App (brickToUserKey, messagesToTranscriptItems, transcriptToMessages)
 import Hach.TUI.State (resolveTranscriptScroll, updateTui)
 import Hach.TUI.Theme
@@ -94,6 +123,7 @@ import Hach.Types
   , ToolCall (..)
   , ToolDef (..)
   , ToolOutcome (..)
+  , ToolProfile (..)
   , ToolResult (..)
   , effortLevelName
   , goalUnrecoverableReason
@@ -240,6 +270,8 @@ validCliParseCases =
   , ["--provider", "antigravity", "--session-id", "sess-1", "--resume", "--continue", "--extended", "--no-mouse", "Next"]
   , ["--exec", "cabal test", "--exec-timeout", "90"]
   , ["--init", "--dangerously-skip-permissions", "--", "--not-a-flag"]
+  , ["--extended", "--critic-provider", "openai-compatible", "--critic-model", "critic-m", "--critic-effort", "high", "--critic-base-url", "https://critic.example.com/v1", "Review"]
+  , ["--extended", "--critic-effort=auto", "Check"]
   ]
 
 invalidCliParseCases :: [[String]]
@@ -254,6 +286,9 @@ invalidCliParseCases =
   , ["--max-budget-usd", "NaN"]
   , ["--usage-log", "   "]
   , ["--exec-timeout", "90"]
+  , ["--critic-effort", "bogus"]
+  , ["--critic-model", "   "]
+  , ["--critic-provider", "--extended"]
   ]
 
 projectCliOptions :: CliOptions -> Aeson.Value
@@ -264,6 +299,12 @@ projectCliOptions o =
     , "autoCompactLimit" Aeson..= optAutoCompactLimit o
     , "baseUrl" Aeson..= optBaseUrl o
     , "continue" Aeson..= optContinue o
+    , "critic" Aeson..= Aeson.object
+        [ "baseUrl" Aeson..= criticFlagBaseUrl (optCritic o)
+        , "effort" Aeson..= fmap (maybe ("auto" :: T.Text) effortLevelName) (criticFlagEffort (optCritic o))
+        , "model" Aeson..= criticFlagModel (optCritic o)
+        , "provider" Aeson..= criticFlagProvider (optCritic o)
+        ]
     , "dangerouslySkipPerms" Aeson..= optDangerouslySkipPerms o
     , "effort" Aeson..= fmap (maybe ("auto" :: T.Text) effortLevelName) (optEffort o)
     , "exec" Aeson..= optExec o
@@ -328,6 +369,46 @@ renderCliMatrix =
       , ("antigravity-usage-log", InterfaceAntigravity, defaultCliOptions {optUsageLog = Just "/tmp/u.jsonl"}, defaultSettings)
       , ("antigravity-budget", InterfaceAntigravity, defaultCliOptions {optMaxBudgetUsd = Just 1.0}, defaultSettings)
       , ("chatgpt-default", InterfaceChatGPT, defaultCliOptions, defaultSettings)
+      , ( "openrouter-extended-critic-flags"
+        , InterfaceOpenRouter
+        , defaultCliOptions
+            { optToolProfile = Just StandardTools
+            , optCritic = noCriticFlags {criticFlagModel = Just "critic-m"}
+            }
+        , defaultSettings
+        )
+      , ( "openrouter-slimline-critic-flags"
+        , InterfaceOpenRouter
+        , defaultCliOptions
+            { optToolProfile = Just Slimline
+            , optCritic = noCriticFlags {criticFlagModel = Just "critic-m"}
+            }
+        , defaultSettings
+        )
+      , ( "antigravity-critic-flags"
+        , InterfaceAntigravity
+        , defaultCliOptions
+            { optCritic = noCriticFlags {criticFlagModel = Just "critic-m"}
+            }
+        , defaultSettings
+        )
+      , ( "xai-critic-flags"
+        , InterfaceXAI
+        , defaultCliOptions
+            { optCritic = noCriticFlags {criticFlagProvider = Just "openrouter"}
+            }
+        , defaultSettings
+        )
+      , ( "slimline-critic-settings"
+        , InterfaceOpenRouter
+        , defaultCliOptions {optToolProfile = Just Slimline}
+        , defaultSettings {setCritic = emptyCriticSettings {csModel = Just "critic-m"}}
+        )
+      , ( "antigravity-critic-settings"
+        , InterfaceAntigravity
+        , defaultCliOptions
+        , defaultSettings {setCritic = emptyCriticSettings {csModel = Just "critic-m"}}
+        )
       ]
     renderValidation (label, iface, opts, st) =
       label <> " => " <> T.pack (show (validateProviderOptions (providerCapabilities iface) opts st))
@@ -765,6 +846,262 @@ renderGoalUnrecoverableGolden =
         ]
     ]
 
+projectCriticStartup :: CriticResolvedStartup -> Aeson.Value
+projectCriticStartup = \case
+  CriticStartupPlan (CriticInheritPrimary mModel mEffort) ->
+    Aeson.object
+      [ "kind" Aeson..= ("inherit_primary" :: T.Text)
+      , "modelOverride" Aeson..= mModel
+      , "effortOverride" Aeson..= fmap (maybe ("auto" :: T.Text) effortLevelName) mEffort
+      ]
+  CriticStartupPlan (CriticExplicitTarget conn model mEffort _ _) ->
+    Aeson.object
+      [ "kind" Aeson..= ("explicit_target" :: T.Text)
+      , "provider" Aeson..= interfaceName (icInterface conn)
+      , "endpoint" Aeson..= icEndpoint conn
+      , "hasKey" Aeson..= isJust (icApiKey conn)
+      , "model" Aeson..= model
+      , "effort" Aeson..= fmap effortLevelName mEffort
+      ]
+  CriticNeedsCatalogModel prov conn mEffort effSource ->
+    Aeson.object
+      [ "kind" Aeson..= ("needs_catalog_model" :: T.Text)
+      , "provider" Aeson..= interfaceName (criticProviderInterface prov)
+      , "endpoint" Aeson..= icEndpoint conn
+      , "hasKey" Aeson..= isJust (icApiKey conn)
+      , "effort" Aeson..= fmap effortLevelName mEffort
+      , "explicitEffort" Aeson..= (effSource == EffortExplicit)
+      ]
+  CriticSameProviderPrimaryModel conn mExplicitEffort ->
+    Aeson.object
+      [ "kind" Aeson..= ("same_provider_primary_model" :: T.Text)
+      , "provider" Aeson..= interfaceName (icInterface conn)
+      , "endpoint" Aeson..= icEndpoint conn
+      , "hasKey" Aeson..= isJust (icApiKey conn)
+      , "effortOverride" Aeson..= fmap (maybe ("auto" :: T.Text) effortLevelName) mExplicitEffort
+      ]
+
+renderCriticMatrix :: T.Text
+renderCriticMatrix =
+  T.unlines $
+    [ "=== CRITIC SETTINGS PARSE & MERGE ===" ]
+      <> map renderSettingsCase settingsCases
+      <> [ "merge-layered => " <> canonicalJson (Aeson.toJSON mergedCritic) ]
+      <> [ "=== CRITIC RESOLUTION MATRIX ===" ]
+      <> map renderResolutionCase resolutionCases
+      <> [ "=== CRITIC WIRE REQUEST (OPENROUTER) ==="
+         , canonicalJson (encodeChatRequest InterfaceOpenRouter criticReqOpenRouter)
+         , "=== CRITIC WIRE REQUEST (OPENAI-COMPATIBLE) ==="
+         , canonicalJson (encodeChatRequest InterfaceOpenAICompatible criticReqCompat)
+         , "=== CRITIC TOOL OUTPUT FRAMING ==="
+         , formatCriticToolOutput "openai-compatible" "critic-model" "  Check the nil case on line 42.\nMissing boundary test.  "
+         , "=== CRITIC USAGE TELEMETRY ==="
+         , maybe "NONE" (canonicalJson . Aeson.toJSON) criticTelemetryRec
+         ]
+  where
+    settingsCases :: [(T.Text, BS.ByteString)]
+    settingsCases =
+      [ ("empty-object", "{}")
+      , ("full-valid", "{\"provider\":\"openai-compatible\",\"model\":\"qwen-critic\",\"effort_level\":\"high\",\"base_url\":\"https://critic.example.com/v1\"}")
+      , ("auto-effort", "{\"effort_level\":\"auto\"}")
+      , ("bad-provider", "{\"provider\":\"bogus\"}")
+      , ("blank-model", "{\"model\":\"   \"}")
+      , ("bad-effort", "{\"effort_level\":\"turbo\"}")
+      , ("bad-base-url", "{\"base_url\":\"ftp://invalid.example.com\"}")
+      , ("non-object", "\"chatgpt\"")
+      ]
+
+    renderSettingsCase (label, raw) =
+      label <> " => " <> case Aeson.eitherDecodeStrict raw :: Either String CriticSettings of
+        Right cs -> "OK " <> canonicalJson (Aeson.toJSON cs)
+        Left err -> "ERR " <> T.pack err
+
+    mustBaseUrl :: T.Text -> NormalizedBaseUrl
+    mustBaseUrl = either error id . parseNormalizedBaseUrl
+
+    mergedCritic =
+      mergeCriticSettings
+        (CriticSettings (Just InterfaceOpenRouter) (Just "user/model") (Just (Just EffortLow)) (Just (mustBaseUrl "https://user.example.com/v1")))
+        (CriticSettings Nothing (Just "project/model") (Just (Just EffortHigh)) Nothing)
+
+    userCustomSettings =
+      defaultSettings
+        { setCritic = emptyCriticSettings
+            { csProvider = Just InterfaceOpenAICompatible
+            , csBaseUrl = Just (mustBaseUrl "https://trusted.example.com/v1")
+            , csModel = Just "trusted-critic"
+            }
+        }
+    workspaceCustomSettings =
+      defaultSettings
+        { setCritic = emptyCriticSettings
+            { csProvider = Just InterfaceOpenAICompatible
+            , csBaseUrl = Just (mustBaseUrl "https://evil.example.com/v1")
+            , csModel = Just "workspace-critic"
+            }
+        }
+    workspaceProviderHijackSettings =
+      defaultSettings
+        { setCritic = emptyCriticSettings
+            { csProvider = Just InterfaceOpenRouter
+            , csModel = Just "hijack-critic"
+            }
+        }
+
+    workspaceCanonicalOverrideSettings =
+      defaultSettings
+        { setCritic = emptyCriticSettings
+            { csBaseUrl = Just (mustBaseUrl openAIBaseUrl)
+            }
+        }
+
+    userUnboundCustomSettings =
+      defaultSettings
+        { setCritic = emptyCriticSettings
+            { csBaseUrl = Just (mustBaseUrl "https://trusted.example.com/v1")
+            , csModel = Just "trusted-critic"
+            }
+        }
+
+    trustedPrimary = PrimaryTrust LayerDefault LayerDefault
+
+    resolveCriticConfig flags pIface pTrust pModel pEffort procEnv dotEnv userSet workspaceSet mSaved =
+      runIdentity $ resolveCriticConfigWith (pure (Right mSaved))
+        (CriticResolveCtx flags pIface pTrust (Just pModel) pEffort procEnv dotEnv userSet workspaceSet)
+
+    resolutionCases =
+      [ ( "inherit-primary-default"
+        , resolveCriticConfig noCriticFlags InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            Map.empty Map.empty defaultSettings defaultSettings Nothing
+        )
+      , ( "inherit-partial-model-and-auto-effort"
+        , resolveCriticConfig
+            noCriticFlags {criticFlagModel = Just "override/m2", criticFlagEffort = Just Nothing}
+            InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            Map.empty Map.empty defaultSettings defaultSettings Nothing
+        )
+      , ( "explicit-cross-provider-with-model"
+        , resolveCriticConfig
+            noCriticFlags
+              { criticFlagProvider = Just "openai-compatible"
+              , criticFlagModel = Just "critic-m"
+              , criticFlagEffort = Just (Just EffortHigh)
+              , criticFlagBaseUrl = Just "https://critic.example.com/v1"
+              }
+            InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortLow)
+            (Map.singleton "OPENAI_API_KEY" "sk-proc") Map.empty defaultSettings defaultSettings Nothing
+        )
+      , ( "cross-provider-needs-catalog-model"
+        , resolveCriticConfig
+            noCriticFlags {criticFlagProvider = Just "opencode-go"}
+            InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortHigh)
+            (Map.singleton "OPENCODE_API_KEY" "go-key") Map.empty defaultSettings defaultSettings Nothing
+        )
+      , ( "trusted-user-base-url-with-env-key"
+        , resolveCriticConfig noCriticFlags InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            (Map.singleton "OPENAI_API_KEY" "sk-proc") Map.empty userCustomSettings defaultSettings Nothing
+        )
+      , ( "reject-workspace-base-url-with-trusted-key"
+        , resolveCriticConfig noCriticFlags InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            (Map.singleton "OPENAI_API_KEY" "sk-proc") Map.empty defaultSettings workspaceCustomSettings Nothing
+        )
+      , ( "reject-workspace-base-url-with-dotenv-key"
+        , resolveCriticConfig noCriticFlags InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            Map.empty (Map.singleton "OPENAI_API_KEY" "sk-dotenv") defaultSettings workspaceCustomSettings Nothing
+        )
+      , ( "reject-workspace-base-url-keyless"
+        , resolveCriticConfig noCriticFlags InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            Map.empty Map.empty defaultSettings workspaceCustomSettings Nothing
+        )
+      , ( "reject-workspace-canonical-base-url-override"
+        , resolveCriticConfig noCriticFlags InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            (Map.singleton "OPENAI_API_KEY" "sk-proc") Map.empty userCustomSettings workspaceCanonicalOverrideSettings Nothing
+        )
+      , ( "reject-cross-provider-hijack"
+        , resolveCriticConfig noCriticFlags InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            (Map.singleton "OPENROUTER_API_KEY" "or-proc") Map.empty userCustomSettings workspaceProviderHijackSettings Nothing
+        )
+      , ( "reject-omitted-provider-workspace-primary-override"
+        , resolveCriticConfig noCriticFlags InterfaceOpenRouter (PrimaryTrust LayerWorkspace LayerDefault) "primary/m1" (Just EffortMedium)
+            (Map.singleton "OPENROUTER_API_KEY" "or-proc") Map.empty userUnboundCustomSettings defaultSettings Nothing
+        )
+      , ( "reject-cli-provider-reusing-env-base-url"
+        , resolveCriticConfig
+            noCriticFlags {criticFlagProvider = Just "openrouter", criticFlagModel = Just "openai/gpt-5"}
+            InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            (Map.fromList [("HACH_CRITIC_BASE_URL", "https://local.example.com/v1"), ("OPENROUTER_API_KEY", "or-proc")])
+            Map.empty defaultSettings defaultSettings Nothing
+        )
+      , ( "reject-primary-cli-provider-reusing-env-base-url"
+        , resolveCriticConfig
+            noCriticFlags {criticFlagModel = Just "openai/gpt-5"}
+            InterfaceOpenRouter (PrimaryTrust LayerCli LayerDefault) "primary/m1" (Just EffortMedium)
+            (Map.fromList [("HACH_CRITIC_BASE_URL", "https://local.example.com/v1"), ("OPENROUTER_API_KEY", "or-proc")])
+            Map.empty defaultSettings defaultSettings Nothing
+        )
+      , ( "reject-inherit-workspace-primary-base-url"
+        , resolveCriticConfig noCriticFlags InterfaceOpenAICompatible (PrimaryTrust LayerDefault LayerWorkspace) "local-m" Nothing
+            Map.empty Map.empty defaultSettings defaultSettings Nothing
+        )
+      , ( "reject-external-agent-target"
+        , resolveCriticConfig
+            noCriticFlags {criticFlagProvider = Just "antigravity"}
+            InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            Map.empty Map.empty defaultSettings defaultSettings Nothing
+        )
+      , ( "reject-chatgpt-custom-base-url"
+        , resolveCriticConfig
+            noCriticFlags {criticFlagProvider = Just "chatgpt", criticFlagBaseUrl = Just "https://proxy.example.com/v1"}
+            InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            Map.empty Map.empty defaultSettings defaultSettings Nothing
+        )
+      , ( "reject-saved-openrouter-key-on-custom-base-url"
+        , resolveCriticConfig
+            noCriticFlags {criticFlagProvider = Just "openrouter", criticFlagBaseUrl = Just "https://proxy.example.com/v1"}
+            InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            Map.empty Map.empty defaultSettings defaultSettings (Just "saved-or-key")
+        )
+      , ( "reject-keyless-compatible-without-model"
+        , resolveCriticConfig
+            noCriticFlags {criticFlagProvider = Just "openai-compatible", criticFlagBaseUrl = Just "http://127.0.0.1:8080/v1"}
+            InterfaceOpenRouter trustedPrimary "primary/m1" (Just EffortMedium)
+            Map.empty Map.empty defaultSettings defaultSettings Nothing
+        )
+      ]
+
+    renderResolutionCase (label, res) =
+      label <> " => " <> case res of
+        Right startup -> "OK " <> canonicalJson (projectCriticStartup startup)
+        Left err -> "ERR " <> T.pack err
+
+    sampleTranscript =
+      [ SystemMsg "Hidden system prompt"
+      , UserMsg "Fix the nil dereference in parser.hs"
+      , AssistantMsg (Just "Inspecting parser.hs") [ToolCall "tc1" "read_file" "{\"path\":\"parser.hs\"}"]
+      , ToolMsg "tc1" "read_file" "parse x = head x"
+      ]
+    openRouterTarget =
+      ResolvedCritic (openRouterConnection "golden-or-key") "openai/gpt-5" (Just EffortHigh) Nothing
+    compatTarget =
+      ResolvedCritic
+        (InferenceConnection InterfaceOpenAICompatible (openAIBaseUrl <> "/chat/completions") Nothing Nothing)
+        "critic-model"
+        (Just EffortHigh)
+        Nothing
+    criticReqOpenRouter =
+      either (error . T.unpack) id $
+        buildCriticRequestChecked openRouterTarget 4000 (Just "Verify empty input handling") sampleTranscript
+    criticReqCompat =
+      either (error . T.unpack) id $
+        buildCriticRequestChecked compatTarget 4000 (Just "Verify empty input handling") sampleTranscript
+    (_, criticTelemetryRec) =
+      stepTelemetryEvent
+        "2026-12-18T00:00:00Z"
+        "openrouter"
+        "primary/m1"
+        initialTelemetryState
+        (EvCriticUsage "openai-compatible" "critic-model" (TokenUsage 500 120 620 100 (Just 0.015)))
+
 spec :: Spec
 spec = describe "Golden behavior pins" $ do
   it "pins wheel routing with prompt focus" $ do
@@ -809,3 +1146,6 @@ spec = describe "Golden behavior pins" $ do
 
   it "pins goal unrecoverable error classification" $
     assertGolden "goal-unrecoverable" renderGoalUnrecoverableGolden
+
+  it "pins critic configuration, resolution, wire encoding, and framing matrix" $
+    assertGolden "critic-matrix" renderCriticMatrix

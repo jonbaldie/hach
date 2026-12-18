@@ -78,6 +78,22 @@ When upgrading:
 - `acceptEdits` and `auto` do not grant Bash permission to edit files. Bash needs command approval or a matching `run_command` allow rule.
 - Rules and hooks for named file tools, such as `read_file` and `write_file`, do not apply to commands that read or write files. If you rely on those rules or hooks, keep using `--extended` and review your `run_command` policy.
 
+### Ask for an independent review
+
+In `--extended` mode, the main model can call `critic` when it needs a second opinion. To try it, run the following command in your workspace.
+
+```sh
+hach --extended "Review my changes. Ask the critic to check the edge cases."
+```
+
+The Critic reads a transcript and returns one text reply. It cannot open files or run commands. The main model decides when to ask and how to act on the feedback. A review does not stop a `/goal` run or replace a hook.
+
+By default, the Critic uses the current provider, model, and reasoning effort. Use `--critic-model` and `--critic-effort` to override them. To use a separate provider, set `--critic-provider` to `openrouter`, `openai-compatible`, `opencode-go`, or `chatgpt`. Configure that provider's credentials separately. For a custom API root, use `--critic-base-url` where the provider supports it.
+
+You can also set `HACH_CRITIC_PROVIDER`, `HACH_CRITIC_MODEL`, `HACH_CRITIC_EFFORT`, and `HACH_CRITIC_BASE_URL`. The matching fields under `critic` in `settings.json` are `provider`, `model`, `effort_level`, and `base_url`. Hach rejects custom Critic URLs from workspace settings and `.env`.
+
+Choose a provider you trust with the conversation. The transcript can include prompts and tool output from before compaction, subject to the [review limits](adr/0004-critic-tool-single-shot-review.md). Reported review costs count toward `--max-budget-usd`.
+
 ## Long sessions and scripts
 
 - `hach --no-tui "TASK"` runs without the terminal UI. `hach --print "TASK"` prints the final answer; add `--output-format json` for JSON.

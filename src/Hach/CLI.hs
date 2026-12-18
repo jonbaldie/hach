@@ -31,29 +31,32 @@ module Hach.CLI
   ) where
 
 import Hach.Core (RunFailure(..), RunOutcome(..), StopReason(..), runOutcome)
+import Hach.Critic (CriticFlags(..), criticFlagsActive, noCriticFlags)
 import Hach.Inference (ProviderCapabilities(..))
-import Hach.Settings (Settings(..), finiteNonNegativeUsd, parseSessionEffortLevel)
+import Hach.Settings (Settings(..), parseSessionEffortLevel)
 import Hach.Types
   ( AgentResult(..)
   , externalAgentRunnerLabel
   , GoalState(..)
   , GoalStatus(..)
   , goalStatusName
+  , parseExactUsdPico
   , PermissionMode(..)
   , ToolExecutionOwner(..)
   , ToolProfile(..)
   , EffortLevel
   )
-import Control.Monad (guard, (>=>))
+import Control.Monad (guard, when)
 import Data.Foldable (traverse_)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import System.Exit (ExitCode(..))
 import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (Pair)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isDigit, isSpace, ord, toLower)
+import Data.Fixed (Pico)
 import Data.List (intercalate, isPrefixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -70,6 +73,7 @@ data CliOptions = CliOptions
   { optModel                :: !(Maybe Text)
   , optProvider             :: !(Maybe Text)
   , optBaseUrl              :: !(Maybe Text)
+  , optCritic               :: !CriticFlags
   , optPrompt               :: !(Maybe Text)
   , optToolProfile          :: !(Maybe ToolProfile)
   , optMouse                :: !Bool
@@ -81,7 +85,7 @@ data CliOptions = CliOptions
   , optSessionId            :: !(Maybe Text)
   , optEffort               :: !(Maybe (Maybe EffortLevel))
   , optMaxTurns             :: !(Maybe Int)
-  , optMaxBudgetUsd         :: !(Maybe Double)
+  , optMaxBudgetUsd         :: !(Maybe Pico)
   , optAutoCompactLimit     :: !(Maybe Int)
   , optUsageLog             :: !(Maybe FilePath)
   , optAppendSystemPrompt   :: !(Maybe Text)
@@ -102,6 +106,7 @@ defaultCliOptions = CliOptions
   { optModel                = Nothing
   , optProvider             = Nothing
   , optBaseUrl              = Nothing
+  , optCritic               = noCriticFlags
   , optPrompt               = Nothing
   , optToolProfile          = Nothing
   , optMouse                = True
@@ -210,8 +215,8 @@ permModeTable = Map.fromList
 parsePermMode :: String -> Maybe PermissionMode
 parsePermMode = (`Map.lookup` permModeTable) . map toLower
 
-formatUsd :: Double -> Text
-formatUsd d = T.pack (printf "$%.2f" d)
+formatUsd :: Real a => a -> Text
+formatUsd d = T.pack (printf "$%.2f" (realToFrac d :: Double))
 
 -- | What the CLI should do after parsing. '--exec' is a real command to run,
 -- not a prompt for the headless agent; '--init' initialises the workspace
@@ -392,6 +397,8 @@ cliHelpText = unlines $
   , "                     else https://api.openai.com/v1."
   , "  The API root ends before /chat/completions, which Hach appends."
   , "  Keys and models never carry over from one provider to the other."
+  , "  Critic    --critic-*, HACH_CRITIC_*, or settings.json critic.* (requires --extended);"
+  , "            inherits the live primary provider/model/effort unless configured."
   ]
   where
     label CliFlag{..} =
@@ -453,6 +460,8 @@ providerCapabilityChecks =
       (\r -> "Configured permission_rules are not supported when " <> r <> " runs tools.")
   , CapabilityCheck pcSupportsHachPermissions (\_ s -> not (all null (Map.elems (setHooks s))))
       (\r -> "Configured hooks are not supported when " <> r <> " runs tools.")
+  , CapabilityCheck ((== HachOwnedTools) . pcToolOwner) (\o _ -> criticFlagsActive (optCritic o))
+      (\r -> "--critic-* flags are not supported when " <> r <> " runs tools.")
   ]
 
 capabilityRunnerLabel :: ProviderCapabilities -> String
@@ -468,8 +477,10 @@ runCapabilityCheck caps opts settings CapabilityCheck{..}
 -- | Reject CLI flags and settings that the active provider's capability model
 -- cannot enforce so unsupported Hach-owned features fail closed.
 validateProviderOptions :: ProviderCapabilities -> CliOptions -> Settings -> Either String ()
-validateProviderOptions caps opts settings =
+validateProviderOptions caps opts settings = do
   traverse_ (runCapabilityCheck caps opts settings) providerCapabilityChecks
+  when (criticFlagsActive (optCritic opts) && fromMaybe Slimline (optToolProfile opts) /= StandardTools) $
+    Left "--critic-* flags require --extended."
 
 data FlagValueForm = SeparateValue !String | EqualsValue !String
 
@@ -517,14 +528,24 @@ parsedValueFlag parseVal mkErr setter = ValueFlag $ \form val opts ->
     Just parsed -> Right (setter parsed opts)
     Nothing -> Left (mkErr form val)
 
-parseEffortFlag :: FlagValueForm -> String -> CliOptions -> Either String CliOptions
-parseEffortFlag (SeparateValue _) val _ | isFlagLike val =
-  Left "--effort requires a non-flag argument"
-parseEffortFlag _ val opts
-  | isBlankString val = Left "--effort requires a non-empty argument"
+parseEffortValue
+  :: String
+  -> (Maybe EffortLevel -> CliOptions -> CliOptions)
+  -> FlagValueForm -> String -> CliOptions -> Either String CliOptions
+parseEffortValue flagName _ (SeparateValue _) val _ | isFlagLike val =
+  Left (flagName ++ " requires a non-flag argument")
+parseEffortValue flagName setter _ val opts
+  | isBlankString val = Left (flagName ++ " requires a non-empty argument")
   | otherwise = case parseSessionEffortLevel (T.pack val) of
-      Right effort -> Right opts { optEffort = Just effort }
-      Left err -> Left ("--effort: " ++ err)
+      Right effort -> Right (setter effort opts)
+      Left err -> Left (flagName ++ ": " ++ err)
+
+parseEffortFlag :: FlagValueForm -> String -> CliOptions -> Either String CliOptions
+parseEffortFlag = parseEffortValue "--effort" (\effort o -> o { optEffort = Just effort })
+
+parseCriticEffortFlag :: FlagValueForm -> String -> CliOptions -> Either String CliOptions
+parseCriticEffortFlag =
+  parseEffortValue "--critic-effort" (\effort o -> o { optCritic = (optCritic o) { criticFlagEffort = Just effort } })
 
 execTimeoutError :: String
 execTimeoutError =
@@ -556,6 +577,22 @@ cliFlagSpecs =
       (CliFlag ["--base-url"] (Just "URL")
         "Inference API root, e.g. http://localhost:8080/v1 (/chat/completions is appended)")
       (nonEmptyTextFlag True (\v o -> o { optBaseUrl = Just v }))
+  , CliFlagSpec
+      (CliFlag ["--critic-provider"] (Just "PROVIDER")
+        "Critic provider: openrouter, openai-compatible, opencode-go, or chatgpt (requires --extended)")
+      (nonEmptyTextFlag True (\v o -> o { optCritic = (optCritic o) { criticFlagProvider = Just v } }))
+  , CliFlagSpec
+      (CliFlag ["--critic-model"] (Just "MODEL")
+        "Critic model identifier, passed unchanged (requires --extended)")
+      (nonEmptyTextFlag True (\v o -> o { optCritic = (optCritic o) { criticFlagModel = Just v } }))
+  , CliFlagSpec
+      (CliFlag ["--critic-effort"] (Just "LEVEL")
+        "Critic reasoning effort (overrides critic.effort_level; auto omits the field; requires --extended)")
+      (ValueFlag parseCriticEffortFlag)
+  , CliFlagSpec
+      (CliFlag ["--critic-base-url"] (Just "URL")
+        "Critic API root (/chat/completions is appended; requires --extended)")
+      (nonEmptyTextFlag True (\v o -> o { optCritic = (optCritic o) { criticFlagBaseUrl = Just v } }))
   , CliFlagSpec
       (CliFlag ["--extended"] Nothing "Use the full tool set and include project instructions (Hach-owned tools only)")
       (SwitchFlag (\o -> o { optToolProfile = Just StandardTools }))
@@ -594,7 +631,7 @@ cliFlagSpecs =
       (parsedValueFlag parseMaxTurns (\f _ -> flagSpelling f ++ " requires a positive integer") (\n o -> o { optMaxTurns = Just n }))
   , CliFlagSpec
       (CliFlag ["--max-budget-usd"] (Just "USD") "Stop the agent after spending this many US dollars")
-      (parsedValueFlag (readMaybe >=> finiteNonNegativeUsd) (\f _ -> flagSpelling f ++ " requires a positive number") (\d o -> o { optMaxBudgetUsd = Just d }))
+      (parsedValueFlag (parseExactUsdPico . T.pack) (\f _ -> flagSpelling f ++ " requires a positive number") (\d o -> o { optMaxBudgetUsd = Just d }))
   , CliFlagSpec
       (CliFlag ["--autocompact"] (Just "TOKENS") "Compact conversation history at this token threshold (e.g. 150k)")
       (parsedValueFlag parseAutoCompactLimit (\_ _ -> autoCompactError) (\n o -> o { optAutoCompactLimit = Just n }))

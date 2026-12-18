@@ -15,6 +15,7 @@ import Hach.Antigravity.Runner
   , stopAntigravityRuntime
   )
 import Hach.Core
+import Hach.Critic (ConfigLayer(..), CriticBoundStartup(..), CriticEffortSource(..), CriticPlan(..), CriticProvider(..), CriticResolvedStartup(..), PrimaryTrust(..), bindPrimaryStartupCritic, resolveCriticCatalogEffort)
 import Hach.ChatGPT.Auth (chatGPTLogin, chatGPTModelOptions, chatGPTModels)
 import Hach.CLI
 import Hach.OpenRouterAuth (loginOpenRouter)
@@ -27,16 +28,17 @@ import Hach.Logout (logoutProvider, parseLogoutProvider)
 import Hach.Update (updateHach)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile)
 import Hach.Inference
-  ( InferenceConnection(..)
+  ( CatalogFetchResult(..)
+  , InferenceConnection(..)
   , InferenceInterface(..)
   , ProviderCapabilities(..)
-  , ModelInfo(miId, miEfforts)
-  , discoverOpenCodeGoModel
+  , ModelInfo(ModelInfo, miId, miContext, miEfforts)
+  , dedupModelInfos
+  , discoverOpenCodeGoCatalog
   , fetchHttpModels
+  , fetchHttpModelsCatalog
   , freeGoModelId
   , openCodeGoPreferredModel
-  , openAIBaseUrl
-  , chatCompletionsEndpoint
   , newInferenceManager
   , interfaceLabel
   , interfaceName
@@ -60,22 +62,24 @@ import Hach.Sessions
   , saveRunSession
   )
 import Hach.Skills (expandSlashInvokedPrompt)
-import Hach.Settings (Settings (..), defaultSettings, goalUnavailable, loadLayeredSettings, loadUserSettings)
+import Hach.Settings (Settings (..), defaultSettings, goalUnavailable, loadLayeredSettingsWithUser)
 import Hach.Tools
 import Hach.TUI.App (runTui)
 import Hach.Types
 import Hach.UsageTelemetry (newUsageTelemetrySink)
+import Control.Applicative ((<|>))
 import Control.Exception (finally, tryJust)
 import Control.Monad (forM_, unless, void, when)
 import Data.Char (isSpace)
 import Data.Either (fromRight)
-import Data.List ((\\))
-import Control.Applicative ((<|>))
+import Data.Fixed (Pico)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.List ((\\), find)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import System.Directory (doesDirectoryExist, getCurrentDirectory, makeAbsolute)
-import System.Environment (getArgs, lookupEnv)
+import System.Environment (getArgs)
 import Data.Version (showVersion)
 import qualified Paths_hach as Paths
 import System.Exit (ExitCode(..), exitFailure, exitSuccess, exitWith)
@@ -89,11 +93,18 @@ main = do
   installForegroundSignalHandler
   runHach `finally` stopBackgroundTasks
 
+data WorktreePreflight = WorktreePreflight
+  { wpUserSettings      :: !Settings
+  , wpWorkspaceSettings :: !Settings
+  , wpLayeredSettings   :: !Settings
+  , wpWorkingDirs       :: ![FilePath]
+  }
+
 data SessionBootstrap = SessionBootstrap
   { sbCwd            :: !FilePath
   , sbWorkspace      :: !FilePath
   , sbFlagDirs       :: ![FilePath]
-  , sbWorktreeConfig :: !(Maybe (Settings, [FilePath]))
+  , sbWorktreeConfig :: !(Maybe WorktreePreflight)
   , sbDestination    :: !SessionDestination
   , sbSessionId      :: !T.Text
   , sbLoadedSession  :: !(Maybe (SessionInfo, [Message]))
@@ -109,7 +120,7 @@ data RuntimeContext = RuntimeContext
   , rcPermissions      :: !IOEnvPermissions
   , rcIOEnv            :: !IOEnv
   , rcPlanModels       :: !(Maybe [(T.Text, Maybe [EffortLevel])])
-  , rcMaxBudgetUsd     :: !(Maybe Double)
+  , rcMaxBudgetUsd     :: !(Maybe Pico)
   , rcAutoCompactLimit :: !(Maybe Int)
   }
 
@@ -233,13 +244,14 @@ validateSettingsDirsFor opts settings =
   validateWorkingDirs (failConfigurationFor opts) (resolveWorkingDirs [] settings \\ optAddDir opts)
 
 -- Preflight only when worktree creation would otherwise happen first.
-preflightWorktreeSettings :: CliOptions -> FilePath -> IO (Maybe (Settings, [FilePath]))
+preflightWorktreeSettings :: CliOptions -> FilePath -> IO (Maybe WorktreePreflight)
 preflightWorktreeSettings opts cwd = case optWorktree opts of
   Nothing -> pure Nothing
   Just _ -> do
-    settings <- loadLayeredSettings cwd >>= either (failConfigurationFor opts . renderEnvError . EnvSettingsInvalid) pure
-    dirs <- validateSettingsDirsFor opts settings
-    pure (Just (settings, dirs))
+    (userSettings, workspaceSettings, layeredSettings) <- loadLayeredSettingsWithUser cwd
+      >>= either (failConfigurationFor opts . renderEnvError . EnvSettingsInvalid) pure
+    dirs <- validateSettingsDirsFor opts layeredSettings
+    pure (Just (WorktreePreflight userSettings workspaceSettings layeredSettings dirs))
 
 loadStartupSession :: CliOptions -> FilePath -> IO (SessionDestination, T.Text, Maybe (SessionInfo, [Message]))
 loadStartupSession opts@CliOptions{..} workspace = do
@@ -315,11 +327,12 @@ resolveSessionInferenceFlags opts@CliOptions{..} mPrevInfo = case mPrevInfo of
     pure (InferenceFlags (Just locked) optBaseUrl (Just (resolveLockedModel optModel (siModel info))))
   _ -> pure (InferenceFlags optProvider optBaseUrl optModel)
 
-loadStartupEnvConfig :: CliOptions -> InferenceFlags -> Maybe (Settings, [FilePath]) -> IO StartupConfig
+loadStartupEnvConfig
+  :: CliOptions -> InferenceFlags -> Maybe WorktreePreflight
+  -> IO (StartupConfig, StartupEnvSnapshot)
 loadStartupEnvConfig opts flags mWorktreeConfig = do
-  envRes <- case mWorktreeConfig of
-    Nothing -> resolveEnvConfig flags (Just ".env")
-    Just (settings, _) -> resolveEnvConfigWithSettings flags (Just ".env") settings
+  let preloaded = (\WorktreePreflight{..} -> (wpUserSettings, wpWorkspaceSettings, wpLayeredSettings)) <$> mWorktreeConfig
+  envRes <- resolveEnvConfigSnapshot flags (Just ".env") preloaded
   either (failConfigurationFor opts . renderEnvError) pure envRes
 
 runnerDisplayLabel :: ProviderCapabilities -> String
@@ -345,27 +358,32 @@ validateHeadlessGoalCapability opts caps headlessTurn = case headlessTurn of
   Just (UserTurn _ (Just _)) | not (pcSupportsGoals caps) -> failConfigurationFor opts (goalUnsupportedMessage caps)
   _ -> pure ()
 
-resolveStartupSettingDirs :: CliOptions -> Maybe (Settings, [FilePath]) -> Settings -> IO [FilePath]
+resolveStartupSettingDirs :: CliOptions -> Maybe WorktreePreflight -> Settings -> IO [FilePath]
 resolveStartupSettingDirs opts mWorktreeConfig settings = case mWorktreeConfig of
   Nothing -> validateSettingsDirsFor opts settings
-  Just (_, dirs) -> pure dirs
+  Just wp -> pure (wpWorkingDirs wp)
 
 data StartupModel = StartupModel
-  { startupModelId :: !T.Text
-  , advertisedEfforts :: !(Maybe [EffortLevel])
-  , planCatalog :: !(Maybe [(T.Text, Maybe [EffortLevel])])
+  { startupModelId       :: !T.Text
+  , advertisedEfforts    :: !(Maybe [EffortLevel])
+  , startupCatalogModels :: !(Maybe [ModelInfo])
   }
 
-verifyCatalogEndpoint :: CliOptions -> InferenceConnection -> IO ()
-verifyCatalogEndpoint opts conn = when (icInterface conn == InterfaceOpenAICompatible && optBaseUrl opts == Nothing) $ do
-  processUrl <- fmap T.pack <$> lookupEnv "OPENAI_BASE_URL"
-  userUrl <- either (const Nothing) setLlmBaseUrl <$> loadUserSettings
-  let trusted = fromMaybe openAIBaseUrl (processUrl <|> userUrl)
-  unless (Right (icEndpoint conn) == chatCompletionsEndpoint trusted) $
+derivePlanModels :: InferenceInterface -> Maybe [ModelInfo] -> Maybe [(T.Text, Maybe [EffortLevel])]
+derivePlanModels InterfaceChatGPT          = fmap (map (\m -> (miId m, miEfforts m)))
+derivePlanModels InterfaceOpenRouter       = const Nothing
+derivePlanModels InterfaceOpenAICompatible = const Nothing
+derivePlanModels InterfaceOpenCodeGo       = const Nothing
+derivePlanModels InterfaceAntigravity      = const Nothing
+derivePlanModels InterfaceXAI              = const Nothing
+
+verifyCatalogEndpoint :: CliOptions -> PrimaryTrust -> InferenceConnection -> IO ()
+verifyCatalogEndpoint opts primaryTrust conn =
+  when (icInterface conn == InterfaceOpenAICompatible && ptBaseUrlLayer primaryTrust == LayerWorkspace) $
     failConfigurationFor opts "Automatic model discovery requires a trusted endpoint. Set --base-url, OPENAI_BASE_URL in your shell, or llm_base_url in user settings."
 
-resolveStartupModel :: CliOptions -> StartupConfig -> IO StartupModel
-resolveStartupModel opts EnvConfig{..} = case icInterface envConnection of
+resolveStartupModel :: CliOptions -> PrimaryTrust -> StartupConfig -> IO StartupModel
+resolveStartupModel opts primaryTrust EnvConfig{..} = case icInterface envConnection of
   InterfaceChatGPT -> chatGPTModel
   InterfaceXAI -> externalModel
   InterfaceAntigravity -> externalModel
@@ -381,27 +399,29 @@ resolveStartupModel opts EnvConfig{..} = case icInterface envConnection of
         Just requested -> case lookup requested available of
           Just efforts -> pure (requested, efforts)
           Nothing -> failConfigurationFor opts "Model not available for this ChatGPT plan. Run hach auth models chatgpt."
-      pure (StartupModel (fst selected) (snd selected) (Just available))
+      pure (StartupModel (fst selected) (snd selected) (Just (chatGPTCatalogInfos available)))
     httpModel = case envModel of
       Just model -> pure (StartupModel model Nothing Nothing)
-      Nothing -> discoverStartupHttpModel opts envConnection
+      Nothing -> discoverStartupHttpModel opts primaryTrust envConnection
     checked :: Either T.Text a -> IO a
     checked = either (failConfigurationFor opts . T.unpack) pure
 
-discoverStartupHttpModel :: CliOptions -> InferenceConnection -> IO StartupModel
-discoverStartupHttpModel opts conn = do
-  verifyCatalogEndpoint opts conn
+discoverStartupHttpModel :: CliOptions -> PrimaryTrust -> InferenceConnection -> IO StartupModel
+discoverStartupHttpModel opts primaryTrust conn = do
+  verifyCatalogEndpoint opts primaryTrust conn
   manager <- trySync newInferenceManager >>= either (const (failConfigurationFor opts (T.unpack httpClientInitializationError))) pure
   if icInterface conn == InterfaceOpenCodeGo
     then do
-      model <- freeGoModelId <$> (discoverOpenCodeGoModel manager conn >>= checked)
+      (freeModel, entries) <- discoverOpenCodeGoCatalog manager conn >>= checked
+      let model = freeGoModelId freeModel
+          mInfo = find ((== model) . miId) entries
       when (model /= openCodeGoPreferredModel) $
         TIO.hPutStrLn stderr ("OpenCode Go selected another free model: " <> model)
-      pure (StartupModel model Nothing Nothing)
+      pure (StartupModel model (mInfo >>= miEfforts) (Just entries))
     else do
-      entries <- fetchHttpModels manager conn >>= checked
-      entry <- firstStartupModel opts (fromMaybe [] entries)
-      pure (StartupModel (miId entry) (miEfforts entry) Nothing)
+      mEntries <- fetchHttpModels manager conn >>= checked
+      entry <- firstStartupModel opts (fromMaybe [] mEntries)
+      pure (StartupModel (miId entry) (miEfforts entry) mEntries)
   where
     checked :: Either T.Text a -> IO a
     checked = either (failConfigurationFor opts . T.unpack) pure
@@ -423,21 +443,210 @@ ensureTuiTerminals =
     unless terminal $
       dieCommand ("The Hach TUI requires a terminal on " <> stream <> ". Run in a terminal or use --no-tui.")
 
+resolvePreDiscoveryCritic
+  :: CliOptions
+  -> PrimaryTrust
+  -> StartupEnvSnapshot
+  -> ProviderCapabilities
+  -> StartupConfig
+  -> Maybe EffortLevel
+  -> IO (Maybe CriticResolvedStartup)
+resolvePreDiscoveryCritic opts primaryTrust snapshot caps EnvConfig{..} configuredEffort
+  | pcToolOwner caps /= HachOwnedTools || fromMaybe Slimline (optToolProfile opts) /= StandardTools = pure Nothing
+  | otherwise = do
+      resolved <- resolveStartupCriticWithTrust primaryTrust (optCritic opts) (icInterface envConnection) envModel configuredEffort snapshot
+      either (failConfigurationFor opts . renderEnvError) (pure . Just) resolved
+
+finalizeStartupCriticPlan
+  :: CliOptions
+  -> EnvConfig T.Text
+  -> Maybe EffortLevel
+  -> Maybe EffortLevel
+  -> ModelCatalog
+  -> Maybe [(T.Text, Maybe [EffortLevel])]
+  -> Maybe CriticResolvedStartup
+  -> IO (CriticPlan, ModelCatalog)
+finalizeStartupCriticPlan _ _ _ _ primaryCatalog _ Nothing =
+  pure (CriticInheritPrimary Nothing Nothing, primaryCatalog)
+finalizeStartupCriticPlan opts EnvConfig{..} configuredEffort primaryEffort primaryCatalog mPlanCatalog (Just resolved0) =
+  case bindPrimaryStartupCritic (icInterface envConnection) envModel configuredEffort resolved0 of
+    BoundCriticPlan plan ->
+      validateStartupCriticPlan opts envConnection envModel primaryEffort primaryCatalog mPlanCatalog plan
+    BoundCriticNeedsCatalog prov conn targetEffort effortSource ->
+      discoverCriticCatalogPlan opts prov conn targetEffort effortSource primaryCatalog
+
+validateStartupCriticPlan
+  :: CliOptions
+  -> InferenceConnection
+  -> T.Text
+  -> Maybe EffortLevel
+  -> ModelCatalog
+  -> Maybe [(T.Text, Maybe [EffortLevel])]
+  -> CriticPlan
+  -> IO (CriticPlan, ModelCatalog)
+validateStartupCriticPlan opts primaryConn primaryModel primaryEffort primaryCatalog mPlanCatalog = \case
+  CriticExplicitTarget conn model targetEffort effortSource mContext ->
+    validateExplicitStartupCritic opts primaryCatalog mPlanCatalog effortSource conn model targetEffort mContext
+  CriticInheritPrimary mModel mEffortOverride ->
+    let effortSource = maybe EffortDefaulted (const EffortExplicit) mEffortOverride
+    in validateInheritedStartupCritic opts primaryConn primaryModel primaryEffort primaryCatalog mPlanCatalog effortSource mModel mEffortOverride
+
+maybeProbeHttpCriticCatalog
+  :: CliOptions -> InferenceConnection -> ModelCatalog -> IO ModelCatalog
+maybeProbeHttpCriticCatalog opts conn catalog
+  | icInterface conn `notElem` [InterfaceOpenRouter, InterfaceOpenAICompatible, InterfaceOpenCodeGo] = pure catalog
+  | endpointCatalogLoaded conn catalog = pure catalog
+  | otherwise = do
+      manager <- trySync newInferenceManager >>= either (const (failConfigurationFor opts (T.unpack httpClientInitializationError))) pure
+      fetchHttpModelsCatalog manager conn >>= \case
+        CatalogFetched entries ->
+          pure (replaceEndpointCatalog (icInterface conn) (icEndpoint conn) entries catalog)
+        CatalogAuthRejected err ->
+          failConfigurationFor opts (T.unpack err)
+        CatalogUnavailable ->
+          pure catalog
+
+validateExplicitStartupCritic
+  :: CliOptions
+  -> ModelCatalog
+  -> Maybe [(T.Text, Maybe [EffortLevel])]
+  -> CriticEffortSource
+  -> InferenceConnection
+  -> T.Text
+  -> Maybe EffortLevel
+  -> Maybe Int
+  -> IO (CriticPlan, ModelCatalog)
+validateExplicitStartupCritic opts primaryCatalog mPlanCatalog effortSource conn model targetEffort mContext
+  | icInterface conn == InterfaceChatGPT = do
+      (advertised, available) <- lookupChatGPTCriticModel opts mPlanCatalog model
+      verifyStartupCriticEffort opts model effortSource targetEffort advertised
+      let nextCatalog = replaceEndpointCatalog (icInterface conn) (icEndpoint conn) (chatGPTCatalogInfos available) primaryCatalog
+      pure (CriticExplicitTarget conn model targetEffort effortSource mContext, nextCatalog)
+  | otherwise = do
+      catalog' <- maybeProbeHttpCriticCatalog opts conn primaryCatalog
+      let mInfo = lookupModelCatalog conn model catalog'
+      verifyStartupCriticEffort opts model effortSource targetEffort (mInfo >>= miEfforts)
+      pure (CriticExplicitTarget conn model targetEffort effortSource ((mInfo >>= miContext) <|> mContext), catalog')
+
+validateInheritedStartupCritic
+  :: CliOptions
+  -> InferenceConnection
+  -> T.Text
+  -> Maybe EffortLevel
+  -> ModelCatalog
+  -> Maybe [(T.Text, Maybe [EffortLevel])]
+  -> CriticEffortSource
+  -> Maybe T.Text
+  -> Maybe (Maybe EffortLevel)
+  -> IO (CriticPlan, ModelCatalog)
+validateInheritedStartupCritic opts primaryConn primaryModel primaryEffort primaryCatalog mPlanCatalog effortSource mModel mEffortOverride = do
+  let effectiveModel = fromMaybe primaryModel mModel
+      effectiveEffort = fromMaybe primaryEffort mEffortOverride
+      shouldProbe = isJust mModel || isJust mEffortOverride
+  (advertised, updatedCatalog) <- case icInterface primaryConn of
+    InterfaceChatGPT -> do
+      (effs, available) <- lookupChatGPTCriticModel opts mPlanCatalog effectiveModel
+      pure (effs, replaceEndpointCatalog (icInterface primaryConn) (icEndpoint primaryConn) (chatGPTCatalogInfos available) primaryCatalog)
+    InterfaceOpenRouter -> probeInheritedCatalog opts primaryConn effectiveModel shouldProbe primaryCatalog
+    InterfaceOpenAICompatible -> probeInheritedCatalog opts primaryConn effectiveModel shouldProbe primaryCatalog
+    InterfaceOpenCodeGo -> probeInheritedCatalog opts primaryConn effectiveModel shouldProbe primaryCatalog
+    InterfaceAntigravity -> pure (Nothing, primaryCatalog)
+    InterfaceXAI -> pure (Nothing, primaryCatalog)
+  verifyStartupCriticEffort opts effectiveModel effortSource effectiveEffort advertised
+  pure (CriticInheritPrimary mModel mEffortOverride, updatedCatalog)
+
+probeInheritedCatalog
+  :: CliOptions -> InferenceConnection -> T.Text -> Bool -> ModelCatalog -> IO (Maybe [EffortLevel], ModelCatalog)
+probeInheritedCatalog opts primaryConn effectiveModel shouldProbe primaryCatalog
+  | not shouldProbe = pure (lookupModelCatalog primaryConn effectiveModel primaryCatalog >>= miEfforts, primaryCatalog)
+  | otherwise = do
+      catalog' <- maybeProbeHttpCriticCatalog opts primaryConn primaryCatalog
+      pure (lookupModelCatalog primaryConn effectiveModel catalog' >>= miEfforts, catalog')
+
+chatGPTCatalogInfos :: [(T.Text, Maybe [EffortLevel])] -> [ModelInfo]
+chatGPTCatalogInfos available =
+  dedupModelInfos [ModelInfo mid Nothing Nothing effs | (mid, effs) <- available]
+
+verifyStartupCriticEffort
+  :: CliOptions -> T.Text -> CriticEffortSource -> Maybe EffortLevel -> Maybe [EffortLevel] -> IO ()
+verifyStartupCriticEffort opts model effortSource targetEffort advertised =
+  void (either (failConfigurationFor opts . T.unpack) pure (resolveCriticCatalogEffort model effortSource targetEffort advertised))
+
+lookupChatGPTCriticModel
+  :: CliOptions
+  -> Maybe [(T.Text, Maybe [EffortLevel])]
+  -> T.Text
+  -> IO (Maybe [EffortLevel], [(T.Text, Maybe [EffortLevel])])
+lookupChatGPTCriticModel opts mPlanCatalog model = do
+  available <- maybe (chatGPTModelOptions >>= either (failConfigurationFor opts . T.unpack) pure) pure mPlanCatalog
+  case lookup model available of
+    Just efforts -> pure (efforts, available)
+    Nothing -> failConfigurationFor opts "Critic model not available for this ChatGPT plan. Run hach auth models chatgpt."
+
+discoverCriticCatalogPlan
+  :: CliOptions
+  -> CriticProvider
+  -> InferenceConnection
+  -> Maybe EffortLevel
+  -> CriticEffortSource
+  -> ModelCatalog
+  -> IO (CriticPlan, ModelCatalog)
+discoverCriticCatalogPlan opts prov conn effort effortSource primaryCatalog = case prov of
+  CriticChatGPT -> do
+    available <- chatGPTModelOptions >>= checked
+    (model, efforts) <- firstStartupModel opts available
+    verifyStartupCriticEffort opts model effortSource effort efforts
+    let nextCatalog = replaceEndpointCatalog (icInterface conn) (icEndpoint conn) (chatGPTCatalogInfos available) primaryCatalog
+    pure (CriticExplicitTarget conn model effort effortSource Nothing, nextCatalog)
+  CriticOpenCodeGo -> do
+    manager <- trySync newInferenceManager >>= either (const (failConfigurationFor opts (T.unpack httpClientInitializationError))) pure
+    (freeModel, entries) <- discoverOpenCodeGoCatalog manager conn >>= checked
+    let model = freeGoModelId freeModel
+        mInfo = find ((== model) . miId) entries
+    verifyStartupCriticEffort opts model effortSource effort (mInfo >>= miEfforts)
+    let nextCatalog = replaceEndpointCatalog (icInterface conn) (icEndpoint conn) entries primaryCatalog
+    pure (CriticExplicitTarget conn model effort effortSource (mInfo >>= miContext), nextCatalog)
+  CriticOpenRouter -> discoverHttpCriticPlan opts conn effort effortSource primaryCatalog
+  CriticOpenAICompatible -> discoverHttpCriticPlan opts conn effort effortSource primaryCatalog
+  where
+    checked :: Either T.Text a -> IO a
+    checked = either (failConfigurationFor opts . T.unpack) pure
+
+discoverHttpCriticPlan
+  :: CliOptions
+  -> InferenceConnection
+  -> Maybe EffortLevel
+  -> CriticEffortSource
+  -> ModelCatalog
+  -> IO (CriticPlan, ModelCatalog)
+discoverHttpCriticPlan opts conn effort effortSource primaryCatalog = do
+  manager <- trySync newInferenceManager >>= either (const (failConfigurationFor opts (T.unpack httpClientInitializationError))) pure
+  entries <- fromMaybe [] <$> (fetchHttpModels manager conn >>= either (failConfigurationFor opts . T.unpack) pure)
+  entry <- firstStartupModel opts entries
+  verifyStartupCriticEffort opts (miId entry) effortSource effort (miEfforts entry)
+  let nextCatalog = replaceEndpointCatalog (icInterface conn) (icEndpoint conn) entries primaryCatalog
+  pure (CriticExplicitTarget conn (miId entry) effort effortSource (miContext entry), nextCatalog)
+
 initializeStartupIOEnv
   :: CliOptions
   -> SessionBootstrap
   -> EnvConfig T.Text
   -> IOEnvPermissions
   -> [FilePath]
-  -> Maybe EffortLevel
+  -> (Maybe EffortLevel, Maybe EffortLevel)
+  -> ModelCatalog
+  -> CriticPlan
   -> IO IOEnv
-initializeStartupIOEnv opts@CliOptions{..} SessionBootstrap{..} EnvConfig{..} perms workingDirs effort = do
+initializeStartupIOEnv opts@CliOptions{..} SessionBootstrap{..} EnvConfig{..} perms workingDirs (effort, implicitEffort) modelCatalog criticPlan = do
   ioEnvResult <- trySync (newIOEnvWithPermissions perms envConnection envModel sbCwd (headlessVerbose opts))
   ioEnv0 <- either (const (failConfigurationFor opts (T.unpack httpClientInitializationError))) pure ioEnvResult
   mTelemetrySink <- mapM newUsageTelemetrySink (resolveUsageLog optUsageLog envSettings)
+  writeIORef (ioModelCatalogRef ioEnv0) modelCatalog
   let ioEnv = ioEnv0
         { ioSessionId = sbSessionId
         , ioEffortLevel = effort
+        , ioImplicitEffort = implicitEffort
+        , ioCriticPlan = criticPlan
         , ioWorkingDirs = workingDirs
         , ioToolProfile = fromMaybe Slimline optToolProfile
         , ioUsageTelemetry = mTelemetrySink
@@ -446,11 +655,21 @@ initializeStartupIOEnv opts@CliOptions{..} SessionBootstrap{..} EnvConfig{..} pe
   _ <- runIO ioEnv (sessionStartHook sbSessionId (isJust sbLoadedSession))
   pure ioEnv
 
+resolvePrimaryEffortState
+  :: CliOptions -> Settings -> Maybe [EffortLevel] -> Maybe EffortLevel
+  -> (Maybe EffortLevel, Maybe EffortLevel)
+resolvePrimaryEffortState opts settings advertisedEfforts configuredEffort
+  | clamped   = (Nothing, configuredEffort)
+  | otherwise = (configuredEffort, Nothing)
+  where
+    clamped = maybe False (EffortMedium `notElem`) advertisedEfforts
+      && optEffort opts == Nothing && setEffortLevel settings == Nothing
+
 buildRuntimeContext :: CliOptions -> StartupIntent -> SessionBootstrap -> IO RuntimeContext
 buildRuntimeContext opts@CliOptions{..} intent bs@SessionBootstrap{..} = do
   let mPrevInfo = fst <$> sbLoadedSession
   flags <- resolveSessionInferenceFlags opts mPrevInfo
-  startup@EnvConfig{..} <- loadStartupEnvConfig opts flags sbWorktreeConfig
+  (startup@EnvConfig{..}, envSnapshot) <- loadStartupEnvConfig opts flags sbWorktreeConfig
   let caps = providerCapabilities (icInterface envConnection)
   validateExternalSessionMatch opts caps envConnection mPrevInfo
   either (failConfigurationFor opts) pure (validateProviderOptions caps opts envSettings)
@@ -458,17 +677,20 @@ buildRuntimeContext opts@CliOptions{..} intent bs@SessionBootstrap{..} = do
   settingDirs <- resolveStartupSettingDirs opts sbWorktreeConfig envSettings
   configuredEffort <- resolveStartupEffort opts (icInterface envConnection) envSettings
   when (intent == IntentTui) ensureTuiTerminals
-  StartupModel{..} <- resolveStartupModel opts startup
+  let primaryTrust = snapshotPrimaryTrust flags (icInterface envConnection) envSnapshot
+  mInitialCritic <- resolvePreDiscoveryCritic opts primaryTrust envSnapshot caps startup configuredEffort
+  StartupModel{..} <- resolveStartupModel opts primaryTrust startup
   let envCfg = startup { envModel = startupModelId }
-      effort | maybe False (EffortMedium `notElem`) advertisedEfforts
-                 && optEffort == Nothing && setEffortLevel envSettings == Nothing = Nothing
-             | otherwise = configuredEffort
+      effortState@(effort, _) = resolvePrimaryEffortState opts envSettings advertisedEfforts configuredEffort
       perms = defaultIOEnvPermissions
         { iopInitialMode = resolvePermissionMode optPermissionMode optDangerouslySkipPerms envSettings
         , iopRules       = setPermissionRules envSettings
         , iopHooks       = setHooks envSettings
         }
-  ioEnv <- initializeStartupIOEnv opts bs envCfg perms (sbFlagDirs <> settingDirs) effort
+      primaryCatalog = maybe mempty (catalogEntriesFor envConnection) startupCatalogModels
+      mPlanModels = derivePlanModels (icInterface envConnection) startupCatalogModels
+  (criticPlan, modelCatalog) <- finalizeStartupCriticPlan opts envCfg configuredEffort effort primaryCatalog mPlanModels mInitialCritic
+  ioEnv <- initializeStartupIOEnv opts bs envCfg perms (sbFlagDirs <> settingDirs) effortState modelCatalog criticPlan
   pure RuntimeContext
     { rcOptions = opts
     , rcBootstrap = bs
@@ -476,7 +698,7 @@ buildRuntimeContext opts@CliOptions{..} intent bs@SessionBootstrap{..} = do
     , rcCapabilities = caps
     , rcPermissions = perms
     , rcIOEnv = ioEnv
-    , rcPlanModels = planCatalog
+    , rcPlanModels = mPlanModels
     , rcMaxBudgetUsd = resolveMaxBudgetUsd optMaxBudgetUsd envSettings
     , rcAutoCompactLimit = resolveAutoCompactLimit optAutoCompactLimit envSettings
     }
@@ -621,6 +843,10 @@ selectHeadlessGoalRun agentConfig tools (NewGoal condition) =
 selectHeadlessGoalRun agentConfig tools (UserTurn _ condition) =
   goalLoopFrom agentConfig tools . initialGoalState <$> condition
 
+newGoalCondition :: HeadlessTurn -> Maybe T.Text
+newGoalCondition (NewGoal condition) = Just condition
+newGoalCondition (UserTurn _ _)      = Nothing
+
 runHachHeadlessTurn :: RuntimeContext -> HeadlessTurn -> IO ()
 runHachHeadlessTurn rc@RuntimeContext{..} turn = do
   let EnvConfig{..} = rcEnvConfig
@@ -639,7 +865,7 @@ runHachHeadlessTurn rc@RuntimeContext{..} turn = do
       agentConfig = AgentConfig envModel (Just sysPrompt) (optMaxTurns rcOptions) rcMaxBudgetUsd rcAutoCompactLimit
       initialHistory = buildSessionHistory sysPrompt (snd <$> sbLoadedSession rcBootstrap) prompt
   case selectHeadlessGoalRun agentConfig tools turn of
-    Just run -> runHeadlessGoalTurn rc turn initialHistory run
+    Just run -> runHeadlessGoalTurn rc (newGoalCondition turn) initialHistory run
     Nothing -> runHeadlessStandardTurn rc agentConfig tools prompt initialHistory
 
 runGoalCheckpointIO :: CliOptions -> IO a -> IO a
@@ -659,11 +885,15 @@ saveHeadlessGoalCondition RuntimeContext{..} condition =
   runGoalCheckpointIO rcOptions $
     saveSessionGoal (sbDestination rcBootstrap) (sbSessionId rcBootstrap) condition
 
-goalCheckpointLogger :: RuntimeContext -> AgentAlgebra IO -> AgentEvent -> IO ()
-goalCheckpointLogger rc algebra = \case
+goalCheckpointLogger :: RuntimeContext -> Maybe T.Text -> IORef Bool -> AgentAlgebra IO -> AgentEvent -> IO ()
+goalCheckpointLogger rc mNewGoal checkpointed algebra = \case
+  ev@(EvPromptAdmitted _) -> do
+    forM_ mNewGoal (saveHeadlessGoalCondition rc . Just)
+    interpLog algebra ev
   EvGoalCheckpoint goal history spent -> do
+    writeIORef checkpointed True
     saveHeadlessGoalCheckpoint rc spent history
-    when (gsStatus goal /= GoalActive) (saveHeadlessGoalCondition rc Nothing)
+    saveHeadlessGoalCondition rc (if gsStatus goal == GoalActive then Just (gsCondition goal) else Nothing)
   ev -> interpLog algebra ev
 
 renderHeadlessGoalResult :: CliOptions -> GoalState -> [Message] -> AgentResult -> IO ()
@@ -676,21 +906,18 @@ renderHeadlessGoalResult opts goalState finalHistory result =
 
 runHeadlessGoalTurn
   :: RuntimeContext
-  -> HeadlessTurn
+  -> Maybe T.Text
   -> [Message]
   -> (Int -> [Message] -> AgentProgram (AgentResult, [Message], GoalState, Double))
   -> IO ()
-runHeadlessGoalTurn rc@RuntimeContext{..} turn initialHistory run = do
-  case turn of
-    NewGoal condition -> do
-      saveHeadlessGoalCondition rc (Just condition)
-      saveHeadlessGoalCheckpoint rc 0 initialHistory
-    _ -> pure ()
+runHeadlessGoalTurn rc@RuntimeContext{..} mNewGoal initialHistory run = do
   cap <- goalBlockCap
+  checkpointed <- newIORef False
   let algebra = ioAlgebra rcIOEnv
   (result, finalHistory, goalState, spentUsd) <-
-    foldAgentProgram algebra { interpLog = goalCheckpointLogger rc algebra } (run cap initialHistory)
-  when (gsStatus goalState == GoalActive) (saveHeadlessGoalCheckpoint rc spentUsd finalHistory)
+    foldAgentProgram algebra { interpLog = goalCheckpointLogger rc mNewGoal checkpointed algebra } (run cap initialHistory)
+  wasCheckpointed <- readIORef checkpointed
+  when (wasCheckpointed && gsStatus goalState == GoalActive) (saveHeadlessGoalCheckpoint rc spentUsd finalHistory)
   renderHeadlessGoalResult rcOptions goalState finalHistory result
   exitOnHeadlessFailureWith (Just goalState) result
 

@@ -33,7 +33,7 @@ import Hach.TUI.App
   , initialTuiLaunch
   , messagesToTranscriptItems
   , reloadSkills
-  , runAgentWorker
+  , runAgentWorkerWithCriticHistory
   , runGoalWorker
   , runGoalWorkerWithHistory
   , transcriptToMessages
@@ -603,7 +603,8 @@ spec = do
       it "allows submitting a new prompt after cancelling turn with Esc" $ do
         let s0 = baseState { tsInputBuffer = "First prompt" }
             (s1, _) = updateTui (EvUserKey KeyEnter) s0
-            (s2, _) = updateTui (EvUserKey KeyEsc) s1
+            (s1Admitted, _) = updateTui (EvWorker 1 (WorkerAgent (EvPromptAdmitted "First prompt"))) s1
+            (s2, _) = updateTui (EvUserKey KeyEsc) s1Admitted
             (s3, _) = updateTui (EvUserKey (KeyChar 'r')) s2
             (s4, _) = updateTui (EvUserKey (KeyChar 'e')) s3
             (s5, _) = updateTui (EvUserKey (KeyChar 't')) s4
@@ -1801,8 +1802,8 @@ spec = do
             result = replay started [EvLLMResponse (Just "checking") [report] Nothing,
                          EvToolCall "read_file" "{}", EvToolResult "read_file" (ToolSuccess raw)]
             next checkpoint =
-              let state = if checkpoint then fst (updateTui (EvWorker 1 (WorkerCheckpoint
-                            [UserMsg "first", AssistantMsg (Just "checking") [report], ToolMsg "reused" "read_file" raw])) result) else result
+              let saved = [UserMsg "first", AssistantMsg (Just "checking") [report], ToolMsg "reused" "read_file" raw]
+                  state = if checkpoint then fst (updateTui (EvWorker 1 (WorkerCheckpoint saved saved)) result) else result
                   cancelled = fst (updateTui (EvUserKey KeyEsc) state)
                   second = fst (updateTui (EvSubmit "second") cancelled)
               in compact (replay second [EvLLMResponse (Just "done") [] usage, EvContextCompacted])
@@ -2015,7 +2016,8 @@ spec = do
         let firstPrompt = "Create a file named note.txt containing the word kumquat."
             secondPrompt = "Quote my first message in this session word for word."
             (s1, _) = updateTui (EvSubmit firstPrompt) baseState
-            (cancelled, cancelActions) = updateTui (EvUserKey KeyEsc) s1
+            (s1Admitted, _) = updateTui (EvWorker 1 (WorkerAgent (EvPromptAdmitted firstPrompt))) s1
+            (cancelled, cancelActions) = updateTui (EvUserKey KeyEsc) s1Admitted
             nextHistory = buildSessionHistory "sys" (Just (tsConversation cancelled)) secondPrompt
         cancelActions `shouldBe` [ActionCancelAgent]
         tsConversation cancelled `shouldSatisfy` (UserMsg firstPrompt `elem`)
@@ -2221,8 +2223,8 @@ spec = do
               , AssistantMsg Nothing [ToolCall "call_1" "list_dir" "{\"path\":\".\"}"]
               , ToolMsg "call_1" "list_dir" "MARKER.txt"
               ]
-            captureResult history event = writeIORef resultRef (Just (history, event))
-        runAgentWorker StandardTools mockAlgebra config "next task" priorHistory captureResult
+            captureResult mHistories event = writeIORef resultRef (Just (fst <$> mHistories, event))
+        runAgentWorkerWithCriticHistory StandardTools mockAlgebra config "next task" priorHistory priorHistory captureResult
         historySeen <- readIORef historySeenRef
         historySeen `shouldBe`
           [ SystemMsg "current system"
@@ -2259,8 +2261,8 @@ spec = do
               , interpLog = \event -> modifyIORef' events (event :)
               , interpRunHook = \event _ -> if event == HookPostToolUse then ioError (userError "hook failed") else pure defaultHookResult
               }
-        runAgentWorker StandardTools algebra (goalAgentConfig env "system" Nothing Nothing) "read" []
-          (\history terminal -> writeIORef result (Just (history, terminal)))
+        runAgentWorkerWithCriticHistory StandardTools algebra (goalAgentConfig env "system" Nothing Nothing) "read" [] []
+          (\mHistories terminal -> writeIORef result (Just (fst <$> mHistories, terminal)))
         seen <- readIORef events
         seen `shouldContain` [EvToolResult "read_file" (ToolSuccess "already visible")]
         readIORef result `shouldReturn` Just (Nothing, EvError "user error (hook failed)")
@@ -2268,7 +2270,7 @@ spec = do
       it "saves a completed run's billed cost once (Issues #253, #275)" $
         Fixture.withInferenceFixture [Fixture.completionWith "answer" (Just (Fixture.usage 10 5 (Just 0.25)))] $ \fx -> do
           final <- runThroughTui fx $ \algebra config emit ->
-            runAgentWorker StandardTools algebra config "task" [] (emit . maybe [] id)
+            runAgentWorkerWithCriticHistory StandardTools algebra config "task" [] [] (emit . maybe [] fst)
           tsIncurredSpendUsd final `shouldBe` 0.25
           stuTotalCost (tsDisplayedSessionTokens final) `shouldBe` Just 0.25
 
@@ -2428,11 +2430,11 @@ spec = do
             (first, _) = activateGoal 0 "balance ledger" baseState
             achieved = (initialGoalState "balance ledger")
               { gsStatus = GoalAchieved, gsElapsedSeconds = 12, gsTurnCount = 2, gsTokens = 42 }
-            resolved = step (EvWorker 1 (WorkerGoalResolved achieved [] [])) first
+            resolved = step (EvWorker 1 (WorkerGoalResolved achieved [] [] [])) first
             idle = step (EvWorker 1 (WorkerGoalFinished [] Nothing (EvDone "Balanced"))) resolved
             (second, _) = activateGoal 20 "recover receipt" idle
             impossible = (initialGoalState "recover receipt") { gsStatus = GoalFailed }
-            failed = step (EvWorker 2 (WorkerGoalResolved impossible [] [])) second
+            failed = step (EvWorker 2 (WorkerGoalResolved impossible [] [] [])) second
             summary = DiNotice "Goal achieved: balance ledger (12s · 2 turns · 42 tokens)\n/goal <condition> to set another"
         status second `shouldSatisfy` \case
           DiNotice msg -> "Goal active: recover receipt" `T.isPrefixOf` msg
@@ -2501,23 +2503,24 @@ spec = do
         let (running, _) = activateGoal 0 "tests pass" baseState
             work = [UserMsg (goalKickoff "tests pass"), AssistantMsg (Just "Work done") []]
             responded = fst $ updateTui (EvWorker 1 (WorkerAgent (EvLLMResponse (Just "Work done") [] Nothing))) running
-            checking = fst $ updateTui (EvWorker 1 (WorkerCheckpoint work)) responded
+            checking = fst $ updateTui (EvWorker 1 (WorkerCheckpoint work work)) responded
             (cancelled, actions) = updateTui (EvUserKey KeyEsc) checking
             (resumed, nextActions) = updateTui (EvSubmit "check again") cancelled
             oldResult = (initialGoalState "tests pass") { gsStatus = GoalAchieved }
         actions `shouldBe` [ActionCancelAgent]
         tsConversation resumed `shouldBe` work
+        tsCriticHistory resumed `shouldBe` work
         nextActions `shouldBe` [ActionRunAgent "check again"]
         (gsCondition <$> activeTuiGoal resumed) `shouldBe` Just "tests pass"
         fst (updateTui (EvWorker 1 (WorkerAgent (EvGoalUpdated oldResult))) resumed) `shouldBe` resumed
-        fst (updateTui (EvWorker 1 (WorkerFinished (Just []) (EvDone "obsolete"))) resumed) `shouldBe` resumed
+        fst (updateTui (EvWorker 1 (WorkerFinished (Just ([], [])) (EvDone "obsolete"))) resumed) `shouldBe` resumed
 
       it "answers status and clears a busy goal without accepting its pending verdict" $ do
         let (running, _) = activateGoal 0 "tests pass" baseState
             (reported, statusActions) = updateTui (EvUserKey KeyEnter) running { tsInputBuffer = "/goal" }
             (cleared, clearActions) = updateTui (EvUserKey KeyEnter) reported { tsInputBuffer = "/goal clear" }
             stale = EvWorker 1 (WorkerAgent (EvGoalMessage "Goal achieved (obsolete)"))
-            answer = EvWorker 1 (WorkerFinished (Just []) (EvDone "Work already in progress"))
+            answer = EvWorker 1 (WorkerFinished (Just ([], [])) (EvDone "Work already in progress"))
         statusActions `shouldBe` []
         tsHistory reported `shouldSatisfy` any (\case DiNotice msg -> "Goal active: tests pass" `T.isPrefixOf` msg; _ -> False)
         clearActions `shouldBe` [ActionDetachGoal]
@@ -2531,7 +2534,7 @@ spec = do
             oldResult = (initialGoalState "tests pass") { gsStatus = GoalAchieved }
             stale = EvWorker 1 (WorkerAgent (EvGoalUpdated oldResult))
             work = [UserMsg (goalKickoff "tests pass"), AssistantMsg (Just "First result") []]
-            finished = EvWorker 1 (WorkerGoalFinished [EvGoalUpdated oldResult, EvGoalMessage "obsolete"] (Just work) (EvDone "First result"))
+            finished = EvWorker 1 (WorkerGoalFinished [EvGoalUpdated oldResult, EvGoalMessage "obsolete"] (Just (work, work)) (EvDone "First result"))
             (next, kickoff) = updateTui finished replacement
         actions `shouldBe` [ActionDetachGoal]
         fst (updateTui stale replacement) `shouldBe` replacement

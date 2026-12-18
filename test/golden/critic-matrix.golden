@@ -1,0 +1,41 @@
+=== CRITIC SETTINGS PARSE & MERGE ===
+empty-object => OK {"base_url":null,"effort_level":null,"model":null,"provider":null}
+full-valid => OK {"base_url":"https://critic.example.com/v1","effort_level":"high","model":"qwen-critic","provider":"openai-compatible"}
+auto-effort => OK {"base_url":null,"effort_level":"auto","model":null,"provider":null}
+bad-provider => ERR Error in $.provider: unknown provider "bogus". Supported providers: openrouter, openai-compatible, opencode-go, chatgpt, antigravity, xai.
+blank-model => ERR Error in $.model: critic.model must not be blank.
+bad-effort => ERR Error in $['effort_level']: Unsupported effort_level: turbo. Supported values: max, xhigh, high, medium, low, minimal, none
+bad-base-url => ERR Error in $['base_url']: Invalid base URL: it must be an absolute http:// or https:// URL.
+non-object => ERR Error in $: parsing CriticSettings failed, expected Object, but encountered String
+merge-layered => {"base_url":"https://user.example.com/v1","effort_level":"high","model":"project/model","provider":"openrouter"}
+=== CRITIC RESOLUTION MATRIX ===
+inherit-primary-default => OK {"effortOverride":null,"kind":"inherit_primary","modelOverride":null}
+inherit-partial-model-and-auto-effort => OK {"effortOverride":"auto","kind":"inherit_primary","modelOverride":"override/m2"}
+explicit-cross-provider-with-model => OK {"effort":"high","endpoint":"https://critic.example.com/v1/chat/completions","hasKey":true,"kind":"explicit_target","model":"critic-m","provider":"openai-compatible"}
+cross-provider-needs-catalog-model => OK {"effort":null,"endpoint":"https://opencode.ai/inference/go/openai/v1/chat/completions","explicitEffort":false,"hasKey":true,"kind":"needs_catalog_model","provider":"opencode-go"}
+trusted-user-base-url-with-env-key => OK {"effort":"medium","endpoint":"https://trusted.example.com/v1/chat/completions","hasKey":true,"kind":"explicit_target","model":"trusted-critic","provider":"openai-compatible"}
+reject-workspace-base-url-with-trusted-key => ERR Critic base_url from workspace settings or .env is not allowed. Configure --critic-base-url, HACH_CRITIC_BASE_URL, or ~/.config/hach/settings.json instead.
+reject-workspace-base-url-with-dotenv-key => ERR Critic base_url from workspace settings or .env is not allowed. Configure --critic-base-url, HACH_CRITIC_BASE_URL, or ~/.config/hach/settings.json instead.
+reject-workspace-base-url-keyless => ERR Critic base_url from workspace settings or .env is not allowed. Configure --critic-base-url, HACH_CRITIC_BASE_URL, or ~/.config/hach/settings.json instead.
+reject-workspace-canonical-base-url-override => ERR Critic base_url from workspace settings or .env is not allowed. Configure --critic-base-url, HACH_CRITIC_BASE_URL, or ~/.config/hach/settings.json instead.
+reject-cross-provider-hijack => ERR Workspace settings or .env cannot override Critic provider when using a custom base_url.
+reject-omitted-provider-workspace-primary-override => ERR Workspace settings or .env cannot override Critic provider when using a custom base_url.
+reject-cli-provider-reusing-env-base-url => ERR Custom Critic base_url from environment cannot be reused when the CLI layer selects a provider without a matching binding in environment; configure the base_url at the same or higher layer explicitly.
+reject-primary-cli-provider-reusing-env-base-url => ERR Custom Critic base_url from environment cannot be reused when the CLI layer selects a provider without a matching binding in environment; configure the base_url at the same or higher layer explicitly.
+reject-inherit-workspace-primary-base-url => ERR Critic base_url from workspace settings or .env is not allowed. Configure --critic-base-url, HACH_CRITIC_BASE_URL, or ~/.config/hach/settings.json instead.
+reject-external-agent-target => ERR Critic does not support External Agents such as Antigravity (agy). Use openrouter, openai-compatible, opencode-go, or chatgpt.
+reject-chatgpt-custom-base-url => ERR Critic base_url cannot be used with ChatGPT plan.
+reject-saved-openrouter-key-on-custom-base-url => ERR OPENROUTER_API_KEY is required for Critic on openrouter. Run hach auth login openrouter or set OPENROUTER_API_KEY.
+reject-keyless-compatible-without-model => ERR Critic on openai-compatible without OPENAI_API_KEY requires an explicit Critic model (--critic-model, HACH_CRITIC_MODEL, or settings.critic.model).
+=== CRITIC WIRE REQUEST (OPENROUTER) ===
+{"messages":[{"content":"You are an independent reviewer considering the work of the agent here. Act as a rigorous devil's advocate: scrutinize claims against actual tool output and evidence in the transcript, call out gaps, unverified assumptions, edge cases, regressions, or shortcuts, and give direct, actionable critique. Output plain text only.","role":"system"},{"content":"<transcript>\nUser: Fix the nil dereference in parser.hs\n\nAssistant: Inspecting parser.hs\n[tool call read_file({\"path\":\"parser.hs\"})]\n\nTool result (read_file): parse x = head x\n</transcript>\n\n<focus>\nVerify empty input handling\n</focus>\n\nReview the agent's work in the transcript above as an independent devil's advocate. Output plain text only.","role":"user"}],"model":"openai/gpt-5","reasoning":{"effort":"high"}}
+=== CRITIC WIRE REQUEST (OPENAI-COMPATIBLE) ===
+{"messages":[{"content":"You are an independent reviewer considering the work of the agent here. Act as a rigorous devil's advocate: scrutinize claims against actual tool output and evidence in the transcript, call out gaps, unverified assumptions, edge cases, regressions, or shortcuts, and give direct, actionable critique. Output plain text only.","role":"system"},{"content":"<transcript>\nUser: Fix the nil dereference in parser.hs\n\nAssistant: Inspecting parser.hs\n[tool call read_file({\"path\":\"parser.hs\"})]\n\nTool result (read_file): parse x = head x\n</transcript>\n\n<focus>\nVerify empty input handling\n</focus>\n\nReview the agent's work in the transcript above as an independent devil's advocate. Output plain text only.","role":"user"}],"model":"critic-model","reasoning_effort":"high"}
+=== CRITIC TOOL OUTPUT FRAMING ===
+[Critic (openai-compatible/critic-model)]
+Note: This feedback is from an independent Critic, not the user. Treat it seriously as a devil's advocate: verify valid objections against the facts, and keep the user's requirements authoritative where they conflict.
+
+Check the nil case on line 42.
+Missing boundary test.
+=== CRITIC USAGE TELEMETRY ===
+{"after_compaction":false,"cached_tokens":100,"category":"critic","cost_usd":1.5e-2,"input_tokens":500,"model":"critic-model","output_tokens":120,"provider":"openai-compatible","seq":1,"timestamp_utc":"2026-12-18T00:00:00Z","total_tokens":620,"type":"request","uncached_input_tokens":400}

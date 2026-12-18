@@ -1,8 +1,8 @@
 === ENDPOINTS ===
 Right "https://openrouter.ai/api/v1/chat/completions"
 Right "https://api.openai.com/v1/chat/completions"
-Left "Invalid base URL \"http://127.0.0.1:8080/v1/chat/completions\": give the API root (for example http://localhost:8080/v1), not the /chat/completions route; hach appends it."
-Left "Invalid base URL \"ftp://invalid.example.com\": it must be an absolute http:// or https:// URL."
+Left "Invalid base URL: give the API root (for example http://localhost:8080/v1), not the /chat/completions route; hach appends it."
+Left "Invalid base URL: it must be an absolute http:// or https:// URL."
 === CHAT REQUEST ===
 {"messages":[{"content":"Be concise","role":"system"},{"content":"Inspect main","role":"user"},{"content":"Checking","role":"assistant","tool_calls":[{"function":{"arguments":"{\"path\":\"a.hs\"}","name":"read_file"},"id":"c1","type":"function"}]},{"content":"module Main where","name":"read_file","role":"tool","tool_call_id":"c1"}],"model":"openai/gpt-5","reasoning":{"effort":"medium"},"tool_choice":"auto","tools":[{"function":{"description":"Read a file","name":"read_file","parameters":{"type":"object"}},"type":"function"}]}
 === CHAT COMPLETION PARSE ===

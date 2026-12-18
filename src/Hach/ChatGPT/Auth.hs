@@ -155,7 +155,7 @@ chatGPTModelOptions = runExceptT $ do
   request <- officialRequest (resource <> "/models")
   raw <- requestJSON "ChatGPT model discovery" request
     { HTTP.requestHeaders = [(hAuthorization, "Bearer " <> TE.encodeUtf8 token)] }
-  except (modelOptions raw)
+  except (modelOptionsWithCredential (Just token) raw)
 
 refresh :: (SessionState -> Auth ()) -> Text -> Credentials -> Auth (Either Credentials Rotation)
 refresh persist cid previous = ExceptT $ mask $ \restore -> runExceptT $ do

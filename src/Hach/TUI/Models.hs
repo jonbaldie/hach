@@ -2,7 +2,13 @@
 
 module Hach.TUI.Models
   ( ModelTarget(..)
+  , CatalogEntries(..)
   , ProviderModels(..)
+  , providerModels
+  , loadedProviderModels
+  , unloadedProviderModels
+  , mergeProviderCatalog
+  , updateProviderModelLimits
   , SessionPicker(..)
   , ModelChoice(..)
   , modelTarget
@@ -50,10 +56,47 @@ instance Aeson.FromJSON ModelTarget where
     model <- o .: "model"
     if validModelId model then pure (ModelTarget provider model) else fail "Invalid model ID."
 
+data CatalogEntries
+  = CatalogUnloaded
+  | CatalogLoaded ![ModelInfo]
+  deriving (Show, Eq)
+
 data ProviderModels = ProviderModels
-  { providerModels :: ![ModelInfo]
+  { pmEntries            :: !CatalogEntries
   , providerAllowsManual :: !Bool
+  , pmEndpoint           :: !Text
   } deriving (Show, Eq)
+
+providerModels :: ProviderModels -> [ModelInfo]
+providerModels pm = case pmEntries pm of
+  CatalogUnloaded     -> []
+  CatalogLoaded items -> items
+
+loadedProviderModels :: [ModelInfo] -> Bool -> Text -> ProviderModels
+loadedProviderModels entries = ProviderModels (CatalogLoaded (dedupModelInfos entries))
+
+unloadedProviderModels :: Bool -> Text -> ProviderModels
+unloadedProviderModels = ProviderModels CatalogUnloaded
+
+mergeProviderCatalog :: Maybe ProviderModels -> ProviderModels -> ProviderModels
+mergeProviderCatalog (Just existing) incoming
+  | pmEndpoint existing == pmEndpoint incoming
+  , CatalogLoaded _ <- pmEntries existing
+  , CatalogUnloaded <- pmEntries incoming = existing
+mergeProviderCatalog _ incoming = incoming
+
+updateProviderModelLimits
+  :: Bool
+  -> Bool
+  -> ProviderModels
+  -> ProviderModels
+  -> ModelLimits
+  -> ModelLimits
+updateProviderModelLimits isActiveProvider sameEndpoint incoming merged prevLimits
+  | not isActiveProvider = prevLimits
+  | CatalogLoaded _ <- pmEntries incoming = projectCatalogLimits (providerModels merged)
+  | sameEndpoint = prevLimits
+  | otherwise = projectCatalogLimits (providerModels merged)
 
 data SessionPicker
   = PickModel !Text !Int
@@ -97,7 +140,8 @@ modelChoices active favorites catalogs query =
       , target `notElem` targets
       , maybe False providerAllowsManual (Map.lookup (targetProvider target) catalogs)]
     matches label = all (`T.isInfixOf` T.toCaseFold label) (T.words (T.toCaseFold query))
-    labels = Map.fromList [(ModelTarget iface (miId model), miLabel model)
+    labels = Map.fromListWith (\_ earlier -> earlier)
+       [(ModelTarget iface (miId model), miLabel model)
        | (iface, catalog) <- Map.toList catalogs, model <- providerModels catalog]
     targets = nubOrd (favorites ++ [active | validModelId (targetModel active)] ++ Map.keys labels)
 

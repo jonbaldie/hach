@@ -176,6 +176,7 @@ spec = do
             , (["EnterPlanMode", "enter_plan_mode"], "{}", "EnterPlanMode", AuthorityInteraction, Nothing)
             , (["ExitPlanMode", "exit_plan_mode"], "{}", "ExitPlanMode", AuthorityInteraction, Nothing)
             , (["EndConversation", "end_conversation"], "{}", "EndConversation", AuthorityInteraction, Nothing)
+            , (["critic"], "{\"focus\":\"edge cases\"}", "critic", AuthorityRead, Just "edge cases")
             ]
           cases = [ (name, args, canonical, authority, target) | (names, args, canonical, authority, target) <- groups, name <- names ]
       mapM_ (\(name, args, canonical, authority, target) -> do

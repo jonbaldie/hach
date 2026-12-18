@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE RecordWildCards #-}
 
 -- | The single inference boundary. Hach speaks one wire protocol, the
@@ -18,11 +19,20 @@ module Hach.Inference
   , FreeGoModel
   , freeGoModelId
   , discoverOpenCodeGoModel
+  , discoverOpenCodeGoCatalog
   , defaultInferenceEffort
   , openAIBaseUrl
   , antigravityEndpoint
   , xaiEndpoint
   , mkInferenceConnection
+  , NormalizedBaseUrl
+  , normalizedBaseUrlRoot
+  , normalizedBaseUrlEndpoint
+  , openRouterNormalizedBaseUrl
+  , openAINormalizedBaseUrl
+  , openCodeGoNormalizedBaseUrl
+  , parseNormalizedBaseUrl
+  , mkNormalizedInferenceConnection
   , openRouterConnection
   , chatCompletionsEndpoint
   , validateApiKey
@@ -32,14 +42,29 @@ module Hach.Inference
   , providerCapabilities
     -- * Model metadata & context limits
   , ModelLimits
-  , ModelInfo(..)
+  , ModelInfo(ModelInfoData, ModelInfo, miId, miLabel, miContext, miEfforts, miAliases)
+  , ModelCatalogEndpoint
+  , ModelCatalog
+  , CatalogFetchResult(..)
+  , catalogEntriesFor
+  , endpointCatalogLoaded
+  , endpointCatalogEntries
+  , lookupModelCatalog
+  , replaceEndpointCatalog
+  , dedupModelInfos
+  , projectCatalogLimits
+  , parseModelCatalog
   , fetchHttpModels
+  , fetchHttpModelsCatalog
   , openRouterModelsEndpoint
   , parseOpenRouterModels
+  , parseOpenRouterModelsWithCredential
   , openRouterCacheFilePath
   , saveOpenRouterModelsCache
   , loadOpenRouterModelsCache
+  , loadOpenRouterModelsCacheFor
   , fetchOpenRouterModels
+  , fetchOpenRouterStartupCatalog
     -- * Requests and responses
   , ChatRequest(..)
   , encodeChatRequest
@@ -49,8 +74,12 @@ module Hach.Inference
   , newInferenceManager
   , sendInference
   , sendInteractiveInference
+  , sendInteractiveInferenceWithUsage
+  , sendInferenceWithUsage
   , sendInferenceWithMaxTokens
   , diagnosticExcerpt
+  , redactApiKey
+  , redactAssistantResponse
   , maxDiagnosticLength
   ) where
 
@@ -70,9 +99,9 @@ import Data.Aeson
   )
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
-import Data.Bifunctor (first)
+import Data.Bifunctor (bimap, first)
 import qualified Data.ByteString as BS
-import Control.Monad (forM, forM_, guard, join, void)
+import Control.Monad (forM_, guard, join, void)
 import Data.Either (rights)
 import Data.Foldable (traverse_)
 import Data.Map.Strict (Map)
@@ -203,6 +232,54 @@ agentEndpoint :: ExternalAgent -> Text
 agentEndpoint agent = T.unwords (externalAgentRunner config : map T.pack (externalAgentStdioArgs config))
   where config = externalAgentConfig agent
 
+data NormalizedBaseUrl = NormalizedBaseUrl !Text !Text
+  deriving (Show, Eq)
+
+normalizedBaseUrlRoot :: NormalizedBaseUrl -> Text
+normalizedBaseUrlRoot (NormalizedBaseUrl root _) = root
+
+normalizedBaseUrlEndpoint :: NormalizedBaseUrl -> Text
+normalizedBaseUrlEndpoint (NormalizedBaseUrl _ endpoint) = endpoint
+
+openRouterNormalizedBaseUrl :: NormalizedBaseUrl
+openRouterNormalizedBaseUrl =
+  NormalizedBaseUrl openRouterBaseUrl (openRouterBaseUrl <> "/chat/completions")
+
+openAINormalizedBaseUrl :: NormalizedBaseUrl
+openAINormalizedBaseUrl =
+  NormalizedBaseUrl openAIBaseUrl (openAIBaseUrl <> "/chat/completions")
+
+openCodeGoNormalizedBaseUrl :: NormalizedBaseUrl
+openCodeGoNormalizedBaseUrl =
+  NormalizedBaseUrl openCodeGoBaseUrl (openCodeGoBaseUrl <> "/chat/completions")
+
+parseNormalizedBaseUrl :: Text -> Either String NormalizedBaseUrl
+parseNormalizedBaseUrl raw = do
+  root <- first formatBaseUrlError (normalizeBaseUrlRoot raw)
+  let endpoint = root <> "/chat/completions"
+  case parseRequest (T.unpack endpoint) :: Maybe Request of
+    Just _  -> Right (NormalizedBaseUrl root endpoint)
+    Nothing -> Left (formatBaseUrlError "the base URL is not a valid URL.")
+
+mkNormalizedInferenceConnection
+  :: String -> InferenceInterface -> NormalizedBaseUrl -> Maybe Text -> Either String InferenceConnection
+mkNormalizedInferenceConnection keyName iface nbu mKey = case iface of
+  InterfaceChatGPT ->
+    if normalizedBaseUrlRoot nbu == openAIBaseUrl && isNothing mKey
+      then Right (InferenceConnection iface (openAIBaseUrl <> "/responses") Nothing Nothing)
+      else Left "The ChatGPT plan uses its own sign-in and a fixed OpenAI endpoint."
+  InterfaceAntigravity ->
+    Left "Antigravity uses its own Google sign-in via agy and does not accept a custom base URL or API key."
+  InterfaceXAI ->
+    Left "Grok Build requires the official Grok CLI and its own OAuth sign-in."
+  InterfaceOpenCodeGo -> openCodeGoConnection checkKey (normalizedBaseUrlRoot nbu) mKey
+  InterfaceOpenRouter ->
+    InferenceConnection iface (normalizedBaseUrlEndpoint nbu) <$> traverse checkKey mKey <*> pure Nothing
+  InterfaceOpenAICompatible ->
+    InferenceConnection iface (normalizedBaseUrlEndpoint nbu) <$> traverse checkKey mKey <*> pure Nothing
+  where
+    checkKey = first ((keyName <> " is invalid: ") <>) . validateApiKey
+
 -- | Build a connection from an API root and optional key, validating both
 -- before any request can be made.
 mkInferenceConnection
@@ -214,7 +291,7 @@ mkInferenceConnection iface baseUrl key = case iface of
     "Antigravity uses its own Google sign-in via agy and does not accept a custom base URL or API key."
   InterfaceXAI -> keyless xaiEndpoint xaiEndpoint
     "Grok Build requires the official Grok CLI and its own OAuth sign-in."
-  InterfaceOpenCodeGo -> openCodeGoConnection baseUrl key
+  InterfaceOpenCodeGo -> openCodeGoConnection validateApiKey baseUrl key
   InterfaceOpenRouter -> compatible
   InterfaceOpenAICompatible -> compatible
   where
@@ -226,11 +303,11 @@ mkInferenceConnection iface baseUrl key = case iface of
       <*> traverse validateApiKey key
       <*> pure Nothing
 
-openCodeGoConnection :: Text -> Maybe Text -> Either String InferenceConnection
-openCodeGoConnection baseUrl mKey
+openCodeGoConnection :: (Text -> Either String Text) -> Text -> Maybe Text -> Either String InferenceConnection
+openCodeGoConnection checkKey baseUrl mKey
   | baseUrl /= openCodeGoBaseUrl = Left "OpenCode Go uses a fixed endpoint."
   | otherwise = do
-      key <- maybe (Left "OpenCode Go requires an API key.") validateApiKey mKey
+      key <- maybe (Left "OpenCode Go requires an API key.") checkKey mKey
       pure (InferenceConnection InterfaceOpenCodeGo (baseUrl <> "/chat/completions") (Just key) Nothing)
 
 -- | The default OpenRouter connection for a key.
@@ -250,21 +327,10 @@ validateApiKey key
 -- slashes are dropped and @/chat/completions@ is appended; any version or
 -- gateway prefix is kept as given.
 chatCompletionsEndpoint :: Text -> Either String Text
-chatCompletionsEndpoint raw = do
-  endpoint <- first (formatBaseUrlError raw) (normalizeBaseUrl raw)
-  case parseRequest (T.unpack endpoint) :: Maybe Request of
-    Just _  -> Right endpoint
-    Nothing -> Left "the base URL is not a valid URL."
+chatCompletionsEndpoint = fmap normalizedBaseUrlEndpoint . parseNormalizedBaseUrl
 
--- A URL carrying userinfo is not echoed: it may hold a password.
-formatBaseUrlError :: Text -> String -> String
-formatBaseUrlError raw msg
-  | urlHasUserinfo raw = "Invalid base URL: " <> msg
-  | otherwise = "Invalid base URL " <> show (T.strip raw) <> ": " <> msg
-
-urlHasUserinfo :: Text -> Bool
-urlHasUserinfo =
-  T.any (== '@') . T.takeWhile (`notElem` ("/?#" :: String)) . snd . T.breakOnEnd "://"
+formatBaseUrlError :: String -> String
+formatBaseUrlError msg = "Invalid base URL: " <> msg
 
 rejectIf :: Bool -> String -> Either String ()
 rejectIf True msg = Left msg
@@ -273,8 +339,8 @@ rejectIf False _ = Right ()
 checkRules :: [(Bool, String)] -> Either String ()
 checkRules = traverse_ (uncurry rejectIf)
 
-normalizeBaseUrl :: Text -> Either String Text
-normalizeBaseUrl raw = do
+normalizeBaseUrlRoot :: Text -> Either String Text
+normalizeBaseUrlRoot raw = do
   let url = T.strip raw
   checkRules
     [ (T.null url, "the base URL is blank.")
@@ -293,7 +359,7 @@ normalizeBaseUrl raw = do
   rejectIf
     ("/chat/completions" `T.isSuffixOf` T.toLower root)
     "give the API root (for example http://localhost:8080/v1), not the /chat/completions route; hach appends it."
-  pure (scheme <> "://" <> authority <> root <> "/chat/completions")
+  pure (scheme <> "://" <> authority <> root)
 
 splitHttpScheme :: Text -> Either String (Text, Text)
 splitHttpScheme url = case T.breakOn "://" url of
@@ -459,35 +525,99 @@ openRouterModelsEndpoint conn
            else Just (openRouterBaseUrl <> "/models")
   | otherwise = Nothing
 
--- | Parse OpenRouter /models response into a mapping of model ID to context length.
 parseOpenRouterModels :: LBS.ByteString -> Either String ModelLimits
-parseOpenRouterModels bs = do
+parseOpenRouterModels = parseOpenRouterModelsWithCredential Nothing
+
+parseOpenRouterModelsWithCredential :: Maybe Text -> LBS.ByteString -> Either String ModelLimits
+parseOpenRouterModelsWithCredential mCred bs = do
   val <- Aeson.eitherDecode bs
   AesonTypes.parseEither parseModels val
   where
     parseModels = withObject "OpenRouterModels" $ \o -> do
       items <- (o .: "data" :: AesonTypes.Parser [Value])
-      entries <- forM items $ withObject "ModelEntry" $ \m -> do
-        mid <- m .: "id"
-        mSlug <- m .:? "canonical_slug"
-        mClen <- m .:? "context_length"
-        pure [ (k, clen) | Just clen <- [mClen], k <- mid : maybe [] pure mSlug ]
-      pure (Map.fromList (concat entries))
+      let entries = mapMaybe (AesonTypes.parseMaybe (parseModelEntry mCred)) items
+      pure (projectCatalogLimits entries)
 
 -- Discovery can report a usable ID without supplying context or reasoning metadata.
-data ModelInfo = ModelInfo
-  { miId :: !Text
-  , miLabel :: !(Maybe Text)
+data ModelInfo = ModelInfoData
+  { miId      :: !Text
+  , miLabel   :: !(Maybe Text)
   , miContext :: !(Maybe Int)
   , miEfforts :: !(Maybe [EffortLevel])
+  , miAliases :: ![Text]
   } deriving (Show, Eq)
 
-fetchHttpModels :: Manager -> InferenceConnection -> IO (Either Text (Maybe [ModelInfo]))
-fetchHttpModels manager conn = case httpModelsEndpoint conn of
-  Nothing -> pure (Right Nothing)
+pattern ModelInfo :: Text -> Maybe Text -> Maybe Int -> Maybe [EffortLevel] -> ModelInfo
+pattern ModelInfo mid label ctx effs <- ModelInfoData mid label ctx effs _
+  where ModelInfo mid label ctx effs = ModelInfoData mid label ctx effs []
+
+{-# COMPLETE ModelInfo #-}
+
+data EndpointCatalog = EndpointCatalog
+  { ecEntries :: ![ModelInfo]
+  , ecIndex   :: !(Map Text ModelInfo)
+  } deriving (Show, Eq)
+
+type ModelCatalogEndpoint = (InferenceInterface, Text)
+
+type ModelCatalog = Map ModelCatalogEndpoint EndpointCatalog
+
+data CatalogFetchResult
+  = CatalogFetched ![ModelInfo]
+  | CatalogAuthRejected !Text
+  | CatalogUnavailable
+  deriving (Show, Eq)
+
+catalogEntriesFor :: InferenceConnection -> [ModelInfo] -> ModelCatalog
+catalogEntriesFor conn entries =
+  replaceEndpointCatalog (icInterface conn) (icEndpoint conn) entries Map.empty
+
+endpointCatalogLoaded :: InferenceConnection -> ModelCatalog -> Bool
+endpointCatalogLoaded conn =
+  Map.member (icInterface conn, icEndpoint conn)
+
+endpointCatalogEntries :: InferenceConnection -> ModelCatalog -> [ModelInfo]
+endpointCatalogEntries conn catalog =
+  maybe [] ecEntries (Map.lookup (icInterface conn, icEndpoint conn) catalog)
+
+lookupModelCatalog :: InferenceConnection -> Text -> ModelCatalog -> Maybe ModelInfo
+lookupModelCatalog conn model catalog =
+  Map.lookup (icInterface conn, icEndpoint conn) catalog >>= Map.lookup (T.strip model) . ecIndex
+
+dedupModelInfos :: [ModelInfo] -> [ModelInfo]
+dedupModelInfos = dedupFirstBy (T.strip . miId)
+
+projectCatalogLimits :: [ModelInfo] -> ModelLimits
+projectCatalogLimits entries =
+  let unique = dedupModelInfos entries
+      primaryMap = Map.fromListWith (\_ earlier -> earlier)
+        [(T.strip (miId entry), miContext entry) | entry <- unique]
+      aliasMap = Map.fromListWith (\_ earlier -> earlier)
+        [(T.strip alias, miContext entry) | entry <- unique, alias <- miAliases entry]
+  in Map.mapMaybe id (Map.union primaryMap aliasMap)
+
+replaceEndpointCatalog :: InferenceInterface -> Text -> [ModelInfo] -> ModelCatalog -> ModelCatalog
+replaceEndpointCatalog iface endpoint entries =
+  let unique = dedupModelInfos entries
+      primaryMap = Map.fromListWith (\_ earlier -> earlier)
+        [(T.strip (miId entry), entry) | entry <- unique]
+      aliasMap = Map.fromListWith (\_ earlier -> earlier)
+        [(T.strip alias, entry) | entry <- unique, alias <- miAliases entry]
+  in Map.insert (iface, endpoint) (EndpointCatalog unique (Map.union primaryMap aliasMap))
+
+fetchHttpModelsCatalog :: Manager -> InferenceConnection -> IO CatalogFetchResult
+fetchHttpModelsCatalog manager conn = case httpModelsEndpoint conn of
+  Nothing -> pure CatalogUnavailable
   Just endpoint -> do
     result <- trySync (requestModels manager conn endpoint)
-    pure (classifyModelsResponse (icApiKey conn) result)
+    pure (classifyModelsCatalog (icApiKey conn) result)
+
+fetchHttpModels :: Manager -> InferenceConnection -> IO (Either Text (Maybe [ModelInfo]))
+fetchHttpModels manager conn = toLegacy <$> fetchHttpModelsCatalog manager conn
+  where
+    toLegacy (CatalogFetched entries)  = Right (Just entries)
+    toLegacy (CatalogAuthRejected err) = Left err
+    toLegacy CatalogUnavailable        = Right Nothing
 
 httpModelsEndpoint :: InferenceConnection -> Maybe Text
 httpModelsEndpoint conn
@@ -496,16 +626,16 @@ httpModelsEndpoint conn
       (<> "/models") <$> T.stripSuffix "/chat/completions" (icEndpoint conn)
   | otherwise = Nothing
 
-classifyModelsResponse
+classifyModelsCatalog
   :: Maybe Text
   -> Either SomeException (Int, Maybe LBS.ByteString)
-  -> Either Text (Maybe [ModelInfo])
-classifyModelsResponse _ (Right (status, _))
+  -> CatalogFetchResult
+classifyModelsCatalog _ (Right (status, _))
   | status == 401 || status == 403 =
-      Left "The provider rejected the model catalog credentials."
-classifyModelsResponse mKey (Right (_, body)) =
-  Right (body >>= parseModelCatalog mKey)
-classifyModelsResponse _ (Left _) = Right Nothing
+      CatalogAuthRejected "The provider rejected the model catalog credentials."
+classifyModelsCatalog mKey (Right (_, body)) =
+  maybe CatalogUnavailable CatalogFetched (body >>= parseModelCatalog mKey)
+classifyModelsCatalog _ (Left _) = CatalogUnavailable
 
 openCodeGoCatalogUrl :: Text
 openCodeGoCatalogUrl = openCodeGoRoot <> "/v1/models"
@@ -516,29 +646,36 @@ freeGoModelId :: FreeGoModel -> Text
 freeGoModelId (FreeGoModel model) = model
 
 discoverOpenCodeGoModel :: Manager -> InferenceConnection -> IO (Either Text FreeGoModel)
-discoverOpenCodeGoModel manager conn
+discoverOpenCodeGoModel manager conn = fmap fst <$> discoverOpenCodeGoCatalog manager conn
+
+discoverOpenCodeGoCatalog :: Manager -> InferenceConnection -> IO (Either Text (FreeGoModel, [ModelInfo]))
+discoverOpenCodeGoCatalog manager conn
   | icInterface conn /= InterfaceOpenCodeGo = pure (Left "Expected an OpenCode Go connection.")
   | otherwise = do
       result <- trySync (requestModels manager conn openCodeGoCatalogUrl)
       pure $ case result of
-        Right (200, Just body) -> chooseOpenCodeGoModel (icApiKey conn) body
+        Right (200, Just body) -> decodeOpenCodeGoCatalog (icApiKey conn) body
         Right (status, _) | status `elem` [401, 403] -> Left "OpenCode Go rejected the catalog credentials. Check OPENCODE_API_KEY."
         _ -> Left "Could not load the OpenCode Go model catalog. Retry or specify --model."
 
-chooseOpenCodeGoModel :: Maybe Text -> LBS.ByteString -> Either Text FreeGoModel
-chooseOpenCodeGoModel key body = do
-  facts <- maybe (Left "Invalid OpenCode Go model catalog. Retry or specify --model.") Right
-    (parseCatalog (goModelFact key) body)
-  let admitted = Map.mapMaybe id (Map.fromListWith (*>) facts)
+decodeOpenCodeGoCatalog :: Maybe Text -> LBS.ByteString -> Either Text (FreeGoModel, [ModelInfo])
+decodeOpenCodeGoCatalog key body = do
+  decoded <- maybe (Left "Invalid OpenCode Go model catalog. Retry or specify --model.") Right
+    (parseCatalog (goCatalogEntry key) body)
+  let facts = [(miId info, mFree) | (info, mFree) <- decoded]
+      admitted = Map.mapMaybe id (Map.fromListWith (*>) facts)
       selected = Map.lookup openCodeGoPreferredModel admitted <|> listToMaybe (Map.elems admitted)
-  maybe (Left noEligibleGoModel) Right selected
+      entries = dedupModelInfos (map fst decoded)
+  freeModel <- maybe (Left noEligibleGoModel) Right selected
+  pure (freeModel, entries)
   where
     noEligibleGoModel = "No free OpenCode Go model with tool support and training disabled was confirmed. Specify --model to choose one explicitly."
 
-goModelFact :: Maybe Text -> Value -> AesonTypes.Parser (Text, Maybe FreeGoModel)
-goModelFact key = withObject "Go model" $ \entry -> do
-  model <- catalogModelId key entry
-  pure (model, FreeGoModel model <$ AesonTypes.parseMaybe eligibleGoModel entry)
+goCatalogEntry :: Maybe Text -> Value -> AesonTypes.Parser (ModelInfo, Maybe FreeGoModel)
+goCatalogEntry key value = do
+  info <- parseModelEntry key value
+  eligible <- withObject "Go model" (\entry -> pure (FreeGoModel (miId info) <$ AesonTypes.parseMaybe eligibleGoModel entry)) value
+  pure (info, eligible)
 
 eligibleGoModel :: Aeson.Object -> AesonTypes.Parser ()
 eligibleGoModel entry = do
@@ -566,21 +703,29 @@ parseCatalog parseEntry bytes = do
     value
 
 parseModelCatalog :: Maybe Text -> LBS.ByteString -> Maybe [ModelInfo]
-parseModelCatalog = parseCatalog . parseModelEntry
+parseModelCatalog mKey = fmap dedupModelInfos . parseCatalog (parseModelEntry mKey)
 
 catalogModelId :: Maybe Text -> Aeson.Object -> AesonTypes.Parser Text
 catalogModelId key entry = do
   model <- entry .: "id"
-  guard (validModelId model && redactSecret key model == model)
+  guard (validModelId model && redactCredential key model == model)
   pure model
+
+parseCatalogAliases :: Maybe Text -> Aeson.Object -> AesonTypes.Parser [Text]
+parseCatalogAliases mKey o = case optionalField o "canonical_slug" of
+  Nothing -> pure []
+  Just slug -> do
+    guard (redactCredential mKey slug == slug)
+    pure [slug | validModelId slug]
 
 parseModelEntry :: Maybe Text -> Value -> AesonTypes.Parser ModelInfo
 parseModelEntry mKey = withObject "model" $ \o -> do
   model <- catalogModelId mKey o
-  let label = sanitizeModelLabel . redactSecret mKey <$> optionalField o "name"
+  aliases <- parseCatalogAliases mKey o
+  let label = sanitizeModelLabel . redactCredential mKey <$> optionalField o "name"
       ctx = optionalField o "context_length"
       efforts = parseModelEfforts o
-  pure (ModelInfo model label ctx efforts)
+  pure (ModelInfoData model label ctx efforts (filter (/= model) aliases))
 
 parseModelEfforts :: Aeson.Object -> Maybe [EffortLevel]
 parseModelEfforts o = case optionalField o "supported_reasoning_efforts" of
@@ -598,9 +743,8 @@ sanitizeModelLabel :: Text -> Text
 sanitizeModelLabel =
   T.take 200 . T.filter (\ch -> not (isControl ch || generalCategory ch `elem` [Format, LineSeparator, ParagraphSeparator]))
 
-redactSecret :: Maybe Text -> Text -> Text
-redactSecret (Just key) value | not (T.null key) = T.replace key "[REDACTED]" value
-redactSecret _ value = value
+redactApiKey :: Maybe Text -> Text -> Text
+redactApiKey = redactCredential
 
 requestModels :: Manager -> InferenceConnection -> Text -> IO (Int, Maybe LBS.ByteString)
 requestModels mgr conn endpoint = do
@@ -645,9 +789,15 @@ saveOpenRouterModelsCache path limits = do
     cleanup (tmp, handle) = hClose handle `finally`
       (removeFile tmp `catchIOError` \err -> if isDoesNotExistError err then pure () else ioError err)
 
--- | Load model limits from disk cache. Supports both the map format and raw OpenRouter response.
+sanitizeModelLimits :: Maybe Text -> ModelLimits -> ModelLimits
+sanitizeModelLimits mCred =
+  Map.filterWithKey (\k _ -> validModelId k && redactCredential mCred k == k)
+
 loadOpenRouterModelsCache :: FilePath -> IO (Maybe ModelLimits)
-loadOpenRouterModelsCache path = do
+loadOpenRouterModelsCache = loadOpenRouterModelsCacheFor Nothing
+
+loadOpenRouterModelsCacheFor :: Maybe Text -> FilePath -> IO (Maybe ModelLimits)
+loadOpenRouterModelsCacheFor mCred path = do
   exists <- doesFileExist path
   if not exists
     then pure Nothing
@@ -656,35 +806,48 @@ loadOpenRouterModelsCache path = do
       case bsRes of
         Left _ -> pure Nothing
         Right bs -> case Aeson.decodeStrict bs of
-          Just limits -> pure (Just limits)
-          Nothing -> case parseOpenRouterModels (LBS.fromStrict bs) of
+          Just limits -> pure (Just (sanitizeModelLimits mCred limits))
+          Nothing -> case parseOpenRouterModelsWithCredential mCred (LBS.fromStrict bs) of
             Right limits -> pure (Just limits)
             Left _       -> pure Nothing
 
--- | Fetch model metadata from OpenRouter models endpoint with bounded timeout and disk caching.
--- When offline or when the endpoint fails, returns the cached metadata if available.
+loadCachedOpenRouterLimits :: Maybe Text -> Maybe FilePath -> IO (Maybe ModelLimits)
+loadCachedOpenRouterLimits _ Nothing = pure Nothing
+loadCachedOpenRouterLimits mCred (Just cp) =
+  either (const Nothing) id <$> trySync (loadOpenRouterModelsCacheFor mCred cp)
+
 fetchOpenRouterModels :: Manager -> InferenceConnection -> IO (Maybe ModelLimits)
-fetchOpenRouterModels mgr conn = do
-  case openRouterModelsEndpoint conn of
-    Nothing -> pure Nothing
-    Just endpoint -> do
-      mCachePath <- if endpoint == openRouterBaseUrl <> "/models" then openRouterCacheFilePath else pure Nothing
-      netRes <- trySync (fetchWithTimeout endpoint)
-      case netRes of
-        Right (Just limits) -> do
-          forM_ mCachePath $ \cp ->
-            void (trySync (saveOpenRouterModelsCache cp limits))
-          pure (Just limits)
-        _ -> do
-          case mCachePath of
-            Nothing -> pure Nothing
-            Just cp -> do
-              cacheRes <- trySync (loadOpenRouterModelsCache cp)
-              pure (either (const Nothing) id cacheRes)
+fetchOpenRouterModels mgr conn = case openRouterModelsEndpoint conn of
+  Nothing -> pure Nothing
+  Just endpoint -> do
+    mCachePath <- if endpoint == openRouterBaseUrl <> "/models" then openRouterCacheFilePath else pure Nothing
+    netRes <- trySync (fetchWithTimeout endpoint)
+    case netRes of
+      Right (Just limits) -> do
+        forM_ mCachePath $ \cp ->
+          void (trySync (saveOpenRouterModelsCache cp limits))
+        pure (Just limits)
+      _ -> loadCachedOpenRouterLimits (icApiKey conn) mCachePath
   where
     fetchWithTimeout endpoint = do
       (_, bytes) <- requestModels mgr conn endpoint
-      pure (bytes >>= either (const Nothing) Just . parseOpenRouterModels)
+      pure (bytes >>= either (const Nothing) Just . parseOpenRouterModelsWithCredential (icApiKey conn))
+
+fetchOpenRouterStartupCatalog :: Manager -> InferenceConnection -> IO (Maybe [ModelInfo], ModelLimits)
+fetchOpenRouterStartupCatalog mgr conn = case openRouterModelsEndpoint conn of
+  Nothing -> pure (Nothing, Map.empty)
+  Just endpoint -> do
+    mCachePath <- if endpoint == openRouterBaseUrl <> "/models" then openRouterCacheFilePath else pure Nothing
+    fetchHttpModelsCatalog mgr conn >>= \case
+      CatalogFetched entries -> do
+        let limits = projectCatalogLimits entries
+        forM_ mCachePath $ \cp ->
+          void (trySync (saveOpenRouterModelsCache cp limits))
+        pure (Just entries, limits)
+      CatalogAuthRejected _ -> pure (Nothing, Map.empty)
+      CatalogUnavailable -> do
+        cached <- loadCachedOpenRouterLimits (icApiKey conn) mCachePath
+        pure (Nothing, fromMaybe Map.empty cached)
 
 --------------------------------------------------------------------------------
 -- Requests
@@ -749,15 +912,7 @@ instance FromJSON CompletionEnvelope where
     CompletionEnvelope <$> o .: "choices" <*> parseResponseUsage o
 
 parseResponseUsage :: Aeson.Object -> AesonTypes.Parser (Maybe TokenUsage)
-parseResponseUsage o = do
-  mUsage <- o .:? "usage"
-  mCost <- o .:? "cost"
-  mTotalCost <- o .:? "total_cost"
-  pure $ case (mUsage, mCost <|> mTotalCost) of
-    (Just u, Just rc) | Nothing <- tuCost u -> Just u { tuCost = Just rc }
-    (Just u, _) -> Just u
-    (Nothing, Just rc) -> Just (TokenUsage 0 0 0 0 (Just rc))
-    (Nothing, Nothing) -> Nothing
+parseResponseUsage = pure . extractObjectUsage
 
 -- | Parse an OpenRouter response body.
 parseChatResponse :: LBS.ByteString -> Either Text AssistantResponse
@@ -771,14 +926,26 @@ parseCompletion :: InferenceInterface -> LBS.ByteString -> Either Text Assistant
 parseCompletion iface body
   | Just errMsg <- decodeErrorEnvelope iface body = Left errMsg
   | otherwise = case Aeson.eitherDecode body of
-      Right (CompletionEnvelope (ChoiceWire msg refusal finish : _) mUsage) ->
-        let resp = msg { respUsage = mUsage }
-        in case iface of
-             InterfaceOpenRouter -> Right resp
-             _ -> validateUsableCompletion iface resp refusal finish
+      Right (CompletionEnvelope (choice : _) mUsage) ->
+        validateCompletionChoice iface mUsage choice
       Right (CompletionEnvelope [] _) ->
         Left (interfaceLabel iface <> " returned empty choices array.")
       Left envelopeErr -> decodeFallbackCompletion iface body envelopeErr
+
+validateCompletionChoice
+  :: InferenceInterface -> Maybe TokenUsage -> ChoiceWire -> Either Text AssistantResponse
+validateCompletionChoice iface mUsage (ChoiceWire msg refusal finish)
+  | finish == Just "error" =
+      Left (interfaceLabel iface <> " terminated the completion with finish_reason=error.")
+  | otherwise =
+      let resp = msg { respUsage = mUsage }
+      in case iface of
+           InterfaceOpenRouter       -> Right resp
+           InterfaceOpenAICompatible -> validateUsableCompletion iface resp refusal finish
+           InterfaceOpenCodeGo       -> validateUsableCompletion iface resp refusal finish
+           InterfaceChatGPT          -> validateUsableCompletion iface resp refusal finish
+           InterfaceAntigravity      -> validateUsableCompletion iface resp refusal finish
+           InterfaceXAI              -> validateUsableCompletion iface resp refusal finish
 
 decodeErrorEnvelope :: InferenceInterface -> LBS.ByteString -> Maybe Text
 decodeErrorEnvelope iface body = case Aeson.decode body :: Maybe Value of
@@ -786,11 +953,34 @@ decodeErrorEnvelope iface body = case Aeson.decode body :: Maybe Value of
   _ -> Nothing
 
 decodeFallbackCompletion :: InferenceInterface -> LBS.ByteString -> String -> Either Text AssistantResponse
-decodeFallbackCompletion InterfaceOpenRouter body _
+decodeFallbackCompletion iface body envelopeErr = case Aeson.decode body of
+  Just (Aeson.Object o)
+    | KM.member "choices" o ->
+        if hasChoiceErrorFinishReason o
+          then Left (interfaceLabel iface <> " terminated the completion with finish_reason=error.")
+          else Left (interfaceLabel iface <> " response JSON parse failure: " <> T.pack envelopeErr)
+    | iface == InterfaceOpenRouter ->
+        decodeOpenRouterStandalone o body envelopeErr
+  _ -> Left (interfaceLabel iface <> " response JSON parse failure: " <> T.pack envelopeErr)
+
+decodeOpenRouterStandalone :: Aeson.Object -> LBS.ByteString -> String -> Either Text AssistantResponse
+decodeOpenRouterStandalone obj body envelopeErr
+  | AesonTypes.parseMaybe (.: "finish_reason") obj == Just ("error" :: Text) =
+      Left "OpenRouter terminated the completion with finish_reason=error."
   | Right directMsg <- Aeson.eitherDecode body
-  , isNonEmptyResponse directMsg = Right directMsg
-decodeFallbackCompletion iface _ envelopeErr =
-  Left (interfaceLabel iface <> " response JSON parse failure: " <> T.pack envelopeErr)
+  , isNonEmptyResponse directMsg =
+      let mUsage = extractObjectUsage obj
+      in Right directMsg { respUsage = mUsage <|> respUsage directMsg }
+  | otherwise = Left ("OpenRouter response JSON parse failure: " <> T.pack envelopeErr)
+
+hasChoiceErrorFinishReason :: Aeson.Object -> Bool
+hasChoiceErrorFinishReason obj = case AesonTypes.parseMaybe (.: "choices") obj of
+  Just choices -> any isErrorChoice (choices :: [Value])
+  Nothing      -> False
+  where
+    isErrorChoice (Aeson.Object choice) =
+      AesonTypes.parseMaybe (.: "finish_reason") choice == Just ("error" :: Text)
+    isErrorChoice _ = False
 
 isNonEmptyResponse :: AssistantResponse -> Bool
 isNonEmptyResponse (AssistantResponse mContent calls mUsage) =
@@ -883,6 +1073,18 @@ sendInteractiveInference :: [IO Bool] -> Manager -> InferenceConnection -> ChatR
 sendInteractiveInference onRetry mgr conn req =
   first fst <$> sendInferenceRequest onRetry Nothing mgr conn req
 
+sendInteractiveInferenceWithUsage
+  :: [IO Bool] -> Manager -> InferenceConnection -> ChatRequest
+  -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
+sendInteractiveInferenceWithUsage onRetry = sendInferenceRequest onRetry Nothing
+
+-- | Send one request with no output token cap while retaining reported usage
+-- even if the reply is unusable.
+sendInferenceWithUsage
+  :: Manager -> InferenceConnection -> ChatRequest
+  -> IO (Either (Text, Maybe TokenUsage) AssistantResponse)
+sendInferenceWithUsage = sendInferenceRequest [] Nothing
+
 -- | Bound the output and retain reported usage even if the reply is unusable.
 sendInferenceWithMaxTokens
   :: Int -> Manager -> InferenceConnection -> ChatRequest
@@ -906,7 +1108,9 @@ sendInferenceRequest onRetry maxTokens mgr conn chatReq = do
   pure $ case res of
     Left ex -> Left (sanitizeWith (icApiKey conn) (formatRequestFailure conn ex), Nothing)
     Right response ->
-      first (\err -> (sanitizeWith (icApiKey conn) err, extractResponseUsage response))
+      bimap
+        (\err -> (sanitizeWith (icApiKey conn) err, extractResponseUsage response))
+        (redactAssistantResponse (icApiKey conn))
         (classifyInferenceResponse conn response)
 
 buildInferenceHttpRequest :: InferenceConnection -> Maybe Int -> ChatRequest -> IO Request
@@ -932,12 +1136,8 @@ attributionHeaders InterfaceOpenCodeGo sessionId =
 attributionHeaders _ _ = []
 
 extractResponseUsage :: Response LBS.ByteString -> Maybe TokenUsage
-extractResponseUsage response
-  | code >= 200 && code < 300 =
-      join (Aeson.decode (responseBody response) >>= AesonTypes.parseMaybe parseResponseUsage)
-  | otherwise = Nothing
-  where
-    code = statusCode (responseStatus response)
+extractResponseUsage response =
+  Aeson.decode (responseBody response) >>= extractObjectUsage
 
 classifyInferenceResponse :: InferenceConnection -> Response LBS.ByteString -> Either Text AssistantResponse
 classifyInferenceResponse InferenceConnection{..} response
@@ -984,7 +1184,7 @@ diagnosticExcerpt :: Maybe Text -> Text -> Text
 diagnosticExcerpt = sanitizeWith
 
 sanitizeWith :: Maybe Text -> Text -> Text
-sanitizeWith mKey = bound . T.map neutralise . redactSecret mKey
+sanitizeWith mKey = bound . T.map neutralise . redactApiKey mKey
   where
     neutralise c = if isControl c then ' ' else c
     marker = " …[truncated]"

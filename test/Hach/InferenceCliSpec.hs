@@ -69,6 +69,7 @@ spec = describe "hach against an inference fixture" $ do
   budgetSpec
   localOnlySpec
   evaluatorOverrideSpec
+  criticCliAcceptanceSpec
 
 --------------------------------------------------------------------------------
 -- Helpers
@@ -1408,6 +1409,60 @@ goalSpec = describe "goal evaluation" $ do
       hrStdout status `shouldSatisfy` ("No goal set" `isInfixOf`)
       length <$> fixtureRequests fx `shouldReturn` 2
 
+  it "does not persist a hook-denied /goal condition so later headless turns never evaluate or leak it" $
+    withSandbox $ \ws -> withInferenceFixture [completion "first ok", completion "follow-up ok"] $ \fx -> do
+      let cli = runWith ws [] . (compatible fx <>)
+      hrExit <$> cli ["initial allowed prompt"] `shouldReturn` ExitSuccess
+      writeWorkspaceFile ws ".hach/settings.json"
+        "{\"hooks\":{\"user_prompt_submit\":[{\"handler\":{\"type\":\"command\",\"command\":\"if grep -q TOP-SECRET-GOAL; then echo blocked >&2; exit 2; fi\"}}]}}"
+      denied <- cli ["--continue", "/goal TOP-SECRET-GOAL"]
+      hrExit denied `shouldNotBe` ExitSuccess
+      status <- cli ["--print", "--continue", "/goal"]
+      hrExit status `shouldBe` ExitSuccess
+      hrStdout status `shouldSatisfy` ("No goal set" `isInfixOf`)
+      dir <- sandboxSessionsDir ws
+      filter (T.isSuffixOf ".goal.json" . T.pack) <$> listDirectory dir `shouldReturn` []
+      allowed <- cli ["--continue", "allowed follow-up"]
+      hrExit allowed `shouldBe` ExitSuccess
+      reqs <- fixtureRequests fx
+      length reqs `shouldBe` 2
+      forM_ reqs $ \req ->
+        bodyText req `shouldNotSatisfy` T.isInfixOf "TOP-SECRET-GOAL"
+
+  it "persists both session and goal sidecar on an accepted fresh /goal while the first provider call is still in flight" $
+    withSandbox $ \ws -> do
+      release <- newEmptyMVar
+      withInferenceFixture [After release (reply 500 "{\"error\":\"upstream outage\"}")] $ \fx -> do
+        let cli = runWith ws [] . (compatible fx <>)
+        withAsync (cli ["/goal finish after transient outage"]) $ \run -> do
+          awaitRequestCount fx 1 `shouldReturn` True
+          dir <- sandboxSessionsDir ws
+          files <- listDirectory dir
+          filter (T.isSuffixOf ".meta.json" . T.pack) files `shouldSatisfy` (not . null)
+          filter (T.isSuffixOf ".jsonl" . T.pack) files `shouldSatisfy` (not . null)
+          filter (T.isSuffixOf ".goal.json" . T.pack) files `shouldSatisfy` (not . null)
+          putMVar release ()
+          failed <- wait run
+          hrExit failed `shouldNotBe` ExitSuccess
+        status <- cli ["--print", "--continue", "/goal"]
+        hrExit status `shouldBe` ExitSuccess
+        hrStdout status `shouldSatisfy` ("Goal active: finish after transient outage" `isInfixOf`)
+
+  it "writes neither session nor goal sidecar when a fresh headless /goal is denied by UserPromptSubmit hook" $
+    withSandbox $ \ws -> withInferenceFixture [completion "must not be called"] $ \fx -> do
+      writeWorkspaceFile ws ".hach/settings.json"
+        "{\"hooks\":{\"user_prompt_submit\":[{\"handler\":{\"type\":\"command\",\"command\":\"echo blocked >&2; exit 2\"}}]}}"
+      let cli = runWith ws [] . (compatible fx <>)
+      denied <- cli ["/goal BLOCKED-FRESH-GOAL"]
+      hrExit denied `shouldNotBe` ExitSuccess
+      dir <- sandboxSessionsDir ws
+      exists <- doesDirectoryExist dir
+      when exists $ do
+        files <- listDirectory dir
+        filter (T.isSuffixOf ".meta.json" . T.pack) files `shouldBe` []
+        filter (T.isSuffixOf ".goal.json" . T.pack) files `shouldBe` []
+      fixtureRequests fx `shouldReturn` []
+
 --------------------------------------------------------------------------------
 -- Sessions
 --------------------------------------------------------------------------------
@@ -2102,3 +2157,354 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
       hrExit result `shouldNotBe` ExitSuccess
       hrStderr result `shouldSatisfy` ("ChatGPT" `isInfixOf`)
       models fx `shouldReturn` [Just (String "local-model")]
+
+criticCliAcceptanceSpec :: Spec
+criticCliAcceptanceSpec = describe "Critic CLI acceptance" $ do
+  it "invokes an independent Critic server end to end in --extended --print mode" $
+    withSandbox $ \ws ->
+      withInferenceFixture
+        [ toolCallCompletion [toolCall "c_cli" "critic" (object ["focus" .= ("check boundary cases" :: Text)])] Nothing
+        , completion "Final answer incorporating critic review."
+        ] $ \primaryFx ->
+        withInferenceFixture
+          [ replyJson 200 (object ["data" .= [object ["id" .= ("critic-m" :: Text)]]])
+          , completion "Boundary case: handle empty input."
+          ] $ \criticFx -> do
+          result <- runWith ws []
+            [ "--extended"
+            , "--print"
+            , "--provider", "openai-compatible"
+            , "--base-url", T.unpack (fixtureBaseUrl primaryFx)
+            , "--model", "primary-m"
+            , "--critic-provider", "openai-compatible"
+            , "--critic-base-url", T.unpack (fixtureBaseUrl criticFx)
+            , "--critic-model", "critic-m"
+            , "Review my implementation"
+            ]
+          hrExit result `shouldBe` ExitSuccess
+          hrStdout result `shouldContain` "Final answer incorporating critic review."
+          criticReqs <- fixtureRequests criticFx
+          case criticReqs of
+            [modelsReq, cReq] -> do
+              crMethod modelsReq `shouldBe` "GET"
+              crPath modelsReq `shouldBe` "/v1/models"
+              crMethod cReq `shouldBe` "POST"
+              crPath cReq `shouldBe` "/v1/chat/completions"
+              field ["model"] cReq `shouldBe` Just (String "critic-m")
+              field ["tools"] cReq `shouldBe` Nothing
+              field ["tool_choice"] cReq `shouldBe` Nothing
+              bodyText cReq `shouldSatisfy` T.isInfixOf "check boundary cases"
+            _ -> expectationFailure ("Expected GET /v1/models + 1 critic completion, got " <> show (length criticReqs))
+          primaryReqs <- fixtureRequests primaryFx
+          length primaryReqs `shouldBe` 2
+          case primaryReqs of
+            [_, secondPrimary] ->
+              case lookup "c_cli" (toolResults secondPrimary) of
+                Just body -> do
+                  body `shouldSatisfy` T.isInfixOf "[Critic (openai-compatible/critic-m)]"
+                  body `shouldSatisfy` T.isInfixOf "independent Critic, not the user"
+                  body `shouldSatisfy` T.isInfixOf "Boundary case: handle empty input."
+                Nothing -> expectationFailure "Expected critic tool result in primary turn 2"
+            _ -> expectationFailure ("Expected 2 primary requests, got " <> show (length primaryReqs))
+
+  it "isolates credentials across providers on the real binary (--provider openrouter + --critic-provider openai-compatible)" $
+    withSandbox $ \ws ->
+      withInferenceFixture
+        [ toolCallCompletion [toolCall "c_xprov" "critic" (object ["focus" .= ("verify auth isolation" :: Text)])] Nothing
+        , completion "Cross-provider CLI run succeeded."
+        ] $ \primaryFx ->
+        withInferenceFixture
+          [ reply 404 "models route unavailable"
+          , completion "Cross-provider critic review complete."
+          ] $ \criticFx -> do
+          result <- runWith ws
+            [ ("OPENROUTER_API_KEY", "primary-only-secret")
+            , ("OPENAI_API_KEY", "critic-only-secret")
+            ]
+            [ "--extended"
+            , "--print"
+            , "--provider", "openrouter"
+            , "--base-url", T.unpack (fixtureBaseUrl primaryFx)
+            , "--model", "primary/m"
+            , "--critic-provider", "openai-compatible"
+            , "--critic-base-url", T.unpack (fixtureBaseUrl criticFx)
+            , "--critic-model", "critic-m"
+            , "Verify cross-provider isolation"
+            ]
+          hrExit result `shouldBe` ExitSuccess
+          hrStdout result `shouldContain` "Cross-provider CLI run succeeded."
+          shouldNotLeak "primary-only-secret" result
+          shouldNotLeak "critic-only-secret" result
+          primaryReqs <- fixtureRequests primaryFx
+          length primaryReqs `shouldBe` 2
+          forM_ primaryReqs $ \pReq ->
+            requestHeader "authorization" pReq `shouldBe` Just "Bearer primary-only-secret"
+          criticReqs <- fixtureRequests criticFx
+          case criticReqs of
+            [modelsReq, cReq] -> do
+              crMethod modelsReq `shouldBe` "GET"
+              requestHeader "authorization" modelsReq `shouldBe` Just "Bearer critic-only-secret"
+              requestHeader "authorization" modelsReq `shouldNotBe` Just "Bearer primary-only-secret"
+              crMethod cReq `shouldBe` "POST"
+              requestHeader "authorization" cReq `shouldBe` Just "Bearer critic-only-secret"
+              requestHeader "authorization" cReq `shouldNotBe` Just "Bearer primary-only-secret"
+              field ["model"] cReq `shouldBe` Just (String "critic-m")
+              field ["tools"] cReq `shouldBe` Nothing
+            _ -> expectationFailure ("Expected GET /v1/models + 1 critic completion, got " <> show (length criticReqs))
+
+  it "probes explicit HTTP Critic /models at startup to enforce supported_reasoning_efforts and context_length" $
+    withSandbox $ \ws -> do
+      let criticCatalog = replyJson 200 $ object
+            [ "data" .=
+                [ object
+                    [ "id" .= ("critic-m" :: Text)
+                    , "context_length" .= (4096 :: Int)
+                    , "supported_reasoning_efforts" .= (["low"] :: [Text])
+                    ]
+                ]
+            ]
+      withInferenceFixture [completion "should never run"] $ \primaryFx ->
+        withInferenceFixture [criticCatalog] $ \criticFx -> do
+          badRes <- runWith ws []
+            [ "--extended"
+            , "--print"
+            , "--provider", "openai-compatible"
+            , "--base-url", T.unpack (fixtureBaseUrl primaryFx)
+            , "--model", "primary-m"
+            , "--critic-provider", "openai-compatible"
+            , "--critic-base-url", T.unpack (fixtureBaseUrl criticFx)
+            , "--critic-model", "critic-m"
+            , "--critic-effort", "high"
+            , "hello"
+            ]
+          hrExit badRes `shouldNotBe` ExitSuccess
+          output badRes `shouldContain` "Critic model critic-m does not support effort high."
+          shouldHaveNoRequests primaryFx
+          map crMethod <$> fixtureRequests criticFx `shouldReturn` ["GET"]
+
+      writeWorkspaceFile ws "early.txt" ("EARLY-SENTINEL-4096-" <> T.replicate 5500 "a")
+      writeWorkspaceFile ws "mid.txt" ("MID-BLOCK-" <> T.replicate 5500 "b")
+      writeWorkspaceFile ws "late.txt" ("LATE-SENTINEL-KEEP-" <> T.replicate 500 "c")
+      withInferenceFixture
+        [ toolCallCompletion [toolCall "r1" "read_file" (object ["path" .= ("early.txt" :: Text)])] Nothing
+        , toolCallCompletion [toolCall "r2" "read_file" (object ["path" .= ("mid.txt" :: Text)])] Nothing
+        , toolCallCompletion [toolCall "r3" "read_file" (object ["path" .= ("late.txt" :: Text)])] Nothing
+        , toolCallCompletion [toolCall "c_ctx" "critic" (object [])] Nothing
+        , completion "Sized to 4096 context."
+        ] $ \primaryFx ->
+        withInferenceFixture [criticCatalog, completion "Bounded critique."] $ \criticFx -> do
+          okRes <- runWith ws []
+            [ "--extended"
+            , "--print"
+            , "--provider", "openai-compatible"
+            , "--base-url", T.unpack (fixtureBaseUrl primaryFx)
+            , "--model", "primary-m"
+            , "--critic-provider", "openai-compatible"
+            , "--critic-base-url", T.unpack (fixtureBaseUrl criticFx)
+            , "--critic-model", "critic-m"
+            , "--critic-effort", "low"
+            , "Inspect files and consult critic"
+            ]
+          hrExit okRes `shouldBe` ExitSuccess
+          hrStdout okRes `shouldContain` "Sized to 4096 context."
+          criticReqs <- fixtureRequests criticFx
+          case criticReqs of
+            [modelsReq, cReq] -> do
+              crMethod modelsReq `shouldBe` "GET"
+              crMethod cReq `shouldBe` "POST"
+              field ["reasoning_effort"] cReq `shouldBe` Just (String "low")
+              let criticMsgs = maybe [] arrayItems (field ["messages"] cReq)
+                  userText = T.concat
+                    [ c | msg <- criticMsgs, jsonAt ["role"] msg == Just (String "user"), Just (String c) <- [jsonAt ["content"] msg] ]
+              T.length userText `shouldSatisfy` (<= 8192)
+              userText `shouldSatisfy` T.isInfixOf "[earlier transcript omitted]"
+              userText `shouldNotSatisfy` T.isInfixOf "EARLY-SENTINEL-4096-"
+              userText `shouldSatisfy` T.isInfixOf "LATE-SENTINEL-KEEP-"
+            _ -> expectationFailure ("Expected GET /v1/models + 1 critic completion, got " <> show (length criticReqs))
+
+  it "probes /models at startup for inherited --critic-effort auto and honors advertised context_length" $
+    withSandbox $ \ws -> do
+      let modelsCatalog = replyJson 200 $ object
+            [ "data" .=
+                [ object
+                    [ "id" .= ("primary-m" :: Text)
+                    , "context_length" .= (4096 :: Int)
+                    , "supported_reasoning_efforts" .= (["low", "medium"] :: [Text])
+                    ]
+                ]
+            ]
+      writeWorkspaceFile ws "early.txt" ("EARLY-AUTO-4096-" <> T.replicate 5500 "a")
+      writeWorkspaceFile ws "mid.txt" ("MID-AUTO-BLOCK-" <> T.replicate 5500 "b")
+      writeWorkspaceFile ws "late.txt" ("LATE-AUTO-KEEP-" <> T.replicate 500 "c")
+      withInferenceFixture
+        [ modelsCatalog
+        , toolCallCompletion [toolCall "r1" "read_file" (object ["path" .= ("early.txt" :: Text)])] Nothing
+        , toolCallCompletion [toolCall "r2" "read_file" (object ["path" .= ("mid.txt" :: Text)])] Nothing
+        , toolCallCompletion [toolCall "r3" "read_file" (object ["path" .= ("late.txt" :: Text)])] Nothing
+        , toolCallCompletion [toolCall "c_auto" "critic" (object [])] Nothing
+        , completion "Bounded auto-effort critique."
+        , completion "Done with auto-effort critic."
+        ] $ \fx -> do
+          okRes <- runWith ws []
+            [ "--extended"
+            , "--print"
+            , "--provider", "openai-compatible"
+            , "--base-url", T.unpack (fixtureBaseUrl fx)
+            , "--model", "primary-m"
+            , "--effort", "high"
+            , "--critic-effort", "auto"
+            , "Inspect files and consult critic"
+            ]
+          hrExit okRes `shouldBe` ExitSuccess
+          hrStdout okRes `shouldContain` "Done with auto-effort critic."
+          reqs <- fixtureRequests fx
+          case reqs of
+            (modelsReq : _ : _ : _ : _ : cReq : _) -> do
+              crMethod modelsReq `shouldBe` "GET"
+              crMethod cReq `shouldBe` "POST"
+              field ["reasoning_effort"] cReq `shouldBe` Nothing
+              let criticMsgs = maybe [] arrayItems (field ["messages"] cReq)
+                  userText = T.concat
+                    [ c | msg <- criticMsgs, jsonAt ["role"] msg == Just (String "user"), Just (String c) <- [jsonAt ["content"] msg] ]
+              T.length userText `shouldSatisfy` (<= 8192)
+              userText `shouldSatisfy` T.isInfixOf "[earlier transcript omitted]"
+              userText `shouldNotSatisfy` T.isInfixOf "EARLY-AUTO-4096-"
+              userText `shouldSatisfy` T.isInfixOf "LATE-AUTO-KEEP-"
+            _ -> expectationFailure ("Expected GET /v1/models + completions including critic, got " <> show (length reqs))
+
+  it "rejects --critic-* flags under --slimline without sending any request" $
+    withSandbox $ \ws ->
+      withInferenceFixture [completion "unexpected"] $ \fx -> do
+        result <- runWith ws []
+          [ "--slimline"
+          , "--print"
+          , "--provider", "openai-compatible"
+          , "--base-url", T.unpack (fixtureBaseUrl fx)
+          , "--model", "primary-m"
+          , "--critic-model", "foo"
+          , "hello"
+          ]
+        hrExit result `shouldNotBe` ExitSuccess
+        output result `shouldContain` "--critic-* flags require --extended."
+        shouldHaveNoRequests fx
+
+  it "never discloses query-string or fragment URL canaries in Critic configuration errors (CLI, env, settings, and JSON print mode)" $ do
+    let queryCanary = "TEST_CANARY_QUERY_771"
+        fragCanary = "TEST_CANARY_FRAG_882"
+        queryUrl = "https://example.invalid/v1?api_key=" <> queryCanary
+        fragUrl = "https://example.invalid/v1#token=" <> fragCanary
+    forM_ [(queryUrl, queryCanary), (fragUrl, fragCanary)] $ \(badUrl, canary) -> do
+      withSandbox $ \ws -> do
+        resCli <- runWith ws [("OPENAI_API_KEY", "k-compat")]
+          [ "--extended", "--print", "--output-format", "json"
+          , "--provider", "openai-compatible", "--model", "primary-m"
+          , "--critic-base-url", badUrl, "hello"
+          ]
+        hrExit resCli `shouldNotBe` ExitSuccess
+        shouldNotLeak canary resCli
+        case Aeson.decodeStrict (BC.pack (hrStdout resCli)) of
+          Just v -> jsonAt ["error"] v `shouldSatisfy` \case
+            Just (String err) -> "Invalid base URL" `T.isInfixOf` err
+            _ -> False
+          Nothing -> expectationFailure ("Expected JSON error output, got: " <> hrStdout resCli)
+
+      withSandbox $ \ws -> do
+        resEnv <- runWith ws [("OPENAI_API_KEY", "k-compat"), ("HACH_CRITIC_BASE_URL", badUrl)]
+          [ "--extended", "--print", "--output-format", "json"
+          , "--provider", "openai-compatible", "--model", "primary-m"
+          , "hello"
+          ]
+        hrExit resEnv `shouldNotBe` ExitSuccess
+        shouldNotLeak canary resEnv
+
+      withSandbox $ \ws -> do
+        writeWorkspaceFile ws ".hach/settings.json"
+          ("{\"critic\":{\"base_url\":" <> TE.decodeUtf8 (LBC.toStrict (Aeson.encode (T.pack badUrl))) <> "}}")
+        resSettings <- runWith ws [("OPENAI_API_KEY", "k-compat")]
+          [ "--extended", "--print", "--output-format", "json"
+          , "--provider", "openai-compatible", "--model", "primary-m"
+          , "hello"
+          ]
+        hrExit resSettings `shouldNotBe` ExitSuccess
+        shouldNotLeak canary resSettings
+
+  it "enforces exact pico-dollar --max-budget-usd 8192.000000000001 across primary and Critic with zero over-budget second Critic request" $
+    withSandbox $ \ws -> do
+      let primaryTurn = reply 200 $ Aeson.encode $ object
+            [ "choices" .=
+                [ object
+                    [ "message" .= object
+                        [ "role" .= ("assistant" :: Text)
+                        , "content" .= Aeson.Null
+                        , "tool_calls" .=
+                            [ toolCall "c1" "critic" (object ["focus" .= ("first" :: Text)])
+                            , toolCall "c2" "critic" (object ["focus" .= ("second" :: Text)])
+                            ]
+                        ]
+                    , "finish_reason" .= ("tool_calls" :: Text)
+                    ]
+                ]
+            , "usage" .= object
+                [ "prompt_tokens" .= (10 :: Int)
+                , "completion_tokens" .= (5 :: Int)
+                , "total_tokens" .= (15 :: Int)
+                , "total_cost" .= (4096 :: Int)
+                ]
+            ]
+          criticTurn1 = reply 200
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"First exact critique.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"total_cost\":4096.000000000001}}"
+      withInferenceFixture [primaryTurn] $ \primaryFx ->
+        withInferenceFixture [reply 404 "no models", criticTurn1, completion "UNEXPECTED SECOND CRITIC"] $ \criticFx -> do
+          res <- runWith ws [("OPENAI_API_KEY", "k-exact")]
+            [ "--extended", "--print", "--output-format", "json"
+            , "--provider", "openai-compatible"
+            , "--base-url", T.unpack (fixtureBaseUrl primaryFx)
+            , "--model", "primary-m"
+            , "--critic-provider", "openai-compatible"
+            , "--critic-base-url", T.unpack (fixtureBaseUrl criticFx)
+            , "--critic-model", "critic-m"
+            , "--max-budget-usd", "8192.000000000001"
+            , "Run two critics"
+            ]
+          hrExit res `shouldNotBe` ExitSuccess
+          case Aeson.decodeStrict (BC.pack (hrStdout res)) of
+            Just v -> jsonAt ["error"] v `shouldBe` Just (String "max_budget")
+            Nothing -> expectationFailure ("Expected max_budget JSON error, got: " <> hrStdout res)
+          criticReqs <- fixtureRequests criticFx
+          let criticPosts = filter ((== "POST") . crMethod) criticReqs
+          length criticPosts `shouldBe` 1
+
+  it "fails closed on HTTP 401 and 403 during optional Critic startup catalog discovery while tolerating 503" $ do
+    forM_ [401, 403] $ \status ->
+      withSandbox $ \ws ->
+        withInferenceFixture [completion "unexpected primary"] $ \primaryFx ->
+          withInferenceFixture [reply status "denied"] $ \criticFx -> do
+            res <- runWith ws [("OPENAI_API_KEY", "k-auth")]
+              [ "--extended", "--print", "--output-format", "json"
+              , "--provider", "openai-compatible"
+              , "--base-url", T.unpack (fixtureBaseUrl primaryFx)
+              , "--model", "primary-m"
+              , "--critic-provider", "openai-compatible"
+              , "--critic-base-url", T.unpack (fixtureBaseUrl criticFx)
+              , "--critic-model", "critic-m"
+              , "hello"
+              ]
+            hrExit res `shouldNotBe` ExitSuccess
+            output res `shouldContain` "rejected the model catalog credentials"
+            shouldHaveNoRequests primaryFx
+
+    withSandbox $ \ws ->
+      withInferenceFixture [completion "Primary succeeded despite 503 catalog"] $ \primaryFx ->
+        withInferenceFixture [reply 503 "catalog offline"] $ \criticFx -> do
+          res <- runWith ws [("OPENAI_API_KEY", "k-offline")]
+            [ "--extended", "--print"
+            , "--provider", "openai-compatible"
+            , "--base-url", T.unpack (fixtureBaseUrl primaryFx)
+            , "--model", "primary-m"
+            , "--critic-provider", "openai-compatible"
+            , "--critic-base-url", T.unpack (fixtureBaseUrl criticFx)
+            , "--critic-model", "critic-m"
+            , "hello"
+            ]
+          hrExit res `shouldBe` ExitSuccess
+          hrStdout res `shouldContain` "Primary succeeded despite 503 catalog"

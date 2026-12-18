@@ -242,7 +242,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
             stepsRef <- newIORef
               [ \_ _ -> Right (AssistantResponse Nothing [skillCall] Nothing)
               , \_ _ -> Right (AssistantResponse (Just "done") [] Nothing)
-              ] :: IO (IORef [[Message] -> [ToolDef] -> Either Text AssistantResponse])
+              ] :: IO (IORef [[Message] -> [ToolDef] -> Either (Text, Maybe TokenUsage) AssistantResponse])
             eventsRef <- newIORef [] :: IO (IORef [AgentEvent])
             let alg = (ioAlgebra env)
                   { interpPrompt = \_ _ -> do
@@ -269,7 +269,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
         stepsRef <- newIORef
           [ \_ _ -> Right (AssistantResponse Nothing [call1] Nothing)
           , \_ _ -> Right (AssistantResponse (Just "done") [] Nothing)
-          ] :: IO (IORef [[Message] -> [ToolDef] -> Either Text AssistantResponse])
+          ] :: IO (IORef [[Message] -> [ToolDef] -> Either (Text, Maybe TokenUsage) AssistantResponse])
         let alg = (ioAlgebra env)
               { interpPrompt = \msgs tools -> do
                   steps <- readIORef stepsRef
@@ -324,7 +324,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
             stepsRef <- newIORef
               [ \_ _ -> Right (AssistantResponse Nothing [writeCall] Nothing)
               , \_ _ -> Right (AssistantResponse (Just "done") [] Nothing)
-              ] :: IO (IORef [[Message] -> [ToolDef] -> Either Text AssistantResponse])
+              ] :: IO (IORef [[Message] -> [ToolDef] -> Either (Text, Maybe TokenUsage) AssistantResponse])
             eventsRef <- newIORef [] :: IO (IORef [AgentEvent])
             let alg = (ioAlgebra env)
                   { interpPrompt = \msgs tools -> do
@@ -480,7 +480,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
             stepsRef <- newIORef
               [ \_ _ -> Right (AssistantResponse Nothing [call] Nothing)
               , \_ _ -> Right (AssistantResponse (Just "done") [] Nothing)
-              ] :: IO (IORef [[Message] -> [ToolDef] -> Either Text AssistantResponse])
+              ] :: IO (IORef [[Message] -> [ToolDef] -> Either (Text, Maybe TokenUsage) AssistantResponse])
             eventsRef <- newIORef [] :: IO (IORef [AgentEvent])
             let alg = (ioAlgebra env)
                   { interpPrompt = \msgs tools -> do
@@ -522,7 +522,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
                   steps <- readIORef stepsRef
                   case steps of
                     step : rest -> writeIORef stepsRef rest >> pure (Right step)
-                    [] -> pure (Left "unexpected extra model request")
+                    [] -> pure (Left ("unexpected extra model request", Nothing))
               , interpEvaluate = \_ _ -> pure (GoalEvaluation GoalMet "marker exists" Nothing)
               }
             cfg = AgentConfig "test-model" Nothing (Just 4) Nothing Nothing
@@ -641,7 +641,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
         stepsRef <- newIORef
           [ \_ _ -> Right (AssistantResponse Nothing [writeCall, cmdCall] Nothing)
           , \_ _ -> Right (AssistantResponse (Just "done") [] Nothing)
-          ] :: IO (IORef [[Message] -> [ToolDef] -> Either Text AssistantResponse])
+          ] :: IO (IORef [[Message] -> [ToolDef] -> Either (Text, Maybe TokenUsage) AssistantResponse])
         let alg = (ioAlgebra env)
               { interpPrompt = \msgs tools -> do
                   steps <- readIORef stepsRef
@@ -662,7 +662,7 @@ spec = (renderEventQuietSpec >> evaluatorSpec >>) $ describe "Hach.Interpreter.I
         env <- newIOEnv "k" "test-model" testDir False
         stepsRef <- newIORef
           [ \_ _ -> Right (AssistantResponse Nothing [writeCall] Nothing)
-          ] :: IO (IORef [[Message] -> [ToolDef] -> Either Text AssistantResponse])
+          ] :: IO (IORef [[Message] -> [ToolDef] -> Either (Text, Maybe TokenUsage) AssistantResponse])
         eventsRef <- newIORef [] :: IO (IORef [AgentEvent])
         let alg = (ioAlgebra env)
               { interpPrompt = \msgs tools -> do
@@ -1018,8 +1018,8 @@ evaluatorSpec = describe "goal evaluator" $ do
             case Aeson.fromJSON <$> requestField ["messages"] request of
               Just (Aeson.Success [SystemMsg _, UserMsg prompt]) -> do
                 prompt `shouldSatisfy` T.isInfixOf "<transcript>\n[earlier transcript omitted]\n\nAssistant: [tool call read_file("
-                prompt `shouldSatisfy` T.isInfixOf "[truncated 62 chars])]"
-                prompt `shouldSatisfy` T.isInfixOf ("[truncated 525 chars]\n\nAssistant: Newest evidence\n</transcript>")
+                prompt `shouldSatisfy` T.isInfixOf "[truncated 87 chars])]"
+                prompt `shouldSatisfy` T.isInfixOf ("[truncated 551 chars]\n\nAssistant: Newest evidence\n</transcript>")
                 prompt `shouldNotSatisfy` T.isInfixOf (T.replicate 100 "o")
               _ -> expectationFailure "expected an evaluator transcript"
 
@@ -1070,8 +1070,14 @@ evaluatorSpec = describe "goal evaluator" $ do
       let reply = Fixture.completionWith "unclear judge-key" (Just (Fixture.usage 12 5 Nothing))
       Fixture.withInferenceFixture [reply] $ \fx -> do
         env <- evaluatorTestEnv InterfaceOpenAICompatible fx (Just "judge-key") "."
-        interpEvaluate (ioAlgebra env) "done" [] `shouldReturn`
-          GoalEvaluatorError "unreadable verdict: unclear [REDACTED]" (Just (mkTokenUsage 12 5 17))
+        result <- interpEvaluate (ioAlgebra env) "done" []
+        case result of
+          GoalEvaluatorError reason reported -> do
+            reason `shouldBe` "unreadable verdict: unclear [REDACTED]"
+            reported `shouldBe` Just (mkTokenUsage 12 5 17)
+            goalEvaluationAttempts result `shouldBe`
+              [GoalEvalAttemptUsage "openai-compatible" "session-model" (mkTokenUsage 12 5 17)]
+          other -> expectationFailure ("expected GoalEvaluatorError, got " <> show other)
 
     it "retains usage on a completion without a verdict" $ do
       let reply = Fixture.completionWith "" (Just (Fixture.usage 12 5 Nothing))

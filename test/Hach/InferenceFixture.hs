@@ -39,10 +39,10 @@ module Hach.InferenceFixture
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (Async, async, cancel, withAsync)
+import Control.Concurrent.Async (Async, async, asyncWithUnmask, cancel, mapConcurrently)
 import Control.Concurrent.MVar
-import Control.Exception (bracket, finally)
-import Control.Monad (forM_, forever, when)
+import Control.Exception (bracket, bracketOnError, finally, mask_)
+import Control.Monad (forM_, forever, unless, when)
 import Crypto.Hash (Digest, SHA256, hash)
 import Data.Aeson (Value, object, (.=))
 import qualified Data.Aeson as Aeson
@@ -54,6 +54,7 @@ import qualified Data.ByteString.Lazy as LBS
 import Data.Char (toLower)
 import Data.IORef
 import Data.List (isPrefixOf)
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -157,19 +158,32 @@ withInferenceFixture script action =
                   Hangup -> pure ()
                   Stall -> forever (threadDelay 1000000)
             maybe (sendResponse conn True 599 [] "{\"error\":{\"message\":\"fixture: unexpected request beyond the script\"}}") respond next
-        acceptLoop = forever $ do
-          (conn, _) <- accept listener
-          handler <- async (serve conn `finally` close conn)
-          atomicModifyIORef' handlers (\hs -> (handler : hs, ()))
-    withAsync acceptLoop (\_ -> action fixture)
-      `finally` (readIORef handlers >>= mapM_ (cancel :: Async () -> IO ()))
+        acceptLoop = forever $
+          bracketOnError (accept listener) (close . fst) $ \(conn, _) ->
+            mask_ $ do
+              handler <- asyncWithUnmask (\unmask -> unmask (serve conn) `finally` close conn)
+              atomicModifyIORef' handlers (\hs -> (handler : hs, ()))
+        cancelWithTimeout :: Async () -> IO Bool
+        cancelWithTimeout a = isJust <$> timeout 5000000 (cancel a)
+        cleanupHandlers = do
+          hs <- atomicModifyIORef' handlers (\cur -> ([], cur))
+          and <$> mapConcurrently cancelWithTimeout hs
+        cleanupAcceptor acceptor = do
+          accRef <- newIORef False
+          (cancelWithTimeout acceptor >>= writeIORef accRef)
+            `finally` do
+              handlersOk <- cleanupHandlers
+              accOk <- readIORef accRef
+              unless (accOk && handlersOk) $
+                fail "InferenceFixture teardown timed out"
+    bracket (async acceptLoop) cleanupAcceptor (\_ -> action fixture)
   where
-    openListener = do
-      sock <- socket AF_INET Stream defaultProtocol
-      setSocketOption sock ReuseAddr 1
-      bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
-      listen sock 16
-      pure sock
+    openListener =
+      bracketOnError (socket AF_INET Stream defaultProtocol) close $ \sock -> do
+        setSocketOption sock ReuseAddr 1
+        bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
+        listen sock 16
+        pure sock
 
 -- | Read one request: headers to the blank line, then Content-Length bytes.
 readRequest :: Socket -> IO (Maybe CapturedRequest)
@@ -319,6 +333,7 @@ sandboxEnvironment workspace extra = do
              ]
         || "OPENROUTER_" `isPrefixOf` name
         || "OPENAI_" `isPrefixOf` name
+        || "HACH_CRITIC_" `isPrefixOf` name
 
 -- | A fresh empty workspace inside a fresh home directory, removed
 -- afterwards.

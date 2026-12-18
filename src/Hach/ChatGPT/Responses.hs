@@ -3,12 +3,14 @@ module Hach.ChatGPT.Responses
   , sendChatGPTResponsesWithReplay
   , sendChatGPTResponsesWithRetry
   , sendChatGPTResponsesWithMaxTokens
+  , sendResponsesToEndpoint
   , ResponsesReplay
   , chatGPTResponsesEndpoint
   , ResponsesResult
   , encodeResponsesRequest
   , encodeResponsesRequestWithMaxTokens
   , readResponsesStream
+  , parseErrorBodyUsage
   , responsesHttpError
   , responsesTransportError
   ) where
@@ -25,8 +27,9 @@ import Data.Aeson.Types (Parser, parseMaybe)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as B8
 import qualified Data.ByteString.Lazy as LBS
-import Data.Char (isAlphaNum, isAscii, isControl, toLower)
+import Data.Char (isAlphaNum, isAscii, isControl, isSpace, toLower)
 import Data.Foldable (asum)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (stripPrefix)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -35,8 +38,10 @@ import qualified Data.Text.Encoding as TE
 import Hach.ChatGPT.Auth (chatGPTToken)
 import Hach.Inference.Retry (isSocketReset, withInferenceResponseCounting)
 import Hach.Types
-  ( AssistantResponse(..), EffortLevel, Message(..), TokenUsage(..)
-  , ToolCall(..), ToolDef(..), effortLevelName
+  ( AssistantResponse(..), EffortLevel, Message(..), RawUsageFields, TokenUsage(..)
+  , ToolCall(..), ToolDef(..), effortLevelName, emptyRawUsageFields
+  , extractObjectRawUsage, finalizeRawUsageFields, mergeRawUsageFields
+  , redactAssistantResponse, redactCredential, redactJsonValue
   )
 import Hach.WireTurn (providerMessage, wireTurns)
 import Network.HTTP.Client
@@ -101,6 +106,15 @@ validateBearerToken (Right token)
   | otherwise = Right token
   where bearerCharacter c = isAscii c && (isAlphaNum c || c `elem` ("-._~+/=" :: String))
 
+redactReplay :: Text -> ResponsesReplay -> ResponsesReplay
+redactReplay token (ResponsesReplay replayModel replayMessages replayItems) =
+  ResponsesReplay replayModel replayMessages (map (redactJsonValue (Just token)) replayItems)
+
+redactWireResult :: Text -> WireResult -> WireResult
+redactWireResult token = \case
+  Left (err, mUsage) -> Left (redactCredential (Just token) err, mUsage)
+  Right (resp, output) -> Right (redactAssistantResponse (Just token) resp, map (redactJsonValue (Just token)) output)
+
 sendResponsesRequest
   :: [IO Bool] -> Maybe Int -> Maybe ResponsesReplay
   -> Manager -> Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel
@@ -109,21 +123,30 @@ sendResponsesRequest onRetry maxTokens replay manager model messages tools choic
   credential <- validateBearerToken <$> chatGPTToken
   case credential of
     Left err -> pure (streamError err)
-    Right token -> handleOutcome <$> try (send token)
+    Right token ->
+      sendResponsesToEndpoint chatGPTResponsesEndpoint token onRetry maxTokens replay
+        manager model messages tools choice effort
+
+sendResponsesToEndpoint
+  :: Text -> Text -> [IO Bool] -> Maybe Int -> Maybe ResponsesReplay
+  -> Manager -> Text -> [Message] -> [ToolDef] -> Maybe Text -> Maybe EffortLevel
+  -> IO (Either (Text, Maybe TokenUsage) (AssistantResponse, ResponsesReplay))
+sendResponsesToEndpoint endpoint token onRetry maxTokens replay manager model messages tools choice effort =
+  handleOutcome <$> try send
   where
     input = resolveReplayInput replay model messages
 
-    handleOutcome (Left err) = streamError (responsesTransportError 0 err)
-    handleOutcome (Right (Left (err, retries))) = streamError (responsesTransportError retries err)
-    handleOutcome (Right (Right reply)) = finalize <$> reply
+    handleOutcome (Left err) = streamError (redactCredential (Just token) (responsesTransportError 0 err))
+    handleOutcome (Right (Left (err, retries))) = streamError (redactCredential (Just token) (responsesTransportError retries err))
+    handleOutcome (Right (Right reply)) = finalize <$> redactWireResult token reply
 
     finalize (reply, output) =
       let assistant = AssistantMsg (respContent reply) (respToolCalls reply)
-          replay' = ResponsesReplay model (messages ++ [assistant]) (input ++ output)
+          replay' = redactReplay token (ResponsesReplay model (messages ++ [assistant]) (input ++ output))
       in (reply, replay')
 
-    send token = do
-      initial <- parseRequest (T.unpack chatGPTResponsesEndpoint)
+    send = do
+      initial <- parseRequest (T.unpack endpoint)
       let request = initial
             { method = "POST"
             , requestHeaders =
@@ -215,22 +238,75 @@ messageItem role content = object ["role" .= role, "content" .= content]
 
 readResponse :: IO WireResult -> Response BodyReader -> IO WireResult
 readResponse onEOF response
-  | code >= 300 && code < 400 = pure (streamError (responsesHttpError code LBS.empty))
+  | code >= 300 && code < 400 = do
+      body <- readErrorBody (responseBody response)
+      pure (Left (responsesHttpError code LBS.empty, parseErrorBodyUsage body))
   | code < 200 || code >= 300 = do
       body <- readErrorBody (responseBody response)
-      pure (streamError (responsesHttpError code body))
-  | Just contentType <- lookup hContentType (responseHeaders response)
-  , B8.map toLower (B8.strip (B8.takeWhile (/= ';') contentType)) /= "text/event-stream" =
-      pure (streamError "ChatGPT did not return an event stream.")
-  | otherwise = readWireStream onEOF (responseBody response)
+      pure (Left (responsesHttpError code body, parseErrorBodyUsage body))
+  | otherwise = readSuccessResponse onEOF response
   where
     code = statusCode (responseStatus response)
+
+readSuccessResponse :: IO WireResult -> Response BodyReader -> IO WireResult
+readSuccessResponse onEOF response = case lookup hContentType (responseHeaders response) of
+  Just contentType
+    | not (isEventStreamContentType contentType) -> readNonStreamError (responseBody response)
+    | otherwise -> readWireStream onEOF (responseBody response)
+  Nothing -> readHeaderlessSuccess onEOF (responseBody response)
+
+isEventStreamContentType :: BS.ByteString -> Bool
+isEventStreamContentType contentType =
+  B8.map toLower (B8.strip (B8.takeWhile (/= ';') contentType)) == "text/event-stream"
+
+readNonStreamError :: BodyReader -> IO WireResult
+readNonStreamError reader = do
+  body <- readErrorBody reader
+  pure (Left ("ChatGPT did not return an event stream.", parseErrorBodyUsage body))
+
+replayBodyReader :: [BS.ByteString] -> BodyReader -> IO BodyReader
+replayBodyReader buffered next = do
+  ref <- newIORef buffered
+  pure $ readIORef ref >>= \case
+    [] -> next
+    c : cs -> writeIORef ref cs >> pure c
+
+readHeaderlessSuccess :: IO WireResult -> BodyReader -> IO WireResult
+readHeaderlessSuccess onEOF next = readHeaderlessFrom onEOF next maxErrorBytes []
+
+readHeaderlessFrom :: IO WireResult -> BodyReader -> Int -> [BS.ByteString] -> IO WireResult
+readHeaderlessFrom onEOF next remaining revPrefix = do
+  chunk <- next
+  if BS.null chunk
+    then replayBodyReader (reverse revPrefix) next >>= readWireStream onEOF
+    else inspectHeaderlessChunk onEOF next remaining revPrefix chunk
+
+inspectHeaderlessChunk
+  :: IO WireResult -> BodyReader -> Int -> [BS.ByteString] -> BS.ByteString -> IO WireResult
+inspectHeaderlessChunk onEOF next remaining revPrefix chunk =
+  let trimmed = B8.dropWhile isSpace chunk
+      nextChunks = chunk : revPrefix
+      nextRemaining = remaining - BS.length chunk
+  in case BS.uncons trimmed of
+       Nothing
+         | nextRemaining >= 0 -> readHeaderlessFrom onEOF next nextRemaining nextChunks
+         | otherwise -> replayBodyReader (reverse nextChunks) next >>= readWireStream onEOF
+       Just (123, _) -> do
+         body <- if nextRemaining < 0
+           then pure LBS.empty
+           else readErrorBodyFrom nextRemaining nextChunks next
+         pure (Left ("ChatGPT did not return an event stream.", parseErrorBodyUsage body))
+       Just _ ->
+         replayBodyReader (reverse nextChunks) next >>= readWireStream onEOF
 
 maxErrorBytes :: Int
 maxErrorBytes = 16 * 1024
 
 readErrorBody :: BodyReader -> IO LBS.ByteString
-readErrorBody next = go maxErrorBytes []
+readErrorBody = readErrorBodyFrom maxErrorBytes []
+
+readErrorBodyFrom :: Int -> [BS.ByteString] -> BodyReader -> IO LBS.ByteString
+readErrorBodyFrom remaining0 chunks0 next = go remaining0 chunks0
   where
     go remaining chunks = do
       chunk <- next
@@ -323,8 +399,7 @@ decodeFrame [] = Nonterminal
 decodeFrame fields
   | BS.null payload = Nonterminal
   | payload == "[DONE]" = Terminal interrupted
-  | Just value <- decodeStrict' payload
-  , Just event <- parseMaybe parseEvent value = event
+  | Just (Aeson.Object obj) <- decodeStrict' payload = decodeEventObject obj
   | otherwise = Terminal (streamError "ChatGPT sent an invalid response event.")
   where
     payload = BS.intercalate "\n" (reverse fields)
@@ -332,25 +407,48 @@ decodeFrame fields
 interrupted :: Either (Text, Maybe TokenUsage) a
 interrupted = streamError "ChatGPT's response stream ended before completion."
 
-parseEvent :: Value -> Parser StreamEvent
-parseEvent = withObject "Responses event" $ \event -> do
-  kind <- event .: "type"
-  case (kind :: Text) of
-    "response.completed" -> Terminal . completedResponse <$> event .: "response"
-    "response.failed" -> pure (Terminal (failedResponse event))
-    "response.incomplete" -> do
-      response <- event .: "response"
-      let reason = parseMaybe (\details -> details .: "incomplete_details" >>= (.: "reason")) response
-          detail = case (reason :: Maybe Text) of
-            Just "max_output_tokens" -> "ChatGPT stopped at its output token limit."
-            Just "content_filter" -> "ChatGPT stopped due to its content policy."
-            _ -> "ChatGPT stopped before completing the response."
-      pure (Terminal (Left (detail, responseUsage response)))
-    "error" -> pure (Terminal (failedResponse event))
-    _ -> pure Nonterminal
+decodeEventObject :: Object -> StreamEvent
+decodeEventObject event =
+  let eventRaw = extractObjectRawUsage event
+      eventUsage = finalizeRawUsageFields eventRaw
+      mResponse = parseMaybe (.: "response") event :: Maybe Object
+      combinedUsage = mergeEventResponseUsage mResponse eventRaw
+  in decodeEventByType event eventUsage combinedUsage mResponse
 
-completedResponse :: Object -> WireResult
-completedResponse response = case parseMaybe parseOutput response of
+mergeEventResponseUsage :: Maybe Object -> RawUsageFields -> Maybe TokenUsage
+mergeEventResponseUsage mResponse eventRaw =
+  let responseRaw = maybe emptyRawUsageFields extractObjectRawUsage mResponse
+  in finalizeRawUsageFields (mergeRawUsageFields responseRaw eventRaw)
+
+decodeEventByType :: Object -> Maybe TokenUsage -> Maybe TokenUsage -> Maybe Object -> StreamEvent
+decodeEventByType event eventUsage combinedUsage mResponse =
+  case parseMaybe (.: "type") event :: Maybe Text of
+    Nothing -> Terminal (Left ("ChatGPT sent an invalid response event.", combinedUsage))
+    Just "response.completed" -> decodeCompletedEvent eventUsage combinedUsage mResponse
+    Just "response.failed" -> Terminal (failedResponse event)
+    Just "response.incomplete" -> decodeIncompleteEvent eventUsage combinedUsage mResponse
+    Just "error" -> Terminal (failedResponse event)
+    Just _ -> Nonterminal
+
+decodeCompletedEvent :: Maybe TokenUsage -> Maybe TokenUsage -> Maybe Object -> StreamEvent
+decodeCompletedEvent eventUsage combinedUsage = \case
+  Just response -> Terminal (completedResponse combinedUsage response)
+  Nothing -> Terminal (Left ("ChatGPT sent an invalid response event.", eventUsage))
+
+decodeIncompleteEvent :: Maybe TokenUsage -> Maybe TokenUsage -> Maybe Object -> StreamEvent
+decodeIncompleteEvent eventUsage combinedUsage = \case
+  Just response -> Terminal (Left (incompleteDetail response, combinedUsage))
+  Nothing -> Terminal (Left ("ChatGPT sent an invalid response event.", eventUsage))
+
+incompleteDetail :: Object -> Text
+incompleteDetail response =
+  case parseMaybe (\details -> details .: "incomplete_details" >>= (.: "reason")) response of
+    Just ("max_output_tokens" :: Text) -> "ChatGPT stopped at its output token limit."
+    Just "content_filter" -> "ChatGPT stopped due to its content policy."
+    _ -> "ChatGPT stopped before completing the response."
+
+completedResponse :: Maybe TokenUsage -> Object -> WireResult
+completedResponse usage response = case parseMaybe parseOutput response of
   Just (output, items)
     | any isRefusal items -> Left ("ChatGPT declined the request.", usage)
     | T.null content && null calls -> Left ("ChatGPT returned no assistant text or function calls.", usage)
@@ -361,7 +459,6 @@ completedResponse response = case parseMaybe parseOutput response of
       calls = [c | FunctionCall c <- items]
   Nothing -> Left ("ChatGPT returned invalid response output.", usage)
   where
-    usage = responseUsage response
     isRefusal Refusal = True
     isRefusal _ = False
 
@@ -407,22 +504,19 @@ parseContentPart = withObject "Responses content part" $ \part -> do
     "refusal" -> pure Refusal
     _ -> pure OtherOutput
 
-responseUsage :: Object -> Maybe TokenUsage
-responseUsage = parseMaybe $ \response -> do
-  usage <- response .: "usage"
-  input <- usage .: "input_tokens"
-  output <- usage .: "output_tokens"
-  total <- usage .:? "total_tokens" .!= (input + output)
-  details <- usage .:? "input_tokens_details"
-  cached <- maybe (pure 0) (\o -> o .:? "cached_tokens" .!= 0) details
-  pure (TokenUsage input output total cached Nothing)
+combinedObjectUsage :: Object -> Maybe TokenUsage
+combinedObjectUsage obj =
+  mergeEventResponseUsage (parseMaybe (.: "response") obj) (extractObjectRawUsage obj)
+
+parseErrorBodyUsage :: LBS.ByteString -> Maybe TokenUsage
+parseErrorBodyUsage body =
+  decode (LBS.take (fromIntegral maxErrorBytes) body) >>= combinedObjectUsage
 
 failedResponse :: Object -> WireResult
-failedResponse event = Left (errorDetail Nothing code, usage)
+failedResponse event = Left (errorDetail Nothing code, combinedObjectUsage event)
   where
     response = parseMaybe (.: "response") event
     code = (response >>= errorCode) <|> errorCode event
-    usage = response >>= responseUsage
 
 responsesHttpError :: Int -> LBS.ByteString -> Text
 responsesHttpError status body = "ChatGPT (HTTP " <> T.pack (show status) <> "). "
