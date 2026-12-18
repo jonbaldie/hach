@@ -1,0 +1,4 @@
+{"label": "big-agents-5mb", "exit": 0, "secs": 0.1, "stdout": "{\"answer\":\"ok21\"}\n", "stderr": "", "nreq": 1, "syslen": 5000332}
+{"label": "wsA-create", "exit": 0, "secs": 0.0, "stdout": "{\"answer\":\"ok21\"}\n", "stderr": "", "nreq": 1, "syslen": 289}
+{"label": "wsB-continue", "exit": 1, "secs": 0.0, "stdout": "{\"error\":\"No stored session found in workspace.\"}\n", "stderr": "", "nreq": 0, "syslen": null}
+{"label": "giant-line-continue", "exit": 0, "secs": 0.1, "stdout": "{\"answer\":\"ok21\"}\n", "stderr": "", "nreq": 1, "syslen": 289}

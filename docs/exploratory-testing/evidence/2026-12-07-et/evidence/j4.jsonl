@@ -1,0 +1,45 @@
+{"label": "settings-bad-json-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-unknown-field-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-bad-effort-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-bad-model-type-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-bad-perm-mode-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-bad-hooks-string-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-bad-hooks-array-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-bad-rules-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-bad-rules-item-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-bad-budget-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-bad-budget-neg-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-bad-workingdirs-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-bad-workingdirs-missing-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-empty-object-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-null-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-array-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "settings-string-exec", "args": ["--exec", "echo settings-ok"], "exit": 0, "stdout": "settings-ok\n", "stderr": ""}
+{"label": "prec-all", "args": ["-p", "--output-format", "json", "--provider", "openai-compatible", "--base-url", "http://127.0.0.1:49988/v1", "--model", "flag-model", "hello"], "exit": 0, "stdout": "{\"answer\":\"from-a\"}\n", "stderr": ""}
+{"label": "prec-all-hits", "a": 1, "b": 0}
+{"label": "prec-env", "args": ["-p", "--output-format", "json", "hello"], "exit": 0, "stdout": "{\"answer\":\"from-b\"}\n", "stderr": ""}
+{"label": "prec-env-hits", "a": 0, "b": 1, "a_models": [], "b_models": ["env-model"]}
+{"label": "prec-dotenv", "args": ["-p", "--output-format", "json", "hello"], "exit": 0, "stdout": "{\"answer\":\"from-b\"}\n", "stderr": ""}
+{"label": "prec-dotenv-hits", "a": 0, "b": 1, "a_models": [], "b_models": ["settings-model"]}
+{"label": "prec-settings", "args": ["-p", "--output-format", "json", "hello"], "exit": 0, "stdout": "{\"answer\":\"from-a\"}\n", "stderr": ""}
+{"label": "prec-settings-hits", "a": 1, "b": 0, "a_models": ["settings-model"], "b_models": []}
+{"label": "end"}
+{"label": "agent-settings-bad-json", "exit": 1, "stdout": "{\"error\":\"Configuration error: Settings file ./.hach/settings.json could not be loaded: Unexpected \\\"not json\\\", expecting record key literal or }\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n", "stderr": "", "requests": 0}
+{"label": "agent-settings-bad-effort", "exit": 1, "stdout": "{\"error\":\"Configuration error: Settings file ./.hach/settings.json could not be loaded: Error in $['effort_level']: Unsupported effort_level: bogus. Supported values: max, xhigh, high, medium, low, minimal, none\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n", "stderr": "", "requests": 0}
+{"label": "agent-settings-bad-rules", "exit": 1, "stdout": "{\"error\":\"Configuration error: Settings file ./.hach/settings.json could not be loaded: Error in $['permission_rules']: parsing [] failed, expected Array, but encountered String\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n", "stderr": "", "requests": 0}
+{"label": "agent-settings-bad-hooks", "exit": 1, "stdout": "{\"error\":\"Configuration error: Settings file ./.hach/settings.json could not be loaded: Error in $.hooks: parsing Map failed, expected Object, but encountered String\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n", "stderr": "", "requests": 0}
+{"label": "agent-settings-bad-budget-neg", "exit": 0, "stdout": "{\"answer\":\"ok-answer\"}\n", "stderr": "", "requests": 1}
+{"label": "agent-settings-bad-perm", "exit": 1, "stdout": "{\"error\":\"Configuration error: Settings file ./.hach/settings.json could not be loaded: Error in $['permission_mode']: Unknown permission mode: bogus\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n", "stderr": "", "requests": 0}
+{"label": "agent-settings-unknown-field", "exit": 0, "stdout": "{\"answer\":\"ok-answer\"}\n", "stderr": "", "requests": 1}
+{"label": "agent-settings-bad-model-type", "exit": 1, "stdout": "{\"error\":\"Configuration error: Settings file ./.hach/settings.json could not be loaded: Error in $.model: parsing Text failed, expected String, but encountered Number\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n", "stderr": "", "requests": 0}
+{"label": "userbad-exec", "exit": 0, "stdout": "hi\n", "stderr": ""}
+{"label": "userbad-agent", "exit": 1, "stdout": "{\"error\":\"Configuration error: Settings file /var/folders/9v/25q4rqd16xl41cf2y18wtnsc0000gn/T/hach-et-home-aglyhsv9/.config/hach/settings.json could not be loaded: Unexpected \\\"not json\\\", expecting record key literal or }\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n", "stderr": ""}
+{"label": "budget-neg5", "exit": 0, "stdout": "{\"answer\":\"ok-answer\"}\n", "requests": 1}
+{"label": "budget-zero", "exit": 1, "stdout": "{\"budget\":0,\"error\":\"max_budget\",\"spent\":0}\n", "requests": 0}
+{"label": "budget-tiny", "exit": 0, "stdout": "{\"answer\":\"ok-answer\"}\n", "requests": 1}
+{"label": "budget-pos", "exit": 0, "stdout": "{\"answer\":\"ok-answer\"}\n", "requests": 1}
+{"label": "budget-str", "exit": 1, "stdout": "{\"error\":\"Configuration error: Settings file ./.hach/settings.json could not be loaded: Error in $['max_budget_usd']: parsing Double failed, unexpected String\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n", "requests": 0}
+{"label": "budget-autocompact-neg", "exit": 1, "stdout": "{\"error\":\"Configuration error: Settings file ./.hach/settings.json could not be loaded: Error in $['auto_compact_limit']: parsing Int failed, expected Number, but encountered String\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n", "requests": 0}
+{"label": "budget-autocompact-bad", "exit": 1, "stdout": "{\"error\":\"Configuration error: Settings file ./.hach/settings.json could not be loaded: Error in $['auto_compact_limit']: parsing Int failed, expected Number, but encountered String\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n", "requests": 0}
+{"label": "budget-workdirs-missing", "exit": 0, "stdout": "{\"answer\":\"ok-answer\"}\n", "requests": 1}
+{"label": "budget-workdirs-file", "exit": 0, "stdout": "{\"answer\":\"ok-answer\"}\n", "requests": 1}
