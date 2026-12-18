@@ -1,0 +1,9 @@
+Hach v0.1.48 candidate c6f2bc4b95fc64da567dfcd1bb69782e5f6193f8
+Darwin arm64, Python 3.12
+
+Release tag v0.1.48 matches Cabal version 0.1.48.0
+
+test-release-version.py     Ran 4 tests in 0.288s    OK
+test-release-workflow.py    Ran 4 tests in 0.730s    OK
+test-publish-release.py     Ran 1 test in 0.563s    OK
+test-release-homebrew.py    Ran 3 tests in 0.753s    OK
