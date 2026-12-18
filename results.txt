@@ -1,0 +1,17 @@
+Hach /goal trust verification
+Candidate: 19e40da46471b19a471aa9be6a834c1b1db03aa3
+
+    interactive goal trust
+      declines without approving or sending a request, then starts the same goal on approval [✔]
+      asks separately for the worktree and its launch directory [✔]
+      does not offer to override a launcher denial or user hook restrictions [✔]
+      rechecks project hook restrictions before starting an approved goal [✔]
+      does not approve a different workspace if the path changes while the prompt is open [✔]
+      does not start a goal if the approval store becomes unsafe while the prompt is open [✔]
+
+Finished in 3.5187 seconds
+6 examples, 0 failures
+
+Public TUI PASS: no request or marker on a clipped prompt or on decline; original goal evaluated after approval in the same session.
+
+Independent source review: PASS+NOTES (no blocking findings).
