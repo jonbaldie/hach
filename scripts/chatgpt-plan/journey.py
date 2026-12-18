@@ -424,9 +424,9 @@ def exercise(plan, workspace, bin_dir):
         "OPENAI_MODEL": "fixture-billed-openai", "OPENAI_BASE_URL": RESOURCE,
         "OPENROUTER_API_KEY": plan.billed["openrouter"], "OPENAI_API_KEY": plan.billed["openai"],
         "HACH_GOAL_TRUST": json.dumps({str(workspace.resolve()): True}),
-        "CLAUDE_CODE_GOAL_PROVIDER": "openrouter",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "fixture-billed-evaluator",
-        "CLAUDE_CODE_GOAL_REASONING_EFFORT": "high",
+        "HACH_GOAL_EVALUATOR_PROVIDER": "openrouter",
+        "HACH_GOAL_EVALUATOR_MODEL": "fixture-billed-evaluator",
+        "HACH_GOAL_EVALUATOR_EFFORT": "high",
     }
     hach = ["hach"]
     print_json = ["-p", "--output-format", "json", "--max-turns", "5",

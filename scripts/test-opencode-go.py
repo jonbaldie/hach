@@ -177,9 +177,9 @@ def cli_contract(binary, workspace, env, server):
             '--model', 'other-model', OPENAI_API_KEY='other-key')
     compatible = ('--provider', 'openai-compatible', '--base-url', 'https://compatible.test/v1',
                   '--model', 'other-model', '--permission-mode', 'plan')
-    judge_env = {'OPENAI_API_KEY': 'other-key', 'CLAUDE_CODE_GOAL_PROVIDER': 'opencode-go',
-                 'CLAUDE_CODE_STOP_HOOK_BLOCK_CAP': '1', 'HACH_GOAL_TRUST': json.dumps({str(workspace): True})}
-    result = run(*compatible, '/goal finish', **judge_env, ANTHROPIC_DEFAULT_HAIKU_MODEL='judge-model')
+    judge_env = {'OPENAI_API_KEY': 'other-key', 'HACH_GOAL_EVALUATOR_PROVIDER': 'opencode-go',
+                 'HACH_GOAL_NO_PROGRESS_LIMIT': '1', 'HACH_GOAL_TRUST': json.dumps({str(workspace): True})}
+    result = run(*compatible, '/goal finish', **judge_env, HACH_GOAL_EVALUATOR_MODEL='judge-model')
     assert result.returncode == 0, (result.stdout, result.stderr)
     errors['missing_judge_key'] = failure('/goal finish', *compatible, **judge_env, OPENCODE_API_KEY=' ')
     assert set(server.targets) == {GO, 'compatible.test:443'}, server.targets
@@ -297,8 +297,8 @@ def default_contract(binary, workspace, env, server):
     settings.unlink()
     compatible = ('--provider', 'openai-compatible', '--base-url', 'https://compatible.test/v1',
                   '--model', 'other-model', '--permission-mode', 'plan')
-    judge_env = {'OPENAI_API_KEY': 'other-key', 'CLAUDE_CODE_GOAL_PROVIDER': 'opencode-go',
-                 'HACH_GOAL_TRUST': json.dumps({str(workspace): True}), 'CLAUDE_CODE_STOP_HOOK_BLOCK_CAP': '1'}
+    judge_env = {'OPENAI_API_KEY': 'other-key', 'HACH_GOAL_EVALUATOR_PROVIDER': 'opencode-go',
+                 'HACH_GOAL_TRUST': json.dumps({str(workspace): True}), 'HACH_GOAL_NO_PROGRESS_LIMIT': '1'}
     cases.append(run('implicit Go judge', {'data': choices}, 'b-free', flags=compatible,
                      prompt='/goal finish', extra=judge_env))
     cases.append(run('implicit Go judge has no safe model', {'data': rejected}, None, flags=compatible,

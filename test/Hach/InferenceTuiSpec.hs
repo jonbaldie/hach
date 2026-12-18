@@ -920,7 +920,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
       msg : _ | jsonAt ["role"] msg == Just (String "user") -> content msg
       _ -> Nothing
     goalEnv = trustedGoalEnv "1"
-    trustedGoalEnv cap = [("HACH_GOAL_TRUST", "{\"/\":true}"), ("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP", cap)]
+    trustedGoalEnv cap = [("HACH_GOAL_TRUST", "{\"/\":true}"), ("HACH_GOAL_NO_PROGRESS_LIMIT", cap)]
     goalArgs fx = ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "tui-model"]
     reportedUsage = object
       [ "prompt_tokens" .= (50 :: Int)

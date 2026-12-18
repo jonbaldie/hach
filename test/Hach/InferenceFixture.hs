@@ -327,9 +327,9 @@ sandboxEnvironment workspace extra = do
              [ "HOME", "CLAUDE_CONFIG_DIR", "GHCRTS", "HACH_PROVIDER"
              , "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"
              , "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"
-             , "HACH_GOAL_TRUST", "ANTHROPIC_DEFAULT_HAIKU_MODEL"
-             , "CLAUDE_CODE_GOAL_PROVIDER", "CLAUDE_CODE_GOAL_REASONING_EFFORT"
-             , "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP"
+             , "HACH_GOAL_TRUST", "HACH_GOAL_EVALUATOR_MODEL"
+             , "HACH_GOAL_EVALUATOR_PROVIDER", "HACH_GOAL_EVALUATOR_EFFORT"
+             , "HACH_GOAL_NO_PROGRESS_LIMIT"
              ]
         || "OPENROUTER_" `isPrefixOf` name
         || "OPENAI_" `isPrefixOf` name
