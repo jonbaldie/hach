@@ -1160,7 +1160,7 @@ buildTuiSystemPrompt workspace extra = fst <$> loadProfilePrompt StandardTools w
 
 type SessionWriter
   = SessionDestination -> Text -> InferenceConnection -> Text
-  -> Maybe SessionInfo -> Double -> [Message] -> IO Bool
+  -> Maybe SessionInfo -> Double -> Maybe SessionTokenUsage -> [Message] -> IO Bool
 
 initTuiRoute :: Maybe AntigravityLaunch -> IOEnv -> FilePath -> Maybe Text -> IO (TuiRoute, Maybe FilePath)
 initTuiRoute Nothing ioEnv activeWorkspace mAppendPrompt = do
@@ -1221,7 +1221,8 @@ saveTuiSessionSlot destination sessionSlotRef writer state = do
   TuiSessionSlot{..} <- readIORef sessionSlotRef
   let (connection, model, savedAcpId) = ssRoute
       slotSpend = max 0 (tsIncurredSpendUsd state - ssSpendBaselineUsd)
-  saved <- writer destination ssId connection model ssLoadedInfo slotSpend (tsConversation state)
+  saved <- writer destination ssId connection model ssLoadedInfo slotSpend
+    (Just (tsDisplayedSessionTokens state)) (tsConversation state)
   when saved $
     syncSessionAcpSidecar destination ssId connection savedAcpId
 
@@ -1364,6 +1365,7 @@ runTui externalLaunch modelPolicy mouseEnabled ioEnv planModels initialPrompt mM
         , tsConversation = loadedConversation
         , tsCriticHistory = loadedConversation
         , tsCurrentTurn = maybe 0 (siTurns . fst) mLoadedSession
+        , tsDisplayedSessionTokens = restoredSessionUsage (fst <$> mLoadedSession)
         , tsTheme = mTheme
         , tsProjectInstructions = instructions
         , tsCostPolicy = connectionCostPolicy (ioConnection ioEnv)
@@ -1714,9 +1716,9 @@ data TransitionFacts = TransitionFacts
   , tfShouldPersist :: !Bool
   }
 
-runEndedWithSpend :: TuiState -> TuiState -> Bool
-runEndedWithSpend prev next = case (tsRunState prev, tsRunState next) of
-  (RunActive _, RunIdle _) -> tsIncurredSpendUsd next > 0
+runEndedWithUsage :: TuiState -> TuiState -> Bool
+runEndedWithUsage prev next = case (tsRunState prev, tsRunState next) of
+  (RunActive _, RunIdle _) -> tsIncurredSpendUsd next > 0 || tsDisplayedSessionTokens next /= initialSessionTokenUsage
   _ -> False
 
 shouldSaveGoalTransition :: Maybe Text -> Maybe Text -> Bool -> Bool -> Bool
@@ -1725,15 +1727,16 @@ shouldSaveGoalTransition oldGoal newGoal interrupted detached =
   where
     resolved = isJust oldGoal && isNothing newGoal && not interrupted && not detached
 
-idleSpendIncreased :: TuiState -> TuiState -> Bool
-idleSpendIncreased prev next = case tsRunState next of
+idleUsageChanged :: TuiState -> TuiState -> Bool
+idleUsageChanged prev next = case tsRunState next of
   RunIdle _   -> tsIncurredSpendUsd next > tsIncurredSpendUsd prev
+              || tsDisplayedSessionTokens next /= tsDisplayedSessionTokens prev
   RunActive _ -> False
 
 shouldPersistTransition :: Bool -> Bool -> TuiState -> TuiState -> Bool
 shouldPersistTransition alreadySaved goalSaved prev next =
   not alreadySaved && not goalSaved
-    && (tsConversation next /= tsConversation prev || runEndedWithSpend prev next || idleSpendIncreased prev next)
+    && (tsConversation next /= tsConversation prev || runEndedWithUsage prev next || idleUsageChanged prev next)
 
 analyzeTransition :: Bool -> TuiState -> TuiState -> [TuiAction] -> TransitionFacts
 analyzeTransition alreadySaved prev next actions = TransitionFacts

@@ -983,7 +983,7 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
         agyBin <- installFakeAgy (takeDirectory ws)
         let logFile = takeDirectory ws </> "agy-mixed.log"
             sid = "legacy-agy"
-            info = SessionInfo sid "2020-01-01" "gemini-4-neon-high" 2 0 (Just "antigravity")
+            info = SessionInfo sid "2020-01-01" "gemini-4-neon-high" 2 0 (Just "antigravity") Nothing
             env = [ ("HACH_AGY_BIN", agyBin), ("FAKE_AGY_LOG", logFile), ("FAKE_AGY_MODE", "tui")
                   , ("TERM", "xterm-256color"), ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl fx)) ]
         sessionsDir <- defaultSessionsDir ws

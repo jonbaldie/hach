@@ -33,7 +33,7 @@ spec = describe "Hach.Sessions" $ do
     it "saves and reloads interpreter sessions outside the workspace" $ \testDir -> do
       env <- newIOEnv "dummy-key" "test-model" testDir False
       let alg = ioAlgebra env
-          sInfo = SessionInfo "session-prot-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01 Nothing
+          sInfo = SessionInfo "session-prot-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01 Nothing Nothing
       _ <- interpSaveSession alg sInfo
       dir <- sandboxSessionsDir testDir
       let stored = [dir, dir </> "session-prot-1.meta.json", dir </> "session-prot-1.jsonl"]
@@ -44,7 +44,7 @@ spec = describe "Hach.Sessions" $ do
       interpLoadSession alg "session-prot-1" `shouldReturn` Just sInfo
 
     it "keeps the interpreter alive when session persistence fails" $ \testDir -> do
-      let sInfo = SessionInfo "session-unwritable-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01 Nothing
+      let sInfo = SessionInfo "session-unwritable-1" "2026-09-06T12:00:00Z" "model-a" 1 0.01 Nothing Nothing
       writeFile (takeDirectory testDir </> ".hach") "blocked"
       env <- newIOEnv "dummy-key" "test-model" testDir False
       result <- try (interpSaveSession (ioAlgebra env) sInfo) :: IO (Either SomeException Text)
@@ -62,6 +62,7 @@ spec = describe "Hach.Sessions" $ do
             , siTurns = 2
             , siCostUsd = 0.05
             , siProvider = Just "chatgpt"
+            , siDisplayedUsage = Nothing
             }
           history =
             [ SystemMsg "You are an assistant."
@@ -80,7 +81,7 @@ spec = describe "Hach.Sessions" $ do
 
     it "propagates UserInterrupt during transcript encoding without publishing new spend" $ \ws -> do
       testDir <- defaultSessionsDir ws
-      let previous = SessionInfo "interrupted" "2026-09-06T12:00:00Z" "model-a" 1 0.25 Nothing
+      let previous = SessionInfo "interrupted" "2026-09-06T12:00:00Z" "model-a" 1 0.25 Nothing Nothing
           history = [UserMsg "first", AssistantMsg (Just "saved") []]
           interrupted = history ++ [AssistantMsg (Just (throw UserInterrupt)) []]
       saveSession testDir previous history
@@ -90,8 +91,8 @@ spec = describe "Hach.Sessions" $ do
 
     it "lists recorded sessions ordered by recency" $ \ws -> do
       testDir <- defaultSessionsDir ws
-      let s1 = SessionInfo "s1" "2026-09-06T10:00:00Z" "model-a" 1 0.01 Nothing
-          s2 = SessionInfo "s2" "2026-09-06T11:00:00Z" "model-a" 2 0.02 Nothing
+      let s1 = SessionInfo "s1" "2026-09-06T10:00:00Z" "model-a" 1 0.01 Nothing Nothing
+          s2 = SessionInfo "s2" "2026-09-06T11:00:00Z" "model-a" 2 0.02 Nothing Nothing
       saveSession testDir s1 [UserMsg "First"]
       saveSession testDir s2 [UserMsg "Second"]
       latestId <- getLatestSessionId testDir
@@ -181,7 +182,7 @@ spec = describe "Hach.Sessions" $ do
         res `shouldBe` Left "No stored session found for session ID: ghost"
 
       it "saves and loads workspace sessions end-to-end" $ \wsDir -> do
-        let sInfo = SessionInfo "ws-sess-1" "2026-09-18T10:00:00Z" "model-x" 1 0.01 Nothing
+        let sInfo = SessionInfo "ws-sess-1" "2026-09-18T10:00:00Z" "model-x" 1 0.01 Nothing Nothing
             msgs = [UserMsg "First question", AssistantMsg (Just "First answer") []]
         saveWorkspaceSession wsDir sInfo msgs
         latestId <- getLatestWorkspaceSessionId wsDir
@@ -234,7 +235,7 @@ spec = describe "Hach.Sessions" $ do
               , AssistantMsg (Just "I'll read it.") [call]
               , ToolMsg "call_abc" "read_file" "hello"
               ]
-        saveRunSession dest "sess-164-tools" connection "test-model" Nothing 0 history `shouldReturn` True
+        saveRunSession dest "sess-164-tools" connection "test-model" Nothing 0 Nothing history `shouldReturn` True
         mLoaded <- loadWorkspaceSession wsDir "sess-164-tools"
         case mLoaded of
           Nothing -> expectationFailure "Expected saved session"
@@ -251,7 +252,7 @@ spec = describe "Hach.Sessions" $ do
               , UserMsg "Use the read_file tool to read README.md"
               , AssistantMsg (Just "I'll read it.") [danglingCall]
               ]
-        saveRunSession dest "sess-164-dangling" connection "test-model" Nothing 0 history `shouldReturn` True
+        saveRunSession dest "sess-164-dangling" connection "test-model" Nothing 0 Nothing history `shouldReturn` True
         mLoaded <- loadWorkspaceSession wsDir "sess-164-dangling"
         case mLoaded of
           Nothing -> expectationFailure "Expected saved session"
@@ -265,9 +266,38 @@ spec = describe "Hach.Sessions" $ do
 
       it "records the run's reported spend for a new session" $ \wsDir -> do
         Right (dest, _) <- resolveSessionLoad wsDir SessionNone
-        saveRunSession dest "sess-253-new" connection "test-model" Nothing 0.25 history `shouldReturn` True
+        saveRunSession dest "sess-253-new" connection "test-model" Nothing 0.25 Nothing history `shouldReturn` True
         fmap (siCostUsd . fst) <$> loadWorkspaceSession wsDir "sess-253-new"
           `shouldReturn` Just 0.25
+
+      it "restores known legacy spend without inferring token counts or zero cost" $ \wsDir -> do
+        Right (dest, _) <- resolveSessionLoad wsDir SessionNone
+        saveRunSession dest "legacy-paid" connection "test-model" Nothing 0.25 Nothing history `shouldReturn` True
+        saveRunSession dest "legacy-zero" connection "test-model" Nothing 0 Nothing history `shouldReturn` True
+        Just (paid, _) <- loadWorkspaceSession wsDir "legacy-paid"
+        Just (zero, _) <- loadWorkspaceSession wsDir "legacy-zero"
+        restoredSessionUsage (Just paid) `shouldBe` initialSessionTokenUsage { stuTotalCost = Just 0.25 }
+        restoredSessionUsage (Just zero) `shouldBe` initialSessionTokenUsage
+
+      it "restores an explicitly reset display without resetting the ledger" $ \wsDir -> do
+        Right (dest, _) <- resolveSessionLoad wsDir SessionNone
+        let usage = addUsageToSession ((mkTokenUsage 10 5 15) { tuCost = Just 0.25 }) False initialSessionTokenUsage
+        saveRunSession dest "reset" connection "test-model" Nothing 0.25 (Just usage) history `shouldReturn` True
+        Just (previous, _) <- loadWorkspaceSession wsDir "reset"
+        saveRunSession dest "reset" connection "test-model" (Just previous) 0
+          (Just initialSessionTokenUsage) history `shouldReturn` True
+        Just (reset, _) <- loadWorkspaceSession wsDir "reset"
+        restoredSessionUsage (Just reset) `shouldBe` initialSessionTokenUsage
+        siCostUsd reset `shouldBe` 0.25
+
+      it "preserves a reported zero cost and its critic attribution on reload" $ \wsDir -> do
+        Right (dest, _) <- resolveSessionLoad wsDir SessionNone
+        let usage = addCriticUsageToSession ((mkTokenUsage 10 5 15) { tuCost = Just 0 }) initialSessionTokenUsage
+        saveRunSession dest "reported-zero" connection "test-model" Nothing 0 (Just usage) history `shouldReturn` True
+        Just (reloaded, _) <- loadWorkspaceSession wsDir "reported-zero"
+        restoredSessionUsage (Just reloaded) `shouldBe` usage
+        stuTotalCost (restoredSessionUsage (Just reloaded)) `shouldBe` Just 0
+        stuCriticCost (restoredSessionUsage (Just reloaded)) `shouldBe` Just 0
 
       it "persists interrupted-only TUI spend with empty history (Issue #278)" $ \wsDir -> do
         Right (dest, _) <- resolveSessionLoad wsDir SessionNone
@@ -280,7 +310,7 @@ spec = describe "Hach.Sessions" $ do
         tsConversation interrupted `shouldBe` []
         tsIncurredSpendUsd interrupted `shouldBe` 0.75
         saveRunSession dest sid connection "test-model" Nothing
-          (tsIncurredSpendUsd interrupted) (tsConversation interrupted) `shouldReturn` True
+          (tsIncurredSpendUsd interrupted) Nothing (tsConversation interrupted) `shouldReturn` True
         loaded <- resolveSessionLoad wsDir (SessionSpecific sid)
         case loaded of
           Right (_, Just (info, messages)) -> do
@@ -295,11 +325,11 @@ spec = describe "Hach.Sessions" $ do
             let (cleared, _) = updateTui (EvSubmit "/clear")
                   ((initialTuiState "test-model" Nothing) { tsConversation = messages })
             saveRunSession dest sid connection "test-model" (Just info)
-              (tsIncurredSpendUsd cleared) (tsConversation cleared) `shouldReturn` True
+              (tsIncurredSpendUsd cleared) Nothing (tsConversation cleared) `shouldReturn` True
             unchanged <- loadWorkspaceSession wsDir sid
             fmap (\(i, ms) -> (siId i, siTurns i, siCostUsd i, ms)) unchanged
               `shouldBe` Just (sid, 0, 0.75, [])
-            saveRunSession dest sid connection "test-model" (Just info) 0.25 [] `shouldReturn` True
+            saveRunSession dest sid connection "test-model" (Just info) 0.25 Nothing [] `shouldReturn` True
             reloaded <- loadWorkspaceSession wsDir sid
             fmap (\(i, ms) -> (siTurns i, siCostUsd i, ms)) reloaded
               `shouldBe` Just (0, 1.0, [])
@@ -307,7 +337,7 @@ spec = describe "Hach.Sessions" $ do
 
       it "does not create an unused zero-spend session (Issue #278)" $ \wsDir -> do
         Right (dest, _) <- resolveSessionLoad wsDir SessionNone
-        saveRunSession dest "sess-278-unused" connection "test-model" Nothing 0 [] `shouldReturn` False
+        saveRunSession dest "sess-278-unused" connection "test-model" Nothing 0 Nothing [] `shouldReturn` False
         loadWorkspaceSession wsDir "sess-278-unused" `shouldReturn` Nothing
         dir <- defaultSessionsDir wsDir
         listDirectory dir `shouldReturn` []
@@ -317,25 +347,25 @@ spec = describe "Hach.Sessions" $ do
         Right (dest, _) <- resolveSessionLoad wsDir SessionNone
         Right plan <- pure (mkInferenceConnection InterfaceChatGPT openAIBaseUrl Nothing)
         let sid = "plan"
-        saveWorkspaceSession wsDir (SessionInfo "older" "2020-01-01" "billed-model" 1 0.25 (Just "openrouter")) history
-        checkpointRunSession dest sid plan "plan-model" Nothing 0 [] `shouldReturn` False
+        saveWorkspaceSession wsDir (SessionInfo "older" "2020-01-01" "billed-model" 1 0.25 (Just "openrouter") Nothing) history
+        checkpointRunSession dest sid plan "plan-model" Nothing 0 Nothing [] `shouldReturn` False
         loadWorkspaceSession wsDir sid `shouldReturn` Nothing
-        saveRunSession dest sid plan "plan-model" Nothing 0 [SystemMsg "sys", UserMsg "unanswered"]
+        saveRunSession dest sid plan "plan-model" Nothing 0 Nothing [SystemMsg "sys", UserMsg "unanswered"]
           `shouldReturn` False
         loadWorkspaceSession wsDir sid `shouldReturn` Nothing
         Right (_, Just (latestInfo, _)) <- resolveSessionLoad wsDir SessionContinue
         siId latestInfo `shouldBe` "older"
-        saveRunSession dest sid plan "plan-model" Nothing 0 history `shouldReturn` True
+        saveRunSession dest sid plan "plan-model" Nothing 0 Nothing history `shouldReturn` True
         Right (_, Just (planInfo, _)) <- resolveSessionLoad wsDir SessionContinue
         (siId planInfo, siProvider planInfo, siModel planInfo, siTurns planInfo)
           `shouldBe` (sid, Just "chatgpt", "plan-model", 1)
 
       it "adds a resumed run's spend to the saved total" $ \wsDir -> do
         Right (dest, _) <- resolveSessionLoad wsDir SessionNone
-        saveRunSession dest "sess-253-resume" connection "test-model" Nothing 0.25 history `shouldReturn` True
+        saveRunSession dest "sess-253-resume" connection "test-model" Nothing 0.25 Nothing history `shouldReturn` True
         mFirst <- loadWorkspaceSession wsDir "sess-253-resume"
         let resumedHistory = history ++ [UserMsg "Again", AssistantMsg (Just "OK") []]
-        saveRunSession dest "sess-253-resume" connection "test-model" (fmap fst mFirst) 0.5 resumedHistory
+        saveRunSession dest "sess-253-resume" connection "test-model" (fmap fst mFirst) 0.5 Nothing resumedHistory
           `shouldReturn` True
         fmap (siCostUsd . fst) <$> loadWorkspaceSession wsDir "sess-253-resume"
           `shouldReturn` Just 0.75
