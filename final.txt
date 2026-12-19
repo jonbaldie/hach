@@ -1,0 +1,51 @@
+nonroot-docs-330ec135cbd64bcdb7503b3a45839498.log 1.77s modules 0 cached 10 errors 0
+nonroot-docs-2d2c145e9b08499e84970150f5f751b6.log 1.29s modules 0 cached 10 errors 0
+nonroot-docs-69049312efb6475face46c4224628872.log 1.37s modules 0 cached 10 errors 0
+nonroot-docs-adccf33b63284e1fb890de0faac87b02.log 1.29s modules 0 cached 10 errors 0
+nonroot-docs-aa7b6f9aaec9483b9572536112328f5e.log 1.39s modules 0 cached 10 errors 0
+nonroot docs 5 modules median 0 range 0 0 errors 0
+nonroot docs 5 seconds median 1.37 range 1.29 1.77 errors 0
+
+uid=1000(hach) gid=1000(hach) groups=1000(hach)
+
+Hach.Tools
+  Tool Execution
+    returns ToolError when TodoWrite cannot write the workspace [✔]
+    returns ToolError when TodoWrite cannot write its todo file [✔]
+
+Finished in 0.0006 seconds
+2 examples, 0 failures
+
+Readme cache check 571
+Resolving dependencies...
+Up to date
+
+1864 examples, 0 failures, 1 pending
+
+Test suite hach-test: PASS
+
+base-4.21.0.0
+/usr/bin/git
+/usr/bin/gh
+/usr/bin/rg
+/usr/bin/python3
+/usr/bin/curl
+/usr/bin/sudo
+hach 0.1.48.0
+workspace-ok
+Up to date
+Finished in 3.6802 seconds
+250 examples, 0 failures
+
+Up to date
+hach 0.1.48.0
+Build profile: -w ghc-9.12.1 -O1
+In order, the following will be built (use -v for more details):
+ - hach-0.1.48.0 (test:hach-test) (file test/Spec.hs changed)
+Preprocessing test suite 'hach-test' for hach-0.1.48.0...
+Building test suite 'hach-test' for hach-0.1.48.0...
+[44 of 44] Compiling Main             ( test/Spec.hs, dist-newstyle/build/aarch64-linux/ghc-9.12.1/hach-0.1.48.0/t/hach-test/build/hach-test/hach-test-tmp/Main.o ) [Source file changed]
+[45 of 45] Linking dist-newstyle/build/aarch64-linux/ghc-9.12.1/hach-0.1.48.0/t/hach-test/build/hach-test/hach-test [Objects changed]
+
+Finished in 3.5994 seconds
+250 examples, 0 failures
