@@ -298,14 +298,14 @@ renderHeader state@TuiState{..} = Widget Greedy Fixed $ do
       badgeText = fromMaybe " ✻ agent " (pcRunnerBadge tsProviderCaps)
       prefix = badgeText <> "│ "
       gap = " │ "
-      modelLabel = "model: "
+      modelLabel = gap <> "model: "
       turnLabel = "turn: "
       turnWidth = 8
       contextWidth = 29
       sessionWidth = 14
       metricsWidth = displayWidth turnLabel + turnWidth + contextWidth + sessionWidth + 2 * displayWidth gap
       statusWidth = 24
-      modelStart = displayWidth prefix + statusWidth + displayWidth gap + displayWidth modelLabel
+      modelStart = displayWidth prefix + statusWidth + displayWidth modelLabel
       name = T.unwords (T.words tsModelName)
       modelName = if T.null name then "unknown" else name
       inline = modelStart + displayWidth modelName + displayWidth gap + metricsWidth <= width
@@ -314,7 +314,7 @@ renderHeader state@TuiState{..} = Widget Greedy Fixed $ do
       identity = withAttr brandAttr (txt badgeText) <+> withAttr dimAttr (txt "│ ")
       divider = withAttr dimAttr (txt gap)
       model = withAttr modelAttr (txt (elideDisplay (width - modelStart) modelName))
-      top = identity <+> status <+> divider <+> withAttr dimAttr (txt modelLabel) <+> model
+      top = identity <+> status <+> withAttr dimAttr (txt modelLabel) <+> model
       metrics = withAttr dimAttr (txt turnLabel)
                 <+> withAttr turnAttr (fixedHeaderField turnWidth (T.pack (show tsCurrentTurn) <> "/" <> renderMaxTurns tsMaxTurns))
                 <+> divider
