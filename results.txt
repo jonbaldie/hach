@@ -1,0 +1,48 @@
+Linux ARM64, 2 CPUs, 2 GiB, no host mount during setup
+
+8bacd94 cold build and export
+ID        RECLAIMABLE   SIZE      LAST ACCESSED
+Reclaimable:	0B
+Total:		0B
+Build and export took 656 seconds
+
+Final cold build and export
+ID        RECLAIMABLE   SIZE      LAST ACCESSED
+Reclaimable:	0B
+Total:		0B
+Build and export took 548 seconds
+
+Offline Hach compilation and link, -O1
+path-build.log 105 modules 142.7 seconds errors 0
+path-2.log 105 modules 142.6 seconds errors 0
+path-3.log 105 modules 141.5 seconds errors 0
+path offline compile median 142.6 seconds range 141.5 142.7 errors 0
+
+Offline Hach compilation and link, -O0
+final-build.log 105 modules 44.6 seconds errors 0
+final-2.log 105 modules 43.2 seconds errors 0
+final-3.log 105 modules 42.6 seconds errors 0
+final offline compile median 43.2 seconds range 42.6 44.6 errors 0
+
+Direct CLI
+hach 0.1.48.0
+
+Offline shell and full suite
+/home/hach/.local/bin/hach
+sandbox-ok
+Up to date
+Build profile: -w ghc-9.12.1 -O0
+        # PENDING: Creating a differently owned directory requires root
+1864 examples, 0 failures, 1 pending
+Test suite hach-test: PASS
+
+Optional checkout mount, before and after editing the CLI version string
+Up to date
+hach 0.1.48.0
+[2 of 2] Compiling Main             ( app/Main.hs, dist-newstyle/build/aarch64-linux/ghc-9.12.1/hach-0.1.48.0/x/hach/noopt/build/hach/hach-tmp/Main.o ) [Source file changed]
+edited-hach 0.1.48.0
+
+README edit in the archive
+#15 [10/11] RUN --network=none cabal build all --offline &&     mkdir -p /home/hach/.local/bin &&     hach_bin="$(cabal list-bin --offline exe:hach)" &&     ln -s "$hach_bin" /home/hach/.local/bin/hach &&     GHCRTS=-N2 hach --version
+#15 CACHED
+Compilation layer cached
