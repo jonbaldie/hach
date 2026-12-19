@@ -73,12 +73,13 @@ USER hach
 WORKDIR /workspace
 
 COPY --chown=hach:hach hach.cabal cabal.project cabal.project.freeze ./
-RUN cabal update && \
-    cabal build --only-dependencies all -j2
+RUN cabal user-config init --augment='optimization: False' --augment='jobs: 2' && \
+    cabal update && \
+    cabal build --only-dependencies all
 
 ENV PATH=/home/hach/.local/bin:$PATH
 COPY --chown=hach:hach --parents ./LICENSE ./app ./cbits ./src ./test ./test-integration ./scripts/check-complexity.hs ./
-RUN --network=none cabal build all --offline -j2 && \
+RUN --network=none cabal build all --offline && \
     mkdir -p /home/hach/.local/bin && \
     hach_bin="$(cabal list-bin --offline exe:hach)" && \
     ln -s "$hach_bin" /home/hach/.local/bin/hach && \
