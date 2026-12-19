@@ -66,17 +66,19 @@ ENV LANG=C.UTF-8 \
 RUN git config --system --add safe.directory '*'
 
 RUN useradd -m -u 1000 -U -s /bin/bash hach && \
+    install -d -o hach -g hach /workspace && \
     echo "hach ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
+USER hach
 WORKDIR /workspace
 
-COPY hach.cabal cabal.project cabal.project.freeze ./
+COPY --chown=hach:hach hach.cabal cabal.project cabal.project.freeze ./
 RUN cabal update && \
     cabal build --only-dependencies all -j2
 
-COPY --parents ./LICENSE ./app ./cbits ./src ./test ./test-integration ./scripts/check-complexity.hs ./
+COPY --chown=hach:hach --parents ./LICENSE ./app ./cbits ./src ./test ./test-integration ./scripts/check-complexity.hs ./
 RUN --network=none cabal build all --offline -j2
-COPY --exclude=.hach --exclude=cabal.project.local . .
+COPY --chown=hach:hach --exclude=.hach --exclude=cabal.project.local . .
 VOLUME /workspace/dist-newstyle
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
