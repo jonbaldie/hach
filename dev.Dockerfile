@@ -76,6 +76,7 @@ RUN cabal update && \
 
 COPY . .
 RUN cabal build all -j2
+VOLUME /workspace/dist-newstyle
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/bin/bash"]
