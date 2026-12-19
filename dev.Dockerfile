@@ -76,8 +76,13 @@ COPY --chown=hach:hach hach.cabal cabal.project cabal.project.freeze ./
 RUN cabal update && \
     cabal build --only-dependencies all -j2
 
+ENV PATH=/home/hach/.local/bin:$PATH
 COPY --chown=hach:hach --parents ./LICENSE ./app ./cbits ./src ./test ./test-integration ./scripts/check-complexity.hs ./
-RUN --network=none cabal build all --offline -j2
+RUN --network=none cabal build all --offline -j2 && \
+    mkdir -p /home/hach/.local/bin && \
+    hach_bin="$(cabal list-bin --offline exe:hach)" && \
+    ln -s "$hach_bin" /home/hach/.local/bin/hach && \
+    GHCRTS=-N2 hach --version
 COPY --chown=hach:hach --exclude=.hach --exclude=cabal.project.local . .
 VOLUME /workspace/dist-newstyle
 
