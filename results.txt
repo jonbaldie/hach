@@ -1,0 +1,47 @@
+volume-docs-d03dcdab52b84d998a73814974297ef3.log 150.76s modules 105 cached 8 errors 0
+layers-docs-d03dcdab52b84d998a73814974297ef3.log 1.58s modules 0 cached 10 errors 0
+volume-docs-64c1bf04a78f4216b00a65fd119dc355.log 158.42s modules 105 cached 8 errors 0
+layers-docs-64c1bf04a78f4216b00a65fd119dc355.log 2.29s modules 0 cached 10 errors 0
+volume-docs-0cf1ae43d77b469a98544925558ef526.log 179.41s modules 105 cached 8 errors 0
+layers-docs-0cf1ae43d77b469a98544925558ef526.log 1.99s modules 0 cached 10 errors 0
+volume-docs-5dae532d87814a0693897599629344fa.log 186.45s modules 105 cached 8 errors 0
+layers-docs-5dae532d87814a0693897599629344fa.log 3.48s modules 0 cached 10 errors 0
+volume-docs-d42c4bd832404a0ebb3e1118220be353.log 190.96s modules 105 cached 8 errors 0
+layers-docs-d42c4bd832404a0ebb3e1118220be353.log 1.88s modules 0 cached 10 errors 0
+volume docs 5 modules median 105 range 105 105 errors 0
+volume docs 5 seconds median 179.41 range 150.76 190.96 errors 0
+layers docs 5 modules median 0 range 0 0 errors 0
+layers docs 5 seconds median 1.99 range 1.58 3.48 errors 0
+
+Offline image
+base-4.21.0.0
+/usr/bin/git
+/usr/bin/gh
+/usr/bin/rg
+/usr/bin/python3
+/usr/bin/curl
+/usr/bin/sudo
+hach 0.1.48.0
+workspace-ok
+Up to date
+
+Finished in 3.6022 seconds
+250 examples, 0 failures
+
+Mounted checkout
+Up to date
+hach 0.1.48.0
+Build profile: -w ghc-9.12.1 -O1
+In order, the following will be built (use -v for more details):
+ - hach-0.1.48.0 (test:hach-test) (file test/Spec.hs changed)
+Preprocessing test suite 'hach-test' for hach-0.1.48.0...
+Building test suite 'hach-test' for hach-0.1.48.0...
+[44 of 44] Compiling Main             ( test/Spec.hs, dist-newstyle/build/aarch64-linux/ghc-9.12.1/hach-0.1.48.0/t/hach-test/build/hach-test/hach-test-tmp/Main.o ) [Source file changed]
+[45 of 45] Linking dist-newstyle/build/aarch64-linux/ghc-9.12.1/hach-0.1.48.0/t/hach-test/build/hach-test/hach-test [Objects changed]
+Finished in 3.7895 seconds
+250 examples, 0 failures
+
+Loaded README edit
+Readme cache check 571
+Resolving dependencies...
+Up to date
