@@ -12,7 +12,7 @@ On macOS, install with Homebrew:
 brew install jonbaldie/tap/hach
 ```
 
-For Linux x86-64, [install the release binary](docs/running-hach.md#install-on-linux-x86-64). You can also [build from source](docs/running-hach.md#build-from-source) or [run in Docker](docs/running-hach.md#run-in-docker).
+For Linux x86-64, [install the release binary](docs/running-hach.md#install-on-linux-x86-64). You can also [build from source](docs/running-hach.md#build-from-source) or [run Hach in Docker](docs/running-hach.md#run-in-docker). To work on Hach itself, [open a development shell](#develop-hach-in-docker).
 
 Open a terminal in the repository you want to explore. For the default provider, OpenRouter, enter your API key at the hidden login prompt.
 
@@ -22,6 +22,17 @@ hach "Where do the tests for this project live, and how do I run them?"
 ```
 
 Hach opens an interactive session with the first model in the OpenRouter catalog and `medium` reasoning effort. Use `/model` or `/effort` to change either for the session. Read its answer, then type a follow-up. Hach offers the model only Bash by default. With the default permissions, it asks before running commands, including reads. Use `hach --extended` for the former default: all Hach tools and project instructions loaded at startup. See [tool profiles](docs/running-hach.md#tool-profiles). Use `/diff` to inspect changes in a Git workspace. Enter `/quit` to exit.
+
+## Develop Hach in Docker
+
+You need the Hach source tree, Docker with BuildKit for Linux AMD64 or ARM64, and internet access. Run these commands from the directory that contains `dev.Dockerfile`. The first build takes several minutes to download the Haskell tools and compile Hach and its tests.
+
+```sh
+docker build -f dev.Dockerfile -t hach:dev .
+docker run --rm --cpus=2 --memory=2g -it hach:dev
+```
+
+Bash opens in `/workspace` with a copy of the source. Run `GHCRTS=-N2 hach --version` to check the build without an API key. Docker discards edits when you exit. See how to [check the build, run tests, or keep your edits](docs/running-hach.md#test-and-edit-hach-in-docker).
 
 ## Use another provider
 

@@ -45,7 +45,7 @@ Fleet shares an 8-core macOS host with other repositories. Run only one Hach tes
 
 The `hach` and `hach-integration-test` executables use the threaded RTS and default to `-N`. Set `GHCRTS=-N2` when you run those executables locally to limit them to two capabilities. Do not export `GHCRTS=-N2` for `hach-test` unless that test suite is first built with `-threaded`; the current test binary rejects `-N2`.
 
-Limit local Hach containers to two CPUs and 2 GiB of memory. For example:
+Limit local Hach containers to two CPUs and 2 GiB of memory. [Build the development image](README.md#develop-hach-in-docker) from a clean checkout with Docker and internet access. To keep edits in the checkout, start the shell with the repository mounted.
 
 ```bash
 docker run --cpus=2 --memory=2g -it --rm -v "$(pwd)":/workspace hach:dev

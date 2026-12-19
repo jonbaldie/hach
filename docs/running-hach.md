@@ -33,9 +33,36 @@ You can now run `hach` from the project you want to work on. To try an unsupport
 
 If a local build stops unexpectedly, [record the exit with `hach-dev`](development/hach-dev.md).
 
+## Test and edit Hach in Docker
+
+Follow the [development quickstart](../README.md#develop-hach-in-docker) to build `hach:dev`. If your sandbox has no interactive terminal, check the image from the host with this command.
+
+```sh
+docker run --rm --cpus=2 --memory=2g -e GHCRTS=-N2 hach:dev hach --version
+```
+
+Inside the development shell, verify the build and run the test suite. Neither step needs an API key.
+
+```sh
+cabal build all --offline
+cabal test hach:test:hach-test --offline --test-show-details=always
+```
+
+The development image uses two Cabal jobs and disables compiler optimization to speed up builds. Use a release build for performance measurements.
+
+On an unchanged checkout, Cabal reports `Up to date`. The test that creates a directory owned by another user requires root and stays pending.
+
+To keep edits on the host, mount your checkout when you start the shell. The container user (UID 1000) needs write access to the files you edit. Run this command from the Hach repository root on the host.
+
+```sh
+docker run --rm --cpus=2 --memory=2g -it -v "$PWD":/workspace hach:dev
+```
+
+Docker keeps Linux build output in a separate volume at `/workspace/dist-newstyle` and removes it on exit. After a source edit, run `cabal build all --offline` to update `hach`.
+
 ## Run in Docker
 
-From the Hach checkout, build the image:
+To use Hach in another project, build the runtime image from the Hach checkout.
 
 ```sh
 docker build -t hach .
