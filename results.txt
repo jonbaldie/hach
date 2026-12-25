@@ -1,0 +1,20 @@
+Hach v0.1.49 candidate cb6f9d5673e93e3a130a779ea30b59534f05c47b
+Darwin arm64, GHC 9.12.1, Cabal 3.16.1.0, Python 3.12
+
+Release tag v0.1.49 matches Cabal version 0.1.49.0
+hach --version -> hach 0.1.49.0
+
+test-release-version.py     Ran 4 tests     OK
+test-release-workflow.py    Ran 4 tests     OK
+test-publish-release.py     Ran 1 test      OK
+test-release-homebrew.py    Ran 3 tests     OK
+test-ci-plan.py             Ran 24 tests    OK
+test-ci-reuse.py            Ran 16 tests    OK
+test-ci-workflow.py         Ran 2 tests     OK
+check-wide-glyphs.py        PASS (1 wide glyph)
+check-sync-exceptions.py    PASS (no bare SomeException)
+hlint                       0 errors (164 hints)
+repro-305.py                PASS (hach/0.1.49.0 on /v1/models and /fetch)
+test-update.py              PASS (stable release, checksum, atomic replace)
+test-version-surfaces.py    PASS (CLI and ACP clientInfo report 0.1.49.0)
+hach-test (Hspec)           1864 examples, 0 failures, 1 pending (PASS)
