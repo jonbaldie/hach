@@ -36,6 +36,8 @@ module Hach.InferenceFixture
   , sandboxEnvironment
   , sandboxSessionsDir
   , writeWorkspaceFile
+  , launcherDecision
+  , trustWorkspace
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -354,6 +356,15 @@ sandboxSessionsDir workspace = do
   let identity = show (Posix.deviceID st) <> ":" <> show (Posix.fileID st)
       project = hash (TE.encodeUtf8 (T.pack (canonical <> "\NUL" <> identity))) :: Digest SHA256
   pure (home </> ".hach" </> "sessions" </> show project)
+
+launcherDecision :: Bool -> FilePath -> IO (String, String)
+launcherDecision trusted workspace = do
+  root <- canonicalizePath workspace
+  pure ("HACH_GOAL_TRUST", T.unpack (TE.decodeUtf8 (LBS.toStrict (Aeson.encode (object [Key.fromString root .= trusted])))))
+
+-- | The launcher environment entry that approves a workspace.
+trustWorkspace :: FilePath -> IO (String, String)
+trustWorkspace = launcherDecision True
 
 writeWorkspaceFile :: FilePath -> FilePath -> Text -> IO ()
 writeWorkspaceFile workspace relative contents = do

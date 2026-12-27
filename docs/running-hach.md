@@ -117,7 +117,7 @@ The Critic reads a transcript and returns one text reply. It cannot open files o
 
 By default, the Critic uses the current provider, model, and reasoning effort. Use `--critic-model` and `--critic-effort` to override them. To use a separate provider, set `--critic-provider` to `openrouter`, `openai-compatible`, `opencode-go`, or `chatgpt`. Configure that provider's credentials separately. For a custom API root, use `--critic-base-url` where the provider supports it.
 
-You can also set `HACH_CRITIC_PROVIDER`, `HACH_CRITIC_MODEL`, `HACH_CRITIC_EFFORT`, and `HACH_CRITIC_BASE_URL`. The matching fields under `critic` in `settings.json` are `provider`, `model`, `effort_level`, and `base_url`. Hach rejects custom Critic URLs from workspace settings and `.env`.
+You can also set `HACH_CRITIC_PROVIDER`, `HACH_CRITIC_MODEL`, `HACH_CRITIC_EFFORT`, and `HACH_CRITIC_BASE_URL`. The matching fields under `critic` in `settings.json` are `provider`, `model`, `effort_level`, and `base_url`. Hach rejects custom Critic URLs from workspace settings and `.env`, and ignores a Critic provider set there until you [approve the workspace](goal-trust.md#configuration-that-needs-approval).
 
 Choose a provider you trust with the conversation. The transcript can include prompts and tool output from before compaction, subject to the [review limits](adr/0004-critic-tool-single-shot-review.md). Reported review costs count toward `--max-budget-usd`.
 

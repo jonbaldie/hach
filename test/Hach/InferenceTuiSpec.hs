@@ -355,7 +355,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
           ] $ \fx -> do
             withTui ws [] (goalArgs fx) $ \tui -> do
               submit tui "/goal leave this one unapproved"
-              awaitText tui "Trust this workspace for /goal?"
+              awaitText tui "Trust this workspace?"
               awaitText tui ws
               sendKeys tui "\ESC[200~y\ESC[201~\r\ESC"
               awaitText tui "Workspace trust declined."
@@ -375,7 +375,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
           ] $ \fx -> withTui ws [] (goalArgs fx) $ \tui -> do
             submit tui "/goal file another receipt"
             awaitText tui "Evaluator: saved trust worked"
-            screenText tui >>= (`shouldNotContain` "Trust this workspace for /goal?")
+            screenText tui >>= (`shouldNotContain` "Trust this workspace?")
 
     it "asks separately for the worktree and its launch directory" $
       withSandbox $ \ws -> do
@@ -410,12 +410,12 @@ spec = describe "TUI on a pseudo-terminal" $ do
           withTui ws [("HACH_GOAL_TRUST", "{\"/\":false}")] (goalArgs fx) $ \tui -> do
             submit tui "/goal file the receipt"
             awaitText tui "HACH_GOAL_TRUST"
-            screenText tui >>= (`shouldNotContain` "Trust this workspace for /goal?")
+            screenText tui >>= (`shouldNotContain` "Trust this workspace?")
           writeWorkspaceFile (takeDirectory ws) ".config/hach/settings.json" "{\"disableAllHooks\":true}"
           withTui ws [] (goalArgs fx) $ \tui -> do
             submit tui "/goal file the receipt"
             awaitText tui "hooks are restricted"
-            screenText tui >>= (`shouldNotContain` "Trust this workspace for /goal?")
+            screenText tui >>= (`shouldNotContain` "Trust this workspace?")
           fixtureRequests fx `shouldReturn` []
         doesPathExist (takeDirectory ws </> ".hach-goal-trust") `shouldReturn` False
 
@@ -424,7 +424,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
         writeWorkspaceFile ws ".hach/settings.json" "{\"disableAllHooks\":true}"
         withInferenceFixture [] $ \fx -> withTui ws [] (goalArgs fx) $ \tui -> do
           submit tui "/goal file the receipt"
-          awaitText tui "Trust this workspace for /goal?"
+          awaitText tui "Trust this workspace?"
           sendKeys tui "y"
           awaitText tui "hooks are restricted"
           fixtureRequests fx `shouldReturn` []
@@ -436,7 +436,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
         writeWorkspaceFile ws ".hach/settings.json" "{}"
         withInferenceFixture [] $ \fx -> withTui ws [] (goalArgs fx) $ \tui -> do
           submit tui "/goal file the receipt"
-          awaitText tui "Trust this workspace for /goal?"
+          awaitText tui "Trust this workspace?"
           let moved = ws <> "-moved"
           renameDirectory ws moved
           createDirectoryLink moved ws
@@ -450,7 +450,7 @@ spec = describe "TUI on a pseudo-terminal" $ do
         writeWorkspaceFile ws ".hach/settings.json" "{}"
         withInferenceFixture [] $ \fx -> withTui ws [] (goalArgs fx) $ \tui -> do
           submit tui "/goal file the receipt"
-          awaitText tui "Trust this workspace for /goal?"
+          awaitText tui "Trust this workspace?"
           writeWorkspaceFile (takeDirectory ws) ".hach-goal-trust" "not a trust directory"
           sendKeys tui "y"
           awaitText tui "Unsafe goal trust store"

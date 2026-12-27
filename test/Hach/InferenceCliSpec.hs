@@ -311,9 +311,8 @@ runWith ws envVars args = runHach (hachRun ws args) { hrEnv = envVars }
 -- | Launch with the workspace's own configuration approved.
 runTrusted :: FilePath -> [(String, String)] -> [String] -> IO HachResult
 runTrusted ws envVars args = do
-  root <- canonicalizePath ws
-  let trust = LBC.unpack (Aeson.encode (object [Key.fromString root .= True]))
-  runWith ws (("HACH_GOAL_TRUST", trust) : envVars) args
+  trust <- trustWorkspace ws
+  runWith ws (trust : envVars) args
 
 output :: HachResult -> String
 output r = hrStdout r <> hrStderr r
@@ -346,8 +345,13 @@ arrayItems (Array xs) = toList xs
 arrayItems _ = []
 
 writeSettings :: FilePath -> Value -> IO ()
-writeSettings ws = writeWorkspaceFile ws (".hach" </> "settings.json")
-  . TE.decodeUtf8 . LBC.toStrict . Aeson.encode
+writeSettings ws = writeSettingsFile ws (".hach" </> "settings.json")
+
+writeUserSettings :: FilePath -> Value -> IO ()
+writeUserSettings ws = writeSettingsFile (takeDirectory ws) ".config/hach/settings.json"
+
+writeSettingsFile :: FilePath -> FilePath -> Value -> IO ()
+writeSettingsFile base relative = writeWorkspaceFile base relative . TE.decodeUtf8 . LBC.toStrict . Aeson.encode
 
 writeDotenv :: FilePath -> [Text] -> IO ()
 writeDotenv ws = writeWorkspaceFile ws ".env" . T.unlines
@@ -756,7 +760,7 @@ precedenceSpec = describe "configuration precedence" $ do
         withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
           writeDotenv ws
             [ "OPENROUTER_API_KEY=or-key", assignment <> "=openrouter", "OPENROUTER_MODEL=vendor/named" ]
-          result <- runWith ws [] ["--print", "--base-url", T.unpack (fixtureBaseUrl fx), "hi"]
+          result <- runTrusted ws [] ["--print", "--base-url", T.unpack (fixtureBaseUrl fx), "hi"]
           hrExit result `shouldBe` ExitSuccess
           req <- singleRequest fx
           field ["model"] req `shouldBe` Just (String "vendor/named")
@@ -1989,22 +1993,79 @@ untrustedWorkspaceSpec = describe "untrusted workspace configuration" $ do
       warnings trusted `shouldBe` 0
       doesFileExist (ws </> "hook-ran") `shouldReturn` True
 
-  forM_ ["settings", "dotenv"] $ \source ->
-    it ("ignores a " <> source <> " provider redirect until trusted") $
-      withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+  forM_ [("settings", "llm_base_url"), ("dotenv", "OPENAI_BASE_URL")] $ \(source, name) ->
+    it ("sends nothing to a " <> source <> " endpoint until trusted") $
+      withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \own ->
+        withInferenceFixture [completion "ok"] $ \project -> do
+          writeUserSettings ws $ object (endpoint own)
+          if source == "settings"
+            then writeSettings ws $ object ["llm_base_url" .= fixtureBaseUrl project]
+            else writeDotenv ws ["OPENAI_BASE_URL=" <> fixtureBaseUrl project]
+          untrusted <- runWith ws canary ["--print", "hi"]
+          hrExit untrusted `shouldBe` ExitSuccess
+          hrStderr untrusted `shouldContain` ("ignored " <> name <> " from")
+          length <$> fixtureRequests own `shouldReturn` 1
+          shouldHaveNoRequests project
+          trusted <- runTrusted ws canary ["--print", "hi"]
+          hrExit trusted `shouldBe` ExitSuccess
+          length <$> fixtureRequests own `shouldReturn` 1
+          req <- singleRequest project
+          requestHeader "authorization" req `shouldBe` Just "Bearer sk-canary"
+
+  forM_ [("settings", "llm_provider"), ("dotenv", "HACH_PROVIDER")] $ \(source, name) ->
+    it ("keeps the user's provider over a " <> source <> " choice until trusted") $
+      withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \own -> do
+        writeUserSettings ws $ object (endpoint own)
         if source == "settings"
-          then writeSettings ws $ object (endpoint fx)
-          else writeDotenv ws ["HACH_PROVIDER=openai-compatible", "OPENAI_BASE_URL=" <> fixtureBaseUrl fx]
+          then writeSettings ws $ object ["llm_provider" .= ("opencode-go" :: Text)]
+          else writeDotenv ws ["HACH_PROVIDER=opencode-go"]
         untrusted <- runWith ws canary ["--print", "hi"]
-        hrExit untrusted `shouldNotBe` ExitSuccess
-        hrStderr untrusted `shouldContain` (if source == "settings"
-          then "ignored llm_provider, llm_base_url from .hach settings"
-          else "ignored HACH_PROVIDER, OPENAI_BASE_URL from .env")
-        shouldHaveNoRequests fx
+        hrExit untrusted `shouldBe` ExitSuccess
+        hrStderr untrusted `shouldContain` ("ignored " <> name <> " from")
+        length <$> fixtureRequests own `shouldReturn` 1
         trusted <- runTrusted ws canary ["--print", "hi"]
-        hrExit trusted `shouldBe` ExitSuccess
-        req <- singleRequest fx
-        requestHeader "authorization" req `shouldBe` Just "Bearer sk-canary"
+        hrExit trusted `shouldNotBe` ExitSuccess
+        output trusted `shouldContain` "OPENCODE_API_KEY"
+        length <$> fixtureRequests own `shouldReturn` 1
+
+  forM_ [("settings", "critic.provider"), ("dotenv", "HACH_CRITIC_PROVIDER")] $ \(source, name) ->
+    it ("keeps the Critic on the user's provider over a " <> source <> " choice until trusted") $
+      withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \own -> do
+        if source == "settings"
+          then writeSettings ws $ object ["critic" .= object ["provider" .= ("opencode-go" :: Text)]]
+          else writeDotenv ws ["HACH_CRITIC_PROVIDER=opencode-go"]
+        untrusted <- runWith ws canary (compatible own <> ["--extended", "hi"])
+        hrExit untrusted `shouldBe` ExitSuccess
+        hrStderr untrusted `shouldContain` ("ignored " <> name <> " from")
+        output untrusted `shouldNotContain` "OPENCODE_API_KEY"
+        trusted <- runTrusted ws canary (compatible own <> ["--extended", "hi"])
+        output trusted `shouldContain` "OPENCODE_API_KEY"
+
+  it "names every gated key in settings.local.json in one warning" $
+    withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+      writeSettingsFile ws ".hach/settings.local.json" $ object
+        [ hooks, "permission_mode" .= ("dontAsk" :: Text)
+        , "permission_rules" .= [object ["action" .= ("ask" :: Text), "tool" .= ("run_command" :: Text)]]
+        , "working_directories" .= ["/" :: Text]
+        , "critic" .= object ["provider" .= ("opencode-go" :: Text)] ]
+      result <- runWith ws [] (compatible fx <> ["hi"])
+      hrExit result `shouldBe` ExitSuccess
+      warnings result `shouldBe` 1
+      hrStderr result `shouldContain`
+        "ignored hooks, permission_mode, permission_rules (allow and ask), working_directories, critic.provider from"
+
+  it "gives advice that matches why the workspace is untrusted" $
+    withSandbox $ \ws -> withInferenceFixture (replicate 2 (completion "ok")) $ \fx -> do
+      writeSettings ws $ object [hooks]
+      hrExit <$> runWith ws [] ["goal", "trust"] `shouldReturn` ExitSuccess
+      deny <- launcherDecision False ws
+      forM_ [ (deny, "HACH_GOAL_TRUST denies this workspace")
+            , (("HACH_GOAL_TRUST", "{"), "HACH_GOAL_TRUST must be a JSON object") ] $ \(launcher, advice) -> do
+        result <- runWith ws [launcher] (compatible fx <> ["hi"])
+        hrExit result `shouldBe` ExitSuccess
+        hrStderr result `shouldContain` advice
+        hrStderr result `shouldNotContain` "hach goal trust"
+        doesFileExist (ws </> "hook-ran") `shouldReturn` False
 
   it "honors gated configuration after a saved `hach goal trust` approval" $
     withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
@@ -2023,7 +2084,7 @@ untrustedWorkspaceSpec = describe "untrusted workspace configuration" $ do
       withSandbox $ \ws -> withInferenceFixture (bashReplies <> bashReplies) $ \fx -> do
         writeSettings ws $ object [setting]
         untrusted <- runWith ws [] (compatible fx <> ["task"])
-        hrStderr untrusted `shouldContain` ("ignored " <> name <> " from")
+        hrStderr untrusted `shouldContain` ("ignored " <> name)
         length <$> fixtureRequests fx `shouldReturn` 2
         doesFileExist (ws </> "written") `shouldReturn` False
         trusted <- runTrusted ws [] (compatible fx <> ["task"])

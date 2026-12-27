@@ -60,6 +60,7 @@ import Hach.Settings
   , parseSessionEffortLevel
   , renderSettingsError
   , TrustGate
+  , Withheld
   , warnWithheld
   , withholdUntrusted
   )
@@ -93,6 +94,7 @@ import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Traversable (for)
 import Data.Char (isSpace)
 import Data.Fixed (Pico)
+import Data.Foldable (traverse_)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -234,12 +236,12 @@ dotEnvAssignment line
 -- | Endpoint-selecting .env entries an untrusted workspace may not supply.
 -- A withheld line is blanked so line two keeps its position.
 trustGatedDotEnv :: TrustGate Text
-trustGatedDotEnv = [(name, blankAssignments name) | name <- ["HACH_PROVIDER", "OPENAI_BASE_URL"]]
+trustGatedDotEnv = [(name, blankAssignments name) | name <- ["HACH_PROVIDER", "OPENAI_BASE_URL", "HACH_CRITIC_PROVIDER"]]
   where
     blankAssignments name = T.intercalate "\n" . map (blankIf name) . T.splitOn "\n"
     blankIf name line = if (fst <$> dotEnvAssignment line) == Just name then "" else line
 
-withholdUntrustedDotEnv :: FilePath -> Text -> IO (Text, [Text])
+withholdUntrustedDotEnv :: FilePath -> Text -> IO (Text, Maybe Withheld)
 withholdUntrustedDotEnv path = withholdUntrusted (takeDirectory path) trustGatedDotEnv
 
 -- | Command-line choices that shape the inference connection. Values are
@@ -478,7 +480,7 @@ resolveEnvConfigSnapshot flags mDotEnvPath mPreloadedSettings = runExceptT $ do
 restrictDotEnv :: FilePath -> Text -> IO Text
 restrictDotEnv path content = do
   (kept, withheld) <- withholdUntrustedDotEnv path content
-  warnWithheld (takeDirectory path) ".env" withheld
+  traverse_ (warnWithheld (takeDirectory path) ".env") withheld
   pure kept
 
 -- An alternate catalog must not send process or saved credentials to an

@@ -18,6 +18,7 @@ module Hach.Settings
   , loadLayeredSettingsWithUser
   , loadUserSettings
   , TrustGate
+  , Withheld
   , withholdUntrusted
   , warnWithheld
   , GoalAvailability(..)
@@ -49,7 +50,7 @@ import Data.Aeson.Types (Parser, explicitParseFieldMaybe, parseEither)
 import qualified Data.ByteString as BS
 import Data.Char (isUpper)
 import Data.Fixed (Pico)
-import Data.Foldable (asum)
+import Data.Foldable (asum, traverse_)
 import Data.List (sortOn)
 import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Map.Strict (Map)
@@ -65,7 +66,7 @@ import System.FilePath ((</>), takeDirectory, takeExtension, takeFileName)
 import System.Info (os)
 import System.IO (stderr)
 import qualified Data.Text.IO as TIO
-import System.IO.Error (isDoesNotExistError, tryIOError)
+import System.IO.Error (ioeGetErrorString, isDoesNotExistError, tryIOError)
 import System.Posix.Files (fileOwner, getFileStatus, getSymbolicLinkStatus, isRegularFile)
 import System.Posix.User (getEffectiveUserID)
 
@@ -307,7 +308,7 @@ loadLayeredSettingsWithUser workspace = do
         let userSet = fromMaybe defaultSettings userM
             projectSet = foldl mergeSettings defaultSettings (map stripProjectOnly (catMaybes projMs))
         (workspaceSet, withheld) <- withholdUntrusted workspace trustGatedSettings projectSet
-        warnWithheld workspace ".hach settings" withheld
+        traverse_ (warnWithheld workspace ".hach settings") withheld
         pure (userSet, workspaceSet, mergeSettings userSet workspaceSet)
   traverse (uncurry combine) ((,) <$> userLayer <*> sequence projectLayers)
 
@@ -319,41 +320,54 @@ trustGatedSettings :: TrustGate Settings
 trustGatedSettings =
   [ ("hooks", \s -> s { setHooks = Map.empty })
   , ("permission_mode", \s -> s { setPermissionMode = Nothing })
-  , ("permission_rules", \s -> s { setPermissionRules = filter ((== RuleDeny) . prAction) (setPermissionRules s) })
+  , ("permission_rules (allow and ask)", \s -> s { setPermissionRules = filter ((== RuleDeny) . prAction) (setPermissionRules s) })
   , ("working_directories", \s -> s { setWorkingDirs = [] })
   , ("llm_provider", \s -> s { setLlmProvider = Nothing })
   , ("llm_base_url", \s -> s { setLlmBaseUrl = Nothing })
+  , ("critic.provider", \s -> s { setCritic = (setCritic s) { csProvider = Nothing } })
   ]
 
+-- | What was cleared from a workspace layer, and why.
+data Withheld = Withheld ![Text] !WithheldReason
+
+data WithheldReason
+  = TrustNotSaved
+  | TrustDeniedByLauncher
+  | TrustUnverified !Text
+
 -- | Clear every gated value present in a workspace layer unless the
--- workspace is trusted, and name what was cleared. Trust is consulted only
--- when a gated value is present.
-withholdUntrusted :: Eq a => FilePath -> TrustGate a -> a -> IO (a, [Text])
+-- workspace is trusted. Trust is consulted only when a gated value is present.
+withholdUntrusted :: Eq a => FilePath -> TrustGate a -> a -> IO (a, Maybe Withheld)
 withholdUntrusted workspace gate layer = case foldl withhold (layer, []) gate of
-  (_, []) -> pure (layer, [])
-  restricted -> do
-    trusted <- workspaceTrusted workspace
-    pure (if trusted then (layer, []) else restricted)
+  (_, []) -> pure (layer, Nothing)
+  (restricted, names) ->
+    maybe (layer, Nothing) (\reason -> (restricted, Just (Withheld names reason))) <$> withheldReason workspace
   where
     withhold (current, names) (name, clear) =
       let cleared = clear current
       in if cleared == current then (current, names) else (cleared, names ++ [name])
 
-warnWithheld :: FilePath -> Text -> [Text] -> IO ()
-warnWithheld _ _ [] = pure ()
-warnWithheld workspace source withheld = do
+warnWithheld :: FilePath -> Text -> Withheld -> IO ()
+warnWithheld workspace source (Withheld names reason) = do
   shown <- either (const workspace) id <$> tryIOError (canonicalizePath workspace)
+  let place = " (" <> T.pack (show shown) <> ")"
   TIO.hPutStrLn stderr $
-    "Warning: ignored " <> T.intercalate ", " withheld <> " from " <> source
-      <> " because this workspace is not trusted (" <> T.pack shown <> "). "
-      <> "Review its configuration, then run `hach goal trust` in that directory and restart to apply them."
+    "Warning: ignored " <> T.intercalate ", " names <> " from " <> source <> " because " <> case reason of
+      TrustNotSaved -> "this workspace is not trusted" <> place
+        <> ". Review its configuration, then run `hach goal trust` in that directory and restart to apply them."
+      TrustDeniedByLauncher -> "HACH_GOAL_TRUST denies this workspace" <> place
+        <> ". Saved approval cannot override it. To apply them, review the configuration, change that variable and restart."
+      TrustUnverified problem -> "Hach could not check trust for this workspace" <> place
+        <> ": " <> problem
 
--- | Explicit trust only: a launcher decision in HACH_GOAL_TRUST, else saved
--- approval. Anything that cannot be verified counts as untrusted.
-workspaceTrusted :: FilePath -> IO Bool
-workspaceTrusted dir = either (const False) id <$> tryIOError (do
+-- | Nothing only for explicit trust: a launcher decision in HACH_GOAL_TRUST,
+-- else saved approval. A failed check withholds.
+withheldReason :: FilePath -> IO (Maybe WithheldReason)
+withheldReason dir = either (Just . TrustUnverified . T.pack . ioeGetErrorString) id <$> tryIOError (do
   workspace <- canonicalGoalWorkspace dir
-  launcherTrustDecision workspace >>= maybe (hasSavedGoalTrust workspace) pure)
+  launcherTrustDecision workspace >>= \case
+    Just trusted -> pure (if trusted then Nothing else Just TrustDeniedByLauncher)
+    Nothing -> (\saved -> if saved then Nothing else Just TrustNotSaved) <$> hasSavedGoalTrust workspace)
 
 data GoalAvailability
   = GoalAvailable

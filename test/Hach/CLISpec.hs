@@ -7,7 +7,7 @@ import Hach.GoalCommand
 import Hach.Inference (InferenceInterface(..), providerCapabilities)
 import Hach.Settings (Settings(..), defaultSettings)
 import Hach.ExecutableFixture (hachExecutable)
-import Hach.InferenceFixture (FixtureReply, fixtureBaseUrl, fixtureRequests, replyJson, withInferenceFixture, withSandbox)
+import Hach.InferenceFixture (FixtureReply, fixtureBaseUrl, fixtureRequests, replyJson, trustWorkspace, withInferenceFixture, withSandbox)
 import Hach.Core
 import Hach.Types
 import Control.Monad (forM_, when)
@@ -1013,13 +1013,12 @@ headlessCliSpec = describe "headless CLI prompt acquisition" $ do
         runWithHooks executable workspace requests settings args = do
           createDirectoryIfMissing True (workspace </> ".hach")
           writeFile (workspace </> ".hach" </> "settings.json") settings
-          root <- canonicalizePath workspace
-          let trust = LBS.unpack (Aeson.encode (Map.singleton root True))
+          trust <- trustWorkspace workspace
           withRejectingEndpoint workspace requests $ \testEnvironment endpointArgs -> do
             let command =
                   (proc executable (endpointArgs <> args))
                     { cwd = Just workspace
-                    , env = Just (("HACH_GOAL_TRUST", trust) : testEnvironment)
+                    , env = Just (trust : testEnvironment)
                     }
             readCreateProcessWithExitCode command ""
         hookLog workspace = lines <$> readFile (workspace </> "hooks.log")

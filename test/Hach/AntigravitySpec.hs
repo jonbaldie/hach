@@ -7,7 +7,7 @@ import Hach.Antigravity.Protocol
 import Hach.Antigravity.Runner
 import Hach.ExecutableFixture (HachResult(..), HachRun(..), hachExecutable, hachRun, runHach)
 import Hach.Inference
-import Hach.InferenceFixture (CapturedRequest(..), completion, replyJson, fixtureBaseUrl, fixtureRequests, sandboxEnvironment, sandboxSessionsDir, withInferenceFixture, withSandbox, writeWorkspaceFile)
+import Hach.InferenceFixture (CapturedRequest(..), completion, replyJson, fixtureBaseUrl, fixtureRequests, sandboxEnvironment, sandboxSessionsDir, trustWorkspace, withInferenceFixture, withSandbox, writeWorkspaceFile)
 import Hach.Interpreter.IO (IOEnv(..), IOEnvPermissions(..), newIOEnvWithPermissions, defaultIOEnvPermissions, setIOPermissionMode)
 import Hach.Sessions (defaultSessionsDir, listSessions, loadSession, saveSession, loadSessionAcpId, resolveSessionLoad, saveSessionAcpId, SessionTarget(..))
 import Hach.TUI.State (handleAgentEvent)
@@ -20,7 +20,6 @@ import qualified Control.Exception as Ex
 import Control.Exception (SomeException, bracket)
 import Control.Monad (forM_, unless, void, when)
 import qualified Data.Aeson as Aeson
-import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
@@ -34,7 +33,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
-import System.Directory (canonicalizePath, doesFileExist, getPermissions, removeFile, setOwnerExecutable, setPermissions)
+import System.Directory (doesFileExist, getPermissions, removeFile, setOwnerExecutable, setPermissions)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>), takeDirectory)
@@ -812,9 +811,8 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
       runJson [] ["/goal", "finish"] >>= expectJsonErrorNeedle "/goal"
 
       writeWorkspaceFile ws ".hach/settings.json" "{\"permission_rules\":[{\"action\":\"allow\",\"tool\":\"bash\"}]}"
-      root <- canonicalizePath ws
-      let trust = BC.unpack (LBS.toStrict (Aeson.encode (Aeson.object [Key.fromString root Aeson..= True])))
-      runJson [("HACH_GOAL_TRUST", trust)] ["hi"] >>= expectJsonErrorNeedle "permission_rules"
+      trust <- trustWorkspace ws
+      runJson [trust] ["hi"] >>= expectJsonErrorNeedle "permission_rules"
       removeFile (ws </> ".hach/settings.json")
 
       doesFileExist logFile `shouldReturn` False
