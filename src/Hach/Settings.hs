@@ -17,6 +17,10 @@ module Hach.Settings
   , loadLayeredSettings
   , loadLayeredSettingsWithUser
   , loadUserSettings
+  , TrustGate
+  , Withheld
+  , withholdUntrusted
+  , warnWithheld
   , GoalAvailability(..)
   , goalAvailability
   , goalUnavailableReason
@@ -46,7 +50,7 @@ import Data.Aeson.Types (Parser, explicitParseFieldMaybe, parseEither)
 import qualified Data.ByteString as BS
 import Data.Char (isUpper)
 import Data.Fixed (Pico)
-import Data.Foldable (asum)
+import Data.Foldable (asum, traverse_)
 import Data.List (sortOn)
 import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Map.Strict (Map)
@@ -60,7 +64,9 @@ import System.Directory (canonicalizePath, getHomeDirectory, listDirectory)
 import System.Environment (lookupEnv)
 import System.FilePath ((</>), takeDirectory, takeExtension, takeFileName)
 import System.Info (os)
-import System.IO.Error (isDoesNotExistError, tryIOError)
+import System.IO (stderr)
+import qualified Data.Text.IO as TIO
+import System.IO.Error (ioeGetErrorString, isDoesNotExistError, tryIOError)
 import System.Posix.Files (fileOwner, getFileStatus, getSymbolicLinkStatus, isRegularFile)
 import System.Posix.User (getEffectiveUserID)
 
@@ -298,13 +304,70 @@ loadLayeredSettingsWithUser workspace = do
   userLayer <- loadSettingsFromFile (userSettingsFile home)
   projectLayers <- traverse loadSettingsFromFile (projectSettingsFiles workspace)
   let stripProjectOnly s = s { setUsageLog = Nothing }
-      sanitizedProject = map (fmap (fmap stripProjectOnly)) projectLayers
-      combine userM projMs =
+      combine userM projMs = do
         let userSet = fromMaybe defaultSettings userM
-            workspaceSet = foldl mergeSettings defaultSettings (catMaybes projMs)
-            mergedSet = mergeSettings userSet workspaceSet
-        in (userSet, workspaceSet, mergedSet)
-  pure (combine <$> userLayer <*> sequence sanitizedProject)
+            projectSet = foldl mergeSettings defaultSettings (map stripProjectOnly (catMaybes projMs))
+        (workspaceSet, withheld) <- withholdUntrusted workspace trustGatedSettings projectSet
+        traverse_ (warnWithheld workspace ".hach settings") withheld
+        pure (userSet, workspaceSet, mergeSettings userSet workspaceSet)
+  traverse (uncurry combine) ((,) <$> userLayer <*> sequence projectLayers)
+
+-- | Workspace-supplied values withheld until the workspace is trusted, named
+-- as the user wrote them. Each entry clears its value from a layer.
+type TrustGate a = [(Text, a -> a)]
+
+trustGatedSettings :: TrustGate Settings
+trustGatedSettings =
+  [ ("hooks", \s -> s { setHooks = Map.empty })
+  , ("permission_mode", \s -> s { setPermissionMode = Nothing })
+  , ("permission_rules (allow and ask)", \s -> s { setPermissionRules = filter ((== RuleDeny) . prAction) (setPermissionRules s) })
+  , ("working_directories", \s -> s { setWorkingDirs = [] })
+  , ("llm_provider", \s -> s { setLlmProvider = Nothing })
+  , ("llm_base_url", \s -> s { setLlmBaseUrl = Nothing })
+  , ("critic.provider", \s -> s { setCritic = (setCritic s) { csProvider = Nothing } })
+  ]
+
+-- | What was cleared from a workspace layer, and why.
+data Withheld = Withheld ![Text] !WithheldReason
+
+data WithheldReason
+  = TrustNotSaved
+  | TrustDeniedByLauncher
+  | TrustUnverified !Text
+
+-- | Clear every gated value present in a workspace layer unless the
+-- workspace is trusted. Trust is consulted only when a gated value is present.
+withholdUntrusted :: Eq a => FilePath -> TrustGate a -> a -> IO (a, Maybe Withheld)
+withholdUntrusted workspace gate layer = case foldl withhold (layer, []) gate of
+  (_, []) -> pure (layer, Nothing)
+  (restricted, names) ->
+    maybe (layer, Nothing) (\reason -> (restricted, Just (Withheld names reason))) <$> withheldReason workspace
+  where
+    withhold (current, names) (name, clear) =
+      let cleared = clear current
+      in if cleared == current then (current, names) else (cleared, names ++ [name])
+
+warnWithheld :: FilePath -> Text -> Withheld -> IO ()
+warnWithheld workspace source (Withheld names reason) = do
+  shown <- either (const workspace) id <$> tryIOError (canonicalizePath workspace)
+  let place = " (" <> T.pack (show shown) <> ")"
+  TIO.hPutStrLn stderr $
+    "Warning: ignored " <> T.intercalate ", " names <> " from " <> source <> " because " <> case reason of
+      TrustNotSaved -> "this workspace is not trusted" <> place
+        <> ". Review its configuration, then run `hach goal trust` in that directory and restart to apply them."
+      TrustDeniedByLauncher -> "HACH_GOAL_TRUST denies this workspace" <> place
+        <> ". Saved approval cannot override it. To apply them, review the configuration, change that variable and restart."
+      TrustUnverified problem -> "Hach could not check trust for this workspace" <> place
+        <> ": " <> problem
+
+-- | Nothing only for explicit trust: a launcher decision in HACH_GOAL_TRUST,
+-- else saved approval. A failed check withholds.
+withheldReason :: FilePath -> IO (Maybe WithheldReason)
+withheldReason dir = either (Just . TrustUnverified . T.pack . ioeGetErrorString) id <$> tryIOError (do
+  workspace <- canonicalGoalWorkspace dir
+  launcherTrustDecision workspace >>= \case
+    Just trusted -> pure (if trusted then Nothing else Just TrustDeniedByLauncher)
+    Nothing -> (\saved -> if saved then Nothing else Just TrustNotSaved) <$> hasSavedGoalTrust workspace)
 
 data GoalAvailability
   = GoalAvailable
@@ -460,12 +523,8 @@ ifPresent action = do
 data GoalWorkspaceTrust = GoalTrusted | GoalTrustMissing | GoalTrustDenied
 
 goalWorkspaceTrust :: GoalWorkspace -> FilePath -> [FilePath] -> IO GoalWorkspaceTrust
-goalWorkspaceTrust workspace home extraLocal = do
-  raw <- lookupEnv "HACH_GOAL_TRUST"
-  decisions <- case raw of
-    Nothing -> pure Map.empty
-    Just value -> either (const invalidTrust) pure (Aeson.eitherDecodeStrict (TE.encodeUtf8 (T.pack value)))
-  case asum (map (`Map.lookup` decisions) ancestors) of
+goalWorkspaceTrust workspace home extraLocal =
+  launcherTrustDecision workspace >>= \case
     Just True -> pure GoalTrusted
     Just False -> pure GoalTrustDenied
     Nothing -> do
@@ -479,7 +538,6 @@ goalWorkspaceTrust workspace home extraLocal = do
   where
     path = goalWorkspacePath workspace
     ancestors = ancestorDirectories path
-    invalidTrust = ioError (userError "HACH_GOAL_TRUST must be a JSON object mapping workspace paths to booleans")
     hasProjectConfig dir
       | dir == home = pure False
       | otherwise = do
@@ -490,6 +548,17 @@ goalWorkspaceTrust workspace home extraLocal = do
             else do
               boundary <- pathExists (dir </> ".git")
               if boundary || parent == dir then pure False else hasProjectConfig parent
+
+-- | The nearest HACH_GOAL_TRUST decision covering the workspace, if any.
+launcherTrustDecision :: GoalWorkspace -> IO (Maybe Bool)
+launcherTrustDecision workspace = do
+  raw <- lookupEnv "HACH_GOAL_TRUST"
+  decisions <- case raw of
+    Nothing -> pure Map.empty
+    Just value -> either (const invalidTrust) pure (Aeson.eitherDecodeStrict (TE.encodeUtf8 (T.pack value)))
+  pure (asum (map (`Map.lookup` decisions) (ancestorDirectories (goalWorkspacePath workspace))))
+  where
+    invalidTrust = ioError (userError "HACH_GOAL_TRUST must be a JSON object mapping workspace paths to booleans")
 
 pathExists :: FilePath -> IO Bool
 pathExists path = isJust <$> ifPresent (getSymbolicLinkStatus path)

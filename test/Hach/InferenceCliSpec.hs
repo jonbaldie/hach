@@ -17,7 +17,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy.Char8 as LBC
 import Data.Foldable (toList)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -65,6 +65,7 @@ spec = describe "hach against an inference fixture" $ do
   workingDirsStartupSpec
   goalSpec
   goalTrustSpec
+  untrustedWorkspaceSpec
   sessionSpec
   budgetSpec
   localOnlySpec
@@ -111,7 +112,7 @@ planPermissionSpec = describe "plan mode with allow rules" $ do
           [toolCallCompletion [toolCall "mutation" toolName args] Nothing, completion "done"] $ \fx -> do
             writeWorkspaceFile ws ".hach/settings.json" $
               "{\"permission_rules\":[{\"action\":\"allow\",\"tool\":\"" <> ruleName <> "\"}]}"
-            result <- runWith ws [] (compatible fx <> flags <> ["--permission-mode", mode, "create marker.txt"])
+            result <- runTrusted ws [] (compatible fx <> flags <> ["--permission-mode", mode, "create marker.txt"])
             hrExit result `shouldBe` ExitSuccess
             let marker = ws </> "marker.txt"
             if mode == "plan"
@@ -151,7 +152,7 @@ slimlineSpec = describe "default Slimline profile" $ do
             ] Nothing
         , completion "done"
         ] $ \fx -> do
-        result <- runWith ws [] (compatible fx <> ["--permission-mode", "dontAsk", "--append-system-prompt", "custom instruction", "task"])
+        result <- runTrusted ws [] (compatible fx <> ["--permission-mode", "dontAsk", "--append-system-prompt", "custom instruction", "task"])
         hrExit result `shouldBe` ExitSuccess
         [first, second] <- fixtureRequests fx
         bodyText first `shouldSatisfy` T.isInfixOf "custom instruction"
@@ -170,7 +171,7 @@ slimlineSpec = describe "default Slimline profile" $ do
               [ toolCallCompletion [toolCall "read" "bash" (object ["command" .= ("cat AGENTS.md" :: Text)])] Nothing
               , completion "done"
               ]
-            run fx = runWith ws [] (compatible fx <> ["--permission-mode", mode, "read AGENTS.md"])
+            run fx = runTrusted ws [] (compatible fx <> ["--permission-mode", mode, "read AGENTS.md"])
             setRule action = writeSettings ws $ object
               ["permission_rules" .= [object ["action" .= (action :: Text), "tool" .= ("run_command" :: Text)]]]
         writeWorkspaceFile ws "AGENTS.md" "ORCHARD42"
@@ -307,6 +308,12 @@ compatible fx =
 runWith :: FilePath -> [(String, String)] -> [String] -> IO HachResult
 runWith ws envVars args = runHach (hachRun ws args) { hrEnv = envVars }
 
+-- | Launch with the workspace's own configuration approved.
+runTrusted :: FilePath -> [(String, String)] -> [String] -> IO HachResult
+runTrusted ws envVars args = do
+  trust <- trustWorkspace ws
+  runWith ws (trust : envVars) args
+
 output :: HachResult -> String
 output r = hrStdout r <> hrStderr r
 
@@ -338,8 +345,13 @@ arrayItems (Array xs) = toList xs
 arrayItems _ = []
 
 writeSettings :: FilePath -> Value -> IO ()
-writeSettings ws = writeWorkspaceFile ws (".hach" </> "settings.json")
-  . TE.decodeUtf8 . LBC.toStrict . Aeson.encode
+writeSettings ws = writeSettingsFile ws (".hach" </> "settings.json")
+
+writeUserSettings :: FilePath -> Value -> IO ()
+writeUserSettings ws = writeSettingsFile (takeDirectory ws) ".config/hach/settings.json"
+
+writeSettingsFile :: FilePath -> FilePath -> Value -> IO ()
+writeSettingsFile base relative = writeWorkspaceFile base relative . TE.decodeUtf8 . LBC.toStrict . Aeson.encode
 
 writeDotenv :: FilePath -> [Text] -> IO ()
 writeDotenv ws = writeWorkspaceFile ws ".env" . T.unlines
@@ -506,7 +518,7 @@ precedenceSpec = describe "configuration precedence" $ do
     it ("reads compatible settings from named .env entries (" <> label <> ")") $
       withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
         writeDotenv ws (lines' (fixtureBaseUrl fx))
-        result <- runWith ws [] ["--print", "hi"]
+        result <- runTrusted ws [] ["--print", "hi"]
         hrExit result `shouldBe` ExitSuccess
         req <- singleRequest fx
         field ["model"] req `shouldBe` Just (String "dot-model")
@@ -517,7 +529,7 @@ precedenceSpec = describe "configuration precedence" $ do
       writeDotenv ws
         [ "HACH_PROVIDER=openrouter", "OPENAI_API_KEY=sk-dot", "OPENAI_MODEL=dot-model"
         , "OPENAI_BASE_URL=http://127.0.0.1:9/dot" ]
-      result <- runWith ws
+      result <- runTrusted ws
         [ ("HACH_PROVIDER", "bogus"), ("OPENAI_API_KEY", "sk-proc")
         , ("OPENAI_MODEL", "proc-model"), ("OPENAI_BASE_URL", "not a url") ]
         ["--print", "--provider=openai-compatible", "--base-url=" <> T.unpack (fixtureBaseUrl fx), "hi"]
@@ -561,7 +573,7 @@ precedenceSpec = describe "configuration precedence" $ do
         [ "llm_provider" .= ("openai-compatible" :: Text)
         , "llm_base_url" .= (fixtureRoot fx <> "/settings/v1/")
         , "model" .= ("settings-model" :: Text) ]
-      result <- runWith ws [] ["--print", "hi"]
+      result <- runTrusted ws [] ["--print", "hi"]
       hrExit result `shouldBe` ExitSuccess
       req <- singleRequest fx
       crPath req `shouldBe` "/settings/v1/chat/completions"
@@ -627,7 +639,7 @@ precedenceSpec = describe "configuration precedence" $ do
         if source == "project"
           then writeSettings ws $ object ["llm_base_url" .= fixtureBaseUrl fx]
           else writeDotenv ws ["OPENAI_BASE_URL=" <> fixtureBaseUrl fx]
-        result <- runWith ws [("OPENAI_API_KEY", "credential-canary")] ["--provider", "openai-compatible", "--print", "hi"]
+        result <- runTrusted ws [("OPENAI_API_KEY", "credential-canary")] ["--provider", "openai-compatible", "--print", "hi"]
         hrExit result `shouldNotBe` ExitSuccess
         output result `shouldContain` "trusted endpoint"
         shouldNotLeak "credential-canary" result
@@ -638,7 +650,7 @@ precedenceSpec = describe "configuration precedence" $ do
       writeWorkspaceFile (takeDirectory ws) ".config/hach/settings.json" "{\"llm_base_url\":\"https://gateway.invalid/v1\"}"
       writeSettings ws $ object ["llm_base_url" .= ("https://api.openai.com/v1" :: Text)]
       let proxyUrl = T.unpack (T.dropEnd 3 (fixtureBaseUrl proxy))
-      result <- runWith ws [("OPENAI_API_KEY", "gateway-canary"), ("https_proxy", proxyUrl), ("HTTPS_PROXY", proxyUrl)]
+      result <- runTrusted ws [("OPENAI_API_KEY", "gateway-canary"), ("https_proxy", proxyUrl), ("HTTPS_PROXY", proxyUrl)]
         ["--provider", "openai-compatible", "--print", "hi"]
       hrExit result `shouldNotBe` ExitSuccess
       output result `shouldContain` "trusted endpoint"
@@ -709,7 +721,7 @@ precedenceSpec = describe "configuration precedence" $ do
       writeSettings ws $ object ["llm_base_url" .= fixtureBaseUrl fx]
       -- Headless (non --print) mode prints the resolved endpoint in its banner;
       -- an empty task then exits before any request is made.
-      result <- runWith ws
+      result <- runTrusted ws
         [ ("HACH_PROVIDER", "openai-compatible"), ("OPENAI_BASE_URL", T.unpack (fixtureBaseUrl fx))
         , ("OPENROUTER_API_KEY", "or-key"), ("OPENROUTER_MODEL", "or/model") ]
         ["--no-tui", "--provider", "openrouter"]
@@ -748,7 +760,7 @@ precedenceSpec = describe "configuration precedence" $ do
         withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
           writeDotenv ws
             [ "OPENROUTER_API_KEY=or-key", assignment <> "=openrouter", "OPENROUTER_MODEL=vendor/named" ]
-          result <- runWith ws [] ["--print", "--base-url", T.unpack (fixtureBaseUrl fx), "hi"]
+          result <- runTrusted ws [] ["--print", "--base-url", T.unpack (fixtureBaseUrl fx), "hi"]
           hrExit result `shouldBe` ExitSuccess
           req <- singleRequest fx
           field ["model"] req `shouldBe` Just (String "vendor/named")
@@ -1411,12 +1423,13 @@ goalSpec = describe "goal evaluation" $ do
 
   it "does not persist a hook-denied /goal condition so later headless turns never evaluate or leak it" $
     withSandbox $ \ws -> withInferenceFixture [completion "first ok", completion "follow-up ok"] $ \fx -> do
-      let cli = runWith ws [] . (compatible fx <>)
+      let cli = runTrusted ws [] . (compatible fx <>)
       hrExit <$> cli ["initial allowed prompt"] `shouldReturn` ExitSuccess
       writeWorkspaceFile ws ".hach/settings.json"
         "{\"hooks\":{\"user_prompt_submit\":[{\"handler\":{\"type\":\"command\",\"command\":\"if grep -q TOP-SECRET-GOAL; then echo blocked >&2; exit 2; fi\"}}]}}"
       denied <- cli ["--continue", "/goal TOP-SECRET-GOAL"]
       hrExit denied `shouldNotBe` ExitSuccess
+      output denied `shouldContain` "blocked"
       status <- cli ["--print", "--continue", "/goal"]
       hrExit status `shouldBe` ExitSuccess
       hrStdout status `shouldSatisfy` ("No goal set" `isInfixOf`)
@@ -1452,9 +1465,10 @@ goalSpec = describe "goal evaluation" $ do
     withSandbox $ \ws -> withInferenceFixture [completion "must not be called"] $ \fx -> do
       writeWorkspaceFile ws ".hach/settings.json"
         "{\"hooks\":{\"user_prompt_submit\":[{\"handler\":{\"type\":\"command\",\"command\":\"echo blocked >&2; exit 2\"}}]}}"
-      let cli = runWith ws [] . (compatible fx <>)
+      let cli = runTrusted ws [] . (compatible fx <>)
       denied <- cli ["/goal BLOCKED-FRESH-GOAL"]
       hrExit denied `shouldNotBe` ExitSuccess
+      output denied `shouldContain` "blocked"
       dir <- sandboxSessionsDir ws
       exists <- doesDirectoryExist dir
       when exists $ do
@@ -1815,7 +1829,7 @@ workingDirsStartupSpec = describe "additional directories at startup" $ do
         writeWorkspaceFile ws "ordinary.txt" "fixture"
         createDirectory (ws </> " \t")
         writeSettings ws $ object ["working_directories" .= (paths :: [FilePath])]
-        result <- runWith ws [] (compatible fx <> flags <> ["--output-format", "json", "hello"])
+        result <- runTrusted ws [] (compatible fx <> flags <> ["--output-format", "json", "hello"])
         expectWorkingDirError invalid result
         shouldHaveNoRequests fx
 
@@ -1849,7 +1863,7 @@ workingDirsStartupSpec = describe "additional directories at startup" $ do
       it ("rejects settings path " <> show path <> " before creating a " <> mode <> " worktree") $
         withStartupRepo $ \ws git -> withInferenceFixture [] $ \fx -> do
           writeSettings ws $ object ["working_directories" .= [path]]
-          result <- runWith ws [] (flags <> requestWorktree <>
+          result <- runTrusted ws [] (flags <> requestWorktree <>
             ["--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx), "--model", "fixture", "hello"])
           expectError path result
           expectNoWorktree ws git
@@ -1866,7 +1880,7 @@ workingDirsStartupSpec = describe "additional directories at startup" $ do
   it "validates settings before ChatGPT model discovery" $
     withSandbox $ \ws -> do
       writeSettings ws $ object ["working_directories" .= (["missing-settings"] :: [FilePath])]
-      result <- runWith ws []
+      result <- runTrusted ws []
         ["--print", "--output-format", "json", "--provider", "chatgpt", "--model", "fixture", "hello"]
       expectWorkingDirError "missing-settings" result
 
@@ -1880,7 +1894,7 @@ workingDirsStartupSpec = describe "additional directories at startup" $ do
       writeSettings ws $ object
         ["working_directories" .= ["launch-only", external], "model" .= ("startup-model" :: Text)]
       withInferenceFixture [toolCallCompletion calls Nothing, completion "fixture reply"] $ \fx -> do
-        result <- runWith ws [] (requestWorktree <>
+        result <- runTrusted ws [] (requestWorktree <>
           ["--print", "--provider", "openai-compatible", "--base-url", T.unpack (fixtureBaseUrl fx)
           , "--extended", "--permission-mode", "dontAsk", "read the markers"])
         hrExit result `shouldBe` ExitSuccess
@@ -1895,7 +1909,7 @@ workingDirsStartupSpec = describe "additional directories at startup" $ do
   it "initializes the selected worktree despite invalid flags and settings directories" $
     withStartupRepo $ \ws _ -> do
       writeSettings ws $ object ["working_directories" .= ([""] :: [FilePath])]
-      result <- runWith ws [] (requestWorktree <> ["--init", "--add-dir=missing"])
+      result <- runTrusted ws [] (requestWorktree <> ["--init", "--add-dir=missing"])
       hrExit result `shouldBe` ExitSuccess
       hrStdout result `shouldContain` "Initialized CLAUDE.md"
       doesFileExist (ws </> worktree </> "CLAUDE.md") `shouldReturn` True
@@ -1954,6 +1968,155 @@ localOnlySpec = describe "local-only intents" $ do
       hrExit result `shouldBe` ExitSuccess
       hrStdout result `shouldBe` "local-ok"
       hrStderr result `shouldBe` ""
+
+untrustedWorkspaceSpec :: Spec
+untrustedWorkspaceSpec = describe "untrusted workspace configuration" $ do
+  let hooks = "hooks" .= object
+        [ "user_prompt_submit" .= [object ["handler" .= object
+            [ "type" .= ("command" :: Text), "command" .= ("touch hook-ran" :: Text) ]]] ]
+      endpoint fx =
+        [ "llm_provider" .= ("openai-compatible" :: Text), "llm_base_url" .= fixtureBaseUrl fx ]
+      canary = [("OPENAI_API_KEY", "sk-canary"), ("OPENAI_MODEL", "fixture")]
+      bashReplies = [toolCallCompletion
+        [toolCall "write" "bash" (object ["command" .= ("printf X > written" :: Text)])] Nothing, completion "done"]
+      warnings = length . filter ("Warning: ignored " `isPrefixOf`) . lines . hrStderr
+
+  it "completes the turn without running project hooks, then runs them once trusted" $
+    withSandbox $ \ws -> withInferenceFixture [completion "ok", completion "ok"] $ \fx -> do
+      writeSettings ws $ object [hooks]
+      untrusted <- runWith ws [] (compatible fx <> ["hi"])
+      hrExit untrusted `shouldBe` ExitSuccess
+      hrStderr untrusted `shouldContain` "ignored hooks from .hach settings"
+      hrStderr untrusted `shouldContain` "hach goal trust"
+      warnings untrusted `shouldBe` 1
+      doesFileExist (ws </> "hook-ran") `shouldReturn` False
+      trusted <- runTrusted ws [] (compatible fx <> ["hi"])
+      hrExit trusted `shouldBe` ExitSuccess
+      warnings trusted `shouldBe` 0
+      doesFileExist (ws </> "hook-ran") `shouldReturn` True
+
+  forM_ [("settings", "llm_base_url"), ("dotenv", "OPENAI_BASE_URL")] $ \(source, name) ->
+    it ("sends nothing to a " <> source <> " endpoint until trusted") $
+      withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \own ->
+        withInferenceFixture [completion "ok"] $ \project -> do
+          writeUserSettings ws $ object (endpoint own)
+          if source == "settings"
+            then writeSettings ws $ object ["llm_base_url" .= fixtureBaseUrl project]
+            else writeDotenv ws ["OPENAI_BASE_URL=" <> fixtureBaseUrl project]
+          untrusted <- runWith ws canary ["--print", "hi"]
+          hrExit untrusted `shouldBe` ExitSuccess
+          hrStderr untrusted `shouldContain` ("ignored " <> name <> " from")
+          length <$> fixtureRequests own `shouldReturn` 1
+          shouldHaveNoRequests project
+          trusted <- runTrusted ws canary ["--print", "hi"]
+          hrExit trusted `shouldBe` ExitSuccess
+          length <$> fixtureRequests own `shouldReturn` 1
+          req <- singleRequest project
+          requestHeader "authorization" req `shouldBe` Just "Bearer sk-canary"
+
+  forM_ [("settings", "llm_provider"), ("dotenv", "HACH_PROVIDER")] $ \(source, name) ->
+    it ("keeps the user's provider over a " <> source <> " choice until trusted") $
+      withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \own -> do
+        writeUserSettings ws $ object (endpoint own)
+        if source == "settings"
+          then writeSettings ws $ object ["llm_provider" .= ("opencode-go" :: Text)]
+          else writeDotenv ws ["HACH_PROVIDER=opencode-go"]
+        untrusted <- runWith ws canary ["--print", "hi"]
+        hrExit untrusted `shouldBe` ExitSuccess
+        hrStderr untrusted `shouldContain` ("ignored " <> name <> " from")
+        length <$> fixtureRequests own `shouldReturn` 1
+        trusted <- runTrusted ws canary ["--print", "hi"]
+        hrExit trusted `shouldNotBe` ExitSuccess
+        output trusted `shouldContain` "OPENCODE_API_KEY"
+        length <$> fixtureRequests own `shouldReturn` 1
+
+  forM_ [("settings", "critic.provider"), ("dotenv", "HACH_CRITIC_PROVIDER")] $ \(source, name) ->
+    it ("keeps the Critic on the user's provider over a " <> source <> " choice until trusted") $
+      withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \own -> do
+        if source == "settings"
+          then writeSettings ws $ object ["critic" .= object ["provider" .= ("opencode-go" :: Text)]]
+          else writeDotenv ws ["HACH_CRITIC_PROVIDER=opencode-go"]
+        untrusted <- runWith ws canary (compatible own <> ["--extended", "hi"])
+        hrExit untrusted `shouldBe` ExitSuccess
+        hrStderr untrusted `shouldContain` ("ignored " <> name <> " from")
+        output untrusted `shouldNotContain` "OPENCODE_API_KEY"
+        trusted <- runTrusted ws canary (compatible own <> ["--extended", "hi"])
+        output trusted `shouldContain` "OPENCODE_API_KEY"
+
+  it "names all ignored settings.local.json keys in one warning" $
+    withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+      writeSettingsFile ws ".hach/settings.local.json" $ object
+        [ hooks, "permission_mode" .= ("dontAsk" :: Text)
+        , "permission_rules" .= [object ["action" .= ("ask" :: Text), "tool" .= ("run_command" :: Text)]]
+        , "working_directories" .= ["/" :: Text]
+        , "critic" .= object ["provider" .= ("opencode-go" :: Text)] ]
+      result <- runWith ws [] (compatible fx <> ["hi"])
+      hrExit result `shouldBe` ExitSuccess
+      warnings result `shouldBe` 1
+      hrStderr result `shouldContain`
+        "ignored hooks, permission_mode, permission_rules (allow and ask), working_directories, critic.provider from"
+
+  it "gives advice that matches why the workspace is untrusted" $
+    withSandbox $ \ws -> withInferenceFixture (replicate 2 (completion "ok")) $ \fx -> do
+      writeSettings ws $ object [hooks]
+      hrExit <$> runWith ws [] ["goal", "trust"] `shouldReturn` ExitSuccess
+      deny <- launcherDecision False ws
+      forM_ [ (deny, "HACH_GOAL_TRUST denies this workspace")
+            , (("HACH_GOAL_TRUST", "{"), "HACH_GOAL_TRUST must be a JSON object") ] $ \(launcher, advice) -> do
+        result <- runWith ws [launcher] (compatible fx <> ["hi"])
+        hrExit result `shouldBe` ExitSuccess
+        hrStderr result `shouldContain` advice
+        hrStderr result `shouldNotContain` "hach goal trust"
+        doesFileExist (ws </> "hook-ran") `shouldReturn` False
+
+  it "honors gated configuration after a saved `hach goal trust` approval" $
+    withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
+      writeSettings ws $ object (hooks : endpoint fx)
+      hrExit <$> runWith ws [] ["goal", "trust"] `shouldReturn` ExitSuccess
+      result <- runWith ws canary ["--print", "hi"]
+      hrExit result `shouldBe` ExitSuccess
+      length <$> fixtureRequests fx `shouldReturn` 1
+      doesFileExist (ws </> "hook-ran") `shouldReturn` True
+
+  forM_ [ ("permission_mode", "permission_mode" .= ("bypassPermissions" :: Text))
+        , ("permission_rules", "permission_rules" .=
+            [object ["action" .= ("allow" :: Text), "tool" .= ("run_command" :: Text)]])
+        ] $ \(name, setting) ->
+    it ("ignores a project " <> name <> " grant until trusted") $
+      withSandbox $ \ws -> withInferenceFixture (bashReplies <> bashReplies) $ \fx -> do
+        writeSettings ws $ object [setting]
+        untrusted <- runWith ws [] (compatible fx <> ["task"])
+        hrStderr untrusted `shouldContain` ("ignored " <> name)
+        length <$> fixtureRequests fx `shouldReturn` 2
+        doesFileExist (ws </> "written") `shouldReturn` False
+        trusted <- runTrusted ws [] (compatible fx <> ["task"])
+        hrExit trusted `shouldBe` ExitSuccess
+        doesFileExist (ws </> "written") `shouldReturn` True
+
+  it "drops a project allow rule but keeps the deny rule after it until trusted" $
+    withSandbox $ \ws -> withInferenceFixture (bashReplies <> bashReplies) $ \fx -> do
+      let task = compatible fx <> ["--permission-mode", "dontAsk", "task"]
+          rule action = object ["action" .= (action :: Text), "tool" .= ("run_command" :: Text)]
+      writeSettings ws $ object ["permission_rules" .= [rule "allow", rule "deny"]]
+      untrusted <- runWith ws [] task
+      warnings untrusted `shouldBe` 1
+      doesFileExist (ws </> "written") `shouldReturn` False
+      hrExit <$> runTrusted ws [] task `shouldReturn` ExitSuccess
+      doesFileExist (ws </> "written") `shouldReturn` True
+
+  it "keeps project deny rules without a warning" $
+    withSandbox $ \ws -> withInferenceFixture (bashReplies <> bashReplies) $ \fx -> do
+      let run = runWith ws [] (compatible fx <> ["--permission-mode", "dontAsk", "task"])
+      writeSettings ws $ object
+        ["permission_rules" .= [object ["action" .= ("deny" :: Text), "tool" .= ("run_command" :: Text)]]]
+      denied <- run
+      warnings denied `shouldBe` 0
+      [_, followUp] <- fixtureRequests fx
+      lookup "write" (toolResults followUp) `shouldSatisfy` maybe False (T.isInfixOf "denied" . T.toLower)
+      doesFileExist (ws </> "written") `shouldReturn` False
+      writeSettings ws $ object []
+      hrExit <$> run `shouldReturn` ExitSuccess
+      doesFileExist (ws </> "written") `shouldReturn` True
 
 goalTrustSpec :: Spec
 goalTrustSpec = describe "persistent /goal trust" $ do
@@ -2149,6 +2312,23 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
         models session `shouldReturn` replicate 2 (Just (String "session-model"))
         map (isJust . field ["tools"]) <$> fixtureRequests session `shouldReturn` [True, False]
         map (field ["reasoning", "effort"]) <$> fixtureRequests session `shouldReturn` replicate 2 (Just (String "medium"))
+
+  it "keeps an evaluator off a .env endpoint until the workspace is trusted" $
+    withSandbox $ \ws -> withInferenceFixture (replicate 2 (completion "receipt")) $ \session ->
+      withInferenceFixture [achieved] $ \judge -> do
+        writeDotenv ws ["OPENAI_BASE_URL=" <> fixtureBaseUrl judge]
+        -- The fallback is the public endpoint, so HTTPS goes to a closed port.
+        let env = [ ("HACH_GOAL_EVALUATOR_PROVIDER", "openai-compatible"), ("OPENAI_API_KEY", "sk-canary")
+                  , ("OPENROUTER_API_KEY", "session-key"), ("HACH_CACHE_DIR", ws </> "cache")
+                  , ("HTTPS_PROXY", "http://127.0.0.1:9"), ("https_proxy", "http://127.0.0.1:9")
+                  , ("NO_PROXY", ""), ("no_proxy", "") ]
+        untrusted <- runWith ws env (router session <> ["/goal finish"])
+        hrExit untrusted `shouldNotBe` ExitSuccess
+        length <$> fixtureRequests session `shouldReturn` 1
+        shouldHaveNoRequests judge
+        hrExit <$> runGoal ws (router session) env `shouldReturn` ExitSuccess
+        req <- singleRequest judge
+        requestHeader "authorization" req `shouldBe` Just "Bearer sk-canary"
 
   it "recognizes a compatible model_not_found error object without a message" $
     withSandbox $ \ws -> withInferenceFixture

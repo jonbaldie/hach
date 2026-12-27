@@ -323,7 +323,8 @@ def verify(binary, root):
         env = {'HOME': str(home), 'PATH': os.environ['PATH'], 'XDG_CONFIG_HOME': str(home / '.config'),
                'XDG_DATA_HOME': str(home / '.local' / 'share'), 'XDG_STATE_HOME': str(home / '.local' / 'state'),
                'TERM': 'xterm-256color', 'LANG': 'en_US.UTF-8', 'https_proxy': proxy, 'http_proxy': proxy,
-               'SSL_CERT_FILE': str(cert), 'OPENCODE_API_KEY': KEY}
+               'SSL_CERT_FILE': str(cert), 'OPENCODE_API_KEY': KEY,
+               'HACH_GOAL_TRUST': json.dumps({str(workspace.resolve()): True})}
         version = subprocess.check_output([binary, '--version'], env=env, text=True, timeout=8).strip().split()[-1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

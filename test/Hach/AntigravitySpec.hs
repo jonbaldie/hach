@@ -7,7 +7,7 @@ import Hach.Antigravity.Protocol
 import Hach.Antigravity.Runner
 import Hach.ExecutableFixture (HachResult(..), HachRun(..), hachExecutable, hachRun, runHach)
 import Hach.Inference
-import Hach.InferenceFixture (CapturedRequest(..), completion, replyJson, fixtureBaseUrl, fixtureRequests, sandboxEnvironment, sandboxSessionsDir, withInferenceFixture, withSandbox, writeWorkspaceFile)
+import Hach.InferenceFixture (CapturedRequest(..), completion, replyJson, fixtureBaseUrl, fixtureRequests, sandboxEnvironment, sandboxSessionsDir, trustWorkspace, withInferenceFixture, withSandbox, writeWorkspaceFile)
 import Hach.Interpreter.IO (IOEnv(..), IOEnvPermissions(..), newIOEnvWithPermissions, defaultIOEnvPermissions, setIOPermissionMode)
 import Hach.Sessions (defaultSessionsDir, listSessions, loadSession, saveSession, loadSessionAcpId, resolveSessionLoad, saveSessionAcpId, SessionTarget(..))
 import Hach.TUI.State (handleAgentEvent)
@@ -811,7 +811,8 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
       runJson [] ["/goal", "finish"] >>= expectJsonErrorNeedle "/goal"
 
       writeWorkspaceFile ws ".hach/settings.json" "{\"permission_rules\":[{\"action\":\"allow\",\"tool\":\"bash\"}]}"
-      runJson [] ["hi"] >>= expectJsonErrorNeedle "permission_rules"
+      trust <- trustWorkspace ws
+      runJson [trust] ["hi"] >>= expectJsonErrorNeedle "permission_rules"
       removeFile (ws </> ".hach/settings.json")
 
       doesFileExist logFile `shouldReturn` False

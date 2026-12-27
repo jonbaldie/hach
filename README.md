@@ -77,7 +77,7 @@ To keep a provider and model across shells, set `llm_provider` and `model` in `~
 }
 ```
 
-Set a project default model or provider in `.hach/settings.json` to override your user default. Hach combines permission rules and hooks across settings files. Use `.hach/settings.local.json` for personal project overrides and keep it out of Git. Command-line flags take precedence over environment variables, `.env`, and settings files. Keep API keys out of settings and version control.
+Set a project default model or provider in `.hach/settings.json` to override your user default. Hach ignores project hooks, permission grants, extra directories, and provider or endpoint choices, including those in `.env`, until you review them and run [`hach goal trust`](docs/goal-trust.md#configuration-that-needs-approval) in that directory. Hach combines permission rules and hooks across settings files. Use `.hach/settings.local.json` for personal project overrides and keep it out of Git. Command-line flags take precedence over environment variables, `.env`, and settings files. Keep API keys out of settings and version control.
 
 **If upgrading from 0.1.26 or earlier**, copy your Hach policy from the settings files you used before. Include `permission_mode`, `permission_rules`, native hooks (such as `pre_tool_use`), and any `disableAllHooks` restriction. Nothing imports them automatically.
 

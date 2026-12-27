@@ -1,6 +1,17 @@
-# `/goal` trust and hook policy
+# Workspace trust and hook policy
 
-Hach checks workspace trust and hook policy before it runs `/goal`. Goal approval does not change ordinary hook execution, tool permissions, or settings loading. Hach does not use Pi's trust store.
+Hach checks workspace trust before it runs `/goal` and before it applies configuration that a repository could use to run commands or redirect your API keys. One approval covers both. Hach does not use Pi's trust store.
+
+## Configuration that needs approval
+
+Until you approve a workspace, Hach ignores these values and prints a warning to stderr that names them:
+
+- `hooks`, `permission_mode`, `allow` and `ask` entries in `permission_rules`, `working_directories`, `llm_provider`, `llm_base_url`, and `critic.provider` in `.hach/settings.json` and `.hach/settings.local.json`
+- `HACH_PROVIDER`, `OPENAI_BASE_URL`, and `HACH_CRITIC_PROVIDER` in the workspace's `.env`
+
+Project `deny` rules still apply, and approval does not change how Hach treats other project settings. Command-line flags, shell environment variables, and `~/.config/hach/settings.json` do not need approval. The settings files must still be valid: a value Hach cannot parse stops startup even in an unapproved workspace.
+
+To apply the ignored values, review the files, approve the workspace, and restart Hach. If you approve in the `/goal` prompt, a goal evaluator that uses a different provider reads the workspace's `.env` endpoint straight away. If `HACH_GOAL_TRUST` denies the workspace, change that variable instead.
 
 ## Approve a workspace
 
@@ -10,7 +21,7 @@ For headless use, review the workspace configuration, then run `hach goal trust`
 
 Saved approval covers the exact canonical directory. Child directories, sibling directories, and linked worktrees need their own approval if their resources require it. A symlink to an approved directory resolves to the same workspace. If both the current directory and the launch directory need approval, Hach prompts for each one. Declining the second prompt does not undo the first approval.
 
-To remove saved approval, run `hach goal untrust` from the same directory. Both commands run before loading project configuration or contacting the model provider. Hach stores the approval in a private `~/.hach-goal-trust` directory outside the workspace and Git checkouts. It uses the launching process's absolute `HOME` and rejects symlinked or insecure storage. Review configuration changes before using `/goal` again.
+To remove saved approval, run `hach goal untrust` from the same directory. Both commands run before loading project configuration or contacting the model provider. Hach stores the approval in a private `~/.hach-goal-trust` directory outside the workspace and Git checkouts. It uses the launching process's absolute `HOME` and rejects symlinked or insecure storage. Approval covers later changes to the workspace's configuration, so review them when you pull.
 
 ## Launcher overrides
 

@@ -1602,7 +1602,7 @@ headlessAskBlockedMessage mode authorities =
 
 headlessAskRecovery :: PermissionMode -> [ToolAuthority] -> Text
 headlessAskRecovery mode authorities =
-  " Run interactively. For built-in Hach tools, add a matching allow rule under permission_rules in .hach/settings.json."
+  " Run interactively. For built-in Hach tools, add a matching allow rule under permission_rules in .hach/settings.json and approve the workspace with `hach goal trust`."
     <> guidance
   where
     guidance

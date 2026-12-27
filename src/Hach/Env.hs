@@ -22,6 +22,7 @@ module Hach.Env
   , inferenceEnvNames
   , resolveInferenceConfig
   , readDotEnv
+  , withholdUntrustedDotEnv
   , resolveStoredInferenceConfig
   , resolveConfigWith
   , resolveConfigWithSettings
@@ -58,6 +59,10 @@ import Hach.Settings
   , loadUserSettings
   , parseSessionEffortLevel
   , renderSettingsError
+  , TrustGate
+  , Withheld
+  , warnWithheld
+  , withholdUntrusted
   )
 import Hach.Inference
   ( InferenceConnection
@@ -85,17 +90,20 @@ import Data.Functor.Identity (runIdentity)
 import Control.Applicative ((<|>))
 import Data.Bifunctor (first)
 import Data.List (isPrefixOf)
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Traversable (for)
 import Data.Char (isSpace)
 import Data.Fixed (Pico)
+import Data.Foldable (traverse_)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Control.Monad.Trans.Class (lift)
 import System.Environment (lookupEnv)
+import System.FilePath (takeDirectory)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, tryIOError)
 
 -- | Parsed environment configuration for running the agent harness.
@@ -213,20 +221,28 @@ parseLineTwoModel rawLines =
 
 -- | Parse key-value pairs from .env content, respecting comments and quotes.
 parseEnvContent :: Text -> Map Text Text
-parseEnvContent content =
-  let ls = T.lines content
-      pairs = [ (T.strip k, clean (T.drop 1 v))
-              | line <- ls
-              , let trimmed = stripExport (T.strip line)
-              , not (T.null trimmed)
-              , not (T.isPrefixOf "#" trimmed)
-              , let (k, v) = T.breakOn "=" trimmed
-              , not (T.null v)
-              ]
-  in Map.fromList pairs
+parseEnvContent = Map.fromList . mapMaybe dotEnvAssignment . T.lines
+
+dotEnvAssignment :: Text -> Maybe (Text, Text)
+dotEnvAssignment line
+  | T.null value || "#" `T.isPrefixOf` trimmed = Nothing
+  | otherwise = Just (T.strip name, clean (T.drop 1 value))
   where
+    trimmed = stripExport (T.strip line)
+    (name, value) = T.breakOn "=" trimmed
     clean = T.dropAround (\c -> c == '"' || c == '\'' || isSpace c)
     stripExport s = fromMaybe s (T.stripPrefix "export " s)
+
+-- | Endpoint-selecting .env entries an untrusted workspace may not supply.
+-- A withheld line is blanked so line two keeps its position.
+trustGatedDotEnv :: TrustGate Text
+trustGatedDotEnv = [(name, blankAssignments name) | name <- ["HACH_PROVIDER", "OPENAI_BASE_URL", "HACH_CRITIC_PROVIDER"]]
+  where
+    blankAssignments name = T.intercalate "\n" . map (blankIf name) . T.splitOn "\n"
+    blankIf name line = if (fst <$> dotEnvAssignment line) == Just name then "" else line
+
+withholdUntrustedDotEnv :: FilePath -> Text -> IO (Text, Maybe Withheld)
+withholdUntrustedDotEnv path = withholdUntrusted (takeDirectory path) trustGatedDotEnv
 
 -- | Command-line choices that shape the inference connection. Values are
 -- raw: they are validated during resolution, after precedence is applied.
@@ -450,7 +466,9 @@ resolveEnvConfigSnapshot
 resolveEnvConfigSnapshot flags mDotEnvPath mPreloadedSettings = runExceptT $ do
   content <- case mDotEnvPath of
     Nothing -> pure Nothing
-    Just path -> ExceptT (first (EnvDotEnvInvalid path . ioeGetErrorString) <$> tryIOError (readDotEnv path))
+    Just path -> do
+      raw <- ExceptT (first (EnvDotEnvInvalid path . ioeGetErrorString) <$> tryIOError (readDotEnv path))
+      lift (traverse (restrictDotEnv path) raw)
   (userSettings, workspaceSettings, layeredSettings) <-
     ExceptT (first EnvSettingsInvalid <$> maybe (loadLayeredSettingsWithUser ".") (pure . Right) mPreloadedSettings)
   ExceptT $ do
@@ -458,6 +476,12 @@ resolveEnvConfigSnapshot flags mDotEnvPath mPreloadedSettings = runExceptT $ do
     let snapshot = StartupEnvSnapshot processEnv (maybe Map.empty parseEnvContent content) userSettings workspaceSettings
     fmap (, snapshot) . first EnvConfigUnresolved
       <$> resolveStoredInferenceConfig flags processEnv content layeredSettings
+
+restrictDotEnv :: FilePath -> Text -> IO Text
+restrictDotEnv path content = do
+  (kept, withheld) <- withholdUntrustedDotEnv path content
+  traverse_ (warnWithheld (takeDirectory path) ".env") withheld
+  pure kept
 
 -- An alternate catalog must not send process or saved credentials to an
 -- endpoint supplied by the workspace. The startup connection is reused as-is.

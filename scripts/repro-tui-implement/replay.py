@@ -39,6 +39,7 @@ reset={'git':cmd(['git','status','--porcelain']),'tests':cmd(['python3','-m','un
 assert reset['git']['stdout']=='' and reset['tests']['code']!=0
 (run/'reset.json').write_text(json.dumps(reset,indent=2))
 env=os.environ.copy()
+env['HACH_GOAL_TRUST']=json.dumps({str(project.resolve()):True})
 if not env.get('OPENROUTER_API_KEY'):
     for line in (REPO/'.env').read_text().splitlines():
         if line.startswith('OPENROUTER_API_KEY='): env['OPENROUTER_API_KEY']=line.split('=',1)[1].strip().strip('\"\'')
