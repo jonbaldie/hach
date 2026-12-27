@@ -1,0 +1,42 @@
+Hach workspace trust: verification of 96f0e16f77b38cfba266a9ca0dadb7bc2d723556
+Host: macOS arm64, GHC 9.12.1
+
+Test suite: 1879 examples, 0 failures, 1 pending (needs root)
+Acceptance scripts, all exit 0:
+  repro-191
+  repro-288
+  repro-goal-interrupt
+  repro-goal-save-error
+  test-autocompact
+  test-autocompact-tui
+  test-foreground-output
+  test-hook-warning
+  test-model-switch-tui
+  test-opencode-go
+  test-session-reads
+  test-update
+  test-xai-oauth
+Static checks: check-sync-exceptions PASS, check-wide-glyphs PASS, complexity spec PASS
+
+Untrusted clone, project settings: no hook ran, no request sent
+Untrusted clone, .env endpoint: no request sent
+Same clones after approval: hook ran, configured endpoint used
+
+# New clone with a project hook; nothing listens at the demo endpoint
+$ hach --provider openai-compatible --base-url http://127.0.0.1:9/v1 --model demo -p "hi"
+OpenAI-compatible API request failed: could not connect to http://127.0.0.1:9/v1/chat/completions (Network.Socket.connect: <socket: 17>: does not exist (Connection refused))
+Warning: ignored hooks from .hach settings because this workspace is not trusted ("/tmp/demo-repo"). Review its configuration, then run `hach goal trust` in that directory and restart to apply them.
+
+[Agent Error]: OpenAI-compatible API request failed: could not connect to http://127.0.0.1:9/v1/chat/completions (Network.Socket.connect: <socket: 17>: does not exist (Connection refused))
+$ ls hook-ran
+ls: hook-ran: No such file or directory
+
+# After reviewing and approving
+$ hach goal trust
+Saved workspace approval for "/tmp/demo-repo"
+$ hach --provider openai-compatible --base-url http://127.0.0.1:9/v1 --model demo -p "hi"
+OpenAI-compatible API request failed: could not connect to http://127.0.0.1:9/v1/chat/completions (Network.Socket.connect: <socket: 17>: does not exist (Connection refused))
+
+[Agent Error]: OpenAI-compatible API request failed: could not connect to http://127.0.0.1:9/v1/chat/completions (Network.Socket.connect: <socket: 17>: does not exist (Connection refused))
+$ ls hook-ran
+hook-ran
