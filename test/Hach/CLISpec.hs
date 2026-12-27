@@ -1013,11 +1013,13 @@ headlessCliSpec = describe "headless CLI prompt acquisition" $ do
         runWithHooks executable workspace requests settings args = do
           createDirectoryIfMissing True (workspace </> ".hach")
           writeFile (workspace </> ".hach" </> "settings.json") settings
+          root <- canonicalizePath workspace
+          let trust = LBS.unpack (Aeson.encode (Map.singleton root True))
           withRejectingEndpoint workspace requests $ \testEnvironment endpointArgs -> do
             let command =
                   (proc executable (endpointArgs <> args))
                     { cwd = Just workspace
-                    , env = Just testEnvironment
+                    , env = Just (("HACH_GOAL_TRUST", trust) : testEnvironment)
                     }
             readCreateProcessWithExitCode command ""
         hookLog workspace = lines <$> readFile (workspace </> "hooks.log")

@@ -59,7 +59,7 @@ def verify(binary, root, stack):
     env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL', 'TMPDIR') if k in os.environ}
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / '.config'), TERM='xterm-256color',
                GHCRTS='-N2', OPENROUTER_API_KEY='token-OR', OPENAI_API_KEY='token-OAI',
-               OPENAI_BASE_URL=second_url)
+               OPENAI_BASE_URL=second_url, HACH_GOAL_TRUST=json.dumps({str(workspace.resolve()): True}))
 
     socket = root / 'catalog.sock'
 

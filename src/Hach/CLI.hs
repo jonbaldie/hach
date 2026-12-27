@@ -380,7 +380,7 @@ cliHelpText = unlines $
   , "Antigravity (Google AI subscription): hach auth login antigravity; hach auth models antigravity"
   , "  Use --provider antigravity [--model ID]. Runs tools via Antigravity (agy)."
   , ""
-  , "Workspace /goal approval:"
+  , "Workspace trust (/goal and project hooks, permission grants, extra directories and provider settings):"
   , "  hach goal trust    Save approval for the current directory after reviewing it."
   , "  hach goal untrust  Remove saved approval for the current directory."
   , "  Saved approval applies only to this directory. Restart with your usual launch command."

@@ -53,7 +53,8 @@ def run(binary, mode, interaction, write=False, ask=False):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         env = {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY", "OPENROUTER_API_KEY")}
-        env.update(HOME=tmp, GHCRTS="-N2")
+        env.update(HOME=tmp, GHCRTS="-N2",
+                   HACH_GOAL_TRUST=json.dumps({str(workspace.resolve()): True}))
         try:
             result = subprocess.run([
                 binary, "-p", "--extended", "--provider", "openai-compatible", "--base-url",

@@ -43,7 +43,7 @@ import Hach.Critic
   , resolveLiveCriticWithCatalog
   )
 import Hach.ChatGPT.Responses (ResponsesReplay, sendChatGPTResponsesWithRetry)
-import Hach.Env (EnvConfig(envConnection, envModel), InferenceFlags(..), StartupConfig, inferenceEnvNames, noInferenceFlags, readDotEnv, resolveStoredInferenceConfig)
+import Hach.Env (EnvConfig(envConnection, envModel), InferenceFlags(..), StartupConfig, inferenceEnvNames, noInferenceFlags, readDotEnv, resolveStoredInferenceConfig, withholdUntrustedDotEnv)
 import qualified Hach.Git as Git
 import Hach.Hooks (executeHooks)
 import Hach.Memory (ProjectInitializationResult(..), initializeWorkspaceInstructionsFile, loadHierarchicalMemory, resolveMemoryImports)
@@ -634,7 +634,8 @@ resolveEvaluatorProviderConfig
   :: IOEnv -> Maybe Text -> InferenceInterface -> IO (Either String StartupConfig)
 resolveEvaluatorProviderConfig env modelOverride iface = do
   vars <- mapM (\name -> fmap (name,) <$> nonBlankEnv (T.unpack name)) inferenceEnvNames
-  dotEnv <- try (readDotEnv (ioWorkspace env </> ".env")) :: IO (Either IOException (Maybe Text))
+  let dotEnvPath = ioWorkspace env </> ".env"
+  dotEnv <- try (readDotEnv dotEnvPath >>= traverse (fmap fst . withholdUntrustedDotEnv dotEnvPath)) :: IO (Either IOException (Maybe Text))
   let flags = noInferenceFlags
         { flagProvider = Just (interfaceName iface)
         , flagModel = if iface == InterfaceOpenCodeGo then modelOverride else modelOverride <|> Just (ioModel env)

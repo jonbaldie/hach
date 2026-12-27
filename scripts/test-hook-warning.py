@@ -55,7 +55,8 @@ def fixture(root, label, command, background):
     (workspace / 'sample.txt').write_text('fixture file contents\n', encoding='utf-8')
     env = dict(PATH=os.environ['PATH'], HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'),
                CLAUDE_CONFIG_DIR=str(root / 'claude'), GHCRTS='-N2', TERM='xterm-256color',
-               LC_ALL='C.UTF-8', FIXTURE_HOOK_ENV='fixture-private-stderr')
+               LC_ALL='C.UTF-8', FIXTURE_HOOK_ENV='fixture-private-stderr',
+               HACH_GOAL_TRUST=json.dumps({str(workspace.resolve()): True}))
     return workspace, env
 
 

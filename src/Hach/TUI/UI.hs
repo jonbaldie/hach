@@ -776,7 +776,7 @@ goalTrustRows :: Int -> GoalTrustPrompt -> [Text]
 goalTrustRows width prompt =
   wrapWords width "Review the configuration in this directory first."
     ++ wrapToDisplayWidth width (T.pack (show (goalWorkspacePath (gtpWorkspace prompt))))
-    ++ wrapWords width "Approval is saved for this directory."
+    ++ wrapWords width "Approval is saved for this directory. After a restart it also enables project hooks, permission grants, extra directories and provider settings."
     ++ [elideDisplay width ("Goal: " <> T.pack (show (gtpCondition prompt))), ""]
     ++ wrapWords width "y trust and continue    n / Esc cancel"
 

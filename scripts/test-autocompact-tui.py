@@ -40,7 +40,8 @@ def batch_tui(root, binary, replies, args):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 130, 0, 0))
         env = dict(PATH=os.environ['PATH'], HOME=str(root.parent), CLAUDE_CONFIG_DIR=str(root.parent),
-                   TERM='xterm-256color', GHCRTS='-N2', LC_ALL='C.UTF-8')
+                   TERM='xterm-256color', GHCRTS='-N2', LC_ALL='C.UTF-8',
+                   HACH_GOAL_TRUST=json.dumps({str(root.resolve()): True}))
         cmd = [binary, '--provider', 'openai-compatible', '--model', 'fixture', '--base-url',
                f'http://127.0.0.1:{server.server_port}/v1', '--permission-mode', 'dontAsk', *args, 'check the files']
         try:

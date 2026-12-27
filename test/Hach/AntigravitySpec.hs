@@ -20,6 +20,7 @@ import qualified Control.Exception as Ex
 import Control.Exception (SomeException, bracket)
 import Control.Monad (forM_, unless, void, when)
 import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
@@ -33,7 +34,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
-import System.Directory (doesFileExist, getPermissions, removeFile, setOwnerExecutable, setPermissions)
+import System.Directory (canonicalizePath, doesFileExist, getPermissions, removeFile, setOwnerExecutable, setPermissions)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>), takeDirectory)
@@ -811,7 +812,9 @@ cliAndTuiAcceptanceSpec = describe "CLI, headless, session lock, and PTY TUI int
       runJson [] ["/goal", "finish"] >>= expectJsonErrorNeedle "/goal"
 
       writeWorkspaceFile ws ".hach/settings.json" "{\"permission_rules\":[{\"action\":\"allow\",\"tool\":\"bash\"}]}"
-      runJson [] ["hi"] >>= expectJsonErrorNeedle "permission_rules"
+      root <- canonicalizePath ws
+      let trust = BC.unpack (LBS.toStrict (Aeson.encode (Aeson.object [Key.fromString root Aeson..= True])))
+      runJson [("HACH_GOAL_TRUST", trust)] ["hi"] >>= expectJsonErrorNeedle "permission_rules"
       removeFile (ws </> ".hach/settings.json")
 
       doesFileExist logFile `shouldReturn` False

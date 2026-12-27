@@ -180,9 +180,9 @@ dispatchAuthModels provider = case authAgent provider of
 
 dispatchGoalSubcommand :: [String] -> IO ()
 dispatchGoalSubcommand ["trust"] =
-  runGoalTrust TrustWorkspace "Saved /goal approval for "
+  runGoalTrust TrustWorkspace "Saved workspace approval for "
 dispatchGoalSubcommand ["untrust"] =
-  runGoalTrust UntrustWorkspace "Removed saved /goal approval for "
+  runGoalTrust UntrustWorkspace "Removed saved workspace approval for "
 dispatchGoalSubcommand (action : _)
   | action `elem` ["trust", "untrust"] =
       dieCommand "Usage: hach goal {trust|untrust}"
