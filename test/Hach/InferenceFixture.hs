@@ -335,6 +335,7 @@ sandboxEnvironment workspace extra = do
              ]
         || "OPENROUTER_" `isPrefixOf` name
         || "OPENAI_" `isPrefixOf` name
+        || "OPENCODE_" `isPrefixOf` name
         || "HACH_CRITIC_" `isPrefixOf` name
 
 -- | A fresh empty workspace inside a fresh home directory, removed

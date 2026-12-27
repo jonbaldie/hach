@@ -1423,12 +1423,13 @@ goalSpec = describe "goal evaluation" $ do
 
   it "does not persist a hook-denied /goal condition so later headless turns never evaluate or leak it" $
     withSandbox $ \ws -> withInferenceFixture [completion "first ok", completion "follow-up ok"] $ \fx -> do
-      let cli = runWith ws [] . (compatible fx <>)
+      let cli = runTrusted ws [] . (compatible fx <>)
       hrExit <$> cli ["initial allowed prompt"] `shouldReturn` ExitSuccess
       writeWorkspaceFile ws ".hach/settings.json"
         "{\"hooks\":{\"user_prompt_submit\":[{\"handler\":{\"type\":\"command\",\"command\":\"if grep -q TOP-SECRET-GOAL; then echo blocked >&2; exit 2; fi\"}}]}}"
       denied <- cli ["--continue", "/goal TOP-SECRET-GOAL"]
       hrExit denied `shouldNotBe` ExitSuccess
+      output denied `shouldContain` "blocked"
       status <- cli ["--print", "--continue", "/goal"]
       hrExit status `shouldBe` ExitSuccess
       hrStdout status `shouldSatisfy` ("No goal set" `isInfixOf`)
@@ -1464,9 +1465,10 @@ goalSpec = describe "goal evaluation" $ do
     withSandbox $ \ws -> withInferenceFixture [completion "must not be called"] $ \fx -> do
       writeWorkspaceFile ws ".hach/settings.json"
         "{\"hooks\":{\"user_prompt_submit\":[{\"handler\":{\"type\":\"command\",\"command\":\"echo blocked >&2; exit 2\"}}]}}"
-      let cli = runWith ws [] . (compatible fx <>)
+      let cli = runTrusted ws [] . (compatible fx <>)
       denied <- cli ["/goal BLOCKED-FRESH-GOAL"]
       hrExit denied `shouldNotBe` ExitSuccess
+      output denied `shouldContain` "blocked"
       dir <- sandboxSessionsDir ws
       exists <- doesDirectoryExist dir
       when exists $ do
@@ -2041,7 +2043,7 @@ untrustedWorkspaceSpec = describe "untrusted workspace configuration" $ do
         trusted <- runTrusted ws canary (compatible own <> ["--extended", "hi"])
         output trusted `shouldContain` "OPENCODE_API_KEY"
 
-  it "names every gated key in settings.local.json in one warning" $
+  it "names all ignored settings.local.json keys in one warning" $
     withSandbox $ \ws -> withInferenceFixture [completion "ok"] $ \fx -> do
       writeSettingsFile ws ".hach/settings.local.json" $ object
         [ hooks, "permission_mode" .= ("dontAsk" :: Text)
@@ -2090,6 +2092,17 @@ untrustedWorkspaceSpec = describe "untrusted workspace configuration" $ do
         trusted <- runTrusted ws [] (compatible fx <> ["task"])
         hrExit trusted `shouldBe` ExitSuccess
         doesFileExist (ws </> "written") `shouldReturn` True
+
+  it "drops a project allow rule but keeps the deny rule after it until trusted" $
+    withSandbox $ \ws -> withInferenceFixture (bashReplies <> bashReplies) $ \fx -> do
+      let task = compatible fx <> ["--permission-mode", "dontAsk", "task"]
+          rule action = object ["action" .= (action :: Text), "tool" .= ("run_command" :: Text)]
+      writeSettings ws $ object ["permission_rules" .= [rule "allow", rule "deny"]]
+      untrusted <- runWith ws [] task
+      warnings untrusted `shouldBe` 1
+      doesFileExist (ws </> "written") `shouldReturn` False
+      hrExit <$> runTrusted ws [] task `shouldReturn` ExitSuccess
+      doesFileExist (ws </> "written") `shouldReturn` True
 
   it "keeps project deny rules without a warning" $
     withSandbox $ \ws -> withInferenceFixture (bashReplies <> bashReplies) $ \fx -> do
@@ -2299,6 +2312,23 @@ evaluatorOverrideSpec = describe "goal evaluator model lookup" $ do
         models session `shouldReturn` replicate 2 (Just (String "session-model"))
         map (isJust . field ["tools"]) <$> fixtureRequests session `shouldReturn` [True, False]
         map (field ["reasoning", "effort"]) <$> fixtureRequests session `shouldReturn` replicate 2 (Just (String "medium"))
+
+  it "keeps an evaluator off a .env endpoint until the workspace is trusted" $
+    withSandbox $ \ws -> withInferenceFixture (replicate 2 (completion "receipt")) $ \session ->
+      withInferenceFixture [achieved] $ \judge -> do
+        writeDotenv ws ["OPENAI_BASE_URL=" <> fixtureBaseUrl judge]
+        -- The fallback is the public endpoint, so HTTPS goes to a closed port.
+        let env = [ ("HACH_GOAL_EVALUATOR_PROVIDER", "openai-compatible"), ("OPENAI_API_KEY", "sk-canary")
+                  , ("OPENROUTER_API_KEY", "session-key"), ("HACH_CACHE_DIR", ws </> "cache")
+                  , ("HTTPS_PROXY", "http://127.0.0.1:9"), ("https_proxy", "http://127.0.0.1:9")
+                  , ("NO_PROXY", ""), ("no_proxy", "") ]
+        untrusted <- runWith ws env (router session <> ["/goal finish"])
+        hrExit untrusted `shouldNotBe` ExitSuccess
+        length <$> fixtureRequests session `shouldReturn` 1
+        shouldHaveNoRequests judge
+        hrExit <$> runGoal ws (router session) env `shouldReturn` ExitSuccess
+        req <- singleRequest judge
+        requestHeader "authorization" req `shouldBe` Just "Bearer sk-canary"
 
   it "recognizes a compatible model_not_found error object without a message" $
     withSandbox $ \ws -> withInferenceFixture
