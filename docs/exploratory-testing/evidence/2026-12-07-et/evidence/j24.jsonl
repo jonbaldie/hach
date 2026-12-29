@@ -1,0 +1,3 @@
+{"label": "allowlist-public-only", "exit": 0, "tool_result": {"content": "Exit Code: 0\nSTDOUT:\nSECRET=shh-secret-123 PUBLIC=public-456 PATHSET=yes\n\nSTDERR:\n(empty)\n", "name": "run_command", "role": "tool", "tool_call_id": "c1"}}
+{"label": "allowlist-both", "exit": 0, "tool_result": {"content": "Exit Code: 0\nSTDOUT:\nSECRET=shh-secret-123 PUBLIC=public-456 PATHSET=yes\n\nSTDERR:\n(empty)\n", "name": "run_command", "role": "tool", "tool_call_id": "c1"}}
+{"label": "no-allowlist-default", "exit": 0, "tool_result": {"content": "Exit Code: 0\nSTDOUT:\nSECRET=shh-secret-123 PUBLIC=public-456 PATHSET=yes\n\nSTDERR:\n(empty)\n", "name": "run_command", "role": "tool", "tool_call_id": "c1"}}

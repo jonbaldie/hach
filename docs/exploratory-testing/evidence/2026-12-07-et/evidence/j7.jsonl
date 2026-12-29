@@ -1,0 +1,9 @@
+{"label": "maxturns-1", "exit": 1, "stdout": "{\"error\":\"max_turns\",\"turns\":1}\n", "stderr": "\n[Agent Error]: Maximum turns exceeded\n", "nreq": 1}
+{"label": "budget-mid", "exit": 0, "stdout": "{\"answer\":\"done\"}\n", "stderr": "", "nreq": 2}
+{"label": "http-500", "exit": 1, "stdout": "{\"error\":\"OpenAI-compatible API error (HTTP 500): fixture outage\"}\n", "stderr": "\n[Agent Error]: OpenAI-compatible API error (HTTP 500): fixture outage\n", "nreq": 1}
+{"label": "malformed-body", "exit": 1, "stdout": "{\"error\":\"OpenAI-compatible API response JSON parse failure: Unexpected \\\"not json at all\\\", expecting JSON value\"}\n", "stderr": "\n[Agent Error]: OpenAI-compatible API response JSON parse failure: Unexpected \"not json at all\", expecting JSON value\n"}
+{"label": "skill-invoke", "exit": 0, "stdout": "{\"answer\":\"skill-ans\"}\n", "stderr": "", "nreq": 1}
+{"label": "skill-request-msgs", "msgs": [{"content": "You are an expert autonomous coding assistant. You have access to tools to inspect files, write code, run shell commands, and explore the workspace. Always inspect existing code before making changes, verify your work by running commands, and provide a concise final summary when complete.", "role": "system"}, {"content": "<skill name=\"goodskill\">\nSKILL-BODY-MARKER-777 with hello-args\n</skill>\n\nhello-args", "role": "user"}]}
+{"label": "skill-bad-invoke", "exit": 0, "stdout": "{\"answer\":\"badskill-ans\"}\n", "stderr": "", "nreq": 1}
+{"label": "skill-bad-request-msgs", "msgs": [{"content": "You are an expert autonomous coding assistant. You have access to tools to inspect files, write code, run shell commands, and explore the workspace. Always inspect existing code before making changes, verify your work by running commands, and provide a concise final summary when complete.", "role": "system"}, {"content": "/badskill hello-args", "role": "user"}]}
+{"label": "end"}

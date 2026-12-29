@@ -1,0 +1,15 @@
+{"label": "create", "exit": 0, "tool_result": {"content": "Created background task bg-1 running: echo hi", "name": "TaskCreate", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "list", "exit": 0, "tool_result": {"content": "No active tasks.", "name": "TaskList", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "get-bogus", "exit": 0, "tool_result": {"content": "Error: Task not found: nope", "name": "TaskGet", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "update-bogus", "exit": 0, "tool_result": {"content": "Error: Task not found: nope", "name": "TaskUpdate", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "stop-bogus", "exit": 0, "tool_result": {"content": "Error: Failed to stop task nope: No background task with ID nope", "name": "TaskStop", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "todo", "exit": 0, "tool_result": {"content": "Error: Failed to parse TodoWrite args: Error in $: key \"tasks\" not found", "name": "TodoWrite", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "monitor-bogus", "exit": 0, "tool_result": {"content": "Error: No running background task with ID nope", "name": "Monitor", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "create", "exit": 0, "tool_result": {"content": "Created background task bg-1 running: echo hi", "name": "TaskCreate", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "list", "exit": 0, "tool_result": {"content": "No active tasks.", "name": "TaskList", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "get-bogus", "exit": 0, "tool_result": {"content": "Error: Task not found: nope", "name": "TaskGet", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "update-bogus", "exit": 0, "tool_result": {"content": "Error: Task not found: nope", "name": "TaskUpdate", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "stop-bogus", "exit": 0, "tool_result": {"content": "Error: Failed to stop task nope: No background task with ID nope", "name": "TaskStop", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "todo", "exit": 0, "tool_result": {"content": "Error: Failed to parse TodoWrite args: Error in $.tasks[0]: parsing Text failed, expected String, but encountered Object", "name": "TodoWrite", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "todo2", "exit": 0, "tool_result": {"content": "Error: Failed to parse TodoWrite args: Error in $.tasks[0]: parsing Text failed, expected String, but encountered Object", "name": "TodoWrite", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}
+{"label": "monitor-after-create", "exit": 0, "tool_result": {"content": "Error: No running background task with ID bg-1", "name": "Monitor", "role": "tool", "tool_call_id": "c1"}, "nreq": 2}

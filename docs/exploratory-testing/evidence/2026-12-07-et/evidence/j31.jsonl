@@ -1,0 +1,2 @@
+{"label": "slimline", "exit": 0, "tools": ["bash"], "agents_in_sys": false, "syslen": 142}
+{"label": "normal", "exit": 0, "ntools": 31, "agents_in_sys": true, "syslen": 332}

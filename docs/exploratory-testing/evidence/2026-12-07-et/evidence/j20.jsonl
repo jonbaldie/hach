@@ -1,0 +1,6 @@
+{"label": "agents-utf8", "exit": 0, "output": "{\"answer\":\"ok20\"}\n"}
+{"label": "claude-utf8", "exit": 0, "output": "{\"answer\":\"ok20\"}\n"}
+{"label": "settings-utf8", "exit": 1, "output": "{\"error\":\"Configuration error: Settings file ./.hach/settings.json could not be loaded: Unexpected \\\"\\\\255\\\\254 invalid \\\\195( bytes\\\", expecting JSON value\\nFix that file or move it aside; hach will not run with its settings ignored.\"}\n"}
+{"label": "dotenv-utf8", "exit": 0, "output": "hach 0.1.39.0\n"}
+{"label": "skill-utf8", "exit": 0, "output": "{\"answer\":\"ok20\"}\n"}
+{"label": "exec-in-env", "exit": 0, "output": "hi\n"}
