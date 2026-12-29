@@ -23,7 +23,7 @@ import Network.HTTP.Types (statusIsSuccessful)
 import Network.TLS
   ( TLSException(HandshakeFailed, PostHandshake)
   , TLSError(Error_EOF, Error_Misc, Error_TCP_Terminate) )
-import System.IO.Error (ioeGetLocation, isResourceVanishedError)
+import System.IO.Error (ioeGetLocation)
 import System.Timeout (timeout)
 
 data RetryDecision
@@ -99,10 +99,10 @@ isTruncatedResponseFailure = \case
   InvalidChunkHeaders -> True
   _ -> False
 
--- http-client wraps socket errors after the TLS handshake in InternalException.
+-- http-client wraps socket errors in InternalException.
 isSocketReset :: SomeException -> Bool
 isSocketReset cause = case fromException cause of
-  Just err -> isResourceVanishedError err && isSocketLocation (ioeGetLocation err)
+  Just err -> isSocketLocation (ioeGetLocation err)
   Nothing -> False
 
 isSocketLocation :: String -> Bool

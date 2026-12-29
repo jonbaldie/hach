@@ -26,7 +26,7 @@ import Network.Socket (SockAddr(SockAddrInet), SocketType(Stream), bind, close, 
 import Network.TLS
   ( TLSException(HandshakeFailed, PostHandshake)
   , TLSError(Error_Certificate, Error_EOF, Error_Misc) )
-import System.IO.Error (mkIOError, resourceVanishedErrorType)
+import System.IO.Error (doesNotExistErrorType, mkIOError, resourceVanishedErrorType)
 import Test.Hspec
 
 spec :: Spec
@@ -160,11 +160,15 @@ spec = describe "ChatGPT plan Responses transport" $ do
           addressFailure = HttpExceptionRequest defaultRequest
             (InternalException (SomeException (HandshakeFailed
               (Error_Misc "Network.Socket.sendBuf: unsupported operation (Can't assign requested address)"))))
+          directSocketFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException
+              (mkIOError doesNotExistErrorType "Network.Socket.connect" Nothing Nothing)))
           certFailure = HttpExceptionRequest defaultRequest
             (InternalException (SomeException (HandshakeFailed (Error_Certificate "invalid"))))
       isRetryableHttpException eofFailure `shouldBe` True
       isRetryableHttpException socketFailure `shouldBe` True
       isRetryableHttpException addressFailure `shouldBe` True
+      isRetryableHttpException directSocketFailure `shouldBe` True
       isRetryableHttpException certFailure `shouldBe` False
 
     it "redacts proxy host, proxy env var, and URL from non-retryable transport errors" $ do
