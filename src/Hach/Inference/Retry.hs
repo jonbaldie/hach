@@ -27,7 +27,7 @@ import Network.TLS
   , TLSError(Error_EOF, Error_Misc, Error_TCP_Terminate) )
 import System.Environment (lookupEnv)
 import System.IO.Error (ioeGetLocation)
-import System.IO (IOMode(AppendMode), hPutStrLn, stderr, withFile)
+import System.IO (IOMode(AppendMode), hPutStrLn, withFile)
 import System.Timeout (timeout)
 
 data RetryDecision
@@ -69,7 +69,6 @@ debugHttpException err retried =
 
 writeRetryDebug :: String -> IO ()
 writeRetryDebug line = do
-  hPutStrLn stderr line
   lookupEnv "HACH_RETRY_DEBUG_LOG" >>= \case
     Nothing -> pure ()
     Just path -> withFile path AppendMode (`hPutStrLn` line)
