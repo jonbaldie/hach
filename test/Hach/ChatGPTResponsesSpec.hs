@@ -157,10 +157,14 @@ spec = describe "ChatGPT plan Responses transport" $ do
           socketFailure = HttpExceptionRequest defaultRequest
             (InternalException (SomeException (PostHandshake
               (Error_Misc "Network.Socket.sendAll: resource vanished (Broken pipe)"))))
+          addressFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException (HandshakeFailed
+              (Error_Misc "Network.Socket.sendBuf: unsupported operation (Can't assign requested address)"))))
           certFailure = HttpExceptionRequest defaultRequest
             (InternalException (SomeException (HandshakeFailed (Error_Certificate "invalid"))))
       isRetryableHttpException eofFailure `shouldBe` True
       isRetryableHttpException socketFailure `shouldBe` True
+      isRetryableHttpException addressFailure `shouldBe` True
       isRetryableHttpException certFailure `shouldBe` False
 
     it "redacts proxy host, proxy env var, and URL from non-retryable transport errors" $ do
