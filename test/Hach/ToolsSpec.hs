@@ -255,6 +255,8 @@ spec = do
         `shouldBe` Right "https://example.com/next"
       resolveWebFetchReference "https://example.com/a" "//127.0.0.1/private"
         `shouldBe` Right "https://127.0.0.1/private"
+      resolveWebFetchReference "https://example.com/a" "http://127.0.0.1/private"
+        `shouldBe` Left "WebFetch refused a redirect from HTTPS to HTTP."
       fetchWebText "hach-test" 100 "http://[::1]:1/private"
         `shouldReturn` Left "WebFetch refused non-public network address for http://[::1]:1/private"
 

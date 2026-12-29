@@ -148,14 +148,7 @@ fetchWebText userAgent maxBytes initialUrl = go 0 initialUrl
             Left err -> pure (Left ("HTTP fetch error: " <> T.pack (show err)))
             Right (FetchSuccess body) -> pure (Right body)
             Right (FetchFailure err) -> pure (Left err)
-            Right (FetchRedirect next) ->
-              if not (safeRedirect url next)
-                then pure (Left "WebFetch refused a redirect from HTTPS to HTTP.")
-                else go (redirects + 1) next
-
-safeRedirect :: Text -> Text -> Bool
-safeRedirect current next =
-  not (T.toLower (T.take 8 current) == "https://" && T.toLower (T.take 7 next) /= "https://")
+            Right (FetchRedirect next) -> go (redirects + 1) next
 
 fetchOne :: BS.ByteString -> Int -> Text -> IO FetchStep
 fetchOne userAgent maxBytes url = do
@@ -200,7 +193,14 @@ resolveWebFetchReference baseText reference = do
     (parseURIReference (T.unpack reference))
   let resolved = ref `relativeTo` base
   validateWebFetchScheme resolved
+  unless (safeRedirect base resolved)
+    (Left "WebFetch refused a redirect from HTTPS to HTTP.")
   Right (T.pack (uriToString id resolved ""))
+
+safeRedirect :: URI -> URI -> Bool
+safeRedirect current next =
+  T.toLower (T.pack (uriScheme current)) /= "https:"
+    || T.toLower (T.pack (uriScheme next)) == "https:"
 
 resolveWebFetchTarget :: Text -> IO (Either Text WebFetchTarget)
 resolveWebFetchTarget url = parseWebFetchRequest url >>= \case
