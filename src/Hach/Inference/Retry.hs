@@ -1,7 +1,8 @@
 {-# LANGUAGE BangPatterns #-}
 
 module Hach.Inference.Retry
-  ( isSocketReset
+  ( isHostCannotConnect
+  , isSocketReset
   , withInferenceResponse
   , withInferenceResponseCounting
   ) where
@@ -11,6 +12,7 @@ import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
+import Network.Connection (HostCannotConnect)
 import Network.HTTP.Client
   ( BodyReader, HttpException(..), HttpExceptionContent(..), Manager, Request
   , Response, responseBody, responseStatus, withResponse )
@@ -80,7 +82,8 @@ isRetryableFailure = \case
   ConnectionFailure{} -> True
   NoResponseDataReceived -> True
   ConnectionClosed -> True
-  InternalException cause -> isSocketReset cause || isTlsHandshakeReset cause
+  InternalException cause ->
+    isSocketReset cause || isTlsHandshakeReset cause || isHostCannotConnect cause
   other -> isTruncatedResponseFailure other
 
 isTruncatedResponseFailure :: HttpExceptionContent -> Bool
@@ -96,6 +99,14 @@ isSocketReset :: SomeException -> Bool
 isSocketReset cause = case fromException cause of
   Just err -> isResourceVanishedError err && ioeGetLocation err `elem` ["Network.Socket.recvBuf", "Network.Socket.sendBuf"]
   Nothing -> False
+
+-- http-client-tls wraps crypton-connection's aggregate connect failure in
+-- InternalException, unlike failures from non-TLS managers.
+isHostCannotConnect :: SomeException -> Bool
+isHostCannotConnect cause =
+  case (fromException cause :: Maybe HostCannotConnect) of
+    Just _ -> True
+    Nothing -> False
 
 -- tls erases the socket IOException inside HandshakeFailed. Match only a
 -- reset while receiving the handshake, never a certificate or protocol error.
