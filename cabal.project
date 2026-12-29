@@ -1,9 +1,9 @@
 packages: .
 tests: True
 
--- 2.1.5 includes the ARM64 GCC 12 fix (#527) and the x86 SHA-1
--- fix for GCC 14. Keep fresh and frozen builds aligned.
-constraints: crypton == 2.1.5
+-- crypton-x509-validation 1.11 requires crypton 2.2; the 2.2 line retains
+-- the ARM64 GCC 12 and x86 SHA-1 fixes from 2.1.5.
+constraints: crypton == 2.2.11
 
 -- brick 3.1 changed Brick.Main.customMain (a single optional Vty builder
 -- instead of separate initial/rebuild handles). The code uses the 3.0

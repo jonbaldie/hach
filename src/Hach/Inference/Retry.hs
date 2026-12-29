@@ -1,7 +1,10 @@
 {-# LANGUAGE BangPatterns #-}
 
 module Hach.Inference.Retry
-  ( isSocketReset
+  ( isHostCannotConnect
+  , isRetryableHttpException
+  , isSocketReset
+  , isTlsConnectionInterrupted
   , withInferenceResponse
   , withInferenceResponseCounting
   ) where
@@ -10,13 +13,17 @@ import Control.Exception (SomeException, fromException, throwIO, try)
 import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.List (isPrefixOf)
 import Data.Maybe (fromMaybe)
+import Network.Connection (HostCannotConnect)
 import Network.HTTP.Client
   ( BodyReader, HttpException(..), HttpExceptionContent(..), Manager, Request
   , Response, responseBody, responseStatus, withResponse )
 import Network.HTTP.Types (statusIsSuccessful)
-import Network.TLS (TLSException(HandshakeFailed), TLSError(Error_Misc))
-import System.IO.Error (ioeGetLocation, isResourceVanishedError)
+import Network.TLS
+  ( TLSException(HandshakeFailed, PostHandshake)
+  , TLSError(Error_EOF, Error_Misc, Error_TCP_Terminate) )
+import System.IO.Error (ioeGetLocation)
 import System.Timeout (timeout)
 
 data RetryDecision
@@ -80,7 +87,8 @@ isRetryableFailure = \case
   ConnectionFailure{} -> True
   NoResponseDataReceived -> True
   ConnectionClosed -> True
-  InternalException cause -> isSocketReset cause || isTlsHandshakeReset cause
+  InternalException cause ->
+    isSocketReset cause || isTlsConnectionInterrupted cause || isHostCannotConnect cause
   other -> isTruncatedResponseFailure other
 
 isTruncatedResponseFailure :: HttpExceptionContent -> Bool
@@ -91,15 +99,35 @@ isTruncatedResponseFailure = \case
   InvalidChunkHeaders -> True
   _ -> False
 
--- http-client wraps socket errors after the TLS handshake in InternalException.
+-- http-client wraps socket errors in InternalException.
 isSocketReset :: SomeException -> Bool
 isSocketReset cause = case fromException cause of
-  Just err -> isResourceVanishedError err && ioeGetLocation err `elem` ["Network.Socket.recvBuf", "Network.Socket.sendBuf"]
+  Just err -> isSocketLocation (ioeGetLocation err)
   Nothing -> False
 
--- tls erases the socket IOException inside HandshakeFailed. Match only a
--- reset while receiving the handshake, never a certificate or protocol error.
-isTlsHandshakeReset :: SomeException -> Bool
-isTlsHandshakeReset cause = case fromException cause of
-  Just (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)")) -> True
+isSocketLocation :: String -> Bool
+isSocketLocation = isPrefixOf "Network.Socket."
+
+-- http-client-tls wraps crypton-connection's aggregate connect failure in
+-- InternalException, unlike failures from non-TLS managers.
+isHostCannotConnect :: SomeException -> Bool
+isHostCannotConnect cause =
+  case (fromException cause :: Maybe HostCannotConnect) of
+    Just _ -> True
+    Nothing -> False
+
+-- tls erases socket interruptions into typed errors. Match only EOF/reset
+-- signals, never certificate, policy, or protocol errors.
+isTlsConnectionInterrupted :: SomeException -> Bool
+isTlsConnectionInterrupted cause = maybe False isTlsInterruption (fromException cause)
+
+isTlsInterruption :: TLSException -> Bool
+isTlsInterruption = \case
+  HandshakeFailed err -> isTlsInterruptionError err
+  PostHandshake err -> isTlsInterruptionError err
   _ -> False
+
+isTlsInterruptionError :: TLSError -> Bool
+isTlsInterruptionError = \case
+  Error_Misc message -> isSocketLocation message
+  err -> err `elem` [Error_EOF, Error_TCP_Terminate]

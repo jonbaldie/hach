@@ -164,7 +164,12 @@ import Hach.ShellOutput
   , shellCaptureTailBytes
   , spillCapturedShellOutput
   )
-import Hach.Skills (discoverSkills, expandSkillContent, skillContent, skillDisableModelInvocation)
+import Hach.Skills
+  ( allowSkillCommands
+  , discoverSkills
+  , expandSkillContent
+  , skillDisableModelInvocation
+  )
 import Hach.Tasks
   ( Task(..)
   , TaskStore
@@ -185,6 +190,7 @@ import Hach.Tasks
 import Hach.Types
 import Hach.UserData (sessionStoreExclusion)
 import Hach.Version (userAgent)
+import Hach.WebFetch (fetchWebText)
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Concurrent.Async (wait, withAsync)
@@ -197,7 +203,6 @@ import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
-import qualified Data.ByteString.Lazy as BSL
 import Data.Either (fromRight)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
@@ -208,9 +213,6 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
 import System.IO.Unsafe (unsafePerformIO)
-import Network.HTTP.Client (Request(..), Response(..), brReadSome, newManager, parseRequest, withResponse)
-import Network.HTTP.Client.TLS (tlsManagerSettings)
-import Network.HTTP.Types.Status (statusCode, statusIsSuccessful)
 import System.Directory
   ( createDirectoryIfMissing
   , doesDirectoryExist
@@ -449,7 +451,7 @@ grepToolDef = ToolDef
 webFetchToolDef :: ToolDef
 webFetchToolDef = ToolDef
   { toolName = "WebFetch"
-  , toolDescription = "Fetch web page content via HTTP/HTTPS GET."
+  , toolDescription = "Fetch public web page content via HTTP/HTTPS GET. Private, loopback, link-local, metadata, and other non-public network destinations are refused, including after redirects."
   , toolParameters = object
       [ "type" .= ("object" :: Text)
       , "properties" .= object
@@ -1084,7 +1086,7 @@ toolRegistry =
   , registration "list_dir" ["list_dir", "ListDir", "listdir"] AuthorityRead [listDirToolDef] (target parseListDirArgs (T.pack . listDirPath)) noTarget (run parseListDirArgs executeListDir)
   , registration "find_files" ["find_files", "Glob", "glob"] AuthorityRead [findFilesToolDef, globToolDef] (target parseGlobArgs globPattern) noTarget (run parseGlobArgs (\ws args -> executeFindFiles ws (FindFilesArgs (globPattern args) (globPath args))))
   , registration "grep_search" ["grep_search", "Grep", "grep"] AuthorityRead [grepSearchToolDef, grepToolDef] (target parseGrepArgs grepQueryText) noTarget (run parseGrepArgs (\ws args -> executeGrepSearch ws (GrepSearchArgs (grepQueryText args) (grepPathText args) (grepArgCaseSensitive args))))
-  , registration "WebFetch" ["WebFetch", "web_fetch", "webfetch"] AuthorityRead [webFetchToolDef] (target parseWebFetchArgs webFetchUrl) noTarget (run parseWebFetchArgs (\_ -> executeWebFetch))
+  , registration "WebFetch" ["WebFetch", "web_fetch", "webfetch"] AuthorityCommand [webFetchToolDef] (target parseWebFetchArgs webFetchUrl) noTarget (run parseWebFetchArgs (\_ -> executeWebFetch))
   , registration "WebSearch" ["WebSearch", "web_search", "websearch"] AuthorityRead [webSearchToolDef] (target parseWebSearchArgs webSearchQuery) noTarget (run parseWebSearchArgs (\_ -> executeWebSearch))
   , registration "Agent" ["Agent", "agent"] AuthorityInteraction [agentToolDef] (target parseAgentArgs agentArgName) noTarget (\_ _ -> subagentsUnavailable)
   , registration "TodoWrite" ["TodoWrite", "todo_write", "todowrite"] AuthorityWorkspaceWrite [todoWriteToolDef] (noArgs parseTodoWriteArgs) noTarget (run parseTodoWriteArgs (executeTodoWrite . wsRoot))
@@ -1661,28 +1663,8 @@ executeGrepSearch ws (GrepSearchArgs query searchPath caseSensitive) = do
 
 executeWebFetch :: WebFetchArgs -> IO ToolResult
 executeWebFetch (WebFetchArgs url) = do
-  mgrRes <- trySync (newManager tlsManagerSettings)
-  case mgrRes of
-    Left ex -> pure $ ToolError ("Failed to create HTTP manager: " <> T.pack (show ex))
-    Right mgr -> do
-      reqRes <- trySync (parseRequest (T.unpack url))
-      case reqRes of
-        Left ex -> pure $ ToolError ("Invalid URL '" <> url <> "': " <> T.pack (show ex))
-        Right req -> do
-          let req' = req { requestHeaders = [("User-Agent", userAgent)] }
-          respRes <- trySync $ withResponse req' mgr $ \resp -> do
-            let status = responseStatus resp
-            if not (statusIsSuccessful status)
-              then pure $ ToolError ("HTTP " <> T.pack (show (statusCode status)) <> " fetching " <> url)
-              else do
-                -- Allow one extra code point, at up to four UTF-8 bytes each,
-                -- so the existing character cap still detects truncation.
-                bytes <- brReadSome (responseBody resp) (4 * (maxToolOutputChars + 1))
-                let txt = TE.decodeUtf8With TE.lenientDecode (BSL.toStrict bytes)
-                pure $ ToolSuccess (truncateToolOutput txt)
-          case respRes of
-            Left ex -> pure $ ToolError ("HTTP fetch error: " <> T.pack (show ex))
-            Right result -> pure result
+  fetched <- fetchWebText userAgent (4 * (maxToolOutputChars + 1)) url
+  pure $ either ToolError (ToolSuccess . truncateToolOutput) fetched
 
 executeWebSearch :: WebSearchArgs -> IO ToolResult
 executeWebSearch (WebSearchArgs query) =
@@ -1732,7 +1714,7 @@ executeSkill root (SkillToolArgs name mArgs) = do
       | skillDisableModelInvocation sk ->
           pure $ ToolError ("Model invocation is disabled for skill '" <> name <> "'.")
       | otherwise -> do
-          expanded <- expandSkillContent root mArgs (skillContent sk)
+          expanded <- expandSkillContent allowSkillCommands root mArgs sk
           pure $ case expanded of
             Left err -> ToolError ("Skill '" <> name <> "': " <> err)
             Right content -> ToolSuccess ("Skill '" <> name <> "' content:\n" <> content)

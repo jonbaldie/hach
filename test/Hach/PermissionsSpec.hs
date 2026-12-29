@@ -24,7 +24,7 @@ spec = describe "Hach.Permissions" $ do
         PermAsk _ -> pure ()
         other     -> expectationFailure ("Expected PermAsk, got " <> show other)
 
-    it "asks for command execution, including skills whose expansion can run commands" $ do
+    it "asks for command execution, skills, and network fetches" $ do
       let args = object ["command" .= ("cargo test" :: String)]
       case evalPermission ModeDefault [] "run_command" args of
         PermAsk _ -> pure ()
@@ -32,6 +32,9 @@ spec = describe "Hach.Permissions" $ do
       case evalPermission ModeDefault [] "Skill" (object ["name" .= ("deploy" :: String)]) of
         PermAsk _ -> pure ()
         other     -> expectationFailure ("Expected PermAsk, got " <> show other)
+      case evalPermission ModeDefault [] "WebFetch" (object ["url" .= ("https://example.com" :: String)]) of
+        PermAsk _ -> pure ()
+        other     -> expectationFailure ("Expected PermAsk for WebFetch, got " <> show other)
 
   describe "AcceptEdits mode" $ do
     it "auto-approves file writes and edits" $ do
@@ -223,15 +226,21 @@ spec = describe "Hach.Permissions" $ do
         in evalPermission ModeDefault [deny, wildcard] "bash" args
           `shouldBe` PermDeny "Denied by permission rule for run_command") ["bash", "BaSh"]
 
-    it "classifies every web alias as read authority" $ do
-      let calls =
+    it "requires approval for every fetch alias while search stays read-only" $ do
+      let fetchCalls =
             [ ToolCall "fetch" name "{\"url\":\"https://example.com\"}" | name <- ["WebFetch", "web_fetch", "webfetch"] ]
-            <> [ ToolCall "search" name "{\"query\":\"Haskell\"}" | name <- ["WebSearch", "web_search", "websearch"] ]
+          searchCalls =
+            [ ToolCall "search" name "{\"query\":\"Haskell\"}" | name <- ["WebSearch", "web_search", "websearch"] ]
+      mapM_ (\call -> case resolveTool call of
+        Just (Right resolved) ->
+          evalPermissionForAuthority ModePlan [] (resolvedToolCanonicalName resolved) (object []) (resolvedToolAuthority resolved)
+            `shouldBe` PermDeny "Plan mode is read-only. Tool execution denied."
+        _ -> expectationFailure "WebFetch alias did not resolve") fetchCalls
       mapM_ (\call -> case resolveTool call of
         Just (Right resolved) ->
           evalPermissionForAuthority ModePlan [] (resolvedToolCanonicalName resolved) (object []) (resolvedToolAuthority resolved)
             `shouldBe` PermAllow
-        _ -> expectationFailure "Web alias did not resolve") calls
+        _ -> expectationFailure "WebSearch alias did not resolve") searchCalls
 
   describe "TaskCreate with a command (issue #110)" $ do
     let cmdArgs = object ["name" .= ("t" :: String), "command" .= ("rm -rf /tmp/x" :: String)]

@@ -21,7 +21,7 @@ READY = "✔ ready"
 PROMPT = "Prompt (Active)"
 TRANSCRIPT = "Transcript (Active)"
 STATUS = "Status: idle"
-TOOL = "WebFetch"
+TOOL = "Bash"
 KEYBOARD_GUIDE = "Agent Keyboard Guide"
 
 
@@ -97,7 +97,9 @@ class Fixture(BaseHTTPRequestHandler):
                 "type": "function",
                 "function": {
                     "name": TOOL,
-                    "arguments": json.dumps({"url": self.server.url + fetch_path}),
+                    "arguments": json.dumps({
+                        "command": f"curl --silent --show-error {self.server.url + fetch_path}",
+                    }),
                 },
             }])
             finish = "tool_calls"
@@ -288,7 +290,7 @@ class Suite:
             lines(label), before_tool="Fetching a fixture." if tool else "", fetch_gate=fetch,
         ))
         if fetch is not None:
-            terminal.at_gate(fetch, lambda pane: "running WebFetch" in pane.text, "the earlier tool to run")
+            terminal.at_gate(fetch, lambda pane: "running Bash" in pane.text, "the earlier tool to run")
             fetch.released.set()
         terminal.wait(lambda pane: READY in pane.text and pane.bottom(marker), f"{marker} at the bottom")
         return marker
@@ -319,13 +321,13 @@ class Suite:
             self.submit(terminal, "Start active output", Turn(
                 lines("ACTIVE ANSWER"), before_tool=lines("ACTIVE TEXT"), fetch_gate=fetch, answer_gate=answer,
             ))
-            pane = terminal.at_gate(fetch, lambda p: "running WebFetch" in p.text, "the running tool")
+            pane = terminal.at_gate(fetch, lambda p: "running Bash" in p.text, "the running tool")
             self.check("active transcript follows assistant text and the running tool",
                        pane.shows("ACTIVE TEXT 32", TOOL) and pane.bottom("running..."), pane)
             fetch.released.set()
             pane = terminal.at_gate(answer, lambda p: "● thinking..." in p.text, "inference after the tool result")
             self.check("active transcript follows the tool result and Thinking...",
-                       pane.shows("ACTIVE TEXT 32", "success (19 chars)") and pane.bottom(THINKING), pane)
+                       pane.shows("ACTIVE TEXT 32", "success") and pane.bottom(THINKING), pane)
             answer.released.set()
             self.finished(terminal)
 
@@ -359,7 +361,7 @@ class Suite:
             if anchor.shows(THINKING):
                 raise CheckError("wheel-up did not move away from Thinking...")
             initial.released.set()
-            pane = terminal.at_gate(fetch, lambda p: "running WebFetch" in p.text, "new text and tool output")
+            pane = terminal.at_gate(fetch, lambda p: "running Bash" in p.text, "new text and tool output")
             self.check("wheel-up holds position while assistant text and a tool card arrive",
                        pane.transcript == anchor.transcript, pane)
             fetch.released.set()

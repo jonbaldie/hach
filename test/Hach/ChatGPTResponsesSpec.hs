@@ -11,7 +11,9 @@ import qualified Data.Text as T
 import Hach.ChatGPT.Responses
   ( ResponsesResult, encodeResponsesRequest, readResponsesStream
   , responsesHttpError, responsesTransportError )
-import Hach.Inference.Retry (withInferenceResponseCounting)
+import Hach.Inference (newInferenceManager)
+import Hach.Inference.Retry
+  ( isRetryableHttpException, withInferenceResponseCounting )
 import Hach.Types
   ( AssistantResponse(..), EffortLevel(..), Message(..), TokenUsage(..)
   , ToolCall(..), ToolDef(..)
@@ -21,8 +23,11 @@ import Network.HTTP.Client
   , defaultRequest, newManager, parseRequest )
 import Network.HTTP.Types (status502)
 import Network.Socket (SockAddr(SockAddrInet), SocketType(Stream), bind, close, socket, socketPort, tupleToHostAddress, Family(AF_INET))
-import Network.TLS (TLSException(HandshakeFailed), TLSError(Error_Certificate, Error_Misc))
-import System.IO.Error (mkIOError, resourceVanishedErrorType)
+import Network.TLS
+  ( AlertDescription(UnknownCa), TLSException(HandshakeFailed, PostHandshake)
+  , TLSError(Error_Certificate, Error_EOF, Error_Misc, Error_Protocol)
+  )
+import System.IO.Error (doesNotExistErrorType, mkIOError, resourceVanishedErrorType)
 import Test.Hspec
 
 spec :: Spec
@@ -147,6 +152,32 @@ spec = describe "ChatGPT plan Responses transport" $ do
       certMsg `shouldSatisfy` T.isInfixOf "not retried"
       certMsg `shouldNotSatisfy` T.isInfixOf "secret.corp.local"
 
+    it "retries TLS EOF without retrying certificate failures" $ do
+      let eofFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException (PostHandshake Error_EOF)))
+          socketFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException (PostHandshake
+              (Error_Misc "Network.Socket.sendAll: resource vanished (Broken pipe)"))))
+          addressFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException (HandshakeFailed
+              (Error_Misc "Network.Socket.sendBuf: unsupported operation (Can't assign requested address)"))))
+          directSocketFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException
+              (mkIOError doesNotExistErrorType "Network.Socket.connect" Nothing Nothing)))
+          certFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException (HandshakeFailed (Error_Certificate "invalid"))))
+          unknownCaFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException (HandshakeFailed
+              (Error_Protocol
+                "certificate has unknown CA; [UnknownCA]; subject: CN=localhost; issuer: CN=Fixture CA"
+                UnknownCa))))
+      isRetryableHttpException eofFailure `shouldBe` True
+      isRetryableHttpException socketFailure `shouldBe` True
+      isRetryableHttpException addressFailure `shouldBe` True
+      isRetryableHttpException directSocketFailure `shouldBe` True
+      isRetryableHttpException certFailure `shouldBe` False
+      isRetryableHttpException unknownCaFailure `shouldBe` False
+
     it "redacts proxy host, proxy env var, and URL from non-retryable transport errors" $ do
       let proxyMsg = responsesTransportError 0
             (HttpExceptionRequest defaultRequest (ProxyConnectException "user:pass@proxy.secret" 8080 status502))
@@ -192,6 +223,22 @@ spec = describe "ChatGPT plan Responses transport" $ do
           rendered `shouldSatisfy` T.isInfixOf "TLS is not supported"
           rendered `shouldSatisfy` T.isInfixOf "not retried"
         Right () -> expectationFailure "Expected TlsNotSupported"
+
+    it "retries connection failures wrapped by the TLS manager" $ do
+      mgr <- newInferenceManager
+      port <- bracket (socket AF_INET Stream 0) close $ \sock -> do
+        bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
+        socketPort sock
+      req <- parseRequest ("https://127.0.0.1:" <> show port <> "/v1/responses")
+      attemptsRef <- newIORef (0 :: Int)
+      let permit = atomicModifyIORef' attemptsRef (\n -> (n + 1, True))
+      result <- withInferenceResponseCounting [permit, permit, permit] Nothing req mgr (const (pure ()))
+      case result of
+        Left (err, retries) -> do
+          retries `shouldBe` 3
+          readIORef attemptsRef `shouldReturn` 3
+          responsesTransportError retries err `shouldSatisfy` T.isInfixOf "Connection failed"
+        Right () -> expectationFailure "Expected TLS connection failure"
 
 fixture :: [BS.ByteString] -> IO ResponsesResult
 fixture parts = do

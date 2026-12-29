@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check HTTP User-Agent headers and WebFetch status handling through the CLI."""
+"""Check HTTP User-Agent headers and WebFetch SSRF refusal through the CLI."""
 import json
 import os
 import pty
@@ -90,21 +90,14 @@ def main():
                 "--permission-mode", "dontAsk", "--max-turns", "4", "Fetch the URL."],
                 cwd=workspace, env=env, capture_output=True, text=True, timeout=30)
             assert result.returncode == 0, (result.stdout, result.stderr)
-        errors = []
-        for path in ("/v1/models", "/fetch"):
-            actual = server.headers_seen.get(path)
-            print(f"{path}: expected {expected}, got {actual}")
-            if actual != expected:
-                errors.append(path)
-        assert not errors, f"User-Agent mismatch: {errors}"
+        actual = server.headers_seen.get("/v1/models")
+        print(f"/v1/models: expected {expected}, got {actual}")
+        assert actual == expected, f"User-Agent mismatch: {actual}"
+        assert "/fetch" not in server.headers_seen, server.headers_seen
         results = server.fetch_results
         assert set(results) == {"fetch", "redirect", "302", "404", "500"}, results.keys()
-        for label in ("fetch", "redirect"):
-            assert json.loads(results[label]) == {"ok": True}, results[label]
-        for status in ("302", "404", "500"):
-            assert results[status].startswith(f"Error: HTTP {status}"), results[status]
-            assert "fixture error page" not in results[status], results[status]
-        print("WebFetch returned the 200 body through a redirect and reported 302, 404, and 500 as errors.")
+        assert all("non-public network address" in value for value in results.values()), results
+        print("Provider requests keep the Hach User-Agent; every loopback WebFetch is refused before a GET.")
     finally:
         server.shutdown()
         server.server_close()

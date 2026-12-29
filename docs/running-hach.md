@@ -97,6 +97,8 @@ On builds with `hach auth logout`, run `hach auth logout PROVIDER` to sign out, 
 - `hach` offers the model only Bash and asks it to read project instructions through Bash. `--slimline` is an alias for this default. Bash uses the `run_command` permission rule and the usual hooks. This profile is not a shell sandbox.
 - `hach --extended` restores the former default: the full tool set and project instructions in the prompt. Use it if your workflow depends on named tools such as `write_file` or on automatic instruction loading.
 
+In the extended profile, `WebFetch` requires command-style permission approval. It accepts only HTTP/HTTPS destinations with public addresses, validates every resolved address and redirect destination, pins the validated connection, and refuses private, loopback, link-local, metadata, and equivalent IPv6 destinations.
+
 The last profile flag wins. The profile applies to the current invocation, including resumed sessions. Grok Build and Antigravity manage their own tools and reject both flags.
 
 When upgrading:

@@ -1,6 +1,6 @@
 # Workspace trust and hook policy
 
-Hach checks workspace trust before it runs `/goal` and before it applies configuration that a repository could use to run commands or redirect your API keys. One approval covers both. Hach does not use Pi's trust store.
+Hach checks workspace trust before it runs `/goal`, before it applies configuration that a repository could use to run commands or redirect your API keys, and before a workspace-owned slash skill expands an embedded `!command`. One saved approval covers all three. Hach does not use Pi's trust store.
 
 ## Configuration that needs approval
 
@@ -12,6 +12,8 @@ Until you approve a workspace, Hach ignores these values and prints a warning to
 Project `deny` rules still apply, and approval does not change how Hach treats other project settings. Command-line flags, shell environment variables, and `~/.config/hach/settings.json` do not need approval. The settings files must still be valid: a value Hach cannot parse stops startup even in an unapproved workspace.
 
 To apply the ignored values, review the files, approve the workspace, and restart Hach. If you approve in the `/goal` prompt, a goal evaluator that uses a different provider reads the workspace's `.env` endpoint straight away. If `HACH_GOAL_TRUST` denies the workspace, change that variable instead.
+
+An unapproved workspace's slash skill cannot run shell content silently. Interactive Hach asks for command approval before each embedded command; headless modes require an explicitly approved permission mode or rule, and launcher denial remains final. Approved workspace skills and user/global skills retain their existing command expansion behavior.
 
 ## Approve a workspace
 

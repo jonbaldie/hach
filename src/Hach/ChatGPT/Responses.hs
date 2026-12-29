@@ -36,7 +36,9 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Hach.ChatGPT.Auth (chatGPTToken)
-import Hach.Inference.Retry (isSocketReset, withInferenceResponseCounting)
+import Hach.Inference.Retry
+  ( isHostCannotConnect, isSocketReset, isTlsConnectionInterrupted
+  , withInferenceResponseCounting )
 import Hach.Types
   ( AssistantResponse(..), EffortLevel, Message(..), RawUsageFields, TokenUsage(..)
   , ToolCall(..), ToolDef(..), effortLevelName, emptyRawUsageFields
@@ -626,8 +628,10 @@ describeNetworkConfigFailure = \case
 describeInternalTransportError :: SomeException -> Text
 describeInternalTransportError cause
   | isSocketReset cause = "Socket connection interrupted"
+  | isHostCannotConnect cause = "Connection failed"
   | Just (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)"))
       <- fromException cause = "TLS connection reset during handshake"
+  | isTlsConnectionInterrupted cause = "TLS connection interrupted"
   | Just (_ :: TLSException) <- fromException cause = "TLS handshake or certificate error"
   | otherwise = "Internal transport error"
 

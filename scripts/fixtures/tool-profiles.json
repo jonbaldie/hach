@@ -47,7 +47,7 @@
           "EndConversation",
           "critic"
         ],
-        "tool_definitions_sha256": "0626babb9b0d59174ba6ebe6bae7d6d7560e10e8d6b2e1e36603dec8fac9bb05"
+        "tool_definitions_sha256": "a45aadeeb1d14a7ee79caa8b87bc4e1d6b9790a692706d9fac775ab181423f29"
       }
     ],
     "stderr": "",

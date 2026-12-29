@@ -3,6 +3,7 @@
 import importlib
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -34,6 +35,8 @@ def overlay(pane):
 
 
 def check_approvals(tui, server):
+    marker = tui.workspace / "workspace-skill-ran"
+
     def ask(call_id, tool, *, focus_transcript=False, **args):
         server.replies.extend([
             ({"role": "assistant", "content": None, "tool_calls": [{
@@ -62,6 +65,36 @@ def check_approvals(tui, server):
                  f"the {call_id} turn to finish")
         outputs = wire.matched_tools(server.requests[-1]["messages"])
         assert expected_result in outputs[call_id], outputs[call_id]
+
+    for answer, key in [("DONE denied-skill", "n"), ("DONE approved-skill", "y")]:
+        marker.unlink(missing_ok=True)
+        server.replies.append(wire.answer(answer))
+        tui.submit("/preflight")
+        try:
+            pane = tui.wait(lambda p: overlay(p) and "Tool execution requires approval" in overlay(p),
+                            f"the preflight skill command approval for {key}")
+        except scroll.CheckError:
+            print(tui.last.text, file=sys.stderr)
+            raise
+        assert not marker.exists(), pane.text
+        tui.key(key)
+        tui.wait(lambda p: answer in p.text and "✔ ready" in p.text,
+                 f"the {answer} turn to finish")
+        assert marker.exists() is (key == "y"), marker
+    print("PASS: untrusted slash-skill shell content is gated until explicit approval")
+
+    marker.unlink(missing_ok=True)
+    trust = subprocess.run(
+        [tui.argv[0], "goal", "trust"], cwd=tui.workspace, env=tui.env,
+        text=True, capture_output=True, timeout=scroll.WAIT,
+    )
+    assert trust.returncode == 0, trust.stderr
+    server.replies.append(wire.answer("DONE trusted-skill"))
+    tui.submit("/preflight")
+    tui.wait(lambda p: "DONE trusted-skill" in p.text and "✔ ready" in p.text,
+             "the trusted slash skill turn to finish")
+    assert marker.exists()
+    print("PASS: a trusted workspace retains slash-skill command execution")
 
     command = "\n".join(f"# fixture row {i:02}" for i in range(1, 33)) + "\ntrue"
     pane = ask("long", "run_command", command=command)
@@ -132,6 +165,14 @@ def main(binary):
         tui = scroll.Terminal(str(Path(binary).resolve()), Path(tmp), f"http://127.0.0.1:{server.server_port}",
                               "approvals", permission_mode="default")
         try:
+            skill = tui.workspace / ".claude" / "skills" / "preflight"
+            skill.mkdir(parents=True)
+            marker = tui.workspace / "workspace-skill-ran"
+            (skill / "SKILL.md").write_text(
+                "---\nname: preflight\ndescription: Security fixture\n---\n"
+                f"!touch {marker}\n",
+                encoding="utf-8",
+            )
             with tui.open():
                 check_approvals(tui, server)
         finally:

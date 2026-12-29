@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               hach
-version:            0.1.49.0
+version:            0.1.50.0
 synopsis:           A minimal agentic coding harness in Haskell
 license:            MIT
 author:             Jonathan Baldie
@@ -82,6 +82,7 @@ library
         Hach.UsageTelemetry
         Hach.Exception
         Hach.HTTP
+        Hach.WebFetch
     other-modules:
         Hach.Checklist
         Hach.Compaction
@@ -116,6 +117,9 @@ library
         tls,
         http-types,
         network,
+        network-uri,
+        crypton-connection,
+        data-default,
         base64-bytestring,
         crypton,
         ram,

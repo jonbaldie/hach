@@ -19,6 +19,7 @@ module Hach.Interpreter.IO
   , newIOEnvWithPermissions
   , setIOPermissionMode
   , currentIOPermissionMode
+  , ioSkillCommandPolicy
   , currentIOWorkspace
   , currentIOWorkspaceScope
   , currentIOWorktree
@@ -53,7 +54,8 @@ import Hach.Exception (trySync)
 import Hach.Inference
 import Hach.Permissions (evalPermission, evalPermissionForAuthorityPaths, extractPathArg)
 import qualified Hach.Sessions as Sessions
-import Hach.Settings (defaultSettings)
+import Hach.Settings (GoalAvailability(..), defaultSettings, goalAvailability)
+import Hach.Skills (Skill(..), SkillCommandPolicy, SkillSource(..))
 import Hach.Tools
 import Hach.Types
 import Hach.UsageTelemetry (UsageTelemetrySink, recordTelemetryEvent, recordTelemetryEventForEpoch)
@@ -63,8 +65,9 @@ import Control.Concurrent.Async (race, wait, withAsync)
 import Control.Exception (IOException, try)
 import Control.Monad (when)
 import qualified Data.Aeson as Aeson
-import Data.Aeson ((.:), (.:?))
+import Data.Aeson ((.:), (.:?), (.=))
 import qualified Data.Aeson.Types as AesonTypes
+import qualified Data.ByteString.Lazy as BSL
 import Data.Char (isAlphaNum, isAscii)
 import Data.Either (fromRight)
 import Data.Foldable (forM_)
@@ -210,6 +213,24 @@ restoreIOPermissionMode env = do
 -- | Read the currently active permission mode.
 currentIOPermissionMode :: IOEnv -> IO PermissionMode
 currentIOPermissionMode = readIORef . prtMode . ioPerms
+
+-- | Apply the workspace trust boundary before a slash-invoked skill can run
+-- shell content. Global skills are user-owned; workspace skills are trusted by
+-- the saved workspace decision or by the ordinary command permission policy.
+ioSkillCommandPolicy :: IOEnv -> SkillCommandPolicy
+ioSkillCommandPolicy env skill command =
+  case skillSource skill of
+    SkillGlobal -> pure (Right ())
+    SkillWorkspace -> currentIOWorkspace env >>= goalAvailability >>= \case
+      GoalAvailable -> pure (Right ())
+      GoalUnavailable reason -> pure (Left reason)
+      GoalNeedsTrust _ -> ioPermissionHandler env "run_command" args
+        >>= pure . maybe (Right ()) (Left . permissionDenialReason)
+  where
+    args = TE.decodeUtf8 (BSL.toStrict (Aeson.encode (Aeson.object
+      [ "command" .= command
+      , "timeout" .= (10 :: Int)
+      ])))
 
 -- | Read the currently active workspace directory.
 currentIOWorkspace :: IOEnv -> IO FilePath
