@@ -13,6 +13,7 @@ import Control.Exception (SomeException, fromException, throwIO, try)
 import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (fromMaybe)
 import Network.Connection (HostCannotConnect)
 import Network.HTTP.Client
@@ -101,8 +102,11 @@ isTruncatedResponseFailure = \case
 -- http-client wraps socket errors after the TLS handshake in InternalException.
 isSocketReset :: SomeException -> Bool
 isSocketReset cause = case fromException cause of
-  Just err -> isResourceVanishedError err && ioeGetLocation err `elem` ["Network.Socket.recvBuf", "Network.Socket.sendBuf"]
+  Just err -> isResourceVanishedError err && isSocketLocation (ioeGetLocation err)
   Nothing -> False
+
+isSocketLocation :: String -> Bool
+isSocketLocation = isPrefixOf "Network.Socket."
 
 -- http-client-tls wraps crypton-connection's aggregate connect failure in
 -- InternalException, unlike failures from non-TLS managers.
@@ -124,8 +128,10 @@ isTlsInterruption = \case
   _ -> False
 
 isTlsInterruptionError :: TLSError -> Bool
-isTlsInterruptionError err = err `elem`
-  [ Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)"
-  , Error_EOF
-  , Error_TCP_Terminate
-  ]
+isTlsInterruptionError = \case
+  Error_Misc message -> isTlsSocketInterruption message
+  err -> err `elem` [Error_EOF, Error_TCP_Terminate]
+
+isTlsSocketInterruption :: String -> Bool
+isTlsSocketInterruption message =
+  isSocketLocation message && ": resource vanished (" `isInfixOf` message

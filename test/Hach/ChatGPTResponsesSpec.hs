@@ -154,9 +154,13 @@ spec = describe "ChatGPT plan Responses transport" $ do
     it "retries TLS EOF without retrying certificate failures" $ do
       let eofFailure = HttpExceptionRequest defaultRequest
             (InternalException (SomeException (PostHandshake Error_EOF)))
+          socketFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException (PostHandshake
+              (Error_Misc "Network.Socket.sendAll: resource vanished (Broken pipe)"))))
           certFailure = HttpExceptionRequest defaultRequest
             (InternalException (SomeException (HandshakeFailed (Error_Certificate "invalid"))))
       isRetryableHttpException eofFailure `shouldBe` True
+      isRetryableHttpException socketFailure `shouldBe` True
       isRetryableHttpException certFailure `shouldBe` False
 
     it "redacts proxy host, proxy env var, and URL from non-retryable transport errors" $ do
