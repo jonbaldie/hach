@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Drive retry recovery, exhaustion, and cancellation in the public TUI."""
 
+import argparse
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -110,8 +111,6 @@ def journey(binary, provider, mode):
             env["SYSTEM_CERTIFICATE_PATH"] = cert
         workspace = Path(home) / "workspace"
         workspace.mkdir()
-        retry_debug = workspace / "retry-debug.log"
-        env["HACH_RETRY_DEBUG_LOG"] = str(retry_debug)
         socket = "tmux.sock"
 
         def tmux(*args, check=True):
@@ -125,9 +124,7 @@ def journey(binary, provider, mode):
                 pane = tmux("capture-pane", "-p")
                 if text in pane:
                     return pane
-                if time.monotonic() >= deadline:
-                    debug = retry_debug.read_text() if retry_debug.exists() else ""
-                    raise AssertionError(f"missing {text!r}:\n{pane}\n{debug}")
+                assert time.monotonic() < deadline, f"missing {text!r}:\n{pane}"
                 time.sleep(0.05)
 
         try:
@@ -135,6 +132,9 @@ def journey(binary, provider, mode):
                         f"http://127.0.0.1:{server.server_port}")
             argv = [binary, "--provider", provider, "--base-url",
                     base_url + "/v1", "--model", "fixture"]
+            if use_tls and not bad_cert:
+                argv = ["/usr/bin/env", f"SSL_CERT_FILE={cert}",
+                        f"SYSTEM_CERTIFICATE_PATH={cert}", *argv]
             tmux("new-session", "-d", "-x", "120", "-y", "32", shlex.join(argv))
             wait("Prompt (Active)")
             if use_tls:
@@ -183,10 +183,18 @@ def journey(binary, provider, mode):
 
 
 if __name__ == "__main__":
+    providers = ("openrouter", "openai-compatible")
+    modes = ("recover", "exhaust", "cancel", "http-error", "untrusted-certificate",
+             "tls-reset", "socket-reset")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary")
+    parser.add_argument("--provider", choices=providers)
+    parser.add_argument("--mode", choices=modes)
+    args = parser.parse_args()
     if not ssl.HAS_TLSv1_3:
         sys.exit(f"The TLS fixture requires Python with TLS 1.3; this interpreter uses {ssl.OPENSSL_VERSION}. "
                  "On macOS use a Homebrew or python.org Python instead of /usr/bin/python3.")
-    binary = str(Path(shutil.which(sys.argv[1])).resolve())
-    for provider in ("openrouter", "openai-compatible"):
-        for mode in ("recover", "exhaust", "cancel", "http-error", "untrusted-certificate", "tls-reset", "socket-reset"):
+    binary = str(Path(shutil.which(args.binary)).resolve())
+    for provider in ((args.provider,) if args.provider else providers):
+        for mode in ((args.mode,) if args.mode else modes):
             journey(binary, provider, mode)

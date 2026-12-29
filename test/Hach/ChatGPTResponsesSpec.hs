@@ -24,8 +24,9 @@ import Network.HTTP.Client
 import Network.HTTP.Types (status502)
 import Network.Socket (SockAddr(SockAddrInet), SocketType(Stream), bind, close, socket, socketPort, tupleToHostAddress, Family(AF_INET))
 import Network.TLS
-  ( TLSException(HandshakeFailed, PostHandshake)
-  , TLSError(Error_Certificate, Error_EOF, Error_Misc) )
+  ( AlertDescription(UnknownCa), TLSException(HandshakeFailed, PostHandshake)
+  , TLSError(Error_Certificate, Error_EOF, Error_Misc, Error_Protocol)
+  )
 import System.IO.Error (doesNotExistErrorType, mkIOError, resourceVanishedErrorType)
 import Test.Hspec
 
@@ -165,11 +166,17 @@ spec = describe "ChatGPT plan Responses transport" $ do
               (mkIOError doesNotExistErrorType "Network.Socket.connect" Nothing Nothing)))
           certFailure = HttpExceptionRequest defaultRequest
             (InternalException (SomeException (HandshakeFailed (Error_Certificate "invalid"))))
+          unknownCaFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException (HandshakeFailed
+              (Error_Protocol
+                "certificate has unknown CA; [UnknownCA]; subject: CN=localhost; issuer: CN=Fixture CA"
+                UnknownCa))))
       isRetryableHttpException eofFailure `shouldBe` True
       isRetryableHttpException socketFailure `shouldBe` True
       isRetryableHttpException addressFailure `shouldBe` True
       isRetryableHttpException directSocketFailure `shouldBe` True
       isRetryableHttpException certFailure `shouldBe` False
+      isRetryableHttpException unknownCaFailure `shouldBe` False
 
     it "redacts proxy host, proxy env var, and URL from non-retryable transport errors" $ do
       let proxyMsg = responsesTransportError 0

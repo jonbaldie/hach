@@ -1,5 +1,4 @@
 {-# LANGUAGE BangPatterns #-}
-{-# LANGUAGE LambdaCase #-}
 
 module Hach.Inference.Retry
   ( isHostCannotConnect
@@ -10,13 +9,12 @@ module Hach.Inference.Retry
   , withInferenceResponseCounting
   ) where
 
-import Control.Exception (SomeException(..), displayException, fromException, throwIO, try)
+import Control.Exception (SomeException, fromException, throwIO, try)
 import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
 import Data.Maybe (fromMaybe)
-import Data.Typeable (typeOf)
 import Network.Connection (HostCannotConnect)
 import Network.HTTP.Client
   ( BodyReader, HttpException(..), HttpExceptionContent(..), Manager, Request
@@ -25,9 +23,7 @@ import Network.HTTP.Types (statusIsSuccessful)
 import Network.TLS
   ( TLSException(HandshakeFailed, PostHandshake)
   , TLSError(Error_EOF, Error_Misc, Error_TCP_Terminate) )
-import System.Environment (lookupEnv)
 import System.IO.Error (ioeGetLocation)
-import System.IO (IOMode(AppendMode), hPutStrLn, withFile)
 import System.Timeout (timeout)
 
 data RetryDecision
@@ -50,28 +46,11 @@ withInferenceResponseCounting retries deadline request manager consume = go 0 re
       result <- try (executeInferenceAttempt deadline request manager consume)
       case result of
         Right reply -> pure (Right reply)
-        Left err -> do
-          debugHttpException err retried
-          case decideRetry permits err of
-            StopRetrying -> pure (Left (err, retried))
-            RetryNext permit remaining -> do
-              permitted <- permit
-              if permitted then go (retried + 1) remaining else pure (Left (err, retried))
-
-debugHttpException :: HttpException -> Int -> IO ()
-debugHttpException (HttpExceptionRequest _ (InternalException (SomeException cause))) retried =
-  writeRetryDebug $ "[DEBUG-hach-retry] attempt=" <> show (retried + 1)
-    <> " cause-type=" <> show (typeOf cause)
-    <> " cause=" <> show (displayException cause)
-debugHttpException err retried =
-  writeRetryDebug $ "[DEBUG-hach-retry] attempt=" <> show (retried + 1)
-    <> " exception=" <> show err
-
-writeRetryDebug :: String -> IO ()
-writeRetryDebug line = do
-  lookupEnv "HACH_RETRY_DEBUG_LOG" >>= \case
-    Nothing -> pure ()
-    Just path -> withFile path AppendMode (`hPutStrLn` line)
+        Left err -> case decideRetry permits err of
+          StopRetrying -> pure (Left (err, retried))
+          RetryNext permit remaining -> do
+            permitted <- permit
+            if permitted then go (retried + 1) remaining else pure (Left (err, retried))
 
 decideRetry :: [IO Bool] -> HttpException -> RetryDecision
 decideRetry (permit : remaining) err
