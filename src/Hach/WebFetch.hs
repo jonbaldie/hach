@@ -29,13 +29,19 @@ import Network.HTTP.Client
   , brReadSome
   , makeConnection
   , newManager
+  , noProxy
   , parseRequest
   , redirectCount
   , socketConnection
   , strippedHostName
   , withResponse
   )
-import Network.HTTP.Client.Internal (Connection)
+import Network.HTTP.Client.Internal
+  ( Connection
+  , managerProxyInsecure
+  , managerProxySecure
+  , managerTlsProxyConnection
+  )
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types (hLocation, statusCode, statusIsSuccessful)
 import Network.URI
@@ -266,7 +272,21 @@ pinnedManagerSettings target =
     , managerIdleConnectionCount = 0
     , managerRawConnection = pure (openPinnedConnection False target)
     , managerTlsConnection = pure (openPinnedConnection True target)
+    , managerTlsProxyConnection = pure rejectTlsProxyConnection
+    , managerProxyInsecure = noProxy
+    , managerProxySecure = noProxy
     }
+
+rejectTlsProxyConnection
+  :: BS.ByteString
+  -> (Connection -> IO ())
+  -> String
+  -> Maybe NS.HostAddress
+  -> String
+  -> Int
+  -> IO Connection
+rejectTlsProxyConnection _ _ _ _ _ _ =
+  ioError (userError "WebFetch proxy connections are disabled.")
 
 openPinnedConnection
   :: Bool -> WebFetchTarget -> Maybe NS.HostAddress -> String -> Int -> IO Connection
