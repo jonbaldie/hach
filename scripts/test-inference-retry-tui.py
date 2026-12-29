@@ -107,6 +107,7 @@ def journey(binary, provider, mode):
                    OPENROUTER_API_KEY="fixture")
         if use_tls and not bad_cert:
             env["SSL_CERT_FILE"] = cert
+            env["SYSTEM_CERTIFICATE_PATH"] = cert
         workspace = Path(home) / "workspace"
         workspace.mkdir()
         retry_debug = workspace / "retry-debug.log"
