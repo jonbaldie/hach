@@ -115,10 +115,17 @@ isHostCannotConnect cause =
 -- tls erases socket interruptions into typed errors. Match only EOF/reset
 -- signals, never certificate, policy, or protocol errors.
 isTlsConnectionInterrupted :: SomeException -> Bool
-isTlsConnectionInterrupted cause = case fromException cause of
-  Just (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)")) -> True
-  Just (HandshakeFailed Error_EOF) -> True
-  Just (HandshakeFailed Error_TCP_Terminate) -> True
-  Just (PostHandshake Error_EOF) -> True
-  Just (PostHandshake Error_TCP_Terminate) -> True
+isTlsConnectionInterrupted cause = maybe False isTlsInterruption (fromException cause)
+
+isTlsInterruption :: TLSException -> Bool
+isTlsInterruption = \case
+  HandshakeFailed err -> isTlsInterruptionError err
+  PostHandshake err -> isTlsInterruptionError err
   _ -> False
+
+isTlsInterruptionError :: TLSError -> Bool
+isTlsInterruptionError err = err `elem`
+  [ Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)"
+  , Error_EOF
+  , Error_TCP_Terminate
+  ]
