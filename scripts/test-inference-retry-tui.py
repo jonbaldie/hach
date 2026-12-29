@@ -109,7 +109,9 @@ def journey(binary, provider, mode):
             env["SSL_CERT_FILE"] = cert
         workspace = Path(home) / "workspace"
         workspace.mkdir()
-        socket = str(Path(home) / "tmux.sock")
+        retry_debug = workspace / "retry-debug.log"
+        env["HACH_RETRY_DEBUG_LOG"] = str(retry_debug)
+        socket = "tmux.sock"
 
         def tmux(*args, check=True):
             return subprocess.run(["tmux", "-S", socket, "-f", "/dev/null", "-u", *args],
@@ -122,7 +124,9 @@ def journey(binary, provider, mode):
                 pane = tmux("capture-pane", "-p")
                 if text in pane:
                     return pane
-                assert time.monotonic() < deadline, f"missing {text!r}:\n{pane}"
+                if time.monotonic() >= deadline:
+                    debug = retry_debug.read_text() if retry_debug.exists() else ""
+                    raise AssertionError(f"missing {text!r}:\n{pane}\n{debug}")
                 time.sleep(0.05)
 
         try:
