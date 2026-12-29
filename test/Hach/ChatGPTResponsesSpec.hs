@@ -12,7 +12,8 @@ import Hach.ChatGPT.Responses
   ( ResponsesResult, encodeResponsesRequest, readResponsesStream
   , responsesHttpError, responsesTransportError )
 import Hach.Inference (newInferenceManager)
-import Hach.Inference.Retry (withInferenceResponseCounting)
+import Hach.Inference.Retry
+  ( isRetryableHttpException, withInferenceResponseCounting )
 import Hach.Types
   ( AssistantResponse(..), EffortLevel(..), Message(..), TokenUsage(..)
   , ToolCall(..), ToolDef(..)
@@ -22,7 +23,9 @@ import Network.HTTP.Client
   , defaultRequest, newManager, parseRequest )
 import Network.HTTP.Types (status502)
 import Network.Socket (SockAddr(SockAddrInet), SocketType(Stream), bind, close, socket, socketPort, tupleToHostAddress, Family(AF_INET))
-import Network.TLS (TLSException(HandshakeFailed), TLSError(Error_Certificate, Error_Misc))
+import Network.TLS
+  ( TLSException(HandshakeFailed, PostHandshake)
+  , TLSError(Error_Certificate, Error_EOF, Error_Misc) )
 import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import Test.Hspec
 
@@ -147,6 +150,14 @@ spec = describe "ChatGPT plan Responses transport" $ do
       certMsg `shouldSatisfy` T.isInfixOf "TLS handshake or certificate error"
       certMsg `shouldSatisfy` T.isInfixOf "not retried"
       certMsg `shouldNotSatisfy` T.isInfixOf "secret.corp.local"
+
+    it "retries TLS EOF without retrying certificate failures" $ do
+      let eofFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException (PostHandshake Error_EOF)))
+          certFailure = HttpExceptionRequest defaultRequest
+            (InternalException (SomeException (HandshakeFailed (Error_Certificate "invalid"))))
+      isRetryableHttpException eofFailure `shouldBe` True
+      isRetryableHttpException certFailure `shouldBe` False
 
     it "redacts proxy host, proxy env var, and URL from non-retryable transport errors" $ do
       let proxyMsg = responsesTransportError 0

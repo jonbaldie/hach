@@ -2,7 +2,9 @@
 
 module Hach.Inference.Retry
   ( isHostCannotConnect
+  , isRetryableHttpException
   , isSocketReset
+  , isTlsConnectionInterrupted
   , withInferenceResponse
   , withInferenceResponseCounting
   ) where
@@ -17,7 +19,9 @@ import Network.HTTP.Client
   ( BodyReader, HttpException(..), HttpExceptionContent(..), Manager, Request
   , Response, responseBody, responseStatus, withResponse )
 import Network.HTTP.Types (statusIsSuccessful)
-import Network.TLS (TLSException(HandshakeFailed), TLSError(Error_Misc))
+import Network.TLS
+  ( TLSException(HandshakeFailed, PostHandshake)
+  , TLSError(Error_EOF, Error_Misc, Error_TCP_Terminate) )
 import System.IO.Error (ioeGetLocation, isResourceVanishedError)
 import System.Timeout (timeout)
 
@@ -83,7 +87,7 @@ isRetryableFailure = \case
   NoResponseDataReceived -> True
   ConnectionClosed -> True
   InternalException cause ->
-    isSocketReset cause || isTlsHandshakeReset cause || isHostCannotConnect cause
+    isSocketReset cause || isTlsConnectionInterrupted cause || isHostCannotConnect cause
   other -> isTruncatedResponseFailure other
 
 isTruncatedResponseFailure :: HttpExceptionContent -> Bool
@@ -108,9 +112,13 @@ isHostCannotConnect cause =
     Just _ -> True
     Nothing -> False
 
--- tls erases the socket IOException inside HandshakeFailed. Match only a
--- reset while receiving the handshake, never a certificate or protocol error.
-isTlsHandshakeReset :: SomeException -> Bool
-isTlsHandshakeReset cause = case fromException cause of
+-- tls erases socket interruptions into typed errors. Match only EOF/reset
+-- signals, never certificate, policy, or protocol errors.
+isTlsConnectionInterrupted :: SomeException -> Bool
+isTlsConnectionInterrupted cause = case fromException cause of
   Just (HandshakeFailed (Error_Misc "Network.Socket.recvBuf: resource vanished (Connection reset by peer)")) -> True
+  Just (HandshakeFailed Error_EOF) -> True
+  Just (HandshakeFailed Error_TCP_Terminate) -> True
+  Just (PostHandshake Error_EOF) -> True
+  Just (PostHandshake Error_TCP_Terminate) -> True
   _ -> False

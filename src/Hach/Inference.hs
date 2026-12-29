@@ -87,7 +87,8 @@ import Hach.Types
 import Hach.Exception (trySync)
 import Hach.Version (userAgent)
 import Hach.ChatGPT.Responses (encodeResponsesRequestWithMaxTokens, sendChatGPTResponsesWithMaxTokens)
-import Hach.Inference.Retry (isHostCannotConnect, withInferenceResponse)
+import Hach.Inference.Retry
+  ( isHostCannotConnect, isTlsConnectionInterrupted, withInferenceResponse )
 import Hach.WireTurn (providerMessage, wireTurns)
 import Control.Applicative ((<|>))
 import Control.Exception
@@ -1172,6 +1173,8 @@ describeHttpExceptionContent endpoint = \case
   ResponseTimeout -> "timed out waiting for a response from " <> endpoint
   TooManyRedirects _ -> "redirect refused; inference requests are never redirected. Check the base URL."
   InternalException cause | isHostCannotConnect cause -> "could not connect to " <> endpoint
+  InternalException cause | isTlsConnectionInterrupted cause ->
+    "TLS connection interrupted while contacting " <> endpoint
   other -> T.pack (takeWhile (/= ' ') (show other)) <> " while contacting " <> endpoint
 
 -- | Longest transport-generated diagnostic.
