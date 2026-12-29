@@ -5,6 +5,7 @@ module Hach.ToolsSpec (spec) where
 import Hach.Paths (Workspace(..), workspaceAt)
 import Hach.Tools
 import Hach.Types
+import Hach.WebFetch (fetchWebText, isPublicWebFetchAddress, resolveWebFetchReference)
 import Control.Monad (forM_)
 import qualified Data.ByteString as BS
 import Data.List (sort)
@@ -15,6 +16,7 @@ import System.Directory (Permissions(..), canonicalizePath, createDirectoryIfMis
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
 import System.IO (hClose, openBinaryTempFile)
+import Network.Socket (SockAddr(..), tupleToHostAddress, tupleToHostAddress6)
 import System.Process (readProcessWithExitCode)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (async, cancel)
@@ -156,7 +158,7 @@ spec = do
             , (["list_dir", "ListDir", "listdir"], "{\"path\":\".\"}", "list_dir", AuthorityRead, Just ".")
             , (["find_files", "Glob", "glob"], "{\"pattern\":\"*.hs\"}", "find_files", AuthorityRead, Just "*.hs")
             , (["grep_search", "Grep", "grep"], "{\"query\":\"needle\"}", "grep_search", AuthorityRead, Just "needle")
-            , (["WebFetch", "web_fetch", "webfetch"], "{\"url\":\"https://example.com\"}", "WebFetch", AuthorityRead, Just "https://example.com")
+            , (["WebFetch", "web_fetch", "webfetch"], "{\"url\":\"https://example.com\"}", "WebFetch", AuthorityCommand, Just "https://example.com")
             , (["WebSearch", "web_search", "websearch"], "{\"query\":\"query\"}", "WebSearch", AuthorityRead, Just "query")
             , (["Agent", "agent"], "{\"name\":\"explore\",\"prompt\":\"go\"}", "Agent", AuthorityInteraction, Just "explore")
             , (["TodoWrite", "todo_write", "todowrite"], "{\"tasks\":[]}", "TodoWrite", AuthorityWorkspaceWrite, Nothing)
@@ -210,6 +212,51 @@ spec = do
           res = truncateToolOutput longOutput
       res `shouldSatisfy` \t -> "[Output truncated" `T.isInfixOf` t
       length (T.lines res) `shouldSatisfy` (<= 1005)
+
+  describe "WebFetch SSRF protection" $ do
+    it "rejects non-public IPv4 targets including metadata and carrier ranges" $ do
+      let blocked =
+            [ (0, 0, 0, 0), (10, 1, 2, 3), (100, 100, 100, 200)
+            , (127, 0, 0, 1), (169, 254, 169, 254), (172, 16, 0, 1)
+            , (192, 0, 0, 1), (192, 168, 1, 1), (198, 18, 0, 1)
+            , (224, 0, 0, 1), (255, 255, 255, 255)
+            ]
+      mapM_ (\ip -> isPublicWebFetchAddress (SockAddrInet 80 (tupleToHostAddress ip))
+        `shouldBe` False) blocked
+
+    it "rejects loopback, link-local, local, mapped, and transition IPv6 targets" $ do
+      let blocked =
+            [ (0, 0, 0, 0, 0, 0, 0, 1)
+            , (0, 0, 0, 0, 0, 0xffff, 0x7f00, 1)
+            , (0x64, 0xff9b, 0, 0, 0, 0, 0, 1)
+            , (0x2002, 0x7f00, 1, 0, 0, 0, 0, 1)
+            , (0xfc00, 0, 0, 0, 0, 0, 0, 1)
+            , (0xfe80, 0, 0, 0, 0, 0, 0, 1)
+            , (0xff02, 0, 0, 0, 0, 0, 0, 1)
+            ]
+      mapM_ (\ip -> isPublicWebFetchAddress
+        (SockAddrInet6 443 0 (tupleToHostAddress6 ip) 0) `shouldBe` False) blocked
+
+    it "retains ordinary public IPv4 and IPv6 targets" $ do
+      isPublicWebFetchAddress (SockAddrInet 443 (tupleToHostAddress (8, 8, 8, 8)))
+        `shouldBe` True
+      isPublicWebFetchAddress
+        (SockAddrInet6 443 0 (tupleToHostAddress6 (0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)) 0)
+        `shouldBe` True
+
+    it "rejects private literals and credentials before opening a socket" $ do
+      fetchWebText "hach-test" 100 "http://127.0.0.1:1/private"
+        `shouldReturn` Left "WebFetch refused non-public network address for http://127.0.0.1:1/private"
+      fetchWebText "hach-test" 100 "https://user:secret@example.com/private"
+        `shouldReturn` Left "WebFetch URLs must not contain user information."
+
+    it "resolves relative redirects and validates them as fresh absolute URLs" $ do
+      resolveWebFetchReference "https://example.com/a/b" "../next"
+        `shouldBe` Right "https://example.com/next"
+      resolveWebFetchReference "https://example.com/a" "//127.0.0.1/private"
+        `shouldBe` Right "https://127.0.0.1/private"
+      fetchWebText "hach-test" 100 "http://[::1]:1/private"
+        `shouldReturn` Left "WebFetch refused non-public network address for http://[::1]:1/private"
 
   describe "matchPattern (find_files)" $ do
     it "evaluates pathological wildcard pattern in linear time without backtracking" $ do

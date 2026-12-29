@@ -6,6 +6,7 @@ import Hach.Skills
 import Hach.Tools (SkillToolArgs(..), executeSkill)
 import Hach.Types (ToolResult(..))
 import Control.Exception (finally)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
@@ -230,19 +231,43 @@ spec = do
         action `finally` removeDirectoryRecursive sandbox) $ do
         it "substitutes leftover prompt text for $ARGUMENTS" $ do
           writeSkill "foo" "" "Target: $ARGUMENTS"
-          injected <- expandSlashInvokedPrompt sandbox "/foo src/Main.hs"
+          injected <- expandSlashInvokedPrompt allowSkillCommands sandbox "/foo src/Main.hs"
           injected `shouldBe` "<skill name=\"foo\">\nTarget: src/Main.hs\n</skill>\n\nsrc/Main.hs"
 
         it "expands {{file:path}} in slash-invoked skill content" $ do
           TIO.writeFile (sandbox </> "sample.txt") "sample content 123"
           writeSkill "foo" "" "Intro: {{file:sample.txt}} - $ARGUMENTS"
-          injected <- expandSlashInvokedPrompt sandbox "/foo done"
+          injected <- expandSlashInvokedPrompt allowSkillCommands sandbox "/foo done"
           injected `shouldBe` "<skill name=\"foo\">\nIntro: sample content 123 - done\n</skill>\n\ndone"
 
         it "executes !command lines in slash-invoked skill content" $ do
           writeSkill "foo" "" "Out:\n!echo hello from shell\nEnd $ARGUMENTS."
-          injected <- expandSlashInvokedPrompt sandbox "/foo here"
+          injected <- expandSlashInvokedPrompt allowSkillCommands sandbox "/foo here"
           injected `shouldBe` "<skill name=\"foo\">\nOut:\nhello from shell\nEnd here.\n</skill>\n\nhere"
+
+        it "does not execute workspace commands denied by the approval policy" $ do
+          sandboxRoot <- canonicalizePath sandbox
+          let marker = sandboxRoot </> "denied-skill-command-ran"
+          writeSkill "foo" "" ("!touch " <> T.pack marker <> "\nEnd.")
+          seen <- newIORef Nothing
+          let deny skill command = do
+                writeIORef seen (Just (skillSource skill, command))
+                pure (Left "Workspace skill command requires approval.")
+          injected <- expandSlashInvokedPrompt deny sandbox "/foo"
+          doesFileExist marker `shouldReturn` False
+          observed <- readIORef seen
+          observed `shouldBe` Just (SkillWorkspace, "touch " <> T.pack marker)
+          injected `shouldSatisfy` T.isInfixOf
+            "[Skill expansion failed: Workspace skill command requires approval.]"
+
+        it "retains command execution for explicitly allowed global skills" $ do
+          let global = mkSkill "global" "" "!printf global-command-ran" "" SkillGlobal
+              approve skill _ =
+                pure $ if skillSource skill == SkillGlobal
+                  then Right ()
+                  else Left "workspace commands require approval"
+          expanded <- expandSkillContent approve sandbox Nothing global
+          expanded `shouldBe` Right "global-command-ran\n"
 
         it "does not expand commands supplied through $ARGUMENTS" $ do
           sandboxRoot <- canonicalizePath sandbox
@@ -251,7 +276,7 @@ spec = do
           writeSkill "foo" "" "First: $ARGUMENTS\nSecond: $ARGUMENTS"
           markerExists <- doesFileExist marker
           if markerExists then removeFile marker else pure ()
-          injected <- expandSlashInvokedPrompt sandbox ("/foo " <> supplied)
+          injected <- expandSlashInvokedPrompt allowSkillCommands sandbox ("/foo " <> supplied)
           doesFileExist marker `shouldReturn` False
           injected `shouldSatisfy` (T.isInfixOf ("First: first\n  !touch " <> T.pack marker))
           injected `shouldSatisfy` (T.isInfixOf ("Second: first\n  !touch " <> T.pack marker))
@@ -259,18 +284,18 @@ spec = do
         it "does not expand file placeholders supplied through $ARGUMENTS" $ do
           TIO.writeFile (sandbox </> "argument.txt") "argument file contents"
           writeSkill "foo" "" "Value: $ARGUMENTS"
-          injected <- expandSlashInvokedPrompt sandbox "/foo {{file:argument.txt}}"
+          injected <- expandSlashInvokedPrompt allowSkillCommands sandbox "/foo {{file:argument.txt}}"
           injected `shouldSatisfy` (T.isInfixOf "Value: {{file:argument.txt}}")
           injected `shouldNotSatisfy` (T.isInfixOf "argument file contents")
 
         it "leaves prompts without slash skills unchanged" $ do
           writeSkill "foo" "" "body"
-          injected <- expandSlashInvokedPrompt sandbox "plain prompt"
+          injected <- expandSlashInvokedPrompt allowSkillCommands sandbox "plain prompt"
           injected `shouldBe` "plain prompt"
 
         it "expands slash-invoked skills even when disable-model-invocation is true" $ do
           writeSkill "deploy-prod" "disable-model-invocation: true\n" "SECRET-DEPLOY-STEPS: run ./deploy.sh --prod"
-          injected <- expandSlashInvokedPrompt sandbox "/deploy-prod"
+          injected <- expandSlashInvokedPrompt allowSkillCommands sandbox "/deploy-prod"
           injected `shouldBe` "<skill name=\"deploy-prod\">\nSECRET-DEPLOY-STEPS: run ./deploy.sh --prod\n</skill>"
 
     describe "slash invocation reads the current workspace catalog (issue #273)" $ do
@@ -285,25 +310,25 @@ spec = do
         action `finally` removeDirectoryRecursive sandbox) $ do
         it "expands a skill's current content after its file changes" $ do
           writeSkill "Old body"
-          initial <- expandSlashInvokedPrompt sandbox "/issue-273-live go"
+          initial <- expandSlashInvokedPrompt allowSkillCommands sandbox "/issue-273-live go"
           initial `shouldBe` "<skill name=\"issue-273-live\">\nOld body\n</skill>\n\ngo"
           writeSkill "New body"
-          current <- expandSlashInvokedPrompt sandbox "/issue-273-live go"
+          current <- expandSlashInvokedPrompt allowSkillCommands sandbox "/issue-273-live go"
           current `shouldBe` "<skill name=\"issue-273-live\">\nNew body\n</skill>\n\ngo"
 
         it "expands a skill added after an earlier invocation" $ do
-          initial <- expandSlashInvokedPrompt sandbox "/issue-273-live"
+          initial <- expandSlashInvokedPrompt allowSkillCommands sandbox "/issue-273-live"
           initial `shouldBe` "/issue-273-live"
           writeSkill "Added mid-session"
-          current <- expandSlashInvokedPrompt sandbox "/issue-273-live"
+          current <- expandSlashInvokedPrompt allowSkillCommands sandbox "/issue-273-live"
           current `shouldBe` "<skill name=\"issue-273-live\">\nAdded mid-session\n</skill>"
 
         it "resolves a name the same way as the Skill tool after an edit" $ do
           writeSkill "Old body"
-          _ <- expandSlashInvokedPrompt sandbox "/issue-273-live"
+          _ <- expandSlashInvokedPrompt allowSkillCommands sandbox "/issue-273-live"
           writeSkill "New body"
           viaTool <- executeSkill sandbox (SkillToolArgs "issue-273-live" Nothing)
-          viaSlash <- expandSlashInvokedPrompt sandbox "/issue-273-live"
+          viaSlash <- expandSlashInvokedPrompt allowSkillCommands sandbox "/issue-273-live"
           viaTool `shouldBe` ToolSuccess "Skill 'issue-273-live' content:\nNew body\n"
           viaSlash `shouldBe` "<skill name=\"issue-273-live\">\nNew body\n</skill>"
 

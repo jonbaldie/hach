@@ -6,6 +6,8 @@ module Hach.Skills
   , Skill(..)
   , mkSkill
   , SkillCatalog
+  , SkillCommandPolicy
+  , allowSkillCommands
   , parseSkillFile
   , mergeSkills
   , discoverSkillsFromDir
@@ -86,6 +88,12 @@ mkSkill name desc content path source = Skill
 
 -- | Catalog of available skills indexed by skill name.
 type SkillCatalog = Map Text Skill
+
+-- | Approval boundary for shell commands embedded in skill content.
+type SkillCommandPolicy = Skill -> Text -> IO (Either Text ())
+
+allowSkillCommands :: SkillCommandPolicy
+allowSkillCommands _ _ = pure (Right ())
 
 -- | Strip optional matching single or double quotes around a text value.
 stripQuotes :: Text -> Text
@@ -205,24 +213,33 @@ substituteArguments args content = T.replace "$ARGUMENTS" args content
 --
 -- Dynamic context expansion can execute commands and read files, so caller
 -- text must be inserted only after that expansion has completed.
-expandSkillContent :: FilePath -> Maybe Text -> Text -> IO (Either Text Text)
-expandSkillContent root mArgs content = runExceptT $ do
-  expanded <- expandDynamicContext root content
+expandSkillContent
+  :: SkillCommandPolicy -> FilePath -> Maybe Text -> Skill -> IO (Either Text Text)
+expandSkillContent policy root mArgs skill = runExceptT $ do
+  expanded <- expandDynamicContext policy root skill
   pure $ maybe expanded (`substituteArguments` expanded) mArgs
 
 -- | Inject dynamic context into skill content: !command lines and {{file:path}} placeholders.
 injectDynamicContext :: FilePath -> Text -> IO Text
-injectDynamicContext root raw = either id id <$> runExceptT (expandDynamicContext root raw)
+injectDynamicContext root raw =
+  either id id <$> runExceptT
+    (expandDynamicContext allowSkillCommands root (mkSkill "dynamic-context" "" raw "" SkillGlobal))
 
-expandDynamicContext :: FilePath -> Text -> ExceptT Text IO Text
-expandDynamicContext root raw = T.unlines <$> mapM processLine (T.lines raw)
+expandDynamicContext :: SkillCommandPolicy -> FilePath -> Skill -> ExceptT Text IO Text
+expandDynamicContext policy root skill =
+  T.unlines <$> mapM processLine (T.lines (skillContent skill))
   where
     processLine line
       | Just cmd <- T.stripPrefix "!" (T.stripStart line) = ExceptT $ do
-          result <- trySync (runSkillCommand root cmd)
-          pure $ case result of
-            Right outcome -> fromMaybe line <$> outcome
-            Left _ -> Right line
+          approval <- trySync (policy skill cmd)
+          case approval of
+            Left err -> pure (Left ("Skill command approval failed: " <> T.pack (show err)))
+            Right (Left err) -> pure (Left err)
+            Right (Right ()) -> do
+              result <- trySync (runSkillCommand root cmd)
+              pure $ case result of
+                Right outcome -> fromMaybe line <$> outcome
+                Left _ -> Right line
       | "{{file:" `T.isInfixOf` line = lift (replaceFilePlaceholders line)
       | otherwise = pure line
 
@@ -330,15 +347,15 @@ injectSkillsIntoPrompt skills prompt =
 -- to $ARGUMENTS and expand trusted !command / {{file:}} content before
 -- splicing skills in.  Like 'executeSkill', it reads the catalog from @root@
 -- at invocation time, so both resolve a name against the same skills.
-expandSlashInvokedPrompt :: FilePath -> Text -> IO Text
-expandSlashInvokedPrompt root rawInput = do
+expandSlashInvokedPrompt :: SkillCommandPolicy -> FilePath -> Text -> IO Text
+expandSlashInvokedPrompt policy root rawInput = do
   catalog <- discoverSkills root
   let (cleaned, invoked) = parseSkillInvocations catalog rawInput
   expandedSkills <- mapM (expandOne cleaned) invoked
   pure (injectSkillsIntoPrompt expandedSkills cleaned)
   where
     expandOne args sk = do
-      expanded <- expandSkillContent root (Just args) (skillContent sk)
+      expanded <- expandSkillContent policy root (Just args) sk
       let content = either (\err -> "[Skill expansion failed: " <> err <> "]") T.stripEnd expanded
       pure sk { skillContent = content }
 

@@ -817,7 +817,8 @@ runExternalHeadlessTurn rc@RuntimeContext{..} agent launch ioEnv' loadedExternal
         (ioModel ioEnv') (iopInitialMode rcPermissions)
     rawPrompt <- case turn of
       NewGoal _ -> failConfigurationFor rcOptions (goalUnsupportedMessage rcCapabilities)
-      UserTurn input _ -> expandSlashInvokedPrompt currentWorkspace input
+      UserTurn input _ ->
+        expandSlashInvokedPrompt (ioSkillCommandPolicy ioEnv') currentWorkspace input
     unless (optPrint rcOptions) $
       putStrLn ("\nStarting " <> runnerLabel <> " turn for task: " <> T.unpack rawPrompt)
     turnRes <- runAntigravityTurn (alRuntime launch) ioEnv' (emitExternalTurnEvent rcOptions) rawPrompt
@@ -830,9 +831,11 @@ runHachOwnedMode rc@RuntimeContext{..} = case sbHeadlessTurn rcBootstrap of
   Nothing -> launchTui Nothing rc rcIOEnv (sbLoadedSession rcBootstrap)
   Just turn -> runHachHeadlessTurn rc turn
 
-resolveHachTurnPrompt :: FilePath -> HeadlessTurn -> IO T.Text
+resolveHachTurnPrompt :: IOEnv -> HeadlessTurn -> IO T.Text
 resolveHachTurnPrompt _ (NewGoal condition) = pure (goalKickoff condition)
-resolveHachTurnPrompt workspace (UserTurn input _) = expandSlashInvokedPrompt workspace input
+resolveHachTurnPrompt env (UserTurn input _) = do
+  workspace <- currentIOWorkspace env
+  expandSlashInvokedPrompt (ioSkillCommandPolicy env) workspace input
 
 selectHeadlessGoalRun
   :: AgentConfig
@@ -860,7 +863,7 @@ runHachHeadlessTurn rc@RuntimeContext{..} turn = do
       ]
       envModel (iopInitialMode rcPermissions)
   rejectEmptyUserTurn rcOptions (Just turn)
-  prompt <- resolveHachTurnPrompt currentWorkspace turn
+  prompt <- resolveHachTurnPrompt rcIOEnv turn
   (sysPrompt, _) <- loadProfilePrompt toolProfile currentWorkspace (optAppendSystemPrompt rcOptions)
   let tools = toolsForProfile toolProfile
       agentConfig = AgentConfig envModel (Just sysPrompt) (optMaxTurns rcOptions) rcMaxBudgetUsd rcAutoCompactLimit

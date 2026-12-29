@@ -173,7 +173,6 @@ readOnlyAliases =
   [ "read_file", "list_dir", "ListDir", "listdir"
   , "find_files", "Glob", "glob"
   , "grep_search", "Grep", "grep"
-  , "WebFetch", "web_fetch", "webfetch"
   , "WebSearch", "web_search", "websearch"
   , "ListAgents", "list_agents", "listagents"
   , "TaskList", "task_list", "tasklist"
@@ -193,6 +192,7 @@ writeAliases =
 commandAliases :: [Text]
 commandAliases =
   [ "run_command", "Bash", "bash"
+  , "WebFetch", "web_fetch", "webfetch"
   , "TaskStop", "task_stop", "taskstop"
   , "EnterWorktree", "enter_worktree", "enterworktree"
   , "ExitWorktree", "exit_worktree", "exitworktree"
@@ -353,8 +353,8 @@ spec = do
 
     -- Headline reproducers from the snake_case alias bug.
     it "reproducers: web_fetch / task_create snake_case aliases" $ do
-      evalPermission ModeDefault [] "web_fetch" emptyArgs `shouldBe` PermAllow
-      isDeny (evalPermission ModePlan [] "web_fetch" emptyArgs) `shouldBe` False
+      isAsk (evalPermission ModeDefault [] "web_fetch" emptyArgs) `shouldBe` True
+      isDeny (evalPermission ModePlan [] "web_fetch" emptyArgs) `shouldBe` True
       isAllow (evalPermission ModeAcceptEdits [] "task_create" emptyArgs) `shouldBe` True
 
   describe "CGPT campaign: parseSkillInvocations token integrity" $ do

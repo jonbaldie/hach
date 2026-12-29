@@ -1515,7 +1515,8 @@ prepareWorkerPrompt runEnv expand prompt =
   either (Left . T.pack . show) Right <$> trySync expandPrompt
   where
     expandPrompt
-      | expand = currentIOWorkspace runEnv >>= flip expandSlashInvokedPrompt prompt
+      | expand = currentIOWorkspace runEnv
+          >>= flip (expandSlashInvokedPrompt (ioSkillCommandPolicy runEnv)) prompt
       | otherwise = pure prompt
 
 emitExternalEvent :: IORef (Maybe Text) -> (AgentEvent -> IO ()) -> AgentEvent -> IO ()
